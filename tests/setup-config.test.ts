@@ -82,6 +82,7 @@ describe("CLI auto-detection adapter", () => {
     const detected = await detectInstalledClis(fakeProbe, [
       "codex",
       "codex",
+      "   ",
       "my-custom-cli",
       "missing-cli",
     ]);
@@ -96,6 +97,10 @@ describe("CLI auto-detection adapter", () => {
       "my-custom-cli",
       "missing-cli",
     ]);
+
+    const minimalProbe = { probe: () => ({ found: true }) };
+    const minimalDetected = await detectInstalledClis(minimalProbe, ["codex"]);
+    assert.equal(minimalDetected[0]?.path, "codex");
   });
 
   it("local CLI probe finds installed local executables and reports missing binaries cleanly", () => {
@@ -113,9 +118,9 @@ describe("CLI auto-detection adapter", () => {
   it("local CLI probe handles executables whose --version fails gracefully", () => {
     const probe = createLocalCliProbe((cmd, args) => {
       if (cmd === "which" && args[0] === "custom-tool") {
-        return { ok: true, stdout: "/usr/local/bin/custom-tool\n" };
+        return "/usr/local/bin/custom-tool\n";
       }
-      return { ok: false, stdout: "" };
+      return undefined;
     });
 
     const result = probe.probe("custom-tool");
@@ -124,10 +129,7 @@ describe("CLI auto-detection adapter", () => {
       path: "/usr/local/bin/custom-tool",
     });
 
-    const emptyPathProbe = createLocalCliProbe(() => ({
-      ok: true,
-      stdout: "   \n",
-    }));
+    const emptyPathProbe = createLocalCliProbe(() => "   \n");
     assert.deepEqual(emptyPathProbe.probe("blank-tool"), { found: false });
   });
 
@@ -292,7 +294,7 @@ function makeValidConfig(): LinearModeConfig {
       Coordinator: {
         primary: makeTier("claude", "claude-opus-4-6"),
         secondary: makeTier("codex", "gpt-5.4", {
-          afkArgs: ["--approval-mode", "full-auto"],
+          afkArgs: ["--approval-mode", "full-auto", "--flag", "a"],
         }),
       },
       Researcher: {
@@ -336,13 +338,19 @@ function makeValidConfig(): LinearModeConfig {
       blockWorkflowChanges: true,
     },
     modelAliases: { opus: "claude-opus-4-6" },
-    cliDefaultModels: { codex: "gpt-5.4" },
+    cliDefaultModels: { claude: "claude-opus-4-6", codex: "gpt-5.4" },
   };
 }
 
 describe("Config boundary parsing & validation", () => {
   it("parses and validates a complete 5-Role dual-tier config with auto, inherit-parent, and custom afkArgs", () => {
-    const raw = makeValidConfig();
+    const raw = {
+      ...makeValidConfig(),
+      redLine: {
+        ...makeValidConfig().redLine,
+        absoluteProtectedPaths: ["infra/prod/**", ".github/workflows/**", "infra/prod/**"],
+      },
+    };
     const parsed = parseConfig(raw);
 
     assert.equal(parsed.ok, true);
@@ -353,11 +361,21 @@ describe("Config boundary parsing & validation", () => {
     assert.deepEqual(parsed.value.roles.Coordinator.secondary.afkArgs, [
       "--approval-mode",
       "full-auto",
+      "--flag",
+      "a",
     ]);
     assert.deepEqual(parsed.value.redLine.absoluteProtectedPaths, [
       ".github/workflows/**",
       "infra/prod/**",
     ]);
+
+    // Single validation error fails cleanly (catches off-by-one error count checks)
+    const singleErr = parseConfig({ ...raw, schemaVersion: 2 });
+    assert.equal(singleErr.ok, false);
+    if (!singleErr.ok) {
+      assert.equal(singleErr.errors.length, 1);
+      assert.equal(singleErr.errors[0]?.path, "schemaVersion");
+    }
   });
 
   it("rejects malformed root, schemaVersion, roles, model tiers, and redLine with structured validation issues", () => {
@@ -400,6 +418,7 @@ describe("Config boundary parsing & validation", () => {
       redLine: {
         categoryRules: {
           auth_permissions_secrets: "invalid_level",
+          unknown_category: "always_human",
         },
         absoluteProtectedPaths: [""],
         customRules: { "": "always_human", ruleA: "bad" },
@@ -423,6 +442,7 @@ describe("Config boundary parsing & validation", () => {
     assert.ok(paths.includes("roles.Reviewer"));
     assert.ok(paths.includes("roles.Verifier[1].seatId"));
     assert.ok(paths.includes("redLine.categoryRules.auth_permissions_secrets"));
+    assert.ok(paths.includes("redLine.categoryRules.unknown_category"));
     assert.ok(paths.includes("redLine.absoluteProtectedPaths[0]"));
     assert.ok(paths.includes("redLine.blockWorkflowChanges"));
     assert.ok(paths.includes("modelAliases.opus"));
@@ -438,11 +458,22 @@ describe("Config boundary parsing & validation", () => {
         },
       },
       redLine: {
-        additionalProtectedPaths: ["payments/**"],
+        additionalProtectedPaths: ["z-payments/**", "a-secrets/**", "a-secrets/**"],
         categoryRules: { auth_permissions_secrets: "always_human" },
       },
     });
     assert.equal(okOverride.ok, true);
+    if (okOverride.ok) {
+      assert.equal(okOverride.value.roles?.Implementer?.primary.cli, "claude");
+      assert.equal(
+        okOverride.value.redLine?.categoryRules?.auth_permissions_secrets,
+        "always_human",
+      );
+      assert.deepEqual(okOverride.value.redLine?.additionalProtectedPaths, [
+        "a-secrets/**",
+        "z-payments/**",
+      ]);
+    }
 
     const badOverride = parseRepoOverride({
       redLine: {
@@ -451,6 +482,80 @@ describe("Config boundary parsing & validation", () => {
       },
     });
     assert.equal(badOverride.ok, false);
+
+    assert.equal(parseRepoOverride(null).ok, false);
+    assert.equal(parseRepoOverride({ roles: "bad", redLine: "bad" }).ok, false);
+
+    const fullOverride = parseRepoOverride({
+      roles: {
+        Reviewer: [
+          {
+            seatId: "r-override",
+            primary: makeTier("claude", "claude-opus-4-6"),
+            secondary: makeTier("codex", "gpt-5.4"),
+          },
+        ],
+      },
+      redLine: {
+        absoluteProtectedPaths: ["infra/prod/**", "billing/**"],
+        customRules: { audit_trail: "always_human" },
+        blockWorkflowChanges: true,
+      },
+      modelAliases: { fast: "gpt-5.4" },
+      cliDefaultModels: { grok: "grok-4" },
+    });
+    assert.equal(fullOverride.ok, true);
+    if (fullOverride.ok) {
+      assert.equal(fullOverride.value.roles?.Reviewer?.[0]?.seatId, "r-override");
+      assert.deepEqual(fullOverride.value.redLine?.absoluteProtectedPaths, [
+        "billing/**",
+        "infra/prod/**",
+      ]);
+      assert.equal(fullOverride.value.redLine?.customRules?.audit_trail, "always_human");
+      assert.equal(fullOverride.value.redLine?.blockWorkflowChanges, true);
+      assert.equal(fullOverride.value.modelAliases?.fast, "gpt-5.4");
+      assert.equal(fullOverride.value.cliDefaultModels?.grok, "grok-4");
+    }
+
+    // Additional boundary cases on parseConfig
+    const missingTop = parseConfig({
+      schemaVersion: 1,
+      roles: null,
+      redLine: null,
+      modelAliases: { " ": "x" },
+    });
+    assert.equal(missingTop.ok, false);
+
+    const badSubStructures = parseConfig({
+      ...makeValidConfig(),
+      roles: {
+        ...makeValidConfig().roles,
+        Reviewer: ["not-a-seat"],
+      },
+      redLine: {
+        categoryRules: "not-a-map",
+        absoluteProtectedPaths: "not-an-array",
+        blockWorkflowChanges: true,
+      },
+    });
+    assert.equal(badSubStructures.ok, false);
+
+    // Optional fields omitted default cleanly
+    const minimalOptional = parseConfig({
+      schemaVersion: 1,
+      roles: makeValidConfig().roles,
+      redLine: {
+        categoryRules: DEFAULT_RED_LINE_POLICY.categoryRules,
+        absoluteProtectedPaths: [],
+        blockWorkflowChanges: false,
+      },
+    });
+    assert.equal(minimalOptional.ok, true);
+    if (minimalOptional.ok) {
+      assert.deepEqual(minimalOptional.value.redLine.customRules, {});
+      assert.deepEqual(minimalOptional.value.modelAliases, {});
+      assert.deepEqual(minimalOptional.value.cliDefaultModels, {});
+    }
   });
 });
 
@@ -482,6 +587,7 @@ describe("Global + per-repo config merge and Red Line guard", () => {
       redLine: {
         categoryRules: {
           auth_permissions_secrets: "always_human",
+          destructive_db_migration: "require_spec", // equal strictness allowed
           breaking_external_api: "require_spec",
         },
         additionalProtectedPaths: ["db/migrations/**", "infra/prod/**"],
@@ -496,6 +602,7 @@ describe("Global + per-repo config merge and Red Line guard", () => {
 
     assert.equal(result.ok, true);
     if (!result.ok) return;
+    assert.equal(result.config.schemaVersion, 1);
     assert.equal(result.config.roles.Implementer.primary.cli, "claude");
     assert.equal(result.config.roles.Coordinator.primary.cli, "claude");
     assert.equal(
@@ -515,6 +622,29 @@ describe("Global + per-repo config merge and Red Line guard", () => {
     assert.equal(result.config.redLine.blockWorkflowChanges, true);
     assert.equal(result.config.modelAliases.opus, "claude-opus-4-6");
     assert.equal(result.config.modelAliases.sonnet, "claude-sonnet-4-6");
+
+    // Merging with no redLine override inherits global policy unchanged; superset paths allowed
+    const inheritRedLine = mergeConfigs(globalConfig, {
+      cliDefaultModels: { grok: "grok-4" },
+    });
+    assert.equal(inheritRedLine.ok, true);
+    if (inheritRedLine.ok) {
+      assert.deepEqual(inheritRedLine.config.redLine, globalConfig.redLine);
+      assert.equal(inheritRedLine.config.cliDefaultModels.grok, "grok-4");
+    }
+
+    const supersetPaths = mergeConfigs(globalConfig, {
+      redLine: {
+        absoluteProtectedPaths: ["infra/prod/**", "payments/**"],
+      },
+    });
+    assert.equal(supersetPaths.ok, true);
+    if (supersetPaths.ok) {
+      assert.deepEqual(supersetPaths.config.redLine.absoluteProtectedPaths, [
+        "infra/prod/**",
+        "payments/**",
+      ]);
+    }
   });
 
   it("rejects per-repo attempts to relax global Red Line rules and requires explicit Startup Gate confirmation", () => {
@@ -565,6 +695,7 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
         "best-claude": "opus",
       },
       cliDefaultModels: {
+        claude: "claude-opus-4-6",
         codex: "gpt-5.4",
       },
       roles: {
@@ -611,6 +742,35 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
     assert.ok(secondaryFake);
     assert.equal(secondaryFake.effectiveModel, "gpt-5.4");
     assert.deepEqual(secondaryFake.seatIds, ["seat-alias", "seat-cross-cli"]);
+
+    // Exactly 2 Reviewer seats resolving to the same model MUST trigger fake heterogeneity
+    const twoSeatFake = evaluateConfigWarnings({
+      ...base,
+      cliDefaultModels: {},
+      roles: {
+        ...base.roles,
+        Reviewer: [
+          {
+            seatId: "r-a",
+            primary: makeTier("claude", "auto"),
+            secondary: makeTier("codex", "gpt-5.4"),
+          },
+          {
+            seatId: "r-b",
+            primary: makeTier("claude", "claude-opus-4-6"),
+            secondary: makeTier("grok", "grok-4"),
+          },
+        ],
+      },
+    });
+    assert.ok(
+      twoSeatFake.some(
+        (w) =>
+          w.code === "reviewer_fake_heterogeneity" &&
+          w.tier === "primary" &&
+          w.effectiveModel === "claude-opus-4-6",
+      ),
+    );
   });
 
   it("warns when a Role's Primary and Secondary ModelTier share the same vendor or quota pool", () => {
@@ -658,15 +818,21 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
     const coordWarn = poolWarnings.find((w) => w.role === "Coordinator");
     assert.equal(coordWarn?.sharedVendor, "openai");
     assert.equal(coordWarn?.sharedQuotaPool, undefined);
+    assert.match(coordWarn?.message ?? "", /^Coordinator Primary.*vendor "openai"\.$/);
 
     const implWarn = poolWarnings.find((w) => w.role === "Implementer");
     assert.equal(implWarn?.sharedVendor, undefined);
     assert.equal(implWarn?.sharedQuotaPool, "corp-gateway");
+    assert.match(implWarn?.message ?? "", /^Implementer Primary.*quota pool "corp-gateway"\.$/);
 
     const verWarn = poolWarnings.find((w) => w.role === "Verifier");
     assert.equal(verWarn?.seatId, "v-same");
     assert.equal(verWarn?.sharedVendor, "google");
     assert.equal(verWarn?.sharedQuotaPool, "gcp-team");
+    assert.match(
+      verWarn?.message ?? "",
+      /^Verifier\[v-same\] Primary.*vendor "google" and quota pool "gcp-team"\.$/,
+    );
   });
 
   it("handles cyclic aliases safely and warns on missing installed CLIs when detectedClis is supplied", () => {
@@ -697,9 +863,175 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
       ],
     });
     const missingCliWarnings = warnings.filter((w) => w.code === "cli_not_installed");
-    assert.ok(missingCliWarnings.some((w) => w.cli === "claude"));
+    assert.ok(
+      missingCliWarnings.some(
+        (w) => w.role === "Reviewer" && w.seatId === "r1" && w.cli === "claude",
+      ),
+    );
     assert.ok(missingCliWarnings.some((w) => w.cli === "grok"));
     assert.ok(!missingCliWarnings.some((w) => w.cli === "codex"));
+  });
+
+  it("resolves auto models via detectedClis, known CLI metadata, and unknown fallback, and inherits parent vendor/quotaPool", () => {
+    const base = makeValidConfig();
+    const config: LinearModeConfig = {
+      ...base,
+      cliDefaultModels: {},
+      roles: {
+        ...base.roles,
+        Coordinator: {
+          primary: makeTier("inherit-parent", "inherit-parent"),
+          secondary: makeTier("custom-cli", "custom-model", {
+            vendor: "acme-ai",
+            quotaPool: "shared-pool",
+          }),
+        },
+        Reviewer: [
+          {
+            seatId: "auto-detected-1",
+            primary: makeTier("custom-detected", "auto"),
+            secondary: makeTier("claude", "auto"),
+          },
+          {
+            seatId: "auto-detected-2",
+            primary: makeTier("custom-detected", "custom-model-v2"),
+            secondary: makeTier("claude", "claude-opus-4-6"),
+          },
+          {
+            seatId: "auto-unknown-1",
+            primary: makeTier("mystery-cli", "auto"),
+            secondary: makeTier("grok", "grok-4"),
+          },
+          {
+            seatId: "auto-unknown-2",
+            primary: makeTier("mystery-cli", "auto"),
+            secondary: makeTier("codex", "gpt-5.4"),
+          },
+        ],
+      },
+    };
+
+    const warnings = evaluateConfigWarnings(config, {
+      parentSession: {
+        cli: "custom-parent",
+        model: "parent-model",
+        vendor: "ACME-AI",
+        quotaPool: "SHARED-POOL",
+      },
+      detectedClis: [
+        {
+          cli: "custom-detected",
+          path: "/bin/custom-detected",
+          defaultModel: "custom-model-v2",
+        },
+      ],
+    });
+
+    const fakes = warnings.filter((w) => w.code === "reviewer_fake_heterogeneity");
+    assert.ok(
+      fakes.some(
+        (w) =>
+          w.tier === "primary" &&
+          w.effectiveModel === "custom-model-v2" &&
+          w.seatIds.length === 2,
+      ),
+    );
+    assert.ok(
+      fakes.some(
+        (w) =>
+          w.tier === "primary" &&
+          w.effectiveModel === "mystery-cli:auto" &&
+          w.seatIds.length === 2,
+      ),
+    );
+    assert.ok(
+      fakes.some(
+        (w) =>
+          w.tier === "secondary" &&
+          w.effectiveModel === "claude-opus-4-6" &&
+          w.seatIds.length === 2,
+      ),
+    );
+
+    const coordPoolWarn = warnings.find(
+      (w) => w.code === "same_vendor_or_quota_pool" && w.role === "Coordinator",
+    );
+    assert.equal(coordPoolWarn?.sharedVendor, "acme-ai");
+    assert.equal(coordPoolWarn?.sharedQuotaPool, "shared-pool");
+
+    // Without parentSession, inherit-parent does NOT throw or inherit vendor/quotaPool;
+    // and inheriting only cli (not model) does NOT inherit parent vendor/quotaPool.
+    const noParentWarnings = evaluateConfigWarnings({
+      ...base,
+      roles: {
+        ...base.roles,
+        Coordinator: {
+          primary: makeTier("inherit-parent", "inherit-parent"),
+          secondary: makeTier("custom-cli", "custom-model", {
+            vendor: "acme-ai",
+            quotaPool: "shared-pool",
+          }),
+        },
+        Researcher: {
+          primary: makeTier("inherit-parent", "custom-other"),
+          secondary: makeTier("custom-cli", "custom-model", {
+            vendor: "acme-ai",
+            quotaPool: "shared-pool",
+          }),
+        },
+      },
+    });
+    assert.equal(
+      noParentWarnings.some(
+        (w) => w.code === "same_vendor_or_quota_pool" && w.role === "Coordinator",
+      ),
+      false,
+    );
+
+    const partialInheritWarnings = evaluateConfigWarnings(
+      {
+        ...base,
+        roles: {
+          ...base.roles,
+          Researcher: {
+            primary: makeTier("inherit-parent", "custom-other"),
+            secondary: makeTier("custom-cli", "custom-model", {
+              vendor: "acme-ai",
+              quotaPool: "shared-pool",
+            }),
+          },
+        },
+      },
+      {
+        parentSession: {
+          cli: "claude",
+          model: "parent-model",
+          vendor: "acme-ai",
+          quotaPool: "shared-pool",
+        },
+        detectedClis: [
+          { cli: "codex", path: "/bin/codex", vendor: "openai", defaultModel: "gpt-5.4" },
+          { cli: "agy", path: "/bin/agy", vendor: "google", defaultModel: "gemini-2.5-pro" },
+          { cli: "grok", path: "/bin/grok", vendor: "xai", defaultModel: "grok-4" },
+          { cli: "custom-cli", path: "/bin/custom-cli" },
+        ],
+      },
+    );
+    assert.equal(
+      partialInheritWarnings.some(
+        (w) => w.code === "same_vendor_or_quota_pool" && w.role === "Researcher",
+      ),
+      false,
+    );
+    // Inherited CLI ("claude") is resolved and checked against detectedClis
+    assert.ok(
+      partialInheritWarnings.some(
+        (w) =>
+          w.code === "cli_not_installed" &&
+          w.role === "Researcher" &&
+          w.cli === "claude",
+      ),
+    );
   });
 });
 
@@ -721,9 +1053,26 @@ describe("End-to-end /setup-linear-mode flow & idempotent persistence", () => {
       assert.equal(first.ok, true);
       if (!first.ok) return;
       assert.equal(first.detectedClis.length, 3);
+      assert.equal(first.effectiveConfig.roles.Coordinator.primary.vendor, "openai");
       assert.equal(first.effectiveConfig.roles.Reviewer.length, 2);
       assert.equal(first.warnings.length, 0);
       assert.equal(first.writes.global?.changed, true);
+      assert.equal(first.writes.repo, undefined);
+
+      // Supplying repoConfigPath without repoOverrideInput must NOT write a repo file
+      const noOverrideRepoPath = join(tempDir, "repo-unused.json");
+      const noOverrideRun = await runSetupLinearMode({
+        cliProbe: createFakeCliProbe({
+          codex: { path: "/usr/local/bin/codex", version: "0.9.0" },
+          agy: { path: "/usr/local/bin/agy", version: "1.0.0" },
+        }),
+        repoConfigPath: noOverrideRepoPath,
+      });
+      assert.equal(noOverrideRun.ok, true);
+      if (noOverrideRun.ok) {
+        assert.equal(noOverrideRun.writes.repo, undefined);
+      }
+      assert.equal(existsSync(noOverrideRepoPath), false);
 
       const bytesAfterFirst = readFileSync(globalPath, "utf8");
 
@@ -772,6 +1121,101 @@ describe("End-to-end /setup-linear-mode flow & idempotent persistence", () => {
     assert.equal(none.ok, false);
     if (!none.ok) {
       assert.equal(none.reason, "no_agent_cli_detected");
+    }
+
+    // Two same-vendor or custom vendorless CLIs still pick distinct second CLI cleanly
+    const sameVendor = await runSetupLinearMode({
+      cliProbe: createFakeCliProbe({
+        gemini: {},
+        agy: {},
+      }),
+    });
+    assert.equal(sameVendor.ok, true);
+    if (sameVendor.ok) {
+      assert.equal(sameVendor.effectiveConfig.roles.Coordinator.primary.cli, "gemini");
+      assert.equal(sameVendor.effectiveConfig.roles.Coordinator.secondary.cli, "agy");
+      assert.equal(sameVendor.effectiveConfig.roles.Reviewer.length, 2);
+    }
+
+    // Prefer a known distinct-vendor CLI over a vendorless custom CLI for secondary
+    const preferKnownDistinctVendor = await runSetupLinearMode({
+      cliProbe: createFakeCliProbe({
+        codex: {},
+        "custom-unknown": {},
+        agy: {},
+      }),
+      candidateClis: ["codex", "custom-unknown", "agy"],
+    });
+    assert.equal(preferKnownDistinctVendor.ok, true);
+    if (preferKnownDistinctVendor.ok) {
+      assert.equal(
+        preferKnownDistinctVendor.effectiveConfig.roles.Coordinator.secondary.cli,
+        "agy",
+      );
+    }
+
+    const customNoMeta = await runSetupLinearMode({
+      cliProbe: createFakeCliProbe({ "custom-a": {}, "custom-b": {} }),
+      candidateClis: ["custom-a", "custom-b"],
+    });
+    assert.equal(customNoMeta.ok, true);
+    if (customNoMeta.ok) {
+      assert.equal(customNoMeta.effectiveConfig.roles.Coordinator.primary.model, "auto");
+      assert.equal(customNoMeta.effectiveConfig.roles.Coordinator.primary.vendor, undefined);
+      assert.equal(customNoMeta.effectiveConfig.roles.Coordinator.secondary.cli, "custom-b");
+    }
+
+    // runSetupLinearMode passes parentSession into warning evaluation
+    const inheritedRun = await runSetupLinearMode({
+      cliProbe: createFakeCliProbe({ claude: {}, codex: {}, agy: {}, grok: {} }),
+      globalConfigInput: {
+        ...makeValidConfig(),
+        roles: {
+          ...makeValidConfig().roles,
+          Reviewer: [
+            {
+              seatId: "r-parent",
+              primary: makeTier("inherit-parent", "inherit-parent"),
+              secondary: makeTier("grok", "grok-4"),
+            },
+            {
+              seatId: "r-claude",
+              primary: makeTier("claude", "claude-opus-4-6"),
+              secondary: makeTier("codex", "gpt-5.4"),
+            },
+          ],
+        },
+      },
+      parentSession: { cli: "claude", model: "claude-opus-4-6" },
+    });
+    assert.equal(inheritedRun.ok, true);
+    if (inheritedRun.ok) {
+      assert.ok(
+        inheritedRun.warnings.some(
+          (w) => w.code === "reviewer_fake_heterogeneity" && w.tier === "primary",
+        ),
+      );
+    }
+
+    // Invalid explicit inputs return validation_failed
+    const badGlobal = await runSetupLinearMode({
+      cliProbe: createFakeCliProbe({ codex: {} }),
+      globalConfigInput: { schemaVersion: 999 },
+    });
+    assert.equal(badGlobal.ok, false);
+    if (!badGlobal.ok) {
+      assert.equal(badGlobal.reason, "validation_failed");
+    }
+
+    const badOverride = await runSetupLinearMode({
+      cliProbe: createFakeCliProbe({ codex: {} }),
+      globalConfigInput: makeValidConfig(),
+      repoOverrideInput: { redLine: "not-an-object" },
+      parentSession: { cli: "codex", model: "gpt-5.4" },
+    });
+    assert.equal(badOverride.ok, false);
+    if (!badOverride.ok) {
+      assert.equal(badOverride.reason, "validation_failed");
     }
   });
 

@@ -11,15 +11,10 @@ export interface CliProbe {
   probe(cliName: string): Promise<CliCommandResult> | CliCommandResult;
 }
 
-export interface ExecResult {
-  readonly ok: boolean;
-  readonly stdout: string;
-}
-
 export type CommandExecutor = (
   command: string,
   args: readonly string[],
-) => ExecResult;
+) => string | undefined;
 
 export interface CliMetadata {
   readonly vendor: string;
@@ -93,24 +88,28 @@ export function inferVendorForCliOrModel(
   return getCliMetadata(cli)?.vendor;
 }
 
-function defaultExec(command: string, args: readonly string[]): ExecResult {
+function defaultExec(
+  command: string,
+  args: readonly string[],
+): string | undefined {
   try {
-    const stdout = execFileSync(command, [...args], {
+    return execFileSync(command, [...args], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
-    return { ok: true, stdout };
   } catch {
-    return { ok: false, stdout: "" };
+    return undefined;
   }
 }
 
-function firstNonEmptyLine(text: string): string | undefined {
-  const line = text
+function firstNonEmptyLine(text: string | undefined): string | undefined {
+  if (text === undefined) {
+    return undefined;
+  }
+  return text
     .split(/\r?\n/)
     .map((part) => part.trim())
-    .find((part) => part.length > 0);
-  return line;
+    .find((part) => part !== "");
 }
 
 export function createLocalCliProbe(
@@ -118,19 +117,12 @@ export function createLocalCliProbe(
 ): CliProbe {
   return {
     probe(cliName: string): CliCommandResult {
-      const whichResult = exec("which", [cliName]);
-      const resolvedPath = whichResult.ok
-        ? firstNonEmptyLine(whichResult.stdout)
-        : undefined;
+      const resolvedPath = firstNonEmptyLine(exec("which", [cliName]));
       if (resolvedPath === undefined) {
         return { found: false };
       }
 
-      const versionResult = exec(resolvedPath, ["--version"]);
-      const version = versionResult.ok
-        ? firstNonEmptyLine(versionResult.stdout)
-        : undefined;
-
+      const version = firstNonEmptyLine(exec(resolvedPath, ["--version"]));
       return version !== undefined
         ? { found: true, path: resolvedPath, version }
         : { found: true, path: resolvedPath };
@@ -143,7 +135,7 @@ function buildDetectedCli(
   result: CliCommandResult,
 ): DetectedCli {
   const metadata = getCliMetadata(cli);
-  const path = result.path ?? cli;
+  const path = result.path !== undefined ? result.path : cli;
   return {
     cli,
     path,
@@ -163,7 +155,7 @@ export async function detectInstalledClis(
 
   for (const rawCandidate of candidates) {
     const cli = rawCandidate.trim();
-    if (cli.length === 0 || seen.has(cli)) {
+    if (cli === "" || seen.has(cli)) {
       continue;
     }
     seen.add(cli);

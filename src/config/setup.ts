@@ -64,6 +64,8 @@ const RED_LINE_CATEGORIES: readonly RedLineCategory[] = [
   "new_paid_dependency",
 ];
 
+const ALLOWED_RED_LINE_CATEGORIES = new Set<string>(RED_LINE_CATEGORIES);
+
 const ENFORCEMENT_RANK: Readonly<Record<RedLineEnforcement, number>> = {
   allow: 0,
   require_spec: 1,
@@ -96,7 +98,7 @@ function parseNonEmptyString(
   path: string,
   errors: ValidationIssue[],
 ): string | undefined {
-  if (typeof value !== "string" || value.trim().length === 0) {
+  if (typeof value !== "string" || value.trim() === "") {
     errors.push({ path, message: "must be a non-empty string" });
     return undefined;
   }
@@ -131,10 +133,7 @@ function parseStringList(
       items.push(item);
     }
   }
-  if (normalizeUniqueSorted) {
-    return [...new Set(items)].sort();
-  }
-  return items;
+  return normalizeUniqueSorted ? [...new Set(items)].sort() : items;
 }
 
 function parseStringMap(
@@ -152,7 +151,7 @@ function parseStringMap(
   const result: Record<string, string> = {};
   for (const [rawKey, rawVal] of Object.entries(value)) {
     const key = rawKey.trim();
-    if (key.length === 0) {
+    if (key === "") {
       errors.push({ path, message: "map keys must be non-empty strings" });
       continue;
     }
@@ -162,6 +161,18 @@ function parseStringMap(
     }
   }
   return result;
+}
+
+function parseReasoningBudget(
+  value: unknown,
+  path: string,
+  errors: ValidationIssue[],
+): ReasoningBudget | undefined {
+  if (typeof value === "string" && REASONING_BUDGETS.has(value)) {
+    return value as ReasoningBudget;
+  }
+  errors.push({ path, message: "must be a valid reasoning budget" });
+  return undefined;
 }
 
 function parseAfkArgs(
@@ -177,7 +188,10 @@ function parseAfkArgs(
     if (parsed !== undefined && parsed.length === value.length) {
       return parsed;
     }
-    errors.push({ path, message: "afkArgs array items must be non-empty strings" });
+    errors.push({
+      path,
+      message: "afkArgs array items must be non-empty strings",
+    });
     return undefined;
   }
   errors.push({
@@ -196,17 +210,14 @@ function parseModelTier(
     errors.push({ path, message: "must be a ModelTier object" });
     return undefined;
   }
+  const startErrors = errors.length;
   const cli = parseNonEmptyString(input.cli, `${path}.cli`, errors);
   const model = parseNonEmptyString(input.model, `${path}.model`, errors);
-  const budgetOk =
-    typeof input.reasoningBudget === "string" &&
-    REASONING_BUDGETS.has(input.reasoningBudget);
-  if (!budgetOk) {
-    errors.push({
-      path: `${path}.reasoningBudget`,
-      message: "must be a valid reasoning budget",
-    });
-  }
+  const reasoningBudget = parseReasoningBudget(
+    input.reasoningBudget,
+    `${path}.reasoningBudget`,
+    errors,
+  );
   const afkArgs = parseAfkArgs(input.afkArgs, `${path}.afkArgs`, errors);
   const vendor = parseOptionalString(input.vendor, `${path}.vendor`, errors);
   const quotaPool = parseOptionalString(
@@ -214,17 +225,25 @@ function parseModelTier(
     `${path}.quotaPool`,
     errors,
   );
-  if (cli === undefined || model === undefined || !budgetOk || afkArgs === undefined) {
+  if (errors.length !== startErrors) {
     return undefined;
   }
-  return {
-    cli,
-    model,
-    reasoningBudget: input.reasoningBudget as ReasoningBudget,
-    afkArgs,
-    ...(vendor !== undefined ? { vendor } : {}),
-    ...(quotaPool !== undefined ? { quotaPool } : {}),
+  const tier: {
+    cli: string;
+    model: string;
+    reasoningBudget: ReasoningBudget;
+    afkArgs: AfkArgs;
+    vendor?: string;
+    quotaPool?: string;
+  } = {
+    cli: cli!,
+    model: model!,
+    reasoningBudget: reasoningBudget!,
+    afkArgs: afkArgs!,
   };
+  if (vendor !== undefined) tier.vendor = vendor;
+  if (quotaPool !== undefined) tier.quotaPool = quotaPool;
+  return tier;
 }
 
 function parseRoleTierPair(
@@ -233,15 +252,49 @@ function parseRoleTierPair(
   errors: ValidationIssue[],
 ): RoleTierPair | undefined {
   if (!isRecord(input)) {
-    errors.push({ path, message: "must be an object with primary and secondary tiers" });
+    errors.push({
+      path,
+      message: "must be an object with primary and secondary tiers",
+    });
     return undefined;
   }
+  const startErrors = errors.length;
   const primary = parseModelTier(input.primary, `${path}.primary`, errors);
   const secondary = parseModelTier(input.secondary, `${path}.secondary`, errors);
-  if (primary === undefined || secondary === undefined) {
+  if (errors.length !== startErrors) {
     return undefined;
   }
-  return { primary, secondary };
+  return { primary: primary!, secondary: secondary! };
+}
+
+function parseSinglePanelSeat(
+  rawSeat: unknown,
+  seatPath: string,
+  seenIds: Set<string>,
+  errors: ValidationIssue[],
+): PanelSeatConfig | undefined {
+  if (!isRecord(rawSeat)) {
+    errors.push({ path: seatPath, message: "must be a panel seat object" });
+    return undefined;
+  }
+  const startErrors = errors.length;
+  const seatId = parseNonEmptyString(
+    rawSeat.seatId,
+    `${seatPath}.seatId`,
+    errors,
+  );
+  if (seatId !== undefined && seenIds.has(seatId)) {
+    errors.push({
+      path: `${seatPath}.seatId`,
+      message: `duplicate seatId "${seatId}"`,
+    });
+  }
+  const pair = parseRoleTierPair(rawSeat, seatPath, errors);
+  if (errors.length !== startErrors) {
+    return undefined;
+  }
+  seenIds.add(seatId!);
+  return { seatId: seatId!, primary: pair!.primary, secondary: pair!.secondary };
 }
 
 function parsePanelSeats(
@@ -256,23 +309,9 @@ function parsePanelSeats(
   const seats: PanelSeatConfig[] = [];
   const seenIds = new Set<string>();
   for (let i = 0; i < input.length; i++) {
-    const seatPath = `${path}[${i}]`;
-    const rawSeat = input[i];
-    if (!isRecord(rawSeat)) {
-      errors.push({ path: seatPath, message: "must be a panel seat object" });
-      continue;
-    }
-    const seatId = parseNonEmptyString(rawSeat.seatId, `${seatPath}.seatId`, errors);
-    if (seatId !== undefined && seenIds.has(seatId)) {
-      errors.push({
-        path: `${seatPath}.seatId`,
-        message: `duplicate seatId "${seatId}"`,
-      });
-    }
-    const pair = parseRoleTierPair(rawSeat, seatPath, errors);
-    if (seatId !== undefined && pair !== undefined && !seenIds.has(seatId)) {
-      seenIds.add(seatId);
-      seats.push({ seatId, primary: pair.primary, secondary: pair.secondary });
+    const seat = parseSinglePanelSeat(input[i], `${path}[${i}]`, seenIds, errors);
+    if (seat !== undefined) {
+      seats.push(seat);
     }
   }
   return seats;
@@ -283,24 +322,40 @@ function parseRolesConfig(
   errors: ValidationIssue[],
 ): RolesConfig | undefined {
   if (!isRecord(input)) {
-    errors.push({ path: "roles", message: "must be an object containing all 5 Roles" });
+    errors.push({
+      path: "roles",
+      message: "must be an object containing all 5 Roles",
+    });
     return undefined;
   }
-  const Coordinator = parseRoleTierPair(input.Coordinator, "roles.Coordinator", errors);
-  const Researcher = parseRoleTierPair(input.Researcher, "roles.Researcher", errors);
-  const Implementer = parseRoleTierPair(input.Implementer, "roles.Implementer", errors);
+  const startErrors = errors.length;
+  const Coordinator = parseRoleTierPair(
+    input.Coordinator,
+    "roles.Coordinator",
+    errors,
+  );
+  const Researcher = parseRoleTierPair(
+    input.Researcher,
+    "roles.Researcher",
+    errors,
+  );
+  const Implementer = parseRoleTierPair(
+    input.Implementer,
+    "roles.Implementer",
+    errors,
+  );
   const Reviewer = parsePanelSeats(input.Reviewer, "roles.Reviewer", errors);
   const Verifier = parsePanelSeats(input.Verifier, "roles.Verifier", errors);
-  if (
-    Coordinator === undefined ||
-    Researcher === undefined ||
-    Implementer === undefined ||
-    Reviewer === undefined ||
-    Verifier === undefined
-  ) {
+  if (errors.length !== startErrors) {
     return undefined;
   }
-  return { Coordinator, Researcher, Implementer, Reviewer, Verifier };
+  return {
+    Coordinator: Coordinator!,
+    Researcher: Researcher!,
+    Implementer: Implementer!,
+    Reviewer: Reviewer!,
+    Verifier: Verifier!,
+  };
 }
 
 function parseEnforcementEntries(
@@ -316,8 +371,11 @@ function parseEnforcementEntries(
   const out: Record<string, RedLineEnforcement> = {};
   for (const [rawKey, rawValue] of Object.entries(input)) {
     const key = rawKey.trim();
-    if (key.length === 0 || (allowedKeys !== undefined && !allowedKeys.has(key))) {
-      errors.push({ path: `${path}.${rawKey}`, message: "unknown or empty rule key" });
+    if (key === "" || (allowedKeys !== undefined && !allowedKeys.has(key))) {
+      errors.push({
+        path: `${path}.${rawKey}`,
+        message: "unknown or empty rule key",
+      });
       continue;
     }
     if (!isEnforcement(rawValue)) {
@@ -332,6 +390,30 @@ function parseEnforcementEntries(
   return out;
 }
 
+function parseRequiredCategoryRules(
+  input: unknown,
+  errors: ValidationIssue[],
+): Record<RedLineCategory, RedLineEnforcement> | undefined {
+  const parsed = parseEnforcementEntries(
+    input,
+    "redLine.categoryRules",
+    errors,
+    ALLOWED_RED_LINE_CATEGORIES,
+  );
+  if (parsed === undefined) {
+    return undefined;
+  }
+  for (const category of RED_LINE_CATEGORIES) {
+    if (parsed[category] === undefined) {
+      errors.push({
+        path: `redLine.categoryRules.${category}`,
+        message: "required Red Line category is missing",
+      });
+    }
+  }
+  return parsed as Record<RedLineCategory, RedLineEnforcement>;
+}
+
 function parseRedLinePolicy(
   input: unknown,
   errors: ValidationIssue[],
@@ -340,21 +422,8 @@ function parseRedLinePolicy(
     errors.push({ path: "redLine", message: "must be a RedLinePolicy object" });
     return undefined;
   }
-  const allowedCategories = new Set<string>(RED_LINE_CATEGORIES);
-  const parsedCategories = parseEnforcementEntries(
-    input.categoryRules,
-    "redLine.categoryRules",
-    errors,
-    allowedCategories,
-  );
-  for (const cat of RED_LINE_CATEGORIES) {
-    if (parsedCategories !== undefined && parsedCategories[cat] === undefined) {
-      errors.push({
-        path: `redLine.categoryRules.${cat}`,
-        message: "required Red Line category is missing",
-      });
-    }
-  }
+  const startErrors = errors.length;
+  const categoryRules = parseRequiredCategoryRules(input.categoryRules, errors);
   const absoluteProtectedPaths = parseStringList(
     input.absoluteProtectedPaths,
     "redLine.absoluteProtectedPaths",
@@ -364,32 +433,31 @@ function parseRedLinePolicy(
   const customRules =
     input.customRules === undefined
       ? {}
-      : (parseEnforcementEntries(input.customRules, "redLine.customRules", errors) ?? {});
+      : parseEnforcementEntries(input.customRules, "redLine.customRules", errors);
   if (typeof input.blockWorkflowChanges !== "boolean") {
     errors.push({
       path: "redLine.blockWorkflowChanges",
       message: "must be a boolean",
     });
   }
-  if (
-    parsedCategories === undefined ||
-    absoluteProtectedPaths === undefined ||
-    typeof input.blockWorkflowChanges !== "boolean"
-  ) {
+  if (errors.length !== startErrors) {
     return undefined;
   }
   return {
-    categoryRules: parsedCategories as Record<RedLineCategory, RedLineEnforcement>,
-    absoluteProtectedPaths,
-    customRules,
-    blockWorkflowChanges: input.blockWorkflowChanges,
+    categoryRules: categoryRules!,
+    absoluteProtectedPaths: absoluteProtectedPaths!,
+    customRules: customRules!,
+    blockWorkflowChanges: input.blockWorkflowChanges as boolean,
   };
 }
 
 export function parseConfig(input: unknown): ParseResult<LinearModeConfig> {
   const errors: ValidationIssue[] = [];
   if (!isRecord(input)) {
-    return { ok: false, errors: [{ path: "$", message: "config must be an object" }] };
+    return {
+      ok: false,
+      errors: [{ path: "$", message: "config must be an object" }],
+    };
   }
   if (input.schemaVersion !== 1) {
     errors.push({ path: "schemaVersion", message: "must be 1" });
@@ -403,15 +471,15 @@ export function parseConfig(input: unknown): ParseResult<LinearModeConfig> {
     errors,
   );
 
-  if (errors.length > 0 || roles === undefined || redLine === undefined) {
+  if (errors.length !== 0) {
     return { ok: false, errors };
   }
   return {
     ok: true,
     value: {
       schemaVersion: 1,
-      roles,
-      redLine,
+      roles: roles!,
+      redLine: redLine!,
       modelAliases,
       cliDefaultModels,
     },
@@ -434,20 +502,77 @@ function parsePartialRoles(
   for (const role of SINGLE_ROLES) {
     if (input[role] !== undefined) {
       const parsed = parseRoleTierPair(input[role], `roles.${role}`, errors);
-      if (parsed !== undefined) {
-        out[role] = parsed;
-      }
+      if (parsed !== undefined) out[role] = parsed;
     }
   }
   for (const role of PANEL_ROLES) {
     if (input[role] !== undefined) {
       const parsed = parsePanelSeats(input[role], `roles.${role}`, errors);
-      if (parsed !== undefined) {
-        out[role] = parsed;
-      }
+      if (parsed !== undefined) out[role] = parsed;
     }
   }
   return out;
+}
+
+interface MutableRedLineOverride {
+  categoryRules?: Partial<Record<RedLineCategory, RedLineEnforcement>>;
+  absoluteProtectedPaths?: readonly string[];
+  additionalProtectedPaths?: readonly string[];
+  customRules?: Readonly<Record<string, RedLineEnforcement>>;
+  blockWorkflowChanges?: boolean;
+}
+
+function assignOverridePaths(
+  input: Record<string, unknown>,
+  out: MutableRedLineOverride,
+  errors: ValidationIssue[],
+): void {
+  if (input.absoluteProtectedPaths !== undefined) {
+    const paths = parseStringList(
+      input.absoluteProtectedPaths,
+      "redLine.absoluteProtectedPaths",
+      errors,
+      true,
+    );
+    if (paths !== undefined) out.absoluteProtectedPaths = paths;
+  }
+  if (input.additionalProtectedPaths !== undefined) {
+    const paths = parseStringList(
+      input.additionalProtectedPaths,
+      "redLine.additionalProtectedPaths",
+      errors,
+      true,
+    );
+    if (paths !== undefined) out.additionalProtectedPaths = paths;
+  }
+}
+
+function assignOverrideRules(
+  input: Record<string, unknown>,
+  out: MutableRedLineOverride,
+  errors: ValidationIssue[],
+): void {
+  if (input.categoryRules !== undefined) {
+    const parsed = parseEnforcementEntries(
+      input.categoryRules,
+      "redLine.categoryRules",
+      errors,
+      ALLOWED_RED_LINE_CATEGORIES,
+    );
+    if (parsed !== undefined) {
+      out.categoryRules = parsed as Partial<
+        Record<RedLineCategory, RedLineEnforcement>
+      >;
+    }
+  }
+  if (input.customRules !== undefined) {
+    const parsed = parseEnforcementEntries(
+      input.customRules,
+      "redLine.customRules",
+      errors,
+    );
+    if (parsed !== undefined) out.customRules = parsed;
+  }
 }
 
 function parseRedLineOverride(
@@ -458,58 +583,26 @@ function parseRedLineOverride(
     return undefined;
   }
   if (!isRecord(input)) {
-    errors.push({ path: "redLine", message: "must be a RedLinePolicyOverride object" });
+    errors.push({
+      path: "redLine",
+      message: "must be a RedLinePolicyOverride object",
+    });
     return undefined;
   }
-  const allowedCategories = new Set<string>(RED_LINE_CATEGORIES);
-  const categoryRules =
-    input.categoryRules !== undefined
-      ? parseEnforcementEntries(
-          input.categoryRules,
-          "redLine.categoryRules",
-          errors,
-          allowedCategories,
-        )
-      : undefined;
-  const absoluteProtectedPaths =
-    input.absoluteProtectedPaths !== undefined
-      ? parseStringList(
-          input.absoluteProtectedPaths,
-          "redLine.absoluteProtectedPaths",
-          errors,
-          true,
-        )
-      : undefined;
-  const additionalProtectedPaths =
-    input.additionalProtectedPaths !== undefined
-      ? parseStringList(
-          input.additionalProtectedPaths,
-          "redLine.additionalProtectedPaths",
-          errors,
-          true,
-        )
-      : undefined;
-  const customRules =
-    input.customRules !== undefined
-      ? parseEnforcementEntries(input.customRules, "redLine.customRules", errors)
-      : undefined;
-  if (
-    input.blockWorkflowChanges !== undefined &&
-    typeof input.blockWorkflowChanges !== "boolean"
-  ) {
-    errors.push({ path: "redLine.blockWorkflowChanges", message: "must be a boolean" });
+  const out: MutableRedLineOverride = {};
+  assignOverrideRules(input, out, errors);
+  assignOverridePaths(input, out, errors);
+  if (input.blockWorkflowChanges !== undefined) {
+    if (typeof input.blockWorkflowChanges === "boolean") {
+      out.blockWorkflowChanges = input.blockWorkflowChanges;
+    } else {
+      errors.push({
+        path: "redLine.blockWorkflowChanges",
+        message: "must be a boolean",
+      });
+    }
   }
-  return {
-    ...(categoryRules !== undefined
-      ? { categoryRules: categoryRules as Partial<Record<RedLineCategory, RedLineEnforcement>> }
-      : {}),
-    ...(absoluteProtectedPaths !== undefined ? { absoluteProtectedPaths } : {}),
-    ...(additionalProtectedPaths !== undefined ? { additionalProtectedPaths } : {}),
-    ...(customRules !== undefined ? { customRules } : {}),
-    ...(typeof input.blockWorkflowChanges === "boolean"
-      ? { blockWorkflowChanges: input.blockWorkflowChanges }
-      : {}),
-  };
+  return out;
 }
 
 export function parseRepoOverride(input: unknown): ParseResult<RepoConfigOverride> {
@@ -520,35 +613,38 @@ export function parseRepoOverride(input: unknown): ParseResult<RepoConfigOverrid
       errors: [{ path: "$", message: "repo override must be an object" }],
     };
   }
+  const out: {
+    roles?: Partial<RolesConfig>;
+    redLine?: RedLinePolicyOverride;
+    modelAliases?: Readonly<Record<string, string>>;
+    cliDefaultModels?: Readonly<Record<string, string>>;
+  } = {};
   const roles = parsePartialRoles(input.roles, errors);
+  if (roles !== undefined) out.roles = roles;
   const redLine = parseRedLineOverride(input.redLine, errors);
-  const modelAliases =
-    input.modelAliases !== undefined
-      ? parseStringMap(input.modelAliases, "modelAliases", errors)
-      : undefined;
-  const cliDefaultModels =
-    input.cliDefaultModels !== undefined
-      ? parseStringMap(input.cliDefaultModels, "cliDefaultModels", errors)
-      : undefined;
-
+  if (redLine !== undefined) out.redLine = redLine;
+  if (input.modelAliases !== undefined) {
+    out.modelAliases = parseStringMap(input.modelAliases, "modelAliases", errors);
+  }
+  if (input.cliDefaultModels !== undefined) {
+    out.cliDefaultModels = parseStringMap(
+      input.cliDefaultModels,
+      "cliDefaultModels",
+      errors,
+    );
+  }
   if (errors.length > 0) {
     return { ok: false, errors };
   }
-  return {
-    ok: true,
-    value: {
-      ...(roles !== undefined ? { roles } : {}),
-      ...(redLine !== undefined ? { redLine } : {}),
-      ...(modelAliases !== undefined ? { modelAliases } : {}),
-      ...(cliDefaultModels !== undefined ? { cliDefaultModels } : {}),
-    },
-  };
+  return { ok: true, value: out };
 }
 
 function collectRuleRelaxations(
   prefix: string,
   globalRules: Readonly<Record<string, RedLineEnforcement>>,
-  overrideRules: Readonly<Record<string, RedLineEnforcement | undefined>> | undefined,
+  overrideRules:
+    | Readonly<Record<string, RedLineEnforcement | undefined>>
+    | undefined,
   violations: RedLineRelaxationViolation[],
 ): void {
   if (overrideRules === undefined) {
@@ -591,15 +687,10 @@ function collectPathRelaxations(
   }
 }
 
-function mergeRedLinePolicy(
+function collectRedLineViolations(
   globalPolicy: RedLinePolicy,
-  override: RedLinePolicyOverride | undefined,
-):
-  | { readonly ok: true; readonly value: RedLinePolicy }
-  | { readonly ok: false; readonly violations: readonly RedLineRelaxationViolation[] } {
-  if (override === undefined) {
-    return { ok: true, value: globalPolicy };
-  }
+  override: RedLinePolicyOverride,
+): readonly RedLineRelaxationViolation[] {
   const violations: RedLineRelaxationViolation[] = [];
   collectRuleRelaxations(
     "categoryRules",
@@ -627,31 +718,54 @@ function mergeRedLinePolicy(
         'Cannot relax blockWorkflowChanges from "true" to "false" without explicit Startup Gate confirmation.',
     });
   }
+  return violations;
+}
+
+function applyRedLineTightening(
+  globalPolicy: RedLinePolicy,
+  override: RedLinePolicyOverride,
+): RedLinePolicy {
+  const basePaths =
+    override.absoluteProtectedPaths !== undefined
+      ? override.absoluteProtectedPaths
+      : globalPolicy.absoluteProtectedPaths;
+  const extraPaths =
+    override.additionalProtectedPaths !== undefined
+      ? override.additionalProtectedPaths
+      : [];
+  const blockWorkflowChanges =
+    override.blockWorkflowChanges !== undefined
+      ? override.blockWorkflowChanges
+      : globalPolicy.blockWorkflowChanges;
+
+  return {
+    categoryRules: {
+      ...globalPolicy.categoryRules,
+      ...override.categoryRules,
+    },
+    absoluteProtectedPaths: [...new Set([...basePaths, ...extraPaths])].sort(),
+    customRules: {
+      ...globalPolicy.customRules,
+      ...override.customRules,
+    },
+    blockWorkflowChanges,
+  };
+}
+
+function mergeRedLinePolicy(
+  globalPolicy: RedLinePolicy,
+  override: RedLinePolicyOverride | undefined,
+):
+  | { readonly ok: true; readonly value: RedLinePolicy }
+  | { readonly ok: false; readonly violations: readonly RedLineRelaxationViolation[] } {
+  if (override === undefined) {
+    return { ok: true, value: globalPolicy };
+  }
+  const violations = collectRedLineViolations(globalPolicy, override);
   if (violations.length > 0) {
     return { ok: false, violations };
   }
-
-  const basePaths = override.absoluteProtectedPaths ?? globalPolicy.absoluteProtectedPaths;
-  const combinedPaths = [
-    ...new Set([...basePaths, ...(override.additionalProtectedPaths ?? [])]),
-  ].sort();
-
-  return {
-    ok: true,
-    value: {
-      categoryRules: {
-        ...globalPolicy.categoryRules,
-        ...(override.categoryRules ?? {}),
-      },
-      absoluteProtectedPaths: combinedPaths,
-      customRules: {
-        ...globalPolicy.customRules,
-        ...(override.customRules ?? {}),
-      },
-      blockWorkflowChanges:
-        override.blockWorkflowChanges ?? globalPolicy.blockWorkflowChanges,
-    },
-  };
+  return { ok: true, value: applyRedLineTightening(globalPolicy, override) };
 }
 
 export interface WarningEvaluationContext {
@@ -677,7 +791,7 @@ function normalizeOptional(value: string | undefined): string | undefined {
     return undefined;
   }
   const trimmed = value.trim().toLowerCase();
-  return trimmed.length > 0 ? trimmed : undefined;
+  return trimmed !== "" ? trimmed : undefined;
 }
 
 function resolveAlias(
@@ -686,23 +800,29 @@ function resolveAlias(
 ): string {
   const lowerAliases = new Map<string, string>();
   for (const [k, v] of Object.entries(aliases)) {
-    lowerAliases.set(k.trim().toLowerCase(), v.trim());
+    lowerAliases.set(k.trim().toLowerCase(), v.trim().toLowerCase());
   }
   let current = rawModel.trim().toLowerCase();
   const visited = new Set<string>([current]);
-  for (let hop = 0; hop < 8; hop++) {
-    const next = lowerAliases.get(current);
-    if (next === undefined) {
-      break;
-    }
-    const normalizedNext = next.toLowerCase();
-    if (visited.has(normalizedNext)) {
-      break;
-    }
-    visited.add(normalizedNext);
-    current = normalizedNext;
+  let next = lowerAliases.get(current);
+  while (next !== undefined && !visited.has(next)) {
+    visited.add(next);
+    current = next;
+    next = lowerAliases.get(current);
   }
   return current;
+}
+
+function findConfiguredCliDefault(
+  cliLower: string,
+  cliDefaultModels: Readonly<Record<string, string>>,
+): string | undefined {
+  for (const [k, v] of Object.entries(cliDefaultModels)) {
+    if (k.trim().toLowerCase() === cliLower) {
+      return v;
+    }
+  }
+  return undefined;
 }
 
 function resolveAutoModel(
@@ -711,10 +831,9 @@ function resolveAutoModel(
   detectedClis: readonly DetectedCli[] | undefined,
 ): string {
   const cliLower = cli.trim().toLowerCase();
-  for (const [k, v] of Object.entries(config.cliDefaultModels)) {
-    if (k.trim().toLowerCase() === cliLower) {
-      return v;
-    }
+  const configured = findConfiguredCliDefault(cliLower, config.cliDefaultModels);
+  if (configured !== undefined) {
+    return configured;
   }
   const detectedMatch = detectedClis?.find(
     (entry) => entry.cli.trim().toLowerCase() === cliLower,
@@ -722,7 +841,56 @@ function resolveAutoModel(
   if (detectedMatch?.defaultModel !== undefined) {
     return detectedMatch.defaultModel;
   }
-  return getCliMetadata(cliLower)?.defaultModel ?? `${cliLower}:auto`;
+  const metadata = getCliMetadata(cliLower);
+  return metadata !== undefined ? metadata.defaultModel : `${cliLower}:auto`;
+}
+
+function resolveTierModel(
+  tier: ModelTierConfig,
+  cli: string,
+  config: LinearModeConfig,
+  context: WarningEvaluationContext | undefined,
+): string {
+  const parent = context?.parentSession;
+  if (tier.model === "inherit-parent" && parent !== undefined) {
+    return parent.model;
+  }
+  if (tier.model === "auto") {
+    return resolveAutoModel(cli, config, context?.detectedClis);
+  }
+  return tier.model;
+}
+
+function resolveTierVendor(
+  tier: ModelTierConfig,
+  cli: string,
+  effectiveModel: string,
+  inheritedParent: boolean,
+  parent: ParentSessionContext | undefined,
+): string | undefined {
+  const explicit = normalizeOptional(tier.vendor);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  if (inheritedParent) {
+    const parentVendor = normalizeOptional(parent?.vendor);
+    if (parentVendor !== undefined) {
+      return parentVendor;
+    }
+  }
+  return inferVendorForCliOrModel(cli, effectiveModel);
+}
+
+function resolveTierQuotaPool(
+  tier: ModelTierConfig,
+  inheritedParent: boolean,
+  parent: ParentSessionContext | undefined,
+): string | undefined {
+  const explicitPool = normalizeOptional(tier.quotaPool);
+  if (explicitPool !== undefined) {
+    return explicitPool;
+  }
+  return inheritedParent ? normalizeOptional(parent?.quotaPool) : undefined;
 }
 
 function resolveEffectiveTier(
@@ -733,29 +901,28 @@ function resolveEffectiveTier(
   const parent = context?.parentSession;
   const cli =
     tier.cli === "inherit-parent" && parent !== undefined ? parent.cli : tier.cli;
-  const rawModel =
-    tier.model === "inherit-parent" && parent !== undefined
-      ? parent.model
-      : tier.model === "auto"
-        ? resolveAutoModel(cli, config, context?.detectedClis)
-        : tier.model;
+  const rawModel = resolveTierModel(tier, cli, config, context);
   const effectiveModel = resolveAlias(rawModel, config.modelAliases);
   const inheritedParent =
     tier.cli === "inherit-parent" && tier.model === "inherit-parent";
-  const vendor =
-    normalizeOptional(tier.vendor) ??
-    (inheritedParent ? normalizeOptional(parent?.vendor) : undefined) ??
-    inferVendorForCliOrModel(cli, effectiveModel);
-  const quotaPool =
-    normalizeOptional(tier.quotaPool) ??
-    (inheritedParent ? normalizeOptional(parent?.quotaPool) : undefined);
-
-  return {
+  const vendor = resolveTierVendor(
+    tier,
     cli,
     effectiveModel,
-    ...(vendor !== undefined ? { vendor } : {}),
-    ...(quotaPool !== undefined ? { quotaPool } : {}),
-  };
+    inheritedParent,
+    parent,
+  );
+  const quotaPool = resolveTierQuotaPool(tier, inheritedParent, parent);
+
+  const out: {
+    cli: string;
+    effectiveModel: string;
+    vendor?: string;
+    quotaPool?: string;
+  } = { cli, effectiveModel };
+  if (vendor !== undefined) out.vendor = vendor;
+  if (quotaPool !== undefined) out.quotaPool = quotaPool;
+  return out;
 }
 
 function collectRoleEntries(roles: RolesConfig): readonly RoleEntry[] {
@@ -773,6 +940,25 @@ function collectRoleEntries(roles: RolesConfig): readonly RoleEntry[] {
   return entries;
 }
 
+function groupReviewerSeatsByModel(
+  seats: readonly PanelSeatConfig[],
+  tier: "primary" | "secondary",
+  config: LinearModeConfig,
+  context: WarningEvaluationContext | undefined,
+): Map<string, string[]> {
+  const groups = new Map<string, string[]>();
+  for (const seat of seats) {
+    const resolved = resolveEffectiveTier(seat[tier], config, context);
+    const existing = groups.get(resolved.effectiveModel);
+    if (existing !== undefined) {
+      existing.push(seat.seatId);
+    } else {
+      groups.set(resolved.effectiveModel, [seat.seatId]);
+    }
+  }
+  return groups;
+}
+
 function detectReviewerFakeHeterogeneity(
   config: LinearModeConfig,
   context: WarningEvaluationContext | undefined,
@@ -782,13 +968,12 @@ function detectReviewerFakeHeterogeneity(
     return;
   }
   for (const tier of ["primary", "secondary"] as const) {
-    const groups = new Map<string, string[]>();
-    for (const seat of config.roles.Reviewer) {
-      const resolved = resolveEffectiveTier(seat[tier], config, context);
-      const list = groups.get(resolved.effectiveModel) ?? [];
-      list.push(seat.seatId);
-      groups.set(resolved.effectiveModel, list);
-    }
+    const groups = groupReviewerSeatsByModel(
+      config.roles.Reviewer,
+      tier,
+      config,
+      context,
+    );
     for (const [effectiveModel, seatIds] of groups.entries()) {
       if (seatIds.length >= 2) {
         warnings.push({
@@ -803,6 +988,57 @@ function detectReviewerFakeHeterogeneity(
   }
 }
 
+function formatSharedPoolReason(
+  sharedVendor: string | undefined,
+  sharedQuotaPool: string | undefined,
+): string {
+  const parts: string[] = [];
+  if (sharedVendor !== undefined) parts.push(`vendor "${sharedVendor}"`);
+  if (sharedQuotaPool !== undefined) {
+    parts.push(`quota pool "${sharedQuotaPool}"`);
+  }
+  return parts.join(" and ");
+}
+
+function sharedValue(
+  a: string | undefined,
+  b: string | undefined,
+): string | undefined {
+  return a !== undefined && a === b ? a : undefined;
+}
+
+function checkRolePairSharedPool(
+  entry: RoleEntry,
+  config: LinearModeConfig,
+  context: WarningEvaluationContext | undefined,
+): SetupWarning | undefined {
+  const primary = resolveEffectiveTier(entry.pair.primary, config, context);
+  const secondary = resolveEffectiveTier(entry.pair.secondary, config, context);
+  const sharedVendor = sharedValue(primary.vendor, secondary.vendor);
+  const sharedQuotaPool = sharedValue(primary.quotaPool, secondary.quotaPool);
+  if (sharedVendor === undefined && sharedQuotaPool === undefined) {
+    return undefined;
+  }
+  const target =
+    entry.seatId !== undefined ? `${entry.role}[${entry.seatId}]` : entry.role;
+  const warning: {
+    code: "same_vendor_or_quota_pool";
+    role: RoleName;
+    seatId?: string;
+    sharedVendor?: string;
+    sharedQuotaPool?: string;
+    message: string;
+  } = {
+    code: "same_vendor_or_quota_pool",
+    role: entry.role,
+    message: `${target} Primary and Secondary Model Tiers share ${formatSharedPoolReason(sharedVendor, sharedQuotaPool)}.`,
+  };
+  if (entry.seatId !== undefined) warning.seatId = entry.seatId;
+  if (sharedVendor !== undefined) warning.sharedVendor = sharedVendor;
+  if (sharedQuotaPool !== undefined) warning.sharedQuotaPool = sharedQuotaPool;
+  return warning;
+}
+
 function detectSameVendorOrQuotaPool(
   entries: readonly RoleEntry[],
   config: LinearModeConfig,
@@ -810,34 +1046,23 @@ function detectSameVendorOrQuotaPool(
   warnings: SetupWarning[],
 ): void {
   for (const entry of entries) {
-    const primary = resolveEffectiveTier(entry.pair.primary, config, context);
-    const secondary = resolveEffectiveTier(entry.pair.secondary, config, context);
-    const sharedVendor =
-      primary.vendor !== undefined && primary.vendor === secondary.vendor
-        ? primary.vendor
-        : undefined;
-    const sharedQuotaPool =
-      primary.quotaPool !== undefined && primary.quotaPool === secondary.quotaPool
-        ? primary.quotaPool
-        : undefined;
-    if (sharedVendor !== undefined || sharedQuotaPool !== undefined) {
-      const target =
-        entry.seatId !== undefined ? `${entry.role}[${entry.seatId}]` : entry.role;
-      warnings.push({
-        code: "same_vendor_or_quota_pool",
-        role: entry.role,
-        ...(entry.seatId !== undefined ? { seatId: entry.seatId } : {}),
-        ...(sharedVendor !== undefined ? { sharedVendor } : {}),
-        ...(sharedQuotaPool !== undefined ? { sharedQuotaPool } : {}),
-        message: `${target} Primary and Secondary Model Tiers share ${[
-          sharedVendor !== undefined ? `vendor "${sharedVendor}"` : "",
-          sharedQuotaPool !== undefined ? `quota pool "${sharedQuotaPool}"` : "",
-        ]
-          .filter((part) => part.length > 0)
-          .join(" and ")}.`,
-      });
+    const warning = checkRolePairSharedPool(entry, config, context);
+    if (warning !== undefined) {
+      warnings.push(warning);
     }
   }
+}
+
+function isMissingConcreteCli(
+  cli: string,
+  installed: ReadonlySet<string>,
+): boolean {
+  const cliLower = cli.trim().toLowerCase();
+  return (
+    cliLower !== "auto" &&
+    cliLower !== "inherit-parent" &&
+    !installed.has(cliLower)
+  );
 }
 
 function detectMissingClis(
@@ -855,12 +1080,7 @@ function detectMissingClis(
   for (const entry of entries) {
     for (const tier of ["primary", "secondary"] as const) {
       const resolved = resolveEffectiveTier(entry.pair[tier], config, context);
-      const cliLower = resolved.cli.trim().toLowerCase();
-      if (
-        cliLower !== "auto" &&
-        cliLower !== "inherit-parent" &&
-        !installed.has(cliLower)
-      ) {
+      if (isMissingConcreteCli(resolved.cli, installed)) {
         warnings.push({
           code: "cli_not_installed",
           role: entry.role,
@@ -909,20 +1129,17 @@ export function mergeConfigs(
   const merged: LinearModeConfig = {
     schemaVersion: 1,
     roles: {
-      Coordinator: repoOverride.roles?.Coordinator ?? globalConfig.roles.Coordinator,
-      Researcher: repoOverride.roles?.Researcher ?? globalConfig.roles.Researcher,
-      Implementer: repoOverride.roles?.Implementer ?? globalConfig.roles.Implementer,
-      Reviewer: repoOverride.roles?.Reviewer ?? globalConfig.roles.Reviewer,
-      Verifier: repoOverride.roles?.Verifier ?? globalConfig.roles.Verifier,
+      ...globalConfig.roles,
+      ...repoOverride.roles,
     },
     redLine: redLineMerged.value,
     modelAliases: {
       ...globalConfig.modelAliases,
-      ...(repoOverride.modelAliases ?? {}),
+      ...repoOverride.modelAliases,
     },
     cliDefaultModels: {
       ...globalConfig.cliDefaultModels,
-      ...(repoOverride.cliDefaultModels ?? {}),
+      ...repoOverride.cliDefaultModels,
     },
   };
 
@@ -934,26 +1151,42 @@ function tierFromDetectedCli(
   cli: DetectedCli,
   reasoningBudget: ReasoningBudget,
 ): ModelTierConfig {
-  return {
+  const model = cli.defaultModel !== undefined ? cli.defaultModel : "auto";
+  const tier: {
+    cli: string;
+    model: string;
+    reasoningBudget: ReasoningBudget;
+    afkArgs: "auto";
+    vendor?: string;
+  } = {
     cli: cli.cli,
-    model: cli.defaultModel ?? "auto",
+    model,
     reasoningBudget,
     afkArgs: "auto",
-    ...(cli.vendor !== undefined ? { vendor: cli.vendor } : {}),
   };
+  if (cli.vendor !== undefined) tier.vendor = cli.vendor;
+  return tier;
+}
+
+function selectSecondaryCli(
+  detectedClis: readonly DetectedCli[],
+  primaryCli: DetectedCli,
+): DetectedCli {
+  const distinctVendor = detectedClis.find(
+    (candidate) =>
+      candidate.vendor !== undefined && candidate.vendor !== primaryCli.vendor,
+  );
+  if (distinctVendor !== undefined) {
+    return distinctVendor;
+  }
+  return detectedClis[1] !== undefined ? detectedClis[1] : primaryCli;
 }
 
 export function buildDefaultConfigFromClis(
   detectedClis: readonly DetectedCli[],
 ): LinearModeConfig {
   const primaryCli = detectedClis[0]!;
-  const secondaryCli =
-    detectedClis.find(
-      (candidate) =>
-        candidate.vendor !== undefined && candidate.vendor !== primaryCli.vendor,
-    ) ??
-    detectedClis[1] ??
-    primaryCli;
+  const secondaryCli = selectSecondaryCli(detectedClis, primaryCli);
 
   const pair = (budget: ReasoningBudget): RoleTierPair => ({
     primary: tierFromDetectedCli(primaryCli, budget),
@@ -978,7 +1211,7 @@ export function buildDefaultConfigFromClis(
           {
             seatId: "reviewer-1",
             primary: tierFromDetectedCli(primaryCli, "high"),
-            secondary: tierFromDetectedCli(secondaryCli, "high"),
+            secondary: tierFromDetectedCli(primaryCli, "high"),
           },
         ];
 
@@ -1038,7 +1271,7 @@ export function loadConfigFile(filePath: string): ParseResult<LinearModeConfig> 
   try {
     rawJson = JSON.parse(readFileSync(filePath, "utf8"));
   } catch (error) {
-    const message = error instanceof Error ? error.message : "invalid JSON";
+    const message = error instanceof Error ? error.message : String(error);
     return {
       ok: false,
       errors: [{ path: "$", message: `failed to read/parse JSON: ${message}` }],
@@ -1117,6 +1350,69 @@ function resolveGlobalConfig(
   return { ok: true, value: buildDefaultConfigFromClis(detectedClis) };
 }
 
+function applyRepoOverrideForSetup(
+  globalConfig: LinearModeConfig,
+  repoOverrideInput: unknown,
+  warningContext: WarningEvaluationContext,
+):
+  | {
+      readonly ok: true;
+      readonly effectiveConfig: LinearModeConfig;
+      readonly parsedOverride?: RepoConfigOverride;
+      readonly warnings: readonly SetupWarning[];
+    }
+  | { readonly ok: false; readonly result: RunSetupResult } {
+  if (repoOverrideInput === undefined) {
+    return {
+      ok: true,
+      effectiveConfig: globalConfig,
+      warnings: evaluateConfigWarnings(globalConfig, warningContext),
+    };
+  }
+  const overrideResult = parseRepoOverride(repoOverrideInput);
+  if (!overrideResult.ok) {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        reason: "validation_failed",
+        errors: overrideResult.errors,
+      },
+    };
+  }
+  const merged = mergeConfigs(globalConfig, overrideResult.value, warningContext);
+  if (!merged.ok) {
+    return { ok: false, result: merged };
+  }
+  return {
+    ok: true,
+    effectiveConfig: merged.config,
+    parsedOverride: overrideResult.value,
+    warnings: merged.warnings,
+  };
+}
+
+function persistSetupFiles(
+  globalConfig: LinearModeConfig,
+  parsedOverride: RepoConfigOverride | undefined,
+  options: RunSetupOptions,
+): {
+  readonly global?: IdempotentWriteResult;
+  readonly repo?: IdempotentWriteResult;
+} {
+  const writes: {
+    global?: IdempotentWriteResult;
+    repo?: IdempotentWriteResult;
+  } = {};
+  if (options.globalConfigPath !== undefined) {
+    writes.global = saveConfigIdempotent(options.globalConfigPath, globalConfig);
+  }
+  if (options.repoConfigPath !== undefined && parsedOverride !== undefined) {
+    writes.repo = saveConfigIdempotent(options.repoConfigPath, parsedOverride);
+  }
+  return writes;
+}
+
 export async function runSetupLinearMode(
   options: RunSetupOptions,
 ): Promise<RunSetupResult> {
@@ -1132,55 +1428,30 @@ export async function runSetupLinearMode(
     return resolvedGlobal.result;
   }
 
-  const warningContext: WarningEvaluationContext = {
-    detectedClis,
-    ...(options.parentSession !== undefined
-      ? { parentSession: options.parentSession }
-      : {}),
-  };
+  const warningContext: WarningEvaluationContext =
+    options.parentSession !== undefined
+      ? { detectedClis, parentSession: options.parentSession }
+      : { detectedClis };
 
-  let effectiveConfig = resolvedGlobal.value;
-  let parsedOverride: RepoConfigOverride | undefined;
-  let warnings: readonly SetupWarning[];
-
-  if (options.repoOverrideInput !== undefined) {
-    const overrideResult = parseRepoOverride(options.repoOverrideInput);
-    if (!overrideResult.ok) {
-      return {
-        ok: false,
-        reason: "validation_failed",
-        errors: overrideResult.errors,
-      };
-    }
-    parsedOverride = overrideResult.value;
-    const merged = mergeConfigs(resolvedGlobal.value, parsedOverride, warningContext);
-    if (!merged.ok) {
-      return merged;
-    }
-    effectiveConfig = merged.config;
-    warnings = merged.warnings;
-  } else {
-    warnings = evaluateConfigWarnings(effectiveConfig, warningContext);
+  const applied = applyRepoOverrideForSetup(
+    resolvedGlobal.value,
+    options.repoOverrideInput,
+    warningContext,
+  );
+  if (!applied.ok) {
+    return applied.result;
   }
-
-  const globalWrite =
-    options.globalConfigPath !== undefined
-      ? saveConfigIdempotent(options.globalConfigPath, resolvedGlobal.value)
-      : undefined;
-  const repoWrite =
-    options.repoConfigPath !== undefined && parsedOverride !== undefined
-      ? saveConfigIdempotent(options.repoConfigPath, parsedOverride)
-      : undefined;
 
   return {
     ok: true,
     detectedClis,
     globalConfig: resolvedGlobal.value,
-    effectiveConfig,
-    warnings,
-    writes: {
-      ...(globalWrite !== undefined ? { global: globalWrite } : {}),
-      ...(repoWrite !== undefined ? { repo: repoWrite } : {}),
-    },
+    effectiveConfig: applied.effectiveConfig,
+    warnings: applied.warnings,
+    writes: persistSetupFiles(
+      resolvedGlobal.value,
+      applied.parsedOverride,
+      options,
+    ),
   };
 }
