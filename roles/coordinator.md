@@ -39,3 +39,24 @@ Global orchestration **Role** in **Linear Mode**. Owns **Playbook** routing, Her
 6. **Deterministic Merge Gate, Remote Reconciliation & Safe Cleanup**
    - In `candidate_pr_only` mode, stop after converged `PASS` and route the verified PR to the **Human Queue**.
    - In `full_auto` mode, run `executeMergeGate` (`--squash --match-head-commit <approvedHeadSha>`), poll `reconcileRemoteMerge` until remote state is verified `MERGED` with a landed SHA, and only then unlock downstream **Ticket**s and execute `runSafePostMergeCleanup` while confirming external Run Ledger and evidence files remain intact.
+
+## Dual-Tier Degradation, Handoff & Run Watchdog
+
+1. **CLI-Specific Health Classification & False-Positive Immunity (`src/resilience/health.ts`)**
+   - Classify subagent and **Coordinator** health via `classifyAgentHealth` (`detectSoftWarning`, `detectHardExhaustion`) by combining Herdr terminal lifecycle state (`idle`/`working`/`blocked`/`done`/`unknown`), bounded heartbeat/turn timeouts (`turnTimeoutMs`), and per-CLI error profiles (`codex`, `claude`, `gemini`, `agy`, `grok`, `kimi`).
+   - Filter out target-application HTTP `429` test logs, `curl`/mock-server `429` output, and slow-running tests while the agent remains `working` so normal test output never triggers false degradation.
+   - Require stalled/exited state or bounded turn timeout alongside real CLI quota, rate-limit, or context exhaustion markers before classifying `hard_exhausted`.
+
+2. **Dual-Track Model Tier Handoff (`src/resilience/handoff.ts`)**
+   - **Soft Handoff**: When a subagent or **Coordinator** receives a quota or context soft warning while still able to output, emit a pointer-only, redacted **Handoff** package (`createSoftHandoff`, `executeCoordinatorSoftHandoff`) containing concise progress, next steps, artifact pointers, and workspace or **Run Checkpoint** resume targets—never raw chat transcripts.
+   - **Hard Takeover Handoff**: When a Primary **Model Tier** subagent stalls or exhausts without self-recovery, **isolate/terminate the old writer first** (aborting before spawning if isolation fails so no dual-write occurs), capture full git workspace state (`inspectWorkspaceGitState`: `HEAD` SHA, branch, base ref/SHA, staged files, unstaged files, untracked files, and untracked directories) plus all in-flight `pending_intent` entries (`collectInFlightPendingIntents`), synthesize a redacted **Handoff** (`synthesizeHardTakeoverHandoff`), and resume on the **Role**'s Secondary **Model Tier** (`executeSubagentTierFallback`) in the original or isolated workspace.
+   - Redact all tokens, API keys, auth headers, secret env assignments, and local home paths via `redactStructuredObject` / `redactSensitiveText` before delivery.
+   - Preserve `codeFixRounds` and `techRetries` across **Model Tier** switches via `switchModelTier` (`src/state/budget.ts`) and enforce v1 trust boundaries (stripped GitHub write tokens and **Reviewer** read-only sandbox flags) on Secondary **Model Tier** spawns.
+
+3. **Run-Scoped Run Watchdog, Lease Epoch Takeover & Orphan Cleanup (`src/resilience/watchdog.ts`)**
+   - Attach one lightweight **Run Watchdog** (`runCoordinatorWatchdog`) strictly to the active `runId` with bounded polling—never a persistent background daemon and never an infinite respawn loop.
+   - On Primary **Coordinator** hard exhaustion:
+     1. Atomically increment **Lease Epoch** via `bumpLeaseEpoch` (`src/state/checkpoint.ts`) so any resurrected old Primary attempting checkpoint writes, subagent dispatches, intent execution, or merges is deterministically rejected with `StaleLeaseEpochError`.
+     2. Reclaim orphaned subagents via `reclaimOrphanedSubagent`: attempt `patmat dismiss` first; when blocked by `patmat dismiss` creator-pane ownership restriction (`ADR-0001`), fall back to closing by recorded `pane_id` (`herdr pane close` / `herdr tab close`), or safely isolate the previous worktree and allocate a fresh isolated worktree.
+     3. Synthesize a redacted, checkpoint-pointer **Handoff** (carrying the new **Lease Epoch**, reclaimed subagent dispositions, and in-flight `pending_intent`s) and launch the Secondary **Coordinator**.
+   - On Secondary **Coordinator** exhaustion or unavailability: persist a recoverable `paused` **Run Checkpoint** (recording `watchdogNotificationSent`), emit **exactly one** redacted notification (`herdr notification show`), and exit **Run Watchdog** cleanly without duplicate alerts or respawn loops.
