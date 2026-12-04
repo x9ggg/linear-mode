@@ -353,7 +353,26 @@ describe("Retro context & evidence loading (/linear-retro)", () => {
         assert.equal(corruptRes.code, "invalid_digest");
       }
 
-      // Schema-invalid digest JSON (bad version, missing strings, missing arrays)
+      // Schema-invalid digest JSON (bad version, missing strings, missing arrays, malformed array elements)
+      const validDigestBase = {
+        schemaVersion: 1,
+        runId: "run-corrupt",
+        specId: "spec-1",
+        specTitle: "Title",
+        generatedAt: "2026-12-04T10:00:00.000Z",
+        integratedBaseSha: SHA_1,
+        specStatus: "open_awaiting_human",
+        specClosed: false,
+        automatableFrontierExhausted: true,
+        mergedPrs: [],
+        closedInvestigations: [],
+        verdictSummaries: [],
+        tradeoffs: [],
+        residualRisks: [],
+        evidenceIssues: [],
+        circuitBreakers: [],
+        humanQueue: [],
+      };
       for (const badDoc of [
         { schemaVersion: 99 },
         { schemaVersion: 1 },
@@ -364,6 +383,43 @@ describe("Retro context & evidence loading (/linear-retro)", () => {
           specTitle: "Title",
           generatedAt: "2026-12-04T10:00:00.000Z",
         },
+        { ...validDigestBase, integratedBaseSha: "" },
+        { ...validDigestBase, specStatus: "unknown_status" },
+        { ...validDigestBase, mergedPrs: [null] },
+        { ...validDigestBase, mergedPrs: [{ ticketId: "T-1", title: "x", prNumber: 0, landedSha: SHA_1, reviewVerdict: "PASS", verificationVerdict: "PASS" }] },
+        { ...validDigestBase, mergedPrs: [{ ticketId: "T-1", title: "x", prNumber: 1, landedSha: SHA_1, reviewVerdict: "MAYBE", verificationVerdict: "PASS" }] },
+        { ...validDigestBase, mergedPrs: [{ ticketId: "T-1", title: "x", prNumber: 1, landedSha: SHA_1, reviewVerdict: "PASS", verificationVerdict: "MAYBE" }] },
+        { ...validDigestBase, verdictSummaries: [{ ticketId: "T-1" }] },
+        { ...validDigestBase, tradeoffs: ["not-an-object"] },
+        { ...validDigestBase, residualRisks: [{ severity: "critical", summary: "bad" }] },
+        { ...validDigestBase, evidenceIssues: [{ evidenceRef: "ref", status: "unknown", reason: "x" }] },
+        { ...validDigestBase, circuitBreakers: [{ scope: "global", code: "c", reason: "r" }] },
+        { ...validDigestBase, humanQueue: [{ itemId: "T-1", title: "x", category: "bad", reason: "r", blockingImpact: 1, blockedTicketIds: [], recoveryEntryPoint: "go" }] },
+        { ...validDigestBase, humanQueue: [{ itemId: "T-1", title: "x", category: "run_halted", reason: "r", blockingImpact: -1, blockedTicketIds: [], recoveryEntryPoint: "go" }] },
+        { ...validDigestBase, humanQueue: [{ itemId: "T-1", title: "x", category: "run_halted", reason: "r", blockingImpact: 1, blockedTicketIds: [123], recoveryEntryPoint: "go" }] },
+        { ...validDigestBase, degradation: { degraded: "yes" } },
+        {
+          ...validDigestBase,
+          degradation: {
+            transportMode: "host-native-subagent",
+            host: "claude-code",
+            effectiveLandingMode: "candidate_pr_only",
+            markdown: "## Transport",
+            degraded: "yes",
+            missingCapabilities: [],
+          },
+        },
+        {
+          ...validDigestBase,
+          degradation: {
+            transportMode: "host-native-subagent",
+            host: "claude-code",
+            effectiveLandingMode: "candidate_pr_only",
+            markdown: "## Transport",
+            degraded: true,
+            missingCapabilities: "not-an-array",
+          },
+        },
       ]) {
         writeFileSync(
           join(corruptPaths.runDir, "audit-digest.json"),
@@ -371,11 +427,46 @@ describe("Retro context & evidence loading (/linear-retro)", () => {
           "utf8",
         );
         const badSchema = loadRetroContext({ stateRoot, runId: "run-corrupt" });
-        assert.equal(badSchema.ok, false);
+        assert.equal(badSchema.ok, false, `Expected invalid_digest for ${JSON.stringify(badDoc)}`);
         if (!badSchema.ok) {
           assert.equal(badSchema.code, "invalid_digest");
         }
       }
+
+      // Valid digest with blockingImpact === 0 and valid degradation section loads cleanly
+      writeFileSync(
+        join(corruptPaths.runDir, "audit-digest.json"),
+        JSON.stringify({
+          ...validDigestBase,
+          humanQueue: [
+            {
+              itemId: "T-0",
+              title: "Leaf human task",
+              category: "inherent_human",
+              reason: "Manual DNS update",
+              blockingImpact: 0,
+              blockedTicketIds: [],
+              recoveryEntryPoint: "Update DNS",
+            },
+          ],
+          degradation: {
+            degraded: true,
+            transportMode: "host-native-subagent",
+            host: "claude-code",
+            effectiveLandingMode: "candidate_pr_only",
+            autoMergeRefused: true,
+            missingCapabilities: ["crossVendorBlindReview"],
+            missingAutoMergePrerequisites: ["crossVendorBlindReview"],
+            humanQueueRoutingReason: "Missing crossVendorBlindReview",
+            candidatePrsRouted: [],
+            notes: [],
+            markdown: "## Transport Mode & Degradation Summary",
+          },
+        }),
+        "utf8",
+      );
+      const validBoundaryRes = loadRetroContext({ stateRoot, runId: "run-corrupt" });
+      assert.equal(validBoundaryRes.ok, true);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
@@ -849,6 +940,121 @@ describe("ADR supersede protocol & future-runs-only Ratchet isolation", () => {
       assert.equal(glossRepeat.ok, true);
       if (glossRepeat.ok) {
         assert.equal(glossRepeat.changed, false);
+      }
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs crash-halfway-through ADR supersede when new ADR already exists but old ADR is still accepted", () => {
+    const repoDir = createTempDir("linear-retro-crash-adr-");
+    try {
+      const adrDir = join(repoDir, "docs", "adr");
+      mkdirSync(adrDir, { recursive: true });
+      const oldAdrPath = join(adrDir, "0002-merge-gate.md");
+      const prewrittenNewAdrPath = join(adrDir, "0003-crash-recovered-rule.md");
+      writeFileSync(
+        oldAdrPath,
+        [
+          "---",
+          "status: accepted",
+          "---",
+          "",
+          "# Merge Gate",
+          "",
+          "Still accepted before crash recovery; example prose mentions:",
+          "status: superseded",
+          "superseded_by: 0003-crash-recovered-rule.md",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        prewrittenNewAdrPath,
+        [
+          "---",
+          "status: accepted",
+          "supersedes: 0002-merge-gate.md",
+          "ratchet_id: ratchet-crash-adr",
+          "---",
+          "",
+          "<!-- linear-mode:ratchet-id=ratchet-crash-adr -->",
+          "",
+          "# Crash Recovered Rule",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const drafted = draftGovernanceRatchets({
+        effectiveAfterIso: "2026-12-04T15:00:00.000Z",
+        drafts: [
+          {
+            ratchetId: "ratchet-crash-adr",
+            target: "adr",
+            title: "Crash Recovered Rule",
+            adrSlug: "crash-recovered-rule",
+            ruleChange: "Ensure crash recovery completes old ADR supersede.",
+            linkedIncident: "run-50 / T-1",
+            scope: "All future runs",
+            conflictReview: "Supersedes ADR-0002 cleanly",
+            rollbackCondition: "Revert if replaced by transactional ADR store",
+            supersedesAdr: "0002-merge-gate.md",
+          },
+        ],
+      });
+      assert.equal(drafted.ok, true);
+      if (!drafted.ok) return;
+      const ratchet = drafted.ratchets[0]!;
+
+      // First retry after mid-write crash MUST repair old ADR and return changed: true
+      const recovered = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(recovered.ok, true);
+      if (!recovered.ok) return;
+      assert.equal(recovered.changed, true);
+      assert.equal(recovered.newAdrFilename, "0003-crash-recovered-rule.md");
+      assert.equal(recovered.supersededAdrFilename, "0002-merge-gate.md");
+      assert.equal(recovered.updatedPath, oldAdrPath);
+
+      const repairedOldAdr = readFileSync(oldAdrPath, "utf8");
+      assert.ok(repairedOldAdr.includes("status: superseded"));
+      assert.ok(repairedOldAdr.includes("superseded_by: 0003-crash-recovered-rule.md"));
+      assert.ok(!repairedOldAdr.includes("status: accepted"));
+
+      // Subsequent retry when BOTH files are in final idempotent state returns changed: false
+      const idempotent = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(idempotent.ok, true);
+      if (!idempotent.ok) return;
+      assert.equal(idempotent.changed, false);
+      assert.equal(idempotent.newAdrFilename, "0003-crash-recovered-rule.md");
+      assert.equal(idempotent.supersededAdrFilename, "0002-merge-gate.md");
+
+      // If old ADR has no frontmatter or was superseded by a DIFFERENT ADR, fail cleanly
+      writeFileSync(
+        oldAdrPath,
+        "---\nstatus: superseded\nsuperseded_by: 9999-other.md\n---\n\n# Merge Gate\n",
+        "utf8",
+      );
+      const conflictRecovery = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(conflictRecovery.ok, false);
+      if (!conflictRecovery.ok) {
+        assert.equal(conflictRecovery.code, "adr_not_accepted");
+      }
+
+      // If old ADR has no frontmatter at all -> fail cleanly
+      writeFileSync(oldAdrPath, "# No Frontmatter\n", "utf8");
+      const noFmRecovery = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(noFmRecovery.ok, false);
+      if (!noFmRecovery.ok) {
+        assert.equal(noFmRecovery.code, "adr_not_accepted");
+      }
+
+      // If old ADR file is missing -> adr_not_found
+      rmSync(oldAdrPath);
+      const missingRecovery = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(missingRecovery.ok, false);
+      if (!missingRecovery.ok) {
+        assert.equal(missingRecovery.code, "adr_not_found");
       }
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
