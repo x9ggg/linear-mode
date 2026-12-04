@@ -1,0 +1,500 @@
+import { existsSync, readFileSync } from "node:fs";
+import {
+  type CheckpointStore,
+  CheckpointValidationError,
+  isPlainRecord,
+  withLeaseLock,
+  writeJsonAtomic,
+} from "./checkpoint.ts";
+
+export type ExternalWriteKind = "create_issue" | "create_pr" | "merge_pr";
+export type IntentStatus = "pending" | "reconciled" | "committed" | "aborted";
+
+export interface CreateIssuePrecondition {
+  readonly kind: "create_issue";
+  readonly specId: string;
+  readonly ticketKey: string;
+  readonly title: string;
+}
+
+export interface CreatePrPrecondition {
+  readonly kind: "create_pr";
+  readonly ticketId: string;
+  readonly headBranch: string;
+  readonly headSha: string;
+  readonly baseBranch: string;
+}
+
+export interface MergePrPrecondition {
+  readonly kind: "merge_pr";
+  readonly ticketId: string;
+  readonly prNumber: number;
+  readonly matchHeadCommit: string;
+  readonly baseBranch: string;
+  readonly expectedBaseSha: string;
+}
+
+export type IntentPrecondition =
+  | CreateIssuePrecondition
+  | CreatePrPrecondition
+  | MergePrPrecondition;
+
+export type RemoteArtifactRef =
+  | {
+      readonly kind: "create_issue";
+      readonly issueNumber: number;
+      readonly url?: string;
+    }
+  | {
+      readonly kind: "create_pr";
+      readonly prNumber: number;
+      readonly headSha: string;
+      readonly url?: string;
+    }
+  | {
+      readonly kind: "merge_pr";
+      readonly prNumber: number;
+      readonly mergeCommitSha: string;
+      readonly state: "MERGED";
+    };
+
+interface IntentRecordBase {
+  readonly idempotencyKey: string;
+  readonly runId: string;
+  readonly kind: ExternalWriteKind;
+  readonly leaseEpoch: number;
+  readonly precondition: IntentPrecondition;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type PendingIntent = IntentRecordBase & {
+  readonly status: "pending";
+};
+
+export type SettledIntent = IntentRecordBase & {
+  readonly status: "committed" | "reconciled";
+  readonly remoteRef: RemoteArtifactRef;
+};
+
+export type CommittedIntent = IntentRecordBase & {
+  readonly status: "committed";
+  readonly remoteRef: RemoteArtifactRef;
+};
+
+export type ReconciledIntent = IntentRecordBase & {
+  readonly status: "reconciled";
+  readonly remoteRef: RemoteArtifactRef;
+};
+
+export type AbortedIntent = IntentRecordBase & {
+  readonly status: "aborted";
+  readonly abortReason: string;
+};
+
+export type PendingIntentRecord =
+  | PendingIntent
+  | CommittedIntent
+  | ReconciledIntent
+  | AbortedIntent;
+
+export interface IntentJournal {
+  readonly schemaVersion: 1;
+  readonly runId: string;
+  readonly intents: readonly PendingIntentRecord[];
+}
+
+export class PendingIntentUnreconciledError extends Error {
+  override readonly name = "PendingIntentUnreconciledError";
+  readonly idempotencyKey: string;
+  readonly kind: ExternalWriteKind;
+
+  constructor(details: {
+    readonly idempotencyKey: string;
+    readonly kind: ExternalWriteKind;
+  }) {
+    super(
+      `Pending intent "${details.idempotencyKey}" (${details.kind}) must be reconciled against remote state before retrying`,
+    );
+    this.idempotencyKey = details.idempotencyKey;
+    this.kind = details.kind;
+  }
+}
+
+export class IntentValidationError extends CheckpointValidationError {
+  override readonly name = "IntentValidationError";
+
+  constructor(path: string, reason: string) {
+    super(path, reason, "intent journal");
+  }
+}
+
+export interface ExecuteIdempotentWriteOptions<TRef extends RemoteArtifactRef> {
+  readonly store: CheckpointStore;
+  readonly expectedEpoch: number;
+  readonly precondition: Extract<
+    IntentPrecondition,
+    { readonly kind: TRef["kind"] }
+  >;
+  readonly holderId?: string;
+  readonly executeRemote: (intent: PendingIntent) => TRef | Promise<TRef>;
+  readonly onBeforeCommit?: (remoteRef: TRef) => void;
+}
+
+export type ExecuteIdempotentWriteResult<TRef extends RemoteArtifactRef> =
+  | {
+      readonly outcome: "executed";
+      readonly intent: CommittedIntent;
+      readonly remoteRef: TRef;
+    }
+  | {
+      readonly outcome: "reused";
+      readonly intent: SettledIntent;
+      readonly remoteRef: TRef;
+    };
+
+export type RemoteReconcileProbeResult =
+  | {
+      readonly found: true;
+      readonly remoteRef: RemoteArtifactRef;
+    }
+  | {
+      readonly found: false;
+      readonly reason: string;
+    };
+
+export interface RemoteIntentReconciler {
+  probe(
+    intent: PendingIntent,
+  ): RemoteReconcileProbeResult | Promise<RemoteReconcileProbeResult>;
+}
+
+export interface ReconcilePendingIntentsOptions {
+  readonly store: CheckpointStore;
+  readonly expectedEpoch: number;
+  readonly reconciler: RemoteIntentReconciler;
+  readonly holderId?: string;
+}
+
+export interface ReconcilePendingIntentsResult {
+  readonly reconciled: readonly ReconciledIntent[];
+  readonly aborted: readonly AbortedIntent[];
+  readonly unchangedCount: number;
+}
+
+export function buildIdempotencyKey(
+  runId: string,
+  precondition: IntentPrecondition,
+): string {
+  switch (precondition.kind) {
+    case "create_issue":
+      return `linear-mode:${runId}:create_issue:${precondition.specId}:${precondition.ticketKey}`;
+    case "create_pr":
+      return `linear-mode:${runId}:create_pr:${precondition.ticketId}:${precondition.headBranch}:${precondition.baseBranch}`;
+    case "merge_pr":
+      return `linear-mode:${runId}:merge_pr:${precondition.ticketId}:pr-${precondition.prNumber}:${precondition.matchHeadCommit}`;
+  }
+}
+
+function isJournalRecord(
+  value: unknown,
+  expectedRunId: string,
+): value is IntentJournal {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    value.schemaVersion === 1 &&
+    value.runId === expectedRunId &&
+    Array.isArray(value.intents)
+  );
+}
+
+export function loadIntentJournal(store: CheckpointStore): IntentJournal {
+  const filePath = store.paths.intentsFile;
+  if (!existsSync(filePath)) {
+    return {
+      schemaVersion: 1,
+      runId: store.paths.runId,
+      intents: [],
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+  } catch {
+    throw new IntentValidationError(filePath, "journal file contains invalid JSON");
+  }
+
+  if (!isJournalRecord(parsed, store.paths.runId)) {
+    throw new IntentValidationError(
+      filePath,
+      `journal schemaVersion must be 1, runId must match "${store.paths.runId}", and intents must be an array`,
+    );
+  }
+  return parsed;
+}
+
+function upsertIntent(
+  intents: readonly PendingIntentRecord[],
+  record: PendingIntentRecord,
+): PendingIntentRecord[] {
+  const index = intents.findIndex(
+    (entry) => entry.idempotencyKey === record.idempotencyKey,
+  );
+  if (index === -1) {
+    return [...intents, record];
+  }
+  const updated = [...intents];
+  updated[index] = record;
+  return updated;
+}
+
+function writeJournal(store: CheckpointStore, journal: IntentJournal): void {
+  writeJsonAtomic(store.paths.intentsFile, journal, store.atomicWriteOptions);
+}
+
+type PrepareWriteDecision =
+  | { readonly mode: "reuse"; readonly existing: SettledIntent }
+  | { readonly mode: "execute"; readonly pendingIntent: PendingIntent };
+
+function preparePendingIntent(
+  store: CheckpointStore,
+  expectedEpoch: number,
+  precondition: IntentPrecondition,
+  holderId?: string,
+): PrepareWriteDecision {
+  return withLeaseLock(
+    store,
+    expectedEpoch,
+    () => {
+      const journal = loadIntentJournal(store);
+      const idempotencyKey = buildIdempotencyKey(store.paths.runId, precondition);
+      const existing = journal.intents.find(
+        (entry) => entry.idempotencyKey === idempotencyKey,
+      );
+
+      if (existing?.status === "committed" || existing?.status === "reconciled") {
+        return { mode: "reuse", existing };
+      }
+      if (existing?.status === "pending") {
+        throw new PendingIntentUnreconciledError({
+          idempotencyKey,
+          kind: existing.kind,
+        });
+      }
+
+      const now = store.now();
+      const pendingIntent: PendingIntent = {
+        idempotencyKey,
+        runId: store.paths.runId,
+        kind: precondition.kind,
+        leaseEpoch: expectedEpoch,
+        precondition,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+      };
+      writeJournal(store, {
+        ...journal,
+        intents: upsertIntent(journal.intents, pendingIntent),
+      });
+      return { mode: "execute", pendingIntent };
+    },
+    holderId,
+  );
+}
+
+function assertMatchingRefKind(
+  expectedKind: ExternalWriteKind,
+  remoteRef: RemoteArtifactRef,
+  filePath: string,
+): void {
+  if (remoteRef.kind !== expectedKind) {
+    throw new IntentValidationError(
+      filePath,
+      `remote artifact kind "${remoteRef.kind}" does not match expected "${expectedKind}"`,
+    );
+  }
+}
+
+function commitIntentReceipt(
+  store: CheckpointStore,
+  expectedEpoch: number,
+  pendingIntent: PendingIntent,
+  remoteRef: RemoteArtifactRef,
+  holderId?: string,
+): CommittedIntent {
+  return withLeaseLock(
+    store,
+    expectedEpoch,
+    () => {
+      const journal = loadIntentJournal(store);
+      const committed: CommittedIntent = {
+        idempotencyKey: pendingIntent.idempotencyKey,
+        runId: pendingIntent.runId,
+        kind: pendingIntent.kind,
+        leaseEpoch: expectedEpoch,
+        precondition: pendingIntent.precondition,
+        status: "committed",
+        remoteRef,
+        createdAt: pendingIntent.createdAt,
+        updatedAt: store.now(),
+      };
+      writeJournal(store, {
+        ...journal,
+        intents: upsertIntent(journal.intents, committed),
+      });
+      return committed;
+    },
+    holderId,
+  );
+}
+
+export async function executeIdempotentWrite<TRef extends RemoteArtifactRef>(
+  options: ExecuteIdempotentWriteOptions<TRef>,
+): Promise<ExecuteIdempotentWriteResult<TRef>> {
+  const decision = preparePendingIntent(
+    options.store,
+    options.expectedEpoch,
+    options.precondition,
+    options.holderId,
+  );
+
+  if (decision.mode === "reuse") {
+    return {
+      outcome: "reused",
+      intent: decision.existing,
+      remoteRef: decision.existing.remoteRef as TRef,
+    };
+  }
+
+  const remoteRef = await options.executeRemote(decision.pendingIntent);
+  assertMatchingRefKind(
+    options.precondition.kind,
+    remoteRef,
+    options.store.paths.intentsFile,
+  );
+  options.onBeforeCommit?.(remoteRef);
+
+  const committed = commitIntentReceipt(
+    options.store,
+    options.expectedEpoch,
+    decision.pendingIntent,
+    remoteRef,
+    options.holderId,
+  );
+  return {
+    outcome: "executed",
+    intent: committed,
+    remoteRef,
+  };
+}
+
+function resolvePendingEntry(
+  entry: PendingIntent,
+  probeResult: RemoteReconcileProbeResult,
+  expectedEpoch: number,
+  now: string,
+): ReconciledIntent | AbortedIntent {
+  const base = {
+    idempotencyKey: entry.idempotencyKey,
+    runId: entry.runId,
+    kind: entry.kind,
+    leaseEpoch: expectedEpoch,
+    precondition: entry.precondition,
+    createdAt: entry.createdAt,
+    updatedAt: now,
+  };
+  if (probeResult.found) {
+    return {
+      ...base,
+      status: "reconciled",
+      remoteRef: probeResult.remoteRef,
+    };
+  }
+  return {
+    ...base,
+    status: "aborted",
+    abortReason: probeResult.reason,
+  };
+}
+
+export async function reconcilePendingIntents(
+  options: ReconcilePendingIntentsOptions,
+): Promise<ReconcilePendingIntentsResult> {
+  const snapshot = withLeaseLock(
+    options.store,
+    options.expectedEpoch,
+    () => loadIntentJournal(options.store),
+    options.holderId,
+  );
+
+  const pendingEntries = snapshot.intents.filter(
+    (entry): entry is PendingIntent => entry.status === "pending",
+  );
+  if (pendingEntries.length === 0) {
+    return {
+      reconciled: [],
+      aborted: [],
+      unchangedCount: snapshot.intents.length,
+    };
+  }
+
+  const resolutions = new Map<string, RemoteReconcileProbeResult>();
+  for (const pending of pendingEntries) {
+    const probeResult = await options.reconciler.probe(pending);
+    if (probeResult.found) {
+      assertMatchingRefKind(
+        pending.kind,
+        probeResult.remoteRef,
+        options.store.paths.intentsFile,
+      );
+    }
+    resolutions.set(pending.idempotencyKey, probeResult);
+  }
+
+  return withLeaseLock(
+    options.store,
+    options.expectedEpoch,
+    () => {
+      const current = loadIntentJournal(options.store);
+      const now = options.store.now();
+      const reconciled: ReconciledIntent[] = [];
+      const aborted: AbortedIntent[] = [];
+      let unchangedCount = 0;
+
+      const updatedIntents = current.intents.map((entry): PendingIntentRecord => {
+        const probeResult =
+          entry.status === "pending"
+            ? resolutions.get(entry.idempotencyKey)
+            : undefined;
+        if (!probeResult) {
+          unchangedCount += 1;
+          return entry;
+        }
+        const resolved = resolvePendingEntry(
+          entry as PendingIntent,
+          probeResult,
+          options.expectedEpoch,
+          now,
+        );
+        if (resolved.status === "reconciled") {
+          reconciled.push(resolved);
+        } else {
+          aborted.push(resolved);
+        }
+        return resolved;
+      });
+
+      writeJournal(options.store, {
+        ...current,
+        intents: updatedIntents,
+      });
+
+      return { reconciled, aborted, unchangedCount };
+    },
+    options.holderId,
+  );
+}

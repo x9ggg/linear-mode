@@ -10,6 +10,7 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import type { RunBudgetState } from "./budget.ts";
 import type { RunStatePaths } from "./paths.ts";
 
 const VALID_RUN_STATUSES = new Set<string>([
@@ -47,6 +48,7 @@ export interface RunCheckpoint {
   readonly leaseEpoch: number;
   readonly coordinator: CoordinatorLeaseHolder;
   readonly pauseReason?: PauseRecord;
+  readonly budget?: RunBudgetState;
   readonly metadata: Readonly<Record<string, unknown>>;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -84,6 +86,7 @@ export interface InitCheckpointOptions {
   readonly holderId: string;
   readonly tier?: ModelTierLevel;
   readonly paneId?: string;
+  readonly budget?: RunBudgetState;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -137,18 +140,18 @@ export class CheckpointLockError extends Error {
 }
 
 export class CheckpointValidationError extends Error {
+  override readonly name: string = "CheckpointValidationError";
   readonly path: string;
   readonly reason: string;
 
-  constructor(path: string, reason: string) {
-    super(`Invalid checkpoint at "${path}": ${reason}`);
-    this.name = "CheckpointValidationError";
+  constructor(path: string, reason: string, subject = "checkpoint") {
+    super(`Invalid ${subject} at "${path}": ${reason}`);
     this.path = path;
     this.reason = reason;
   }
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -216,23 +219,21 @@ export function writeJsonAtomic(
   const tempPath = `${targetPath}.tmp-${process.pid}-${++tempFileSequence}`;
   const serialized = `${JSON.stringify(value, null, 2)}\n`;
   const fd = openSync(tempPath, "wx", 0o600);
-  let fdClosed = false;
 
   try {
-    if (options.writeTempContent) {
-      options.writeTempContent(fd, serialized, tempPath);
-    } else {
-      writeSync(fd, serialized, undefined, "utf8");
+    try {
+      if (options.writeTempContent) {
+        options.writeTempContent(fd, serialized, tempPath);
+      } else {
+        writeSync(fd, serialized, undefined, "utf8");
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
-    fsyncSync(fd);
-    closeSync(fd);
-    fdClosed = true;
     options.beforeRename?.(tempPath, targetPath);
     renameSync(tempPath, targetPath);
   } catch (error) {
-    if (!fdClosed) {
-      closeSync(fd);
-    }
     unlinkSync(tempPath);
     throw error;
   }
@@ -274,12 +275,12 @@ export function withFileLock<T>(
 export function createCheckpointStore(
   options: CheckpointStoreOptions,
 ): CheckpointStore {
+  const { paths, now = () => new Date().toISOString(), atomicWriteOptions } =
+    options;
   return {
-    paths: options.paths,
-    now: options.now ?? (() => new Date().toISOString()),
-    ...(options.atomicWriteOptions !== undefined
-      ? { atomicWriteOptions: options.atomicWriteOptions }
-      : {}),
+    paths,
+    now,
+    ...(atomicWriteOptions !== undefined ? { atomicWriteOptions } : {}),
   };
 }
 
@@ -351,8 +352,15 @@ export function initCheckpoint(
   store: CheckpointStore,
   options: InitCheckpointOptions,
 ): RunCheckpoint {
+  const {
+    holderId,
+    tier = "primary",
+    paneId,
+    budget,
+    metadata = {},
+  } = options;
   const timestamp = store.now();
-  const lockMeta = buildLockMetadata(options.holderId, null, timestamp);
+  const lockMeta = buildLockMetadata(holderId, null, timestamp);
 
   return withFileLock(store.paths.lockFile, lockMeta, () => {
     if (existsSync(store.paths.checkpointFile)) {
@@ -368,12 +376,13 @@ export function initCheckpoint(
       status: "running",
       leaseEpoch: 1,
       coordinator: {
-        holderId: options.holderId,
-        tier: options.tier ?? "primary",
-        ...(options.paneId !== undefined ? { paneId: options.paneId } : {}),
+        holderId,
+        tier,
+        ...(paneId !== undefined ? { paneId } : {}),
         acquiredAt: timestamp,
       },
-      metadata: options.metadata ?? {},
+      ...(budget !== undefined ? { budget } : {}),
+      metadata,
       createdAt: timestamp,
       updatedAt: timestamp,
     };
@@ -392,7 +401,10 @@ export function bumpLeaseEpoch(
   options: BumpLeaseEpochOptions,
 ): RunCheckpoint {
   const timestamp = store.now();
-  const expectedEpoch = options.expectedCurrentEpoch ?? null;
+  const expectedEpoch =
+    options.expectedCurrentEpoch !== undefined
+      ? options.expectedCurrentEpoch
+      : null;
   if (expectedEpoch !== null) {
     assertPositiveIntegerEpoch(expectedEpoch, store.paths.checkpointFile);
   }
@@ -415,7 +427,7 @@ export function bumpLeaseEpoch(
 
     const updated: RunCheckpoint = {
       ...current,
-      status: options.status ?? current.status,
+      status: options.status !== undefined ? options.status : current.status,
       leaseEpoch: current.leaseEpoch + 1,
       coordinator: {
         holderId: options.nextHolderId,

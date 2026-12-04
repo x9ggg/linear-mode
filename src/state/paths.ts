@@ -50,8 +50,9 @@ export function validateRunId(runId: string): string {
 }
 
 function resolveStateRoot(options: ResolveStatePathsOptions): string {
-  if (options.stateRoot !== undefined) {
-    const trimmed = options.stateRoot.trim();
+  const { stateRoot, env = process.env, homeDir = homedir() } = options;
+  if (stateRoot !== undefined) {
+    const trimmed = stateRoot.trim();
     if (trimmed === "") {
       throw new StatePathError(
         "invalid_state_root",
@@ -61,13 +62,12 @@ function resolveStateRoot(options: ResolveStatePathsOptions): string {
     return resolve(trimmed);
   }
 
-  const env = options.env ?? process.env;
   const fromEnv = env.LINEAR_MODE_STATE_DIR?.trim();
   if (fromEnv) {
     return resolve(fromEnv);
   }
 
-  return resolve(join(options.homeDir ?? homedir(), ".linear-mode", "state"));
+  return resolve(join(homeDir, ".linear-mode", "state"));
 }
 
 function resolveRealPathPrefix(inputPath: string): string {

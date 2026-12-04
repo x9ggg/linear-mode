@@ -63,6 +63,8 @@ describe("Persistent state paths outside git worktrees", () => {
       assert.equal(paths.evidenceDir, join(paths.runDir, "evidence"));
 
       ensureRunStateDirs(paths);
+      // Calling ensureRunStateDirs repeatedly is idempotent
+      ensureRunStateDirs(paths);
       assert.equal(existsSync(paths.runDir), true);
       assert.equal(existsSync(paths.ledgerDir), true);
       assert.equal(existsSync(paths.evidenceDir), true);
@@ -454,25 +456,42 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       assert.equal(result, "locked-ok");
       assert.equal(existsSync(paths.lockFile), false);
 
-      // Even a corrupt/empty or schema-invalid lockfile still blocks acquisition safely
-      writeFileSync(paths.lockFile, "", "utf8");
+      // Lockfile with expectedEpoch: null (e.g. init/unconditional bump) is parsed as valid holder
+      writeFileSync(
+        paths.lockFile,
+        JSON.stringify({
+          holderId: "watchdog-init",
+          expectedEpoch: null,
+          pid: 42,
+          acquiredAt: "2026-12-04T12:21:00Z",
+        }),
+        "utf8",
+      );
       assert.throws(
         () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
         (err: unknown) =>
-          err instanceof CheckpointLockError && err.existingHolder === undefined,
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "watchdog-init" &&
+          err.existingHolder?.expectedEpoch === null,
       );
-      writeFileSync(paths.lockFile, JSON.stringify({ holderId: 123 }), "utf8");
-      assert.throws(
-        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
-        (err: unknown) =>
-          err instanceof CheckpointLockError && err.existingHolder === undefined,
-      );
-      writeFileSync(paths.lockFile, "null", "utf8");
-      assert.throws(
-        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
-        (err: unknown) =>
-          err instanceof CheckpointLockError && err.existingHolder === undefined,
-      );
+
+      // Corrupt, empty, or schema-invalid lockfiles still block acquisition safely
+      const invalidLockPayloads = [
+        "",
+        "null",
+        JSON.stringify({ holderId: 123, expectedEpoch: 1, pid: 1, acquiredAt: "2026-12-04T00:00:00Z" }),
+        JSON.stringify({ holderId: "c1", expectedEpoch: 0, pid: 1, acquiredAt: "2026-12-04T00:00:00Z" }),
+        JSON.stringify({ holderId: "c1", expectedEpoch: 1, pid: "bad", acquiredAt: "2026-12-04T00:00:00Z" }),
+        JSON.stringify({ holderId: "c1", expectedEpoch: 1, pid: 1, acquiredAt: "" }),
+      ];
+      for (const payload of invalidLockPayloads) {
+        writeFileSync(paths.lockFile, payload, "utf8");
+        assert.throws(
+          () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+          (err: unknown) =>
+            err instanceof CheckpointLockError && err.existingHolder === undefined,
+        );
+      }
       rmSync(paths.lockFile);
 
       // Non-EEXIST filesystem error (e.g. EACCES on read-only dir) propagates cleanly
@@ -621,12 +640,20 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       assert.equal(mergeOutcome.ok, true);
       assert.equal(gh.viewPr(pr.number)?.state, "MERGED");
 
-      // Mutator attempting to tamper with leaseEpoch or runId is rejected
+      // Mutator attempting to tamper with leaseEpoch, runId, or schemaVersion is rejected
+      assert.throws(
+        () => withLeaseWrite(store, 2, (cp) => ({ ...cp, leaseEpoch: 99 })),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
+      assert.throws(
+        () => withLeaseWrite(store, 2, (cp) => ({ ...cp, runId: "other-run" })),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
       assert.throws(
         () =>
           withLeaseWrite(store, 2, (cp) => ({
             ...cp,
-            leaseEpoch: 99,
+            schemaVersion: 2 as unknown as 1,
           })),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
@@ -638,6 +665,15 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       );
       assert.throws(
         () => withLeaseWrite(store, 1.5, (cp) => cp),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
+      assert.throws(
+        () =>
+          bumpLeaseEpoch(store, {
+            nextHolderId: "coord-bad-epoch",
+            tier: "secondary",
+            expectedCurrentEpoch: 0,
+          }),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
 
