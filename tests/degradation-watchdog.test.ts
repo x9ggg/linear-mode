@@ -15,6 +15,7 @@ import {
   detectHardExhaustion,
   detectSoftWarning,
   HealthValidationError,
+  parseAgentHealthObservation,
 } from "../src/resilience/health.ts";
 import {
   createSoftHandoff,
@@ -138,6 +139,72 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
         }),
       HealthValidationError,
     );
+
+    // parseAgentHealthObservation validates unknown JSON inputs strictly without casts
+    const validRaw = {
+      cli: "codex",
+      state: "working",
+      paneOutput: "ok",
+      cliStderr: "",
+      exitCode: null,
+      elapsedSinceLastProgressMs: 0,
+      turnTimeoutMs: 1000,
+      contextUsagePercent: 50,
+      softWarningThresholdPercent: 80,
+      canStillOutput: true,
+    };
+    const parsedFull = parseAgentHealthObservation(validRaw);
+    assert.equal(parsedFull.cli, "codex");
+    assert.equal(parsedFull.exitCode, null);
+    assert.equal(parsedFull.contextUsagePercent, 50);
+    assert.equal(parsedFull.softWarningThresholdPercent, 80);
+    assert.equal(parsedFull.canStillOutput, true);
+
+    const parsedMinimal = parseAgentHealthObservation({
+      cli: "claude",
+      state: "idle",
+      paneOutput: "",
+      elapsedSinceLastProgressMs: 10,
+      turnTimeoutMs: 500,
+    });
+    assert.equal(parsedMinimal.cliStderr, undefined);
+    assert.equal(parsedMinimal.exitCode, undefined);
+    assert.equal(parsedMinimal.canStillOutput, undefined);
+    assert.equal(
+      parseAgentHealthObservation({ ...validRaw, exitCode: 1 }).exitCode,
+      1,
+    );
+    const parsedLowerBounds = parseAgentHealthObservation({
+      ...validRaw,
+      contextUsagePercent: 0,
+      softWarningThresholdPercent: 1,
+    });
+    assert.equal(parsedLowerBounds.contextUsagePercent, 0);
+    assert.equal(parsedLowerBounds.softWarningThresholdPercent, 1);
+
+    for (const invalidRaw of [
+      null,
+      [],
+      { ...validRaw, cli: "" },
+      { ...validRaw, state: 123 },
+      { ...validRaw, state: "paused" },
+      { ...validRaw, paneOutput: 42 },
+      { ...validRaw, elapsedSinceLastProgressMs: "0" },
+      { ...validRaw, turnTimeoutMs: "1000" },
+      { ...validRaw, cliStderr: 99 },
+      { ...validRaw, exitCode: 1.5 },
+      { ...validRaw, exitCode: "1" },
+      { ...validRaw, canStillOutput: "yes" },
+      { ...validRaw, contextUsagePercent: "50" },
+      { ...validRaw, softWarningThresholdPercent: "80" },
+      { ...validRaw, contextUsagePercent: 101 },
+      { ...validRaw, softWarningThresholdPercent: 0 },
+    ]) {
+      assert.throws(
+        () => parseAgentHealthObservation(invalidRaw),
+        HealthValidationError,
+      );
+    }
 
     // Exact valid boundaries: elapsed=0, turnTimeout=1, context=0/100, softThreshold=1/100
     assert.equal(

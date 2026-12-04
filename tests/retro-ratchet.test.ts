@@ -1872,6 +1872,385 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("executes checkpoint (init, inspect, bump-epoch) and health subcommands with strict boundary validation", async () => {
+    const tempDir = createTempDir("linear-cli-guardrails-");
+    try {
+      const helpCap = createCapturedIo();
+      const helpRes = await runCli(["help"], helpCap.io);
+      assert.equal(helpRes.exitCode, 0);
+      assert.ok(helpCap.getStdout().includes("checkpoint"));
+      assert.ok(helpCap.getStdout().includes("health"));
+
+      const stateRoot = join(tempDir, "ckpt-state");
+
+      // 1. checkpoint init (text + explicit tier)
+      const initCap = createCapturedIo();
+      const initRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-ckpt-1",
+          "--action",
+          "init",
+          "--holder",
+          "coord-primary",
+        ],
+        initCap.io,
+      );
+      assert.equal(initRes.exitCode, 0);
+      assert.ok(initCap.getStdout().includes("run=run-ckpt-1"));
+      assert.ok(initCap.getStdout().includes("epoch=1"));
+      assert.ok(initCap.getStdout().includes("holder=coord-primary (primary)"));
+
+      // Duplicate init fails cleanly
+      const dupInitCap = createCapturedIo();
+      const dupInitRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-ckpt-1",
+          "--action",
+          "init",
+          "--holder",
+          "coord-primary",
+        ],
+        dupInitCap.io,
+      );
+      assert.equal(dupInitRes.exitCode, 1);
+      assert.ok(dupInitCap.getStderr().includes("Checkpoint init failed"));
+
+      // 2. checkpoint inspect (JSON + text + env fallback)
+      const inspectJsonCap = createCapturedIo({
+        env: { LINEAR_MODE_STATE_DIR: stateRoot },
+      });
+      const inspectJsonRes = await runCli(
+        ["checkpoint", "--run-id", "run-ckpt-1", "--action", "inspect", "--json"],
+        inspectJsonCap.io,
+      );
+      assert.equal(inspectJsonRes.exitCode, 0);
+      const inspected = JSON.parse(inspectJsonCap.getStdout()) as {
+        leaseEpoch: number;
+        coordinator: { holderId: string; tier: string };
+      };
+      assert.equal(inspected.leaseEpoch, 1);
+      assert.equal(inspected.coordinator.holderId, "coord-primary");
+      assert.equal(inspected.coordinator.tier, "primary");
+
+      const inspectTextCap = createCapturedIo();
+      const inspectTextRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-ckpt-1",
+          "--action",
+          "inspect",
+        ],
+        inspectTextCap.io,
+      );
+      assert.equal(inspectTextRes.exitCode, 0);
+      assert.ok(inspectTextCap.getStdout().includes("epoch=1"));
+
+      // 3. checkpoint bump-epoch (with --expected-epoch and default secondary tier, then explicit primary tier)
+      const bumpCap = createCapturedIo();
+      const bumpRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-ckpt-1",
+          "--action",
+          "bump-epoch",
+          "--holder",
+          "coord-secondary",
+          "--expected-epoch",
+          "1",
+          "--json",
+        ],
+        bumpCap.io,
+      );
+      assert.equal(bumpRes.exitCode, 0);
+      const bumped = JSON.parse(bumpCap.getStdout()) as {
+        leaseEpoch: number;
+        coordinator: { holderId: string; tier: string };
+      };
+      assert.equal(bumped.leaseEpoch, 2);
+      assert.equal(bumped.coordinator.holderId, "coord-secondary");
+      assert.equal(bumped.coordinator.tier, "secondary");
+
+      const bumpPrimaryCap = createCapturedIo();
+      const bumpPrimaryRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-ckpt-1",
+          "--action",
+          "bump-epoch",
+          "--holder",
+          "coord-primary-2",
+          "--tier",
+          "primary",
+        ],
+        bumpPrimaryCap.io,
+      );
+      assert.equal(bumpPrimaryRes.exitCode, 0);
+      assert.ok(bumpPrimaryCap.getStdout().includes("epoch=3"));
+      assert.ok(bumpPrimaryCap.getStdout().includes("holder=coord-primary-2 (primary)"));
+
+      // Explicit --tier secondary accepted cleanly
+      const bumpSecondaryCap = createCapturedIo();
+      const bumpSecondaryRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-ckpt-1",
+          "--action",
+          "bump-epoch",
+          "--holder",
+          "coord-sec-2",
+          "--tier",
+          "secondary",
+        ],
+        bumpSecondaryCap.io,
+      );
+      assert.equal(bumpSecondaryRes.exitCode, 0);
+      assert.ok(bumpSecondaryCap.getStdout().includes("epoch=4"));
+      assert.ok(bumpSecondaryCap.getStdout().includes("holder=coord-sec-2 (secondary)"));
+
+      // Stale --expected-epoch rejected cleanly
+      const staleBumpCap = createCapturedIo();
+      const staleBumpRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-ckpt-1",
+          "--action",
+          "bump-epoch",
+          "--holder",
+          "coord-stale",
+          "--expected-epoch",
+          "1",
+        ],
+        staleBumpCap.io,
+      );
+      assert.equal(staleBumpRes.exitCode, 1);
+      assert.ok(staleBumpCap.getStderr().includes("Stale Lease Epoch"));
+
+      // Missing/invalid checkpoint flags emit exact boundary validation errors
+      const badCheckpointCases: readonly [readonly string[], string][] = [
+        [["checkpoint"], "checkpoint requires"],
+        [["checkpoint", "--state-root", stateRoot], "checkpoint requires"],
+        [
+          ["checkpoint", "--state-root", stateRoot, "--run-id", "run-ckpt-1"],
+          "checkpoint requires",
+        ],
+        [
+          ["checkpoint", "--run-id", "run-ckpt-1", "--action", "inspect"],
+          "checkpoint requires",
+        ],
+        [
+          [
+            "checkpoint",
+            "--state-root",
+            stateRoot,
+            "--run-id",
+            "run-ckpt-1",
+            "--action",
+            "delete",
+          ],
+          "checkpoint requires",
+        ],
+        [
+          [
+            "checkpoint",
+            "--state-root",
+            stateRoot,
+            "--run-id",
+            "run-ckpt-1",
+            "--action",
+            "init",
+          ],
+          "requires --holder",
+        ],
+        [
+          [
+            "checkpoint",
+            "--state-root",
+            stateRoot,
+            "--run-id",
+            "run-ckpt-1",
+            "--action",
+            "bump-epoch",
+          ],
+          "requires --holder",
+        ],
+        [
+          [
+            "checkpoint",
+            "--state-root",
+            stateRoot,
+            "--run-id",
+            "run-ckpt-1",
+            "--action",
+            "init",
+            "--holder",
+            "c1",
+            "--tier",
+            "tertiary",
+          ],
+          'Invalid --tier "tertiary"',
+        ],
+      ];
+      for (const [badArgs, expectedErr] of badCheckpointCases) {
+        const cap = createCapturedIo();
+        const res = await runCli(badArgs, cap.io);
+        assert.equal(res.exitCode, 1, `Expected exit 1 for ${badArgs.join(" ")}`);
+        assert.ok(
+          cap.getStderr().includes(expectedErr),
+          `Expected stderr "${cap.getStderr()}" to include "${expectedErr}"`,
+        );
+      }
+
+      // Inspect missing checkpoint -> exit 1
+      const missingInspectCap = createCapturedIo();
+      const missingInspectRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-missing",
+          "--action",
+          "inspect",
+        ],
+        missingInspectCap.io,
+      );
+      assert.equal(missingInspectRes.exitCode, 1);
+      assert.ok(missingInspectCap.getStderr().includes("Checkpoint inspect failed"));
+
+      // 4. health subcommand: healthy (0), soft_warning (0), hard_exhausted (1)
+      const healthyPath = join(tempDir, "health-ok.json");
+      writeFileSync(
+        healthyPath,
+        JSON.stringify({
+          cli: "codex",
+          state: "working",
+          paneOutput: "Running unit tests...",
+          elapsedSinceLastProgressMs: 1000,
+          turnTimeoutMs: 60000,
+        }),
+        "utf8",
+      );
+      const healthyCap = createCapturedIo();
+      const healthyRes = await runCli(["health", "--input", healthyPath], healthyCap.io);
+      assert.equal(healthyRes.exitCode, 0);
+      assert.ok(healthyCap.getStdout().includes("Agent health: healthy"));
+
+      const softPath = join(tempDir, "health-soft.json");
+      writeFileSync(
+        softPath,
+        JSON.stringify({
+          cli: "claude",
+          state: "working",
+          paneOutput: "Context window is almost full",
+          elapsedSinceLastProgressMs: 500,
+          turnTimeoutMs: 60000,
+          contextUsagePercent: 85,
+          softWarningThresholdPercent: 80,
+          canStillOutput: true,
+        }),
+        "utf8",
+      );
+      const softTextCap = createCapturedIo();
+      const softTextRes = await runCli(["health", "--input", softPath], softTextCap.io);
+      assert.equal(softTextRes.exitCode, 0);
+      assert.ok(softTextCap.getStdout().includes("Agent health: soft_warning"));
+
+      const softJsonCap = createCapturedIo();
+      const softJsonRes = await runCli(
+        ["health", "--input", softPath, "--json"],
+        softJsonCap.io,
+      );
+      assert.equal(softJsonRes.exitCode, 0);
+      assert.equal(
+        (JSON.parse(softJsonCap.getStdout()) as { status: string }).status,
+        "soft_warning",
+      );
+
+      const hardPath = join(tempDir, "health-hard.json");
+      writeFileSync(
+        hardPath,
+        JSON.stringify({
+          cli: "codex",
+          state: "blocked",
+          paneOutput: "",
+          cliStderr: "Error: insufficient_quota",
+          exitCode: 1,
+          elapsedSinceLastProgressMs: 1000,
+          turnTimeoutMs: 60000,
+          canStillOutput: false,
+        }),
+        "utf8",
+      );
+      const hardTextCap = createCapturedIo();
+      const hardTextRes = await runCli(["health", "--input", hardPath], hardTextCap.io);
+      assert.equal(hardTextRes.exitCode, 1);
+      assert.ok(hardTextCap.getStdout().includes("Agent health: hard_exhausted"));
+
+      const hardJsonCap = createCapturedIo();
+      const hardJsonRes = await runCli(
+        ["health", "--input", hardPath, "--json"],
+        hardJsonCap.io,
+      );
+      assert.equal(hardJsonRes.exitCode, 1);
+      assert.equal(
+        (JSON.parse(hardJsonCap.getStdout()) as { status: string }).status,
+        "hard_exhausted",
+      );
+
+      // health error paths: missing --input, missing file, invalid observation payload
+      const noInputCap = createCapturedIo();
+      assert.equal((await runCli(["health"], noInputCap.io)).exitCode, 1);
+      assert.ok(noInputCap.getStderr().includes("health requires --input"));
+
+      const missingHealthCap = createCapturedIo();
+      assert.equal(
+        (await runCli(["health", "--input", join(tempDir, "missing.json")], missingHealthCap.io))
+          .exitCode,
+        1,
+      );
+      assert.ok(missingHealthCap.getStderr().includes("Failed to read JSON file"));
+
+      const badHealthPath = join(tempDir, "health-bad.json");
+      writeFileSync(
+        badHealthPath,
+        JSON.stringify({ cli: "codex", state: "working", paneOutput: 123 }),
+        "utf8",
+      );
+      const badHealthCap = createCapturedIo();
+      const badHealthRes = await runCli(
+        ["health", "--input", badHealthPath],
+        badHealthCap.io,
+      );
+      assert.equal(badHealthRes.exitCode, 1);
+      assert.ok(badHealthCap.getStderr().includes("Invalid health input"));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.ts)", () => {
@@ -2130,6 +2509,80 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
     assert.equal(failedPaneRunReport.ok, false);
     assert.equal(failedPaneRunReport.herdrProbe.liveTabExercise?.tabClosed, true);
     assert.equal(failedPaneRunReport.herdrProbe.liveTabExercise?.matchedHeadSha, false);
+
+    // 5. requireLiveHerdr MUST fail when HERDR_ENV !== "1" (never silently skip live tab exercise)
+    const outsideHerdrReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: {},
+      liveNotify: true,
+      runner: (command, args) => {
+        if (command === "herdr" && args[0] === "--version") {
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "status") {
+          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "" };
+        }
+        if (command === "patmat" && args[0] === "who") {
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "notification") {
+          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command}` };
+      },
+    });
+    assert.equal(outsideHerdrReport.ok, false);
+    const outsideStage = outsideHerdrReport.stages.find(
+      (s) => s.stage === "herdr_patmat_live",
+    );
+    assert.ok(outsideStage);
+    assert.equal(outsideStage.ok, false);
+    assert.equal(outsideHerdrReport.herdrProbe.liveTabExercise, undefined);
+
+    // 6. requireLiveHerdr MUST fail when live tab close fails (tabClosed === false)
+    const unclosedTabReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: (command, args) => {
+        if (command === "herdr" && args[0] === "--version") {
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "status") {
+          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "" };
+        }
+        if (command === "patmat" && args[0] === "who") {
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
+          const cwdIdx = args.indexOf("--cwd");
+          capturedCwd = cwdIdx >= 0 ? (args[cwdIdx + 1] ?? "") : "";
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify({ result: { tab: { tab_id: "w9:t88" }, root_pane: { pane_id: "w9:p88" } } }),
+            stderr: "",
+          };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
+          computedSha = execFileSync("git", ["rev-parse", "HEAD"], {
+            cwd: capturedCwd,
+            encoding: "utf8",
+          }).trim();
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
+          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
+          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: "tab close failed" };
+      },
+    });
+    assert.equal(unclosedTabReport.ok, false);
+    assert.equal(unclosedTabReport.herdrProbe.liveTabExercise?.matchedHeadSha, true);
+    assert.equal(unclosedTabReport.herdrProbe.liveTabExercise?.tabClosed, false);
   });
 });
 
