@@ -1,0 +1,905 @@
+import { execFileSync } from "node:child_process";
+import type { ModelTierConfig, RoleName } from "../domain/types.ts";
+import {
+  buildRoleSpawnSpec,
+  type DispatchSubagentResult,
+  type DispatchTimeouts,
+  dispatchSubagent,
+  type HerdrPatmatTransport,
+  type SpawnedSubagentHandle,
+} from "../dispatch/herdr-patmat.ts";
+import { isNonEmptyString } from "../ledger/ledger.ts";
+import {
+  redactSensitiveText,
+  redactStructuredObject,
+} from "../ledger/redaction.ts";
+import {
+  type BudgetBlockCode,
+  recordSubagentSpawn,
+  switchModelTier,
+} from "../state/budget.ts";
+import {
+  bumpLeaseEpoch,
+  type CheckpointStore,
+  type ModelTierLevel,
+  type RunCheckpoint,
+  withLeaseWrite,
+} from "../state/checkpoint.ts";
+import {
+  type ExternalWriteKind,
+  type IntentPrecondition,
+  loadIntentJournal,
+} from "../state/intents.ts";
+
+const MAX_SUMMARY_LENGTH = 2000;
+const DEFAULT_HARD_TAKEOVER_SUMMARY =
+  "Hard takeover Handoff synthesized from workspace state and intent journal";
+
+export type GitCommandRunner = (cwd: string, args: readonly string[]) => string;
+
+export class HandoffValidationError extends Error {
+  override readonly name = "HandoffValidationError";
+
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+export interface WorkspaceGitState {
+  readonly headSha: string | null;
+  readonly branch: string | null;
+  readonly baseRef: string | null;
+  readonly baseSha: string | null;
+  readonly stagedFiles: readonly string[];
+  readonly unstagedFiles: readonly string[];
+  readonly untrackedFiles: readonly string[];
+  readonly untrackedDirectories: readonly string[];
+  readonly hasUncommittedChanges: boolean;
+}
+
+export interface InspectWorkspaceGitStateOptions {
+  readonly workspaceDir: string;
+  readonly baseRef?: string | undefined;
+  readonly runGit?: GitCommandRunner | undefined;
+}
+
+export type HandoffArtifactKind =
+  | "checkpoint"
+  | "ledger"
+  | "worktree"
+  | "pr"
+  | "research_note"
+  | "evidence"
+  | "intent_journal";
+
+export interface HandoffArtifactPointer {
+  readonly kind: HandoffArtifactKind;
+  readonly label: string;
+  readonly ref: string;
+}
+
+export type HandoffResumeTarget =
+  | {
+      readonly kind: "workspace";
+      readonly workspaceRef: string;
+      readonly branch?: string;
+      readonly headSha?: string | null;
+    }
+  | {
+      readonly kind: "checkpoint";
+      readonly checkpointRef: string;
+      readonly leaseEpoch: number;
+    };
+
+export interface InFlightIntentSummary {
+  readonly idempotencyKey: string;
+  readonly kind: ExternalWriteKind;
+  readonly leaseEpoch: number;
+  readonly precondition: IntentPrecondition;
+  readonly createdAt: string;
+}
+
+export type WriterIsolationMethod =
+  | "patmat_dismiss"
+  | "pane_close_fallback"
+  | "worktree_isolation_fallback";
+
+export interface WriterIsolationEvidence {
+  readonly method: WriterIsolationMethod;
+  readonly targetRef: string;
+  readonly isolatedAt: string;
+  readonly workspaceDir?: string;
+}
+
+export type WriterIsolationResult =
+  | { readonly isolated: true; readonly evidence: WriterIsolationEvidence }
+  | { readonly isolated: false; readonly reason: string };
+
+interface HandoffPackageBase {
+  readonly schemaVersion: 1;
+  readonly pointerOnly: true;
+  readonly runId: string;
+  readonly role: RoleName;
+  readonly ticketId?: string;
+  readonly fromTier: ModelTierLevel;
+  readonly toTier: ModelTierLevel;
+  readonly reason: string;
+  readonly progressSummary: string;
+  readonly nextSteps: readonly string[];
+  readonly artifactPointers: readonly HandoffArtifactPointer[];
+  readonly resumeTarget: HandoffResumeTarget;
+  readonly createdAt: string;
+}
+
+export type SoftHandoffPackage = HandoffPackageBase & {
+  readonly mode: "soft";
+};
+
+export type HardTakeoverHandoffPackage = HandoffPackageBase & {
+  readonly mode: "hard_takeover";
+  readonly workspaceState: WorkspaceGitState;
+  readonly inFlightIntents: readonly InFlightIntentSummary[];
+  readonly previousWriterIsolated: true;
+  readonly writerIsolation: WriterIsolationEvidence;
+};
+
+export type HandoffPackage = SoftHandoffPackage | HardTakeoverHandoffPackage;
+
+export interface CreateSoftHandoffInput {
+  readonly runId: string;
+  readonly role: RoleName;
+  readonly ticketId?: string | undefined;
+  readonly fromTier: ModelTierLevel;
+  readonly toTier: ModelTierLevel;
+  readonly reason: string;
+  readonly progressSummary: string;
+  readonly nextSteps: readonly string[];
+  readonly artifactPointers: readonly HandoffArtifactPointer[];
+  readonly resumeTarget: HandoffResumeTarget;
+  readonly createdAt?: string | undefined;
+}
+
+export interface SynthesizeHardTakeoverInput {
+  readonly store: CheckpointStore;
+  readonly runId: string;
+  readonly role: RoleName;
+  readonly ticketId?: string | undefined;
+  readonly workspaceDir: string;
+  readonly baseRef?: string | undefined;
+  readonly fromTier?: ModelTierLevel | undefined;
+  readonly toTier?: ModelTierLevel | undefined;
+  readonly reason: string;
+  readonly progressSummary?: string | undefined;
+  readonly nextSteps?: readonly string[] | undefined;
+  readonly artifactPointers?: readonly HandoffArtifactPointer[] | undefined;
+  readonly writerIsolation: WriterIsolationEvidence;
+  readonly runGit?: GitCommandRunner | undefined;
+  readonly createdAt?: string | undefined;
+}
+
+export type SubagentFallbackMode =
+  | {
+      readonly track: "soft";
+      readonly handoff: SoftHandoffPackage;
+      readonly dismissPrevious?: () => Promise<void> | void;
+    }
+  | {
+      readonly track: "hard_takeover";
+      readonly exhaustionReason: string;
+      readonly progressSummary?: string | undefined;
+      readonly nextSteps?: readonly string[] | undefined;
+      readonly artifactPointers?: readonly HandoffArtifactPointer[] | undefined;
+      readonly isolateWriter: () =>
+        | Promise<WriterIsolationResult>
+        | WriterIsolationResult;
+      readonly runGit?: GitCommandRunner | undefined;
+    };
+
+export interface ExecuteSubagentTierFallbackOptions {
+  readonly store: CheckpointStore;
+  readonly expectedEpoch: number;
+  readonly runId: string;
+  readonly ticketId: string;
+  readonly role: RoleName;
+  readonly seat: string;
+  readonly attempt: number;
+  readonly secondaryTier: ModelTierConfig;
+  readonly workspaceDir: string;
+  readonly baseRef?: string | undefined;
+  readonly creatorPaneId: string;
+  readonly baseEnv: Readonly<Record<string, string | undefined>>;
+  readonly timeouts: DispatchTimeouts;
+  readonly transport: HerdrPatmatTransport;
+  readonly nowMs: number;
+  readonly mode: SubagentFallbackMode;
+}
+
+export type SubagentFallbackResult =
+  | {
+      readonly ok: true;
+      readonly mode: "soft" | "hard_takeover";
+      readonly handoff: HandoffPackage;
+      readonly checkpoint: RunCheckpoint;
+      readonly dispatch: Extract<DispatchSubagentResult, { readonly ok: true }>;
+      readonly workspaceDir: string;
+      readonly codeFixRoundsPreserved: number;
+    }
+  | {
+      readonly ok: false;
+      readonly status: "writer_isolation_failed";
+      readonly reason: string;
+    }
+  | {
+      readonly ok: false;
+      readonly status: "budget_exceeded";
+      readonly code: BudgetBlockCode;
+      readonly reason: string;
+      readonly handoff: HandoffPackage;
+      readonly checkpoint: RunCheckpoint;
+    }
+  | {
+      readonly ok: false;
+      readonly status: "secondary_dispatch_failed";
+      readonly handoff: HandoffPackage;
+      readonly checkpoint: RunCheckpoint;
+      readonly dispatch: Extract<DispatchSubagentResult, { readonly ok: false }>;
+      readonly reason: string;
+    };
+
+export interface ExecuteCoordinatorSoftHandoffOptions {
+  readonly store: CheckpointStore;
+  readonly expectedCurrentEpoch: number;
+  readonly nextHolderId: string;
+  readonly nextPaneId?: string | undefined;
+  readonly reason: string;
+  readonly progressSummary: string;
+  readonly nextSteps: readonly string[];
+  readonly artifactPointers: readonly HandoffArtifactPointer[];
+  readonly spawnSecondaryCoordinator: (payload: {
+    readonly leaseEpoch: number;
+    readonly handoff: SoftHandoffPackage;
+    readonly checkpoint: RunCheckpoint;
+  }) => Promise<SpawnedSubagentHandle> | SpawnedSubagentHandle;
+}
+
+export interface CoordinatorSoftHandoffResult {
+  readonly ok: true;
+  readonly handoff: SoftHandoffPackage;
+  readonly checkpoint: RunCheckpoint;
+  readonly secondaryHandle: SpawnedSubagentHandle;
+}
+
+function defaultRunGit(cwd: string, args: readonly string[]): string {
+  return execFileSync("git", [...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function tryGitTrimmed(
+  runGit: GitCommandRunner,
+  cwd: string,
+  args: readonly string[],
+): string | null {
+  try {
+    const out = runGit(cwd, args).trim();
+    return out === "" ? null : out;
+  } catch {
+    return null;
+  }
+}
+
+function resolveBaseSha(
+  runGit: GitCommandRunner,
+  cwd: string,
+  headSha: string | null,
+  baseRef: string | null,
+): string | null {
+  if (baseRef === null) {
+    return null;
+  }
+  if (headSha !== null) {
+    const mergeBase = tryGitTrimmed(runGit, cwd, ["merge-base", "HEAD", baseRef]);
+    if (mergeBase !== null) {
+      return mergeBase;
+    }
+  }
+  return tryGitTrimmed(runGit, cwd, ["rev-parse", baseRef]);
+}
+
+interface StatusBuckets {
+  readonly stagedFiles: string[];
+  readonly unstagedFiles: string[];
+  readonly untrackedFiles: string[];
+}
+
+function classifyPorcelainEntry(
+  indexStatus: string,
+  worktreeStatus: string,
+  fileLabel: string,
+  buckets: StatusBuckets,
+): void {
+  if (indexStatus === "?") {
+    buckets.untrackedFiles.push(fileLabel);
+    return;
+  }
+  if (indexStatus !== " ") {
+    buckets.stagedFiles.push(fileLabel);
+  }
+  if (worktreeStatus !== " ") {
+    buckets.unstagedFiles.push(fileLabel);
+  }
+}
+
+function parsePorcelainStatusZ(raw: string): StatusBuckets {
+  const buckets: StatusBuckets = {
+    stagedFiles: [],
+    unstagedFiles: [],
+    untrackedFiles: [],
+  };
+  let pendingRename:
+    | {
+        readonly indexStatus: string;
+        readonly worktreeStatus: string;
+        readonly dest: string;
+      }
+    | undefined;
+
+  for (const entry of raw.split("\0")) {
+    if (pendingRename !== undefined) {
+      classifyPorcelainEntry(
+        pendingRename.indexStatus,
+        pendingRename.worktreeStatus,
+        `${entry} -> ${pendingRename.dest}`,
+        buckets,
+      );
+      pendingRename = undefined;
+      continue;
+    }
+    if (entry === "") {
+      continue;
+    }
+    const indexStatus = entry[0]!;
+    const worktreeStatus = entry[1]!;
+    const filePath = entry.slice(3);
+    if (indexStatus === "R" || indexStatus === "C") {
+      pendingRename = { indexStatus, worktreeStatus, dest: filePath };
+      continue;
+    }
+    classifyPorcelainEntry(indexStatus, worktreeStatus, filePath, buckets);
+  }
+
+  return buckets;
+}
+
+function parseUntrackedDirectoriesZ(raw: string): readonly string[] {
+  const dirs: string[] = [];
+  for (const entry of raw.split("\0")) {
+    if (entry.startsWith("?? ") && entry.endsWith("/")) {
+      dirs.push(entry.slice(3));
+    }
+  }
+  return dirs;
+}
+
+export function inspectWorkspaceGitState(
+  options: InspectWorkspaceGitStateOptions,
+): WorkspaceGitState {
+  if (!isNonEmptyString(options.workspaceDir)) {
+    throw new HandoffValidationError("workspaceDir must be a non-empty string");
+  }
+  const runGit = options.runGit !== undefined ? options.runGit : defaultRunGit;
+  const cwd = options.workspaceDir;
+  const headSha = tryGitTrimmed(runGit, cwd, ["rev-parse", "HEAD"]);
+  const branch = tryGitTrimmed(runGit, cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const baseRef = isNonEmptyString(options.baseRef)
+    ? options.baseRef.trim()
+    : null;
+  const baseSha = resolveBaseSha(runGit, cwd, headSha, baseRef);
+
+  const fullStatus = runGit(cwd, ["status", "--porcelain=v1", "-uall", "-z"]);
+  const normalStatus = runGit(cwd, ["status", "--porcelain=v1", "-unormal", "-z"]);
+  const { stagedFiles, unstagedFiles, untrackedFiles } =
+    parsePorcelainStatusZ(fullStatus);
+  const untrackedDirectories = parseUntrackedDirectoriesZ(normalStatus);
+
+  return {
+    headSha,
+    branch,
+    baseRef,
+    baseSha,
+    stagedFiles,
+    unstagedFiles,
+    untrackedFiles,
+    untrackedDirectories,
+    hasUncommittedChanges:
+      stagedFiles.length > 0 ||
+      unstagedFiles.length > 0 ||
+      untrackedFiles.length > 0,
+  };
+}
+
+function validateArtifactPointers(
+  pointers: readonly HandoffArtifactPointer[],
+): void {
+  for (const pointer of pointers) {
+    if (!isNonEmptyString(pointer.label) || !isNonEmptyString(pointer.ref)) {
+      throw new HandoffValidationError(
+        "Each Handoff artifactPointer requires non-empty label and ref",
+      );
+    }
+  }
+}
+
+function validateHandoffCore(input: {
+  readonly runId: string;
+  readonly reason: string;
+  readonly progressSummary: string;
+  readonly fromTier: ModelTierLevel;
+  readonly toTier: ModelTierLevel;
+  readonly artifactPointers: readonly HandoffArtifactPointer[];
+}): void {
+  if (!isNonEmptyString(input.runId) || !isNonEmptyString(input.reason)) {
+    throw new HandoffValidationError(
+      "Handoff requires non-empty runId and reason",
+    );
+  }
+  if (
+    !isNonEmptyString(input.progressSummary) ||
+    input.progressSummary.length > MAX_SUMMARY_LENGTH
+  ) {
+    throw new HandoffValidationError(
+      `Handoff progressSummary must be non-empty and concise (<= ${MAX_SUMMARY_LENGTH} chars)`,
+    );
+  }
+  if (input.fromTier === input.toTier) {
+    throw new HandoffValidationError(
+      `Handoff requires distinct tiers (received ${input.fromTier} -> ${input.toTier})`,
+    );
+  }
+  validateArtifactPointers(input.artifactPointers);
+}
+
+export function createSoftHandoff(
+  input: CreateSoftHandoffInput,
+): SoftHandoffPackage {
+  validateHandoffCore(input);
+  const draft: SoftHandoffPackage = {
+    schemaVersion: 1,
+    mode: "soft",
+    pointerOnly: true,
+    runId: input.runId,
+    role: input.role,
+    ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
+    fromTier: input.fromTier,
+    toTier: input.toTier,
+    reason: input.reason,
+    progressSummary: input.progressSummary,
+    nextSteps: [...input.nextSteps],
+    artifactPointers: input.artifactPointers.map((item) => ({ ...item })),
+    resumeTarget: { ...input.resumeTarget },
+    createdAt:
+      input.createdAt !== undefined ? input.createdAt : new Date().toISOString(),
+  };
+  return redactStructuredObject(draft);
+}
+
+export function collectInFlightPendingIntents(
+  store: CheckpointStore,
+): readonly InFlightIntentSummary[] {
+  const journal = loadIntentJournal(store);
+  const pending: InFlightIntentSummary[] = [];
+  for (const entry of journal.intents) {
+    if (entry.status === "pending") {
+      pending.push({
+        idempotencyKey: entry.idempotencyKey,
+        kind: entry.kind,
+        leaseEpoch: entry.leaseEpoch,
+        precondition: entry.precondition,
+        createdAt: entry.createdAt,
+      });
+    }
+  }
+  return pending;
+}
+
+function buildHardTakeoverPointers(
+  basePointers: readonly HandoffArtifactPointer[],
+  inFlightIntents: readonly InFlightIntentSummary[],
+  intentsFile: string,
+): readonly HandoffArtifactPointer[] {
+  const pointers: HandoffArtifactPointer[] = basePointers.map((item) => ({
+    ...item,
+  }));
+  if (inFlightIntents.length > 0) {
+    pointers.push({
+      kind: "intent_journal",
+      label: "in-flight pending intents",
+      ref: intentsFile,
+    });
+  }
+  return pointers;
+}
+
+function buildWorkspaceResumeTarget(
+  workspaceDir: string,
+  workspaceState: WorkspaceGitState,
+): HandoffResumeTarget {
+  return {
+    kind: "workspace",
+    workspaceRef: workspaceDir,
+    ...(workspaceState.branch !== null ? { branch: workspaceState.branch } : {}),
+    headSha: workspaceState.headSha,
+  };
+}
+
+export function synthesizeHardTakeoverHandoff(
+  input: SynthesizeHardTakeoverInput,
+): HardTakeoverHandoffPackage {
+  const fromTier = input.fromTier !== undefined ? input.fromTier : "primary";
+  const toTier = input.toTier !== undefined ? input.toTier : "secondary";
+  const progressSummary =
+    input.progressSummary !== undefined
+      ? input.progressSummary
+      : DEFAULT_HARD_TAKEOVER_SUMMARY;
+  const basePointers =
+    input.artifactPointers !== undefined ? input.artifactPointers : [];
+
+  validateHandoffCore({
+    runId: input.runId,
+    reason: input.reason,
+    progressSummary,
+    fromTier,
+    toTier,
+    artifactPointers: basePointers,
+  });
+  if (!isNonEmptyString(input.writerIsolation.targetRef)) {
+    throw new HandoffValidationError(
+      "writerIsolation.targetRef must be a non-empty string",
+    );
+  }
+
+  const workspaceState = inspectWorkspaceGitState({
+    workspaceDir: input.workspaceDir,
+    baseRef: input.baseRef,
+    runGit: input.runGit,
+  });
+  const inFlightIntents = collectInFlightPendingIntents(input.store);
+  const artifactPointers = buildHardTakeoverPointers(
+    basePointers,
+    inFlightIntents,
+    input.store.paths.intentsFile,
+  );
+
+  const draft: HardTakeoverHandoffPackage = {
+    schemaVersion: 1,
+    mode: "hard_takeover",
+    pointerOnly: true,
+    runId: input.runId,
+    role: input.role,
+    ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
+    fromTier,
+    toTier,
+    reason: input.reason,
+    progressSummary,
+    nextSteps: input.nextSteps !== undefined ? [...input.nextSteps] : [],
+    artifactPointers,
+    resumeTarget: buildWorkspaceResumeTarget(input.workspaceDir, workspaceState),
+    workspaceState,
+    inFlightIntents,
+    previousWriterIsolated: true,
+    writerIsolation: { ...input.writerIsolation },
+    createdAt:
+      input.createdAt !== undefined ? input.createdAt : input.store.now(),
+  };
+
+  return redactStructuredObject(draft);
+}
+
+export function formatHandoffPrompt(handoff: HandoffPackage): string {
+  const safeHandoff = redactStructuredObject(handoff);
+  const ticketSegment = safeHandoff.ticketId
+    ? ` | Ticket: ${safeHandoff.ticketId}`
+    : "";
+  const lines: string[] = [
+    `# HANDOFF (mode=${safeHandoff.mode} role=${safeHandoff.role} tier=${safeHandoff.fromTier}->${safeHandoff.toTier})`,
+    `Run: ${safeHandoff.runId}${ticketSegment}`,
+    `Reason: ${safeHandoff.reason}`,
+    `Progress: ${safeHandoff.progressSummary}`,
+    `ResumeTarget: ${JSON.stringify(safeHandoff.resumeTarget)}`,
+    `Artifacts: ${JSON.stringify(safeHandoff.artifactPointers)}`,
+  ];
+
+  if (safeHandoff.nextSteps.length > 0) {
+    lines.push(`NextSteps: ${safeHandoff.nextSteps.join(" ; ")}`);
+  }
+
+  if (safeHandoff.mode === "hard_takeover") {
+    lines.push(`WorkspaceGitState: ${JSON.stringify(safeHandoff.workspaceState)}`);
+    lines.push(`InFlightIntents: ${JSON.stringify(safeHandoff.inFlightIntents)}`);
+  }
+
+  return redactSensitiveText(lines.join("\n"));
+}
+
+type PreparedFallback =
+  | {
+      readonly ok: true;
+      readonly handoff: HandoffPackage;
+      readonly workspaceDir: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+    };
+
+async function prepareFallbackHandoff(
+  options: ExecuteSubagentTierFallbackOptions,
+): Promise<PreparedFallback> {
+  if (options.mode.track === "soft") {
+    if (options.mode.dismissPrevious !== undefined) {
+      await options.mode.dismissPrevious();
+    }
+    return {
+      ok: true,
+      handoff: redactStructuredObject(options.mode.handoff),
+      workspaceDir: options.workspaceDir,
+    };
+  }
+
+  const isolation = await options.mode.isolateWriter();
+  if (!isolation.isolated) {
+    return { ok: false, reason: isolation.reason };
+  }
+
+  const effectiveWorkspaceDir =
+    isolation.evidence.workspaceDir !== undefined
+      ? isolation.evidence.workspaceDir
+      : options.workspaceDir;
+  const handoff = synthesizeHardTakeoverHandoff({
+    store: options.store,
+    runId: options.runId,
+    role: options.role,
+    ticketId: options.ticketId,
+    workspaceDir: effectiveWorkspaceDir,
+    baseRef: options.baseRef,
+    reason: options.mode.exhaustionReason,
+    progressSummary: options.mode.progressSummary,
+    nextSteps: options.mode.nextSteps,
+    artifactPointers: options.mode.artifactPointers,
+    writerIsolation: isolation.evidence,
+    runGit: options.mode.runGit,
+  });
+
+  return { ok: true, handoff, workspaceDir: effectiveWorkspaceDir };
+}
+
+type BudgetFallbackDecision =
+  | {
+      readonly allowed: true;
+      readonly nextCheckpoint: RunCheckpoint;
+      readonly codeFixRoundsPreserved: number;
+    }
+  | {
+      readonly allowed: false;
+      readonly code: BudgetBlockCode;
+      readonly message: string;
+      readonly nextCheckpoint: RunCheckpoint;
+    };
+
+function applyBudgetFallbackStep(
+  current: RunCheckpoint,
+  options: ExecuteSubagentTierFallbackOptions,
+  reason: string,
+): BudgetFallbackDecision {
+  if (!current.budget) {
+    return {
+      allowed: true,
+      nextCheckpoint: current,
+      codeFixRoundsPreserved: 0,
+    };
+  }
+
+  const nowIso = options.store.now();
+  const spawnOutcome = recordSubagentSpawn(current.budget, {
+    ticketId: options.ticketId,
+    nowMs: options.nowMs,
+    nowIso,
+  });
+  if (!spawnOutcome.allowed) {
+    return {
+      allowed: false,
+      code: spawnOutcome.code,
+      message: spawnOutcome.message,
+      nextCheckpoint: {
+        ...current,
+        status: "paused",
+        pauseReason: spawnOutcome.pauseReason,
+        budget: spawnOutcome.state,
+      },
+    };
+  }
+
+  const switchedBudget = switchModelTier(spawnOutcome.state, {
+    ticketId: options.ticketId,
+    role: options.role,
+    toTier: "secondary",
+    reason,
+    nowMs: options.nowMs,
+    nowIso,
+  });
+  return {
+    allowed: true,
+    nextCheckpoint: {
+      ...current,
+      budget: switchedBudget,
+    },
+    codeFixRoundsPreserved:
+      switchedBudget.tickets[options.ticketId]!.codeFixRounds,
+  };
+}
+
+function recordTierSwitchInCheckpoint(
+  options: ExecuteSubagentTierFallbackOptions,
+  reason: string,
+):
+  | {
+      readonly allowed: true;
+      readonly checkpoint: RunCheckpoint;
+      readonly codeFixRoundsPreserved: number;
+    }
+  | {
+      readonly allowed: false;
+      readonly blockCode: BudgetBlockCode;
+      readonly blockMessage: string;
+      readonly checkpoint: RunCheckpoint;
+    } {
+  let decision!: BudgetFallbackDecision;
+
+  const checkpoint = withLeaseWrite(
+    options.store,
+    options.expectedEpoch,
+    (current) => {
+      decision = applyBudgetFallbackStep(current, options, reason);
+      return decision.nextCheckpoint;
+    },
+    `fallback-${options.role.toLowerCase()}`,
+  );
+
+  if (!decision.allowed) {
+    return {
+      allowed: false,
+      blockCode: decision.code,
+      blockMessage: decision.message,
+      checkpoint,
+    };
+  }
+  return {
+    allowed: true,
+    checkpoint,
+    codeFixRoundsPreserved: decision.codeFixRoundsPreserved,
+  };
+}
+
+export async function executeSubagentTierFallback(
+  options: ExecuteSubagentTierFallbackOptions,
+): Promise<SubagentFallbackResult> {
+  const prepared = await prepareFallbackHandoff(options);
+  if (!prepared.ok) {
+    return {
+      ok: false,
+      status: "writer_isolation_failed",
+      reason: prepared.reason,
+    };
+  }
+
+  const budgetUpdate = recordTierSwitchInCheckpoint(
+    options,
+    prepared.handoff.reason,
+  );
+  if (!budgetUpdate.allowed) {
+    return {
+      ok: false,
+      status: "budget_exceeded",
+      code: budgetUpdate.blockCode,
+      reason: budgetUpdate.blockMessage,
+      handoff: prepared.handoff,
+      checkpoint: budgetUpdate.checkpoint,
+    };
+  }
+
+  const spawnSpec = buildRoleSpawnSpec({
+    role: options.role,
+    cli: options.secondaryTier.cli,
+    model: options.secondaryTier.model,
+    afkArgs: options.secondaryTier.afkArgs,
+    cwd: prepared.workspaceDir,
+    creatorPaneId: options.creatorPaneId,
+    taskTag: {
+      runId: options.runId,
+      ticketId: options.ticketId,
+      attempt: options.attempt,
+      seat: options.seat,
+    },
+    baseEnv: options.baseEnv,
+  });
+
+  const dispatch = await dispatchSubagent({
+    spec: spawnSpec,
+    from: "Coordinator",
+    subject: `Secondary Tier Handoff (${prepared.handoff.mode})`,
+    prompt: formatHandoffPrompt(prepared.handoff),
+    timeouts: options.timeouts,
+    transport: options.transport,
+  });
+
+  if (!dispatch.ok) {
+    return {
+      ok: false,
+      status: "secondary_dispatch_failed",
+      handoff: prepared.handoff,
+      checkpoint: budgetUpdate.checkpoint,
+      dispatch,
+      reason: dispatch.reason,
+    };
+  }
+
+  return {
+    ok: true,
+    mode: prepared.handoff.mode,
+    handoff: prepared.handoff,
+    checkpoint: budgetUpdate.checkpoint,
+    dispatch,
+    workspaceDir: prepared.workspaceDir,
+    codeFixRoundsPreserved: budgetUpdate.codeFixRoundsPreserved,
+  };
+}
+
+export async function executeCoordinatorSoftHandoff(
+  options: ExecuteCoordinatorSoftHandoffOptions,
+): Promise<CoordinatorSoftHandoffResult> {
+  const checkpoint = bumpLeaseEpoch(options.store, {
+    nextHolderId: options.nextHolderId,
+    tier: "secondary",
+    ...(options.nextPaneId !== undefined ? { paneId: options.nextPaneId } : {}),
+    expectedCurrentEpoch: options.expectedCurrentEpoch,
+  });
+
+  const handoff = createSoftHandoff({
+    runId: checkpoint.runId,
+    role: "Coordinator",
+    fromTier: "primary",
+    toTier: "secondary",
+    reason: options.reason,
+    progressSummary: options.progressSummary,
+    nextSteps: options.nextSteps,
+    artifactPointers: [
+      {
+        kind: "checkpoint",
+        label: "run checkpoint",
+        ref: options.store.paths.checkpointFile,
+      },
+      ...options.artifactPointers,
+    ],
+    resumeTarget: {
+      kind: "checkpoint",
+      checkpointRef: options.store.paths.checkpointFile,
+      leaseEpoch: checkpoint.leaseEpoch,
+    },
+    createdAt: options.store.now(),
+  });
+
+  const secondaryHandle = await options.spawnSecondaryCoordinator({
+    leaseEpoch: checkpoint.leaseEpoch,
+    handoff,
+    checkpoint,
+  });
+
+  return {
+    ok: true,
+    handoff,
+    checkpoint,
+    secondaryHandle,
+  };
+}

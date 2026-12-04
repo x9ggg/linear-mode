@@ -1,0 +1,652 @@
+import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
+import {
+  redactSensitiveText,
+  redactStructuredObject,
+} from "../ledger/redaction.ts";
+import {
+  bumpLeaseEpoch,
+  type CheckpointStore,
+  loadCheckpoint,
+  type ModelTierLevel,
+  type RunCheckpoint,
+  withLeaseWrite,
+} from "../state/checkpoint.ts";
+import {
+  collectInFlightPendingIntents,
+  type InFlightIntentSummary,
+} from "./handoff.ts";
+import {
+  type AgentHealthClassification,
+  type AgentHealthObservation,
+  classifyAgentHealth,
+} from "./health.ts";
+
+export class WatchdogValidationError extends Error {
+  override readonly name = "WatchdogValidationError";
+
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+export interface OrphanedSubagentRecord {
+  readonly fullName: string;
+  readonly paneId: string;
+  readonly creatorPaneId: string;
+  readonly workspaceDir: string;
+  readonly ticketId?: string | undefined;
+}
+
+export interface ReclaimHooks {
+  readonly dismissByPatmat?: (input: {
+    readonly callerPaneId: string;
+    readonly fullName: string;
+  }) =>
+    | Promise<{ readonly ok: boolean; readonly error?: string }>
+    | { readonly ok: boolean; readonly error?: string };
+  readonly closePaneById?: (paneId: string) => Promise<boolean> | boolean;
+  readonly isolateAndAllocateWorktree?: (input: {
+    readonly oldWorkspaceDir: string;
+    readonly ticketId?: string;
+    readonly fullName: string;
+  }) =>
+    | Promise<
+        | { readonly ok: true; readonly newWorkspaceDir: string }
+        | { readonly ok: false; readonly reason: string }
+      >
+    | { readonly ok: true; readonly newWorkspaceDir: string }
+    | { readonly ok: false; readonly reason: string };
+}
+
+export interface ReclaimOrphanedSubagentOptions extends ReclaimHooks {
+  readonly subagent: OrphanedSubagentRecord;
+  readonly callerPaneId: string;
+}
+
+export type ReclaimOrphanedSubagentResult =
+  | {
+      readonly reclaimed: true;
+      readonly strategy: "patmat_dismiss";
+      readonly fullName: string;
+      readonly paneId: string;
+      readonly workspaceDir: string;
+      readonly isolatedOldWorkspace: false;
+    }
+  | {
+      readonly reclaimed: true;
+      readonly strategy: "pane_close_fallback";
+      readonly fullName: string;
+      readonly paneId: string;
+      readonly workspaceDir: string;
+      readonly isolatedOldWorkspace: false;
+      readonly patmatError?: string;
+    }
+  | {
+      readonly reclaimed: true;
+      readonly strategy: "worktree_isolation_fallback";
+      readonly fullName: string;
+      readonly paneId: string;
+      readonly workspaceDir: string;
+      readonly previousWorkspaceDir: string;
+      readonly isolatedOldWorkspace: true;
+      readonly patmatError?: string;
+    }
+  | {
+      readonly reclaimed: false;
+      readonly strategy: "failed";
+      readonly fullName: string;
+      readonly paneId: string;
+      readonly reason: string;
+      readonly patmatError?: string;
+    };
+
+export interface CoordinatorTakeoverHandoff {
+  readonly schemaVersion: 1;
+  readonly mode: "hard_takeover";
+  readonly pointerOnly: true;
+  readonly runId: string;
+  readonly role: "Coordinator";
+  readonly fromTier: "primary";
+  readonly toTier: "secondary";
+  readonly previousLeaseEpoch: number;
+  readonly leaseEpoch: number;
+  readonly reason: string;
+  readonly checkpointRef: string;
+  readonly intentJournalRef: string;
+  readonly inFlightIntents: readonly InFlightIntentSummary[];
+  readonly reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[];
+  readonly createdAt: string;
+}
+
+export interface WatchdogNotification {
+  readonly title: string;
+  readonly body: string;
+  readonly sound: "request";
+}
+
+export type SecondarySpawnResult =
+  | { readonly ok: true; readonly paneId?: string }
+  | { readonly ok: false; readonly reason: string };
+
+export interface RunCoordinatorWatchdogOptions {
+  readonly store: CheckpointStore;
+  readonly maxPolls: number;
+  readonly secondaryHolderId: string;
+  readonly secondaryPaneId?: string | undefined;
+  readonly observeCoordinator: (context: {
+    readonly tier: ModelTierLevel;
+    readonly holderId: string;
+    readonly paneId?: string;
+    readonly leaseEpoch: number;
+    readonly pollNumber: number;
+  }) => Promise<AgentHealthObservation> | AgentHealthObservation;
+  readonly spawnSecondaryCoordinator: (payload: {
+    readonly leaseEpoch: number;
+    readonly handoff: CoordinatorTakeoverHandoff;
+    readonly checkpoint: RunCheckpoint;
+  }) => Promise<SecondarySpawnResult> | SecondarySpawnResult;
+  readonly notify: (notification: WatchdogNotification) => Promise<void> | void;
+  readonly listActiveSubagents?: () =>
+    | Promise<readonly OrphanedSubagentRecord[]>
+    | readonly OrphanedSubagentRecord[];
+  readonly reclaimHooks?: ReclaimHooks | undefined;
+  readonly onPrimarySoftWarning?: (context: {
+    readonly checkpoint: RunCheckpoint;
+    readonly warning: Extract<
+      AgentHealthClassification,
+      { readonly status: "soft_warning" }
+    >;
+  }) => Promise<{ readonly handedOff: boolean }> | { readonly handedOff: boolean };
+  readonly onPollWait?: (pollNumber: number) => Promise<void> | void;
+}
+
+export type WatchdogOutcome =
+  | {
+      readonly status: "run_finished";
+      readonly finalRunStatus: "completed" | "failed" | "paused";
+      readonly leaseEpoch: number;
+      readonly pollsExecuted: number;
+      readonly takeoverOccurred: boolean;
+      readonly reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[];
+      readonly notificationsSent: 0;
+    }
+  | {
+      readonly status: "paused_both_tiers_exhausted";
+      readonly reason:
+        | "secondary_coordinator_exhausted"
+        | "secondary_coordinator_unavailable";
+      readonly checkpoint: RunCheckpoint;
+      readonly leaseEpoch: number;
+      readonly pollsExecuted: number;
+      readonly takeoverOccurred: boolean;
+      readonly reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[];
+      readonly notificationsSent: 1;
+      readonly notification: WatchdogNotification;
+    }
+  | {
+      readonly status: "poll_limit_reached";
+      readonly activeTier: ModelTierLevel;
+      readonly leaseEpoch: number;
+      readonly pollsExecuted: number;
+      readonly takeoverOccurred: boolean;
+      readonly reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[];
+      readonly notificationsSent: 0;
+    };
+
+function validateReclaimInput(options: ReclaimOrphanedSubagentOptions): void {
+  const { subagent, callerPaneId } = options;
+  if (
+    !isNonEmptyString(subagent.fullName) ||
+    !isNonEmptyString(subagent.paneId) ||
+    !isNonEmptyString(subagent.workspaceDir) ||
+    !isNonEmptyString(callerPaneId)
+  ) {
+    throw new WatchdogValidationError(
+      "reclaimOrphanedSubagent requires non-empty fullName, paneId, workspaceDir, and callerPaneId",
+    );
+  }
+}
+
+async function tryPatmatDismiss(
+  options: ReclaimOrphanedSubagentOptions,
+): Promise<{
+  readonly result?: ReclaimOrphanedSubagentResult;
+  readonly patmatError?: string;
+}> {
+  if (!options.dismissByPatmat) {
+    return {};
+  }
+  const dismiss = await options.dismissByPatmat({
+    callerPaneId: options.callerPaneId,
+    fullName: options.subagent.fullName,
+  });
+  if (dismiss.ok) {
+    return {
+      result: {
+        reclaimed: true,
+        strategy: "patmat_dismiss",
+        fullName: options.subagent.fullName,
+        paneId: options.subagent.paneId,
+        workspaceDir: options.subagent.workspaceDir,
+        isolatedOldWorkspace: false,
+      },
+    };
+  }
+  return dismiss.error !== undefined ? { patmatError: dismiss.error } : {};
+}
+
+async function tryPaneCloseFallback(
+  options: ReclaimOrphanedSubagentOptions,
+  patmatError: string | undefined,
+): Promise<ReclaimOrphanedSubagentResult | undefined> {
+  if (!options.closePaneById) {
+    return undefined;
+  }
+  const closed = await options.closePaneById(options.subagent.paneId);
+  if (!closed) {
+    return undefined;
+  }
+  return {
+    reclaimed: true,
+    strategy: "pane_close_fallback",
+    fullName: options.subagent.fullName,
+    paneId: options.subagent.paneId,
+    workspaceDir: options.subagent.workspaceDir,
+    isolatedOldWorkspace: false,
+    ...(patmatError !== undefined ? { patmatError } : {}),
+  };
+}
+
+async function tryWorktreeIsolationFallback(
+  options: ReclaimOrphanedSubagentOptions,
+  patmatError: string | undefined,
+): Promise<ReclaimOrphanedSubagentResult> {
+  const { subagent } = options;
+  if (!options.isolateAndAllocateWorktree) {
+    return {
+      reclaimed: false,
+      strategy: "failed",
+      fullName: subagent.fullName,
+      paneId: subagent.paneId,
+      reason:
+        patmatError !== undefined
+          ? patmatError
+          : "Unable to dismiss orphaned subagent or close pane",
+      ...(patmatError !== undefined ? { patmatError } : {}),
+    };
+  }
+  const isolated = await options.isolateAndAllocateWorktree({
+    oldWorkspaceDir: subagent.workspaceDir,
+    ...(subagent.ticketId !== undefined ? { ticketId: subagent.ticketId } : {}),
+    fullName: subagent.fullName,
+  });
+  if (isolated.ok) {
+    return {
+      reclaimed: true,
+      strategy: "worktree_isolation_fallback",
+      fullName: subagent.fullName,
+      paneId: subagent.paneId,
+      workspaceDir: isolated.newWorkspaceDir,
+      previousWorkspaceDir: subagent.workspaceDir,
+      isolatedOldWorkspace: true,
+      ...(patmatError !== undefined ? { patmatError } : {}),
+    };
+  }
+  return {
+    reclaimed: false,
+    strategy: "failed",
+    fullName: subagent.fullName,
+    paneId: subagent.paneId,
+    reason: isolated.reason,
+    ...(patmatError !== undefined ? { patmatError } : {}),
+  };
+}
+
+export async function reclaimOrphanedSubagent(
+  options: ReclaimOrphanedSubagentOptions,
+): Promise<ReclaimOrphanedSubagentResult> {
+  validateReclaimInput(options);
+  const patmatAttempt = await tryPatmatDismiss(options);
+  if (patmatAttempt.result) {
+    return patmatAttempt.result;
+  }
+  const paneAttempt = await tryPaneCloseFallback(
+    options,
+    patmatAttempt.patmatError,
+  );
+  if (paneAttempt) {
+    return paneAttempt;
+  }
+  return tryWorktreeIsolationFallback(options, patmatAttempt.patmatError);
+}
+
+function validateWatchdogOptions(options: RunCoordinatorWatchdogOptions): void {
+  if (!isPositiveSafeInt(options.maxPolls)) {
+    throw new WatchdogValidationError(
+      `maxPolls must be a positive safe integer, received ${String(options.maxPolls)}`,
+    );
+  }
+  if (!isNonEmptyString(options.secondaryHolderId)) {
+    throw new WatchdogValidationError(
+      "secondaryHolderId must be a non-empty string",
+    );
+  }
+}
+
+async function reclaimAllActiveSubagents(
+  options: RunCoordinatorWatchdogOptions,
+  callerPaneId: string,
+): Promise<readonly ReclaimOrphanedSubagentResult[]> {
+  if (!options.listActiveSubagents) {
+    return [];
+  }
+  const active = await options.listActiveSubagents();
+  const hooks = options.reclaimHooks !== undefined ? options.reclaimHooks : {};
+  const results: ReclaimOrphanedSubagentResult[] = [];
+  for (const subagent of active) {
+    results.push(
+      await reclaimOrphanedSubagent({
+        subagent,
+        callerPaneId,
+        ...hooks,
+      }),
+    );
+  }
+  return results;
+}
+
+function buildCoordinatorTakeoverHandoff(
+  store: CheckpointStore,
+  previousLeaseEpoch: number,
+  leaseEpoch: number,
+  reason: string,
+  reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[],
+): CoordinatorTakeoverHandoff {
+  const draft: CoordinatorTakeoverHandoff = {
+    schemaVersion: 1,
+    mode: "hard_takeover",
+    pointerOnly: true,
+    runId: store.paths.runId,
+    role: "Coordinator",
+    fromTier: "primary",
+    toTier: "secondary",
+    previousLeaseEpoch,
+    leaseEpoch,
+    reason,
+    checkpointRef: store.paths.checkpointFile,
+    intentJournalRef: store.paths.intentsFile,
+    inFlightIntents: collectInFlightPendingIntents(store),
+    reclaimedSubagents,
+    createdAt: store.now(),
+  };
+  return redactStructuredObject(draft);
+}
+
+async function pauseAndNotifyOnce(
+  options: RunCoordinatorWatchdogOptions,
+  currentEpoch: number,
+  reason:
+    | "secondary_coordinator_exhausted"
+    | "secondary_coordinator_unavailable",
+  detail: string,
+  pollsExecuted: number,
+  takeoverOccurred: boolean,
+  reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[],
+): Promise<Extract<WatchdogOutcome, { readonly status: "paused_both_tiers_exhausted" }>> {
+  const safeDetail = redactSensitiveText(detail);
+  const pausedAt = options.store.now();
+
+  const paused = bumpLeaseEpoch(options.store, {
+    nextHolderId: "watchdog-paused",
+    tier: "secondary",
+    expectedCurrentEpoch: currentEpoch,
+    status: "paused",
+    pauseReason: {
+      code: reason,
+      message: safeDetail,
+      pausedAt,
+    },
+  });
+
+  const persisted = withLeaseWrite(
+    options.store,
+    paused.leaseEpoch,
+    (cp) => ({
+      ...cp,
+      metadata: {
+        ...cp.metadata,
+        watchdogNotificationSent: true,
+        watchdogPauseReason: reason,
+      },
+    }),
+    "watchdog-paused",
+  );
+
+  const notification: WatchdogNotification = redactStructuredObject({
+    title: `Linear Mode paused (${persisted.runId})`,
+    body: `Run paused (${reason}): ${safeDetail}. Recoverable Run Checkpoint saved at epoch ${persisted.leaseEpoch}.`,
+    sound: "request",
+  });
+
+  await options.notify(notification);
+
+  return {
+    status: "paused_both_tiers_exhausted",
+    reason,
+    checkpoint: persisted,
+    leaseEpoch: persisted.leaseEpoch,
+    pollsExecuted,
+    takeoverOccurred,
+    reclaimedSubagents,
+    notificationsSent: 1,
+    notification,
+  };
+}
+
+async function safeSpawnSecondary(
+  options: RunCoordinatorWatchdogOptions,
+  payload: {
+    readonly leaseEpoch: number;
+    readonly handoff: CoordinatorTakeoverHandoff;
+    readonly checkpoint: RunCheckpoint;
+  },
+): Promise<SecondarySpawnResult> {
+  try {
+    return await options.spawnSecondaryCoordinator(payload);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, reason: message };
+  }
+}
+
+async function executePrimaryHardTakeover(
+  options: RunCoordinatorWatchdogOptions,
+  checkpoint: RunCheckpoint,
+  exhaustionMessage: string,
+  pollsExecuted: number,
+  state: WatchdogLoopState,
+): Promise<WatchdogOutcome | undefined> {
+  const bumped = bumpLeaseEpoch(options.store, {
+    nextHolderId: options.secondaryHolderId,
+    tier: "secondary",
+    ...(options.secondaryPaneId !== undefined
+      ? { paneId: options.secondaryPaneId }
+      : {}),
+    expectedCurrentEpoch: checkpoint.leaseEpoch,
+  });
+
+  const callerPaneId =
+    options.secondaryPaneId !== undefined
+      ? options.secondaryPaneId
+      : options.secondaryHolderId;
+  const reclaimedSubagents = await reclaimAllActiveSubagents(
+    options,
+    callerPaneId,
+  );
+  state.takeoverOccurred = true;
+  state.reclaimedSubagents = reclaimedSubagents;
+
+  const handoff = buildCoordinatorTakeoverHandoff(
+    options.store,
+    checkpoint.leaseEpoch,
+    bumped.leaseEpoch,
+    exhaustionMessage,
+    reclaimedSubagents,
+  );
+
+  const spawned = await safeSpawnSecondary(options, {
+    leaseEpoch: bumped.leaseEpoch,
+    handoff,
+    checkpoint: bumped,
+  });
+
+  if (!spawned.ok) {
+    return pauseAndNotifyOnce(
+      options,
+      bumped.leaseEpoch,
+      "secondary_coordinator_unavailable",
+      spawned.reason,
+      pollsExecuted,
+      true,
+      reclaimedSubagents,
+    );
+  }
+
+  return undefined;
+}
+
+function buildRunFinishedOutcome(
+  checkpoint: RunCheckpoint,
+  pollsExecuted: number,
+  takeoverOccurred: boolean,
+  reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[],
+): Extract<WatchdogOutcome, { readonly status: "run_finished" }> {
+  return {
+    status: "run_finished",
+    finalRunStatus: checkpoint.status as "completed" | "failed" | "paused",
+    leaseEpoch: checkpoint.leaseEpoch,
+    pollsExecuted,
+    takeoverOccurred,
+    reclaimedSubagents,
+    notificationsSent: 0,
+  };
+}
+
+interface WatchdogLoopState {
+  takeoverOccurred: boolean;
+  reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[];
+}
+
+async function handleObservedHealth(
+  options: RunCoordinatorWatchdogOptions,
+  checkpoint: RunCheckpoint,
+  health: AgentHealthClassification,
+  poll: number,
+  state: WatchdogLoopState,
+): Promise<WatchdogOutcome | undefined> {
+  if (health.status === "hard_exhausted") {
+    if (checkpoint.coordinator.tier === "secondary") {
+      return pauseAndNotifyOnce(
+        options,
+        checkpoint.leaseEpoch,
+        "secondary_coordinator_exhausted",
+        health.message,
+        poll,
+        state.takeoverOccurred,
+        state.reclaimedSubagents,
+      );
+    }
+    return executePrimaryHardTakeover(
+      options,
+      checkpoint,
+      health.message,
+      poll,
+      state,
+    );
+  }
+
+  if (
+    health.status === "soft_warning" &&
+    checkpoint.coordinator.tier === "primary" &&
+    options.onPrimarySoftWarning
+  ) {
+    const softOutcome = await options.onPrimarySoftWarning({
+      checkpoint,
+      warning: health,
+    });
+    if (softOutcome.handedOff) {
+      state.takeoverOccurred = true;
+    }
+  }
+  return undefined;
+}
+
+async function runSingleWatchdogPoll(
+  options: RunCoordinatorWatchdogOptions,
+  poll: number,
+  state: WatchdogLoopState,
+): Promise<WatchdogOutcome | undefined> {
+  const checkpoint = loadCheckpoint(options.store);
+  if (checkpoint.status !== "running") {
+    return buildRunFinishedOutcome(
+      checkpoint,
+      poll - 1,
+      state.takeoverOccurred,
+      state.reclaimedSubagents,
+    );
+  }
+
+  const observation = await options.observeCoordinator({
+    tier: checkpoint.coordinator.tier,
+    holderId: checkpoint.coordinator.holderId,
+    ...(checkpoint.coordinator.paneId !== undefined
+      ? { paneId: checkpoint.coordinator.paneId }
+      : {}),
+    leaseEpoch: checkpoint.leaseEpoch,
+    pollNumber: poll,
+  });
+  const health = classifyAgentHealth(observation);
+
+  const afterObserve = loadCheckpoint(options.store);
+  if (afterObserve.status !== "running") {
+    return buildRunFinishedOutcome(
+      afterObserve,
+      poll,
+      state.takeoverOccurred,
+      state.reclaimedSubagents,
+    );
+  }
+
+  return handleObservedHealth(options, afterObserve, health, poll, state);
+}
+
+export async function runCoordinatorWatchdog(
+  options: RunCoordinatorWatchdogOptions,
+): Promise<WatchdogOutcome> {
+  validateWatchdogOptions(options);
+  const state: WatchdogLoopState = {
+    takeoverOccurred: false,
+    reclaimedSubagents: [],
+  };
+
+  for (let poll = 1; poll <= options.maxPolls; poll += 1) {
+    const outcome = await runSingleWatchdogPoll(options, poll, state);
+    if (outcome) {
+      return outcome;
+    }
+    if (poll < options.maxPolls && options.onPollWait !== undefined) {
+      await options.onPollWait(poll);
+    }
+  }
+
+  const finalCheckpoint = loadCheckpoint(options.store);
+  return {
+    status: "poll_limit_reached",
+    activeTier: finalCheckpoint.coordinator.tier,
+    leaseEpoch: finalCheckpoint.leaseEpoch,
+    pollsExecuted: options.maxPolls,
+    takeoverOccurred: state.takeoverOccurred,
+    reclaimedSubagents: state.reclaimedSubagents,
+    notificationsSent: 0,
+  };
+}
