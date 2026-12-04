@@ -8,6 +8,13 @@ import {
   inferVendorForCliOrModel,
 } from "../src/adapters/cli-probe.ts";
 import {
+  DEFAULT_RED_LINE_POLICY,
+  mergeConfigs,
+  parseConfig,
+  parseRepoOverride,
+} from "../src/config/setup.ts";
+import type { LinearModeConfig, ModelTierConfig } from "../src/domain/types.ts";
+import {
   createFakeCliProbe,
   createFakeGh,
   createFakeHerdr,
@@ -258,3 +265,282 @@ describe("Controlled behavioral test harness seams (fakes)", () => {
     assert.equal(gh.viewPr(pr.number)?.mergeCommitSha, "landed-sha-999");
   });
 });
+
+function makeTier(
+  cli: string,
+  model: string,
+  extra: Partial<ModelTierConfig> = {},
+): ModelTierConfig {
+  return {
+    cli,
+    model,
+    reasoningBudget: "high",
+    afkArgs: "auto",
+    ...extra,
+  };
+}
+
+function makeValidConfig(): LinearModeConfig {
+  return {
+    schemaVersion: 1,
+    roles: {
+      Coordinator: {
+        primary: makeTier("claude", "claude-opus-4-6"),
+        secondary: makeTier("codex", "gpt-5.4", {
+          afkArgs: ["--approval-mode", "full-auto"],
+        }),
+      },
+      Researcher: {
+        primary: makeTier("agy", "gemini-2.5-pro", { reasoningBudget: "medium" }),
+        secondary: makeTier("codex", "gpt-5.4", { reasoningBudget: "medium" }),
+      },
+      Implementer: {
+        primary: makeTier("codex", "gpt-5.4"),
+        secondary: makeTier("claude", "claude-sonnet-4-6", {
+          afkArgs: "inherit-parent",
+        }),
+      },
+      Reviewer: [
+        {
+          seatId: "spec-reviewer",
+          primary: makeTier("claude", "claude-opus-4-6"),
+          secondary: makeTier("grok", "grok-4"),
+        },
+        {
+          seatId: "security-reviewer",
+          primary: makeTier("codex", "gpt-5.4"),
+          secondary: makeTier("agy", "gemini-2.5-pro"),
+        },
+      ],
+      Verifier: [
+        {
+          seatId: "runtime-verifier",
+          primary: makeTier("agy", "gemini-2.5-pro", { reasoningBudget: "low" }),
+          secondary: makeTier("grok", "grok-4", { reasoningBudget: "low" }),
+        },
+      ],
+    },
+    redLine: {
+      ...DEFAULT_RED_LINE_POLICY,
+      categoryRules: {
+        ...DEFAULT_RED_LINE_POLICY.categoryRules,
+        production_deploy_pipeline: "always_human",
+      },
+      absoluteProtectedPaths: [".github/workflows/**", "infra/prod/**"],
+      customRules: { billing_ledger: "always_human", public_docs: "require_spec" },
+      blockWorkflowChanges: true,
+    },
+    modelAliases: { opus: "claude-opus-4-6" },
+    cliDefaultModels: { codex: "gpt-5.4" },
+  };
+}
+
+describe("Config boundary parsing & validation", () => {
+  it("parses and validates a complete 5-Role dual-tier config with auto, inherit-parent, and custom afkArgs", () => {
+    const raw = makeValidConfig();
+    const parsed = parseConfig(raw);
+
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(parsed.value.schemaVersion, 1);
+    assert.equal(parsed.value.roles.Reviewer.length, 2);
+    assert.equal(parsed.value.roles.Implementer.secondary.afkArgs, "inherit-parent");
+    assert.deepEqual(parsed.value.roles.Coordinator.secondary.afkArgs, [
+      "--approval-mode",
+      "full-auto",
+    ]);
+    assert.deepEqual(parsed.value.redLine.absoluteProtectedPaths, [
+      ".github/workflows/**",
+      "infra/prod/**",
+    ]);
+  });
+
+  it("rejects malformed root, schemaVersion, roles, model tiers, and redLine with structured validation issues", () => {
+    const nonObj = parseConfig("not-an-object");
+    assert.equal(nonObj.ok, false);
+
+    const invalid = parseConfig({
+      schemaVersion: 2,
+      roles: {
+        Coordinator: {
+          primary: {
+            cli: " ",
+            model: "",
+            reasoningBudget: "ultra",
+            afkArgs: [""],
+            vendor: "",
+            quotaPool: 123,
+          },
+          secondary: null,
+        },
+        Researcher: "bad",
+        Implementer: {
+          primary: makeTier("codex", "gpt-5.4", { afkArgs: 42 as unknown as "auto" }),
+          secondary: makeTier("claude", "claude-opus-4-6"),
+        },
+        Reviewer: [],
+        Verifier: [
+          {
+            seatId: "v1",
+            primary: makeTier("agy", "gemini-2.5-pro"),
+            secondary: makeTier("grok", "grok-4"),
+          },
+          {
+            seatId: "v1",
+            primary: makeTier("codex", "gpt-5.4"),
+            secondary: makeTier("claude", "claude-opus-4-6"),
+          },
+        ],
+      },
+      redLine: {
+        categoryRules: {
+          auth_permissions_secrets: "invalid_level",
+        },
+        absoluteProtectedPaths: [""],
+        customRules: { "": "always_human", ruleA: "bad" },
+        blockWorkflowChanges: "yes",
+      },
+      modelAliases: { opus: "" },
+      cliDefaultModels: "bad",
+    });
+
+    assert.equal(invalid.ok, false);
+    if (invalid.ok) return;
+    const paths = invalid.errors.map((e) => e.path);
+    assert.ok(paths.includes("schemaVersion"));
+    assert.ok(paths.includes("roles.Coordinator.primary.cli"));
+    assert.ok(paths.includes("roles.Coordinator.primary.model"));
+    assert.ok(paths.includes("roles.Coordinator.primary.reasoningBudget"));
+    assert.ok(paths.includes("roles.Coordinator.primary.afkArgs"));
+    assert.ok(paths.includes("roles.Coordinator.primary.vendor"));
+    assert.ok(paths.includes("roles.Coordinator.primary.quotaPool"));
+    assert.ok(paths.includes("roles.Coordinator.secondary"));
+    assert.ok(paths.includes("roles.Reviewer"));
+    assert.ok(paths.includes("roles.Verifier[1].seatId"));
+    assert.ok(paths.includes("redLine.categoryRules.auth_permissions_secrets"));
+    assert.ok(paths.includes("redLine.absoluteProtectedPaths[0]"));
+    assert.ok(paths.includes("redLine.blockWorkflowChanges"));
+    assert.ok(paths.includes("modelAliases.opus"));
+    assert.ok(paths.includes("cliDefaultModels"));
+  });
+
+  it("parses valid partial repo overrides and rejects invalid override shapes", () => {
+    const okOverride = parseRepoOverride({
+      roles: {
+        Implementer: {
+          primary: makeTier("claude", "claude-opus-4-6"),
+          secondary: makeTier("codex", "gpt-5.4"),
+        },
+      },
+      redLine: {
+        additionalProtectedPaths: ["payments/**"],
+        categoryRules: { auth_permissions_secrets: "always_human" },
+      },
+    });
+    assert.equal(okOverride.ok, true);
+
+    const badOverride = parseRepoOverride({
+      redLine: {
+        additionalProtectedPaths: [123],
+        blockWorkflowChanges: "false",
+      },
+    });
+    assert.equal(badOverride.ok, false);
+  });
+});
+
+describe("Global + per-repo config merge and Red Line guard", () => {
+  it("merges partial role overrides and allows tightening global Red Line rules", () => {
+    const globalConfig: LinearModeConfig = {
+      ...makeValidConfig(),
+      redLine: {
+        categoryRules: {
+          auth_permissions_secrets: "require_spec",
+          destructive_db_migration: "require_spec",
+          production_deploy_pipeline: "require_spec",
+          breaking_external_api: "allow",
+          new_paid_dependency: "require_spec",
+        },
+        absoluteProtectedPaths: ["infra/prod/**"],
+        customRules: { deploy_keys: "require_spec" },
+        blockWorkflowChanges: false,
+      },
+    };
+
+    const result = mergeConfigs(globalConfig, {
+      roles: {
+        Implementer: {
+          primary: makeTier("claude", "claude-opus-4-6"),
+          secondary: makeTier("codex", "gpt-5.4"),
+        },
+      },
+      redLine: {
+        categoryRules: {
+          auth_permissions_secrets: "always_human",
+          breaking_external_api: "require_spec",
+        },
+        additionalProtectedPaths: ["db/migrations/**", "infra/prod/**"],
+        customRules: {
+          deploy_keys: "always_human",
+          billing_core: "always_human",
+        },
+        blockWorkflowChanges: true,
+      },
+      modelAliases: { sonnet: "claude-sonnet-4-6" },
+    });
+
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.config.roles.Implementer.primary.cli, "claude");
+    assert.equal(result.config.roles.Coordinator.primary.cli, "claude");
+    assert.equal(
+      result.config.redLine.categoryRules.auth_permissions_secrets,
+      "always_human",
+    );
+    assert.equal(
+      result.config.redLine.categoryRules.breaking_external_api,
+      "require_spec",
+    );
+    assert.deepEqual(result.config.redLine.absoluteProtectedPaths, [
+      "db/migrations/**",
+      "infra/prod/**",
+    ]);
+    assert.equal(result.config.redLine.customRules.deploy_keys, "always_human");
+    assert.equal(result.config.redLine.customRules.billing_core, "always_human");
+    assert.equal(result.config.redLine.blockWorkflowChanges, true);
+    assert.equal(result.config.modelAliases.opus, "claude-opus-4-6");
+    assert.equal(result.config.modelAliases.sonnet, "claude-sonnet-4-6");
+  });
+
+  it("rejects per-repo attempts to relax global Red Line rules and requires explicit Startup Gate confirmation", () => {
+    const globalConfig = makeValidConfig();
+
+    const result = mergeConfigs(globalConfig, {
+      redLine: {
+        categoryRules: {
+          auth_permissions_secrets: "allow",
+          production_deploy_pipeline: "require_spec",
+        },
+        absoluteProtectedPaths: [".github/workflows/**"], // dropped infra/prod/**
+        customRules: {
+          billing_ledger: "require_spec",
+        },
+        blockWorkflowChanges: false,
+      },
+    });
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.reason, "red_line_relaxation_rejected");
+    assert.equal(result.requiresStartupGateConfirmation, true);
+    assert.match(result.message, /startup gate/i);
+
+    const violatedRules = result.violations.map((v) => v.rule);
+    assert.ok(violatedRules.includes("categoryRules.auth_permissions_secrets"));
+    assert.ok(violatedRules.includes("categoryRules.production_deploy_pipeline"));
+    assert.ok(violatedRules.includes("absoluteProtectedPaths"));
+    assert.ok(violatedRules.includes("customRules.billing_ledger"));
+    assert.ok(violatedRules.includes("blockWorkflowChanges"));
+  });
+});
+
