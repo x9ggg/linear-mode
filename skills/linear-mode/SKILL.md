@@ -1,6 +1,6 @@
 ---
 name: linear-mode
-description: Launch unattended Linear Mode delivery from a finalized Spec by running zero-side-effect Preflight probes, locking an immutable Startup Gate snapshot, and autonomously executing single-Ticket Playbook loops with Herdr + patmat layered trust, ub-mode discipline, blind Review/Verification, and SHA-bound Merge Gate landing.
+description: Launch unattended Linear Mode delivery from a finalized Spec by running zero-side-effect Preflight probes, locking an immutable Startup Gate snapshot, running reviewless machine-validated Spec splitting, executing paginated Push-Right multi-Ticket scheduling with 3-tier Circuit Breakers, Herdr + patmat layered trust, ub-mode discipline, blind Review/Verification, SHA-bound Merge Gate landing, redacted Audit Digest + Herdr notification, and Spec-level cross-ticket acceptance closeout.
 ---
 
 # `/linear-mode`
@@ -84,3 +84,48 @@ Before dispatching any **Role** on a **Ticket**, **Coordinator** runs `routeTick
 5. **Deterministic Merge Gate, Remote Reconciliation & Safe Cleanup** (`src/gate/merge-gate.ts`):
    - In `candidate_pr_only` mode, stop cleanly after converged `PASS` and route the verified PR to the **Human Queue**.
    - In `full_auto` mode, run `executeMergeGate` (`--squash --match-head-commit <approvedHeadSha>`), verify remote `MERGED` state and landed commit SHA via `reconcileRemoteMerge`, and only then unlock downstream **Ticket**s and execute `runSafePostMergeCleanup` confirming external Run Ledger and verification evidence remain readable after worktree removal.
+
+## Step 6: Reviewless Auto-Splitting & Spec/Ticket Type Separation
+
+Skip interactive ticket-review Q&A after the unique Startup Gate and validate the split plan deterministically via `src/planner/splitter.ts` before creating any remote issues:
+
+1. **Machine Validation (`validateSplitPlan`)**:
+   - **Acyclic DAG**: Reject self-dependencies, unknown blockers, and dependency cycles before any remote write. Produce a deterministic topological creation order placing automatable `agent` slices ahead of tail `human` items.
+   - **Prefix-Safety & Push-Right**: Under default `per_ticket_pr` mode, reject unisolated `irreversible_migration`, `external_publish_side_effect`, or `inherent_human_task` slices marked `agent`; classify them as `ready-for-human` and push them to the dependency tail (rejecting any `agent` **Ticket** blocked by a `human` **Ticket**). Unisolated irreversible migrations are exempted only when the Startup Gate explicitly opted into ADR-0002's `spec_integration_branch` exception (external publish side effects still remain `ready-for-human`).
+   - **100% Spec Acceptance-Criteria Coverage**: Every acceptance criterion in the parent **Spec** MUST map to at least one child **Ticket** or explicit **Human Queue** item; reject unmapped or unknown criterion IDs.
+2. **Explicit Spec vs. Ticket Type Separation (`classifyTicketType`, `isExecutableTicketIssue`)**:
+   - Parent **Spec** issues carry `linear-mode:spec` and/or `<!-- linear-mode:type=spec ... -->`; child **Ticket** issues carry `linear-mode:ticket` and `<!-- linear-mode:type=ticket ... -->`.
+   - `isExecutableTicketIssue` strictly requires `classifyTicketType(issue) === "ticket"`, open state, `ready-for-agent`, and absence of `ready-for-human`/`wontfix`. A parent **Spec** carrying `ready-for-agent` is NEVER dispatched as an executable **Ticket**.
+3. **Crash-Safe Idempotent Materialization (`materializeSplitPlan`)**:
+   - Create remote issues in topological order (resolving `blockedBy` issue numbers as upstream issues land) via `executeIdempotentWrite` (`kind: "create_issue"`), so restarts reuse committed issues without duplicates.
+
+## Step 7: Paginated Multi-Ticket Push-Right Scheduling & 3-Tier Circuit Breaker
+
+Run the multi-**Ticket** pipeline through `src/orchestrator/scheduler.ts`:
+
+1. **Full-Pagination Issue Fetching (`fetchAllPaginatedIssues`)**:
+   - Always paginate across all pages (`page = 1, 2, ...`, never truncating at GitHub's 30-item default page size), deduplicate by issue number, and filter out parent **Spec** issues via `isExecutableTicketIssue`.
+2. **Strict Dependency Unlock Semantics (`isUpstreamDependencySatisfied`)**:
+   - Downstream **Ticket**s unlock **only** when every upstream blocker has verified remote landed delivery (`remoteState === "MERGED"` with valid `landedSha`), verified PR-less non-code `investigation` evidence closure, or an explicit `authorized_waiver`.
+   - Upstream issues closed as `wontfix`, manually closed without a verified `landedSha`, still `QUEUED` in Merge Queue, marked `ready-for-human`, or tripped by a **Circuit Breaker** NEVER unlock downstream **Ticket**s.
+3. **Push-Right Frontier Execution (`selectFrontierTickets`, `runMultiTicketScheduler`)**:
+   - Automatically skip all `ready-for-human` **Ticket**s and their blocked downstream subgraphs, completing every independent automatable **Ticket** first without mid-run human prompts.
+4. **3-Tier Circuit Breaker (`evaluateCircuitBreaker`)**:
+   - **`ticket` scope**: Halts ONLY the offending **Ticket** and its dependent downstream **Ticket**s, routing it to the **Human Queue** while unrelated independent **Ticket**s continue automatically.
+   - **`cli_capability` scope**: Disables ONLY the broken CLI/tier capability, falling back to a healthy Secondary **Model Tier** when available, or blocking only paths dependent on the broken capability while unrelated paths keep moving.
+   - **`run` scope**: On global credential/permission breach or fatal run invariant failure, IMMEDIATELY halts ALL new dispatches and external side effects across the entire run.
+
+## Step 8: Redacted Audit Digest, Prioritized Human Queue & Herdr Notification
+
+When the automatable frontier drains (or a `run` **Circuit Breaker** halts execution), generate and deliver the **Audit Digest** via `src/audit/digest.ts`:
+
+- **Mandatory Redaction (`buildAuditDigest`)**: Pass the entire structured digest and formatted Markdown (`formatAuditDigestMarkdown`) through `src/ledger/redaction.ts` so no tokens, API keys, auth headers, secret env assignments, or local user paths leak.
+- **Complete Audit Inventory**: Include run metadata and **Spec** status (`open_awaiting_human`, `open_halted`, or `closed_accepted`), all merged PRs (PR #, landed SHA, **Ticket** ID), closed non-code investigations, **Review** & **Verification** conclusions, key trade-offs/disputes, residual risks, stale or inaccessible evidence inventory, triggered **Circuit Breaker**s, and a prioritized **Human Queue** sorted by blocking impact descending (how many downstream **Ticket**s each item blocks) with explicit recovery/resume entry points.
+- **Herdr Notification (`deliverAuditDigestAndNotify`)**: Send a redacted `herdr notification show` notification (`sound: "request"` when the **Spec** stays open for human action or run halt; `sound: "done"` when the **Spec** is accepted and closed).
+
+## Step 9: Spec-Level Cross-Ticket Integration Acceptance & Closeout
+
+Strictly separate "automatable frontier exhausted" from "parent **Spec** accepted & closed" (`evaluateSpecCloseout`):
+
+- Keep the parent **Spec** **OPEN** whenever any child **Ticket** or required **Human Queue** item remains incomplete or a `run` **Circuit Breaker** is active.
+- Close the parent **Spec** **ONLY** after ALL child **Ticket**s and required human items have verified landed delivery AND a cross-**Ticket** integration acceptance check passes on the exact integrated base SHA with passing per-criterion evidence for 100% of parent **Spec** acceptance criteria.
