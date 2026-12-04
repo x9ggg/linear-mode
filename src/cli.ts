@@ -6,15 +6,11 @@ import { formatAuditDigestMarkdown } from "./audit/digest.ts";
 import { loadConfigFile, runSetupLinearMode } from "./config/setup.ts";
 import type { LinearModeConfig } from "./domain/types.ts";
 import {
-  type CiGateConfig,
-  type CircuitBreakerSignal,
   evaluateMergeGate,
   type EvaluateMergeGateResult,
-  type MergeGateCandidate,
-  type MergeGateRedLineInput,
-  type PullRequestSnapshot,
+  isMergeGateCliPayload,
 } from "./gate/merge-gate.ts";
-import { isNonEmptyString, isPositiveSafeInt } from "./ledger/ledger.ts";
+import { isNonEmptyString } from "./ledger/ledger.ts";
 import {
   type CliProbeTransport,
   createEnvCredentialProbe,
@@ -33,7 +29,7 @@ import {
   loadAuditDigestFile,
   loadRetroContext,
 } from "./retro/retro.ts";
-import { createCheckpointStore, isPlainRecord } from "./state/checkpoint.ts";
+import { createCheckpointStore } from "./state/checkpoint.ts";
 import { resolveRunStatePaths } from "./state/paths.ts";
 
 export interface CliPreflightDeps {
@@ -509,59 +505,6 @@ function handleSyncHosts(flags: ParsedFlags, io: CliIo): CliResult {
   }
 }
 
-interface MergeGateCliPayload {
-  readonly expectedEpoch: number;
-  readonly candidate: MergeGateCandidate;
-  readonly pr: PullRequestSnapshot;
-  readonly ci: CiGateConfig;
-  readonly redLine: MergeGateRedLineInput;
-  readonly circuitBreakers?: readonly CircuitBreakerSignal[];
-}
-
-function isMergeGateCandidateShape(value: unknown): value is MergeGateCandidate {
-  return (
-    isPlainRecord(value) &&
-    isNonEmptyString(value.runId) &&
-    isNonEmptyString(value.ticketId) &&
-    isPositiveSafeInt(value.round) &&
-    isNonEmptyString(value.expectedHeadSha) &&
-    isNonEmptyString(value.expectedBaseBranch) &&
-    isNonEmptyString(value.expectedBaseRefOid)
-  );
-}
-
-function isPullRequestSnapshotShape(value: unknown): value is PullRequestSnapshot {
-  return (
-    isPlainRecord(value) &&
-    isPositiveSafeInt(value.prNumber) &&
-    isNonEmptyString(value.headSha) &&
-    isNonEmptyString(value.baseBranch) &&
-    isNonEmptyString(value.baseRefOid) &&
-    Array.isArray(value.checks)
-  );
-}
-
-function isCiAndRedLineShape(raw: Record<string, unknown>): boolean {
-  return (
-    isPlainRecord(raw.ci) &&
-    (raw.ci.mode === "required_checks" || raw.ci.mode === "none") &&
-    isPlainRecord(raw.redLine) &&
-    isPlainRecord(raw.redLine.policy) &&
-    Array.isArray(raw.redLine.changeset)
-  );
-}
-
-function isMergeGatePayload(raw: unknown): raw is MergeGateCliPayload {
-  return (
-    isPlainRecord(raw) &&
-    isPositiveSafeInt(raw.expectedEpoch) &&
-    isMergeGateCandidateShape(raw.candidate) &&
-    isPullRequestSnapshotShape(raw.pr) &&
-    isCiAndRedLineShape(raw) &&
-    (raw.circuitBreakers === undefined || Array.isArray(raw.circuitBreakers))
-  );
-}
-
 function formatMergeGateOutput(
   decision: EvaluateMergeGateResult,
   asJson: boolean,
@@ -588,7 +531,7 @@ function handleMergeGate(flags: ParsedFlags, io: CliIo): CliResult {
     io.stderr(`${loaded.error}\n`);
     return { exitCode: 1, command: "merge-gate" };
   }
-  if (!isMergeGatePayload(loaded.data)) {
+  if (!isMergeGateCliPayload(loaded.data)) {
     io.stderr(
       `Invalid merge-gate input payload in "${inputPath}": expected expectedEpoch, candidate, pr, ci, and redLine\n`,
     );

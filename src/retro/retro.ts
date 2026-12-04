@@ -9,6 +9,12 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { AuditDigest } from "../audit/digest.ts";
 import {
+  AUTO_MERGE_REQUIRED_CAPABILITIES,
+  CAPABILITY_KEYS,
+  NATIVE_HOST_KINDS,
+  TRANSPORT_MODES,
+} from "../dispatch/native-fallback.ts";
+import {
   isNonEmptyString,
   isPositiveSafeInt,
   isValidGitSha,
@@ -29,6 +35,8 @@ import {
 import type { FrozenRunSnapshot } from "../preflight/gate.ts";
 import {
   createCheckpointStore,
+  isEnumString,
+  isNonNegativeInteger,
   isPlainRecord,
   writeJsonAtomic,
 } from "../state/checkpoint.ts";
@@ -57,6 +65,7 @@ const DIGEST_REQUIRED_STRINGS = [
 ] as const;
 const DIGEST_REQUIRED_ARRAYS = [
   "mergedPrs",
+  "closedInvestigations",
   "verdictSummaries",
   "tradeoffs",
   "residualRisks",
@@ -80,6 +89,11 @@ const HUMAN_QUEUE_CATEGORY_SET = new Set<string>([
   "inherent_human",
   "acceptance_pending",
 ]);
+const TRANSPORT_MODE_SET = new Set<string>(TRANSPORT_MODES);
+const DEGRADATION_HOST_SET = new Set<string>(["herdr", ...NATIVE_HOST_KINDS]);
+const LANDING_MODE_SET = new Set<string>(["full_auto", "candidate_pr_only"]);
+const CAPABILITY_KEY_SET = new Set<string>(CAPABILITY_KEYS);
+const AUTO_MERGE_PREREQ_SET = new Set<string>(AUTO_MERGE_REQUIRED_CAPABILITIES);
 const RATCHET_TARGET_SET = new Set<string>(RATCHET_TARGETS);
 const CODE_ACTION_SET = new Set<string>(["fix", "rollback"]);
 const MANDATORY_RATCHET_FIELDS = [
@@ -326,10 +340,6 @@ export function saveAuditDigest(
   return filePath;
 }
 
-function isOneOf(value: unknown, allowed: ReadonlySet<string>): boolean {
-  return typeof value === "string" && allowed.has(value);
-}
-
 function hasRequiredStrings(
   value: unknown,
   keys: readonly string[],
@@ -337,42 +347,73 @@ function hasRequiredStrings(
   return isPlainRecord(value) && keys.every((key) => isNonEmptyString(value[key]));
 }
 
-function isNonNegativeSafeInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 function isStringList(value: unknown): boolean {
   return Array.isArray(value) && value.every((item) => isNonEmptyString(item));
+}
+
+function isEnumList(value: unknown, allowed: ReadonlySet<string>): boolean {
+  return Array.isArray(value) && value.every((item) => isEnumString(item, allowed));
 }
 
 function isMergedPrEntry(item: unknown): boolean {
   return (
     hasRequiredStrings(item, ["ticketId", "title", "landedSha"]) &&
     isPositiveSafeInt(item.prNumber) &&
-    isOneOf(item.reviewVerdict, VERDICT_SET) &&
-    isOneOf(item.verificationVerdict, VERDICT_SET)
+    isEnumString(item.reviewVerdict, VERDICT_SET) &&
+    isEnumString(item.verificationVerdict, VERDICT_SET)
+  );
+}
+
+function isClosedInvestigationEntry(item: unknown): boolean {
+  return (
+    hasRequiredStrings(item, ["ticketId", "title", "summary"]) &&
+    isStringList(item.verifiedArtifactIds)
   );
 }
 
 function isHumanQueueEntry(item: unknown): boolean {
   return (
     hasRequiredStrings(item, ["itemId", "title", "reason", "recoveryEntryPoint"]) &&
-    isOneOf(item.category, HUMAN_QUEUE_CATEGORY_SET) &&
-    isNonNegativeSafeInt(item.blockingImpact) &&
+    isEnumString(item.category, HUMAN_QUEUE_CATEGORY_SET) &&
+    isNonNegativeInteger(item.blockingImpact) &&
     isStringList(item.blockedTicketIds)
+  );
+}
+
+function isSpecAcceptanceShape(value: unknown): boolean {
+  return (
+    hasRequiredStrings(value, ["integratedBaseSha", "verifiedAt"]) &&
+    typeof value.passed === "boolean" &&
+    isNonNegativeInteger(value.verifiedCriteriaCount)
+  );
+}
+
+function isRoutedCandidatePrEntry(item: unknown): boolean {
+  return (
+    hasRequiredStrings(item, ["ticketId", "headSha"]) &&
+    isPositiveSafeInt(item.prNumber)
+  );
+}
+
+function isDegradationScalarsShape(value: Record<string, unknown>): boolean {
+  return (
+    typeof value.degraded === "boolean" &&
+    typeof value.autoMergeRefused === "boolean" &&
+    isEnumString(value.transportMode, TRANSPORT_MODE_SET) &&
+    isEnumString(value.host, DEGRADATION_HOST_SET) &&
+    isEnumString(value.effectiveLandingMode, LANDING_MODE_SET)
   );
 }
 
 function isDegradationSectionShape(value: unknown): boolean {
   return (
-    hasRequiredStrings(value, [
-      "transportMode",
-      "host",
-      "effectiveLandingMode",
-      "markdown",
-    ]) &&
-    typeof value.degraded === "boolean" &&
-    Array.isArray(value.missingCapabilities)
+    hasRequiredStrings(value, ["humanQueueRoutingReason", "markdown"]) &&
+    isDegradationScalarsShape(value) &&
+    isEnumList(value.missingCapabilities, CAPABILITY_KEY_SET) &&
+    isEnumList(value.missingAutoMergePrerequisites, AUTO_MERGE_PREREQ_SET) &&
+    Array.isArray(value.candidatePrsRouted) &&
+    value.candidatePrsRouted.every(isRoutedCandidatePrEntry) &&
+    isStringList(value.notes)
   );
 }
 
@@ -380,6 +421,7 @@ const DIGEST_ARRAY_VALIDATORS: Readonly<
   Record<(typeof DIGEST_REQUIRED_ARRAYS)[number], (item: unknown) => boolean>
 > = {
   mergedPrs: isMergedPrEntry,
+  closedInvestigations: isClosedInvestigationEntry,
   verdictSummaries: (item) =>
     hasRequiredStrings(item, [
       "ticketId",
@@ -391,22 +433,32 @@ const DIGEST_ARRAY_VALIDATORS: Readonly<
     hasRequiredStrings(item, ["ticketId", "topic", "decision", "rationale"]),
   residualRisks: (item) =>
     hasRequiredStrings(item, ["summary"]) &&
-    isOneOf(item.severity, RISK_SEVERITY_SET),
+    isEnumString(item.severity, RISK_SEVERITY_SET),
   evidenceIssues: (item) =>
     hasRequiredStrings(item, ["evidenceRef", "reason"]) &&
-    isOneOf(item.status, EVIDENCE_STATUS_SET),
+    isEnumString(item.status, EVIDENCE_STATUS_SET),
   circuitBreakers: (item) =>
     hasRequiredStrings(item, ["code", "reason"]) &&
-    isOneOf(item.scope, BREAKER_SCOPE_SET),
+    isEnumString(item.scope, BREAKER_SCOPE_SET),
   humanQueue: isHumanQueueEntry,
 };
+
+function hasValidDigestOptionalSections(raw: Record<string, unknown>): boolean {
+  return (
+    (raw.specAcceptance === undefined ||
+      isSpecAcceptanceShape(raw.specAcceptance)) &&
+    (raw.degradation === undefined || isDegradationSectionShape(raw.degradation))
+  );
+}
 
 function isAuditDigestShape(raw: unknown): raw is AuditDigest {
   return (
     hasRequiredStrings(raw, DIGEST_REQUIRED_STRINGS) &&
     raw.schemaVersion === 1 &&
-    isOneOf(raw.specStatus, SPEC_STATUS_SET) &&
-    (raw.degradation === undefined || isDegradationSectionShape(raw.degradation)) &&
+    isEnumString(raw.specStatus, SPEC_STATUS_SET) &&
+    typeof raw.specClosed === "boolean" &&
+    typeof raw.automatableFrontierExhausted === "boolean" &&
+    hasValidDigestOptionalSections(raw) &&
     DIGEST_REQUIRED_ARRAYS.every((key) => {
       const list = raw[key];
       return Array.isArray(list) && list.every(DIGEST_ARRAY_VALIDATORS[key]);

@@ -10,6 +10,7 @@ import {
   evaluateMergeGate,
   executeMergeGate,
   inspectGitWorktreeDirty,
+  isMergeGateCliPayload,
   type MergeGateRemoteAdapter,
   type MergePrCommand,
   type PostMergeCleanupExecutor,
@@ -2381,6 +2382,386 @@ describe("Separate retryable post-merge cleanup & external artifact preservation
       fixture.cleanup();
       repo.cleanup();
       rmSync(worktreesRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Merge Gate CLI payload boundary validation (isMergeGateCliPayload)", () => {
+  it("validates every required and optional field of MergeGateCliPayload and rejects malformed nested values", () => {
+    const validBase = {
+      expectedEpoch: 1,
+      candidate: {
+        runId: "run-1",
+        ticketId: "T-1",
+        round: 1,
+        expectedHeadSha: "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+        expectedBaseBranch: "main",
+        expectedBaseRefOid: "1111222233334444555566667777888899990000",
+      },
+      pr: {
+        prNumber: 42,
+        headBranch: "feat/t-1",
+        headSha: "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+        baseBranch: "main",
+        baseRefOid: "1111222233334444555566667777888899990000",
+        state: "OPEN",
+        mergeable: true,
+        checks: [
+          {
+            name: "ci/test",
+            conclusion: "success",
+            trustedSource: true,
+            source: "github-actions",
+          },
+        ],
+      },
+      ci: {
+        mode: "required_checks",
+        requiredChecks: ["ci/test"],
+        noCiAccepted: false,
+        noCiReason: "Standard CI enabled",
+      },
+      redLine: {
+        policy: {
+          ...DEFAULT_RED_LINE_POLICY,
+          absoluteProtectedPaths: ["infra/prod/**"],
+          customRules: { "no-billing": "require_spec" },
+        },
+        changeset: [
+          {
+            path: "src/app.ts",
+            status: "renamed",
+            oldPath: "src/old.ts",
+            diffContent: "+export const x = 1;",
+            declaredCategories: ["auth_permissions_secrets"],
+            matchedCustomRules: ["no-billing"],
+          },
+        ],
+        specAuthorization: {
+          specId: "spec-1",
+          specSnapshotHash: "hash-1",
+          authorizedCategories: ["auth_permissions_secrets"],
+          authorizedCustomRules: ["no-billing"],
+        },
+        absoluteHumanRules: [
+          {
+            id: "rule-1",
+            description: "Always human for billing",
+            pathPatterns: ["billing/**"],
+            contentPattern: /BILLING_KEY/,
+          },
+        ],
+      },
+      circuitBreakers: [
+        {
+          active: false,
+          scope: "ticket",
+          ticketId: "T-1",
+          reason: "Cleared",
+        },
+      ],
+    };
+
+    assert.equal(isMergeGateCliPayload(validBase), true);
+    assert.equal(
+      isMergeGateCliPayload({
+        ...validBase,
+        pr: {
+          ...validBase.pr,
+          checks: [{ name: "ci/lint", conclusion: "pass", trustedSource: true }],
+        },
+        ci: { mode: "none", noCiAccepted: true },
+        redLine: {
+          policy: DEFAULT_RED_LINE_POLICY,
+          changeset: [{ path: "src/a.ts", status: "added" }],
+        },
+        circuitBreakers: undefined,
+      }),
+      true,
+    );
+
+    const invalidCases: readonly [string, unknown][] = [
+      ["non-object root", null],
+      ["non-positive epoch", { ...validBase, expectedEpoch: 0 }],
+      ["missing pr.headBranch", { ...validBase, pr: { ...validBase.pr, headBranch: "" } }],
+      ["invalid pr.state", { ...validBase, pr: { ...validBase.pr, state: "DRAFT" } }],
+      ["non-boolean pr.mergeable", { ...validBase, pr: { ...validBase.pr, mergeable: "yes" } }],
+      ["non-object check item", { ...validBase, pr: { ...validBase.pr, checks: [null] } }],
+      [
+        "empty check name",
+        {
+          ...validBase,
+          pr: { ...validBase.pr, checks: [{ name: " ", conclusion: "success", trustedSource: true }] },
+        },
+      ],
+      [
+        "invalid check conclusion",
+        {
+          ...validBase,
+          pr: { ...validBase.pr, checks: [{ name: "ci", conclusion: "ok", trustedSource: true }] },
+        },
+      ],
+      [
+        "non-boolean check trustedSource",
+        {
+          ...validBase,
+          pr: { ...validBase.pr, checks: [{ name: "ci", conclusion: "success", trustedSource: 1 }] },
+        },
+      ],
+      [
+        "empty optional check source",
+        {
+          ...validBase,
+          pr: {
+            ...validBase.pr,
+            checks: [{ name: "ci", conclusion: "success", trustedSource: true, source: "" }],
+          },
+        },
+      ],
+      ["non-array ci.requiredChecks", { ...validBase, ci: { mode: "required_checks", requiredChecks: "ci" } }],
+      ["empty entry in ci.requiredChecks", { ...validBase, ci: { mode: "required_checks", requiredChecks: [""] } }],
+      ["non-boolean ci.noCiAccepted", { ...validBase, ci: { mode: "none", noCiAccepted: "true" } }],
+      ["empty ci.noCiReason", { ...validBase, ci: { mode: "none", noCiAccepted: true, noCiReason: " " } }],
+      [
+        "non-boolean policy.blockWorkflowChanges",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: { ...validBase.redLine.policy, blockWorkflowChanges: "true" },
+          },
+        },
+      ],
+      [
+        "non-array policy.absoluteProtectedPaths",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: { ...validBase.redLine.policy, absoluteProtectedPaths: "infra/**" },
+          },
+        },
+      ],
+      [
+        "empty entry in policy.absoluteProtectedPaths",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: { ...validBase.redLine.policy, absoluteProtectedPaths: [""] },
+          },
+        },
+      ],
+      [
+        "non-object policy.categoryRules",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: { ...validBase.redLine.policy, categoryRules: null },
+          },
+        },
+      ],
+      [
+        "missing category in policy.categoryRules",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: {
+              ...validBase.redLine.policy,
+              categoryRules: { auth_permissions_secrets: "require_spec" },
+            },
+          },
+        },
+      ],
+      [
+        "unknown key in policy.categoryRules",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: {
+              ...validBase.redLine.policy,
+              categoryRules: { ...DEFAULT_RED_LINE_POLICY.categoryRules, unknown_cat: "allow" },
+            },
+          },
+        },
+      ],
+      [
+        "invalid enforcement in policy.categoryRules",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: {
+              ...validBase.redLine.policy,
+              categoryRules: {
+                ...DEFAULT_RED_LINE_POLICY.categoryRules,
+                auth_permissions_secrets: "block",
+              },
+            },
+          },
+        },
+      ],
+      [
+        "non-object policy.customRules",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: { ...validBase.redLine.policy, customRules: [] },
+          },
+        },
+      ],
+      [
+        "empty key in policy.customRules",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: { ...validBase.redLine.policy, customRules: { " ": "require_spec" } },
+          },
+        },
+      ],
+      [
+        "invalid enforcement in policy.customRules",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            policy: { ...validBase.redLine.policy, customRules: { custom1: "deny" } },
+          },
+        },
+      ],
+      [
+        "non-object changeset item",
+        { ...validBase, redLine: { ...validBase.redLine, changeset: [null] } },
+      ],
+      [
+        "empty changeset path",
+        { ...validBase, redLine: { ...validBase.redLine, changeset: [{ path: "", status: "added" }] } },
+      ],
+      [
+        "invalid changeset status",
+        { ...validBase, redLine: { ...validBase.redLine, changeset: [{ path: "a.ts", status: "copied" }] } },
+      ],
+      [
+        "renamed changeset missing oldPath",
+        { ...validBase, redLine: { ...validBase.redLine, changeset: [{ path: "a.ts", status: "renamed" }] } },
+      ],
+      [
+        "non-empty check on optional oldPath",
+        { ...validBase, redLine: { ...validBase.redLine, changeset: [{ path: "a.ts", status: "modified", oldPath: " " }] } },
+      ],
+      [
+        "non-string diffContent",
+        { ...validBase, redLine: { ...validBase.redLine, changeset: [{ path: "a.ts", status: "modified", diffContent: 123 }] } },
+      ],
+      [
+        "invalid declaredCategories entry",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            changeset: [{ path: "a.ts", status: "modified", declaredCategories: ["bogus"] }],
+          },
+        },
+      ],
+      [
+        "invalid matchedCustomRules entry",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            changeset: [{ path: "a.ts", status: "modified", matchedCustomRules: [""] }],
+          },
+        },
+      ],
+      [
+        "invalid specAuthorization non-object",
+        { ...validBase, redLine: { ...validBase.redLine, specAuthorization: "spec-1" } },
+      ],
+      [
+        "specAuthorization missing specSnapshotHash",
+        { ...validBase, redLine: { ...validBase.redLine, specAuthorization: { specId: "s1", specSnapshotHash: "" } } },
+      ],
+      [
+        "specAuthorization invalid authorizedCategories",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            specAuthorization: { specId: "s1", specSnapshotHash: "h1", authorizedCategories: ["bad"] },
+          },
+        },
+      ],
+      [
+        "specAuthorization invalid authorizedCustomRules",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            specAuthorization: { specId: "s1", specSnapshotHash: "h1", authorizedCustomRules: [123] },
+          },
+        },
+      ],
+      [
+        "non-array absoluteHumanRules",
+        { ...validBase, redLine: { ...validBase.redLine, absoluteHumanRules: "bad" } },
+      ],
+      [
+        "absoluteHumanRules item missing description",
+        { ...validBase, redLine: { ...validBase.redLine, absoluteHumanRules: [{ id: "r1", description: "" }] } },
+      ],
+      [
+        "absoluteHumanRules invalid pathPatterns",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            absoluteHumanRules: [{ id: "r1", description: "d", pathPatterns: [""] }],
+          },
+        },
+      ],
+      [
+        "absoluteHumanRules non-RegExp contentPattern (JSON object/string)",
+        {
+          ...validBase,
+          redLine: {
+            ...validBase.redLine,
+            absoluteHumanRules: [{ id: "r1", description: "d", contentPattern: {} }],
+          },
+        },
+      ],
+      [
+        "circuitBreakers non-object item",
+        { ...validBase, circuitBreakers: [null] },
+      ],
+      [
+        "circuitBreakers non-boolean active",
+        { ...validBase, circuitBreakers: [{ active: "yes", scope: "run", reason: "r" }] },
+      ],
+      [
+        "circuitBreakers invalid scope",
+        { ...validBase, circuitBreakers: [{ active: true, scope: "global", reason: "r" }] },
+      ],
+      [
+        "circuitBreakers empty reason",
+        { ...validBase, circuitBreakers: [{ active: true, scope: "run", reason: "" }] },
+      ],
+      [
+        "circuitBreakers empty optional ticketId",
+        { ...validBase, circuitBreakers: [{ active: true, scope: "ticket", ticketId: " ", reason: "r" }] },
+      ],
+    ];
+
+    for (const [label, candidate] of invalidCases) {
+      assert.equal(
+        isMergeGateCliPayload(candidate),
+        false,
+        `Expected isMergeGateCliPayload to reject: ${label}`,
+      );
     }
   });
 });

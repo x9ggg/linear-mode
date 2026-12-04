@@ -553,20 +553,16 @@ function applyPendingResolutions(
   let unchangedCount = 0;
 
   const updatedIntents = current.intents.map((entry): PendingIntentRecord => {
-    const probeResult =
-      entry.status === "pending"
-        ? resolutions.get(entry.idempotencyKey)
-        : undefined;
+    if (entry.status !== "pending") {
+      unchangedCount += 1;
+      return entry;
+    }
+    const probeResult = resolutions.get(entry.idempotencyKey);
     if (!probeResult) {
       unchangedCount += 1;
       return entry;
     }
-    const resolved = resolvePendingEntry(
-      entry as PendingIntent,
-      probeResult,
-      expectedEpoch,
-      now,
-    );
+    const resolved = resolvePendingEntry(entry, probeResult, expectedEpoch, now);
     if (resolved.status === "reconciled") {
       reconciled.push(resolved);
     } else {
