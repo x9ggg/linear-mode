@@ -9,6 +9,12 @@ import {
   deliverAuditDigestAndNotify,
   formatAuditDigestMarkdown,
 } from "../src/audit/digest.ts";
+import {
+  buildCapabilityMatrix,
+  buildDegradedAuditSection,
+  detectTransportMode,
+  evaluateAutoMergeEligibility,
+} from "../src/dispatch/native-fallback.ts";
 import { requestHumanPause } from "../src/orchestrator/pause-resume.ts";
 import {
   createInitialCircuitBreakerState,
@@ -2176,7 +2182,6 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     ];
 
     // Scenario A: investigation unlocks downstream, routed_human (with & without PR/summaries) + pre-existing human/cap/requiredHumanItems
-    let mixedCapFired = false;
     const mixed = await runMultiTicketScheduler({
       runId: "run-mixed",
       specId: "spec-mixed",
@@ -2226,6 +2231,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
           blockedBy: [],
           acceptanceCriteriaIds: ["AC-1"],
+          requiredRoles: ["Researcher"],
           status: "pending",
         },
         {
@@ -2234,6 +2240,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
           blockedBy: ["INV"],
           acceptanceCriteriaIds: ["AC-2"],
+          requiredRoles: ["Implementer"],
           status: "pending",
         },
         {
@@ -2242,6 +2249,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
           blockedBy: [],
           acceptanceCriteriaIds: ["AC-3"],
+          requiredRoles: ["Implementer"],
           status: "pending",
         },
         {
@@ -2250,6 +2258,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
           blockedBy: [],
           acceptanceCriteriaIds: ["AC-3"],
+          requiredRoles: ["Implementer"],
           status: "pending",
         },
         {
@@ -2271,10 +2280,11 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         },
         {
           ticketId: "BREAKER-NO-ROLES",
-          title: "Hits cli_capability without requiredRoles then ticket breaker without PR",
+          title: "Hits ticket breaker without PR",
           labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
           blockedBy: [],
           acceptanceCriteriaIds: ["AC-3"],
+          requiredRoles: ["Implementer"],
           status: "pending",
         },
       ],
@@ -2322,24 +2332,6 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
             verificationSummary: "Clean tests PASS",
           };
         }
-        if (
-          ticket.ticketId === "BREAKER-NO-ROLES" &&
-          !mixedCapFired
-        ) {
-          mixedCapFired = true;
-          return {
-            status: "circuit_breaker",
-            breaker: {
-              id: "cb-noop",
-              scope: "cli_capability",
-              code: "warn",
-              cli: "grok",
-              reason: "grok already disabled",
-              triggeredAt: "2026-12-04T17:30:00.000Z",
-            },
-            recoveryEntryPoint: "Fix grok",
-          };
-        }
         return {
           status: "circuit_breaker",
           breaker: {
@@ -2359,7 +2351,6 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       "AFTER-INV",
       "ROUTE-1",
       "ROUTE-2",
-      "BREAKER-NO-ROLES",
       "BREAKER-NO-ROLES",
     ]);
     assert.equal(mixed.auditDigest.closedInvestigations.length, 1);
@@ -2832,5 +2823,199 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
+  });
+
+  it("checks default execution roles and bounds capability retries when requiredRoles is omitted so scheduler never spins infinitely", async () => {
+    const roleRoutings: readonly RoleCapabilityRouting[] = [
+      { role: "Implementer", primaryCli: "codex", secondaryCli: "claude" },
+      { role: "Verifier", primaryCli: "grok" },
+    ];
+
+    // 1. selectFrontierTickets blocks a ticket omitting requiredRoles when a default execution role (Verifier) is blocked
+    const frontier = selectFrontierTickets(
+      [
+        {
+          ticketId: "OMIT-1",
+          title: "Omits requiredRoles",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-1"],
+          status: "pending",
+        },
+      ],
+      {
+        runHalted: false,
+        haltedTicketIds: [],
+        disabledCapabilities: [{ cli: "grok", reason: "grok offline" }],
+        events: [],
+      },
+      { roleRoutings },
+    );
+    assert.deepEqual(frontier.runnable, []);
+    assert.equal(frontier.blockedByCapability.length, 1);
+    assert.equal(frontier.blockedByCapability[0]?.ticketId, "OMIT-1");
+    assert.deepEqual(frontier.blockedByCapability[0]?.blockedRoles, ["Verifier"]);
+
+    // 2. Ticket omitting requiredRoles hits cli_capability with healthy secondary (retried once -> succeeds),
+    //    second omitting ticket hits repeated cli_capability even with fallback active -> bounded at 2 attempts (no infinite loop),
+    //    third omitting ticket hits Verifier cli_capability with no secondary -> immediately routed to human_queue on attempt 1!
+    const counts = new Map<string, number>();
+    const res = await runMultiTicketScheduler({
+      runId: "run-omit-roles-cap",
+      specId: "spec-omit-roles",
+      specTitle: "Omitted requiredRoles capability safety",
+      acceptanceCriteria: [
+        { id: "AC-1", description: "One" },
+        { id: "AC-2", description: "Two" },
+        { id: "AC-3", description: "Three" },
+      ],
+      baseBranch: "main",
+      initialBaseSha: "a".repeat(40),
+      roleRoutings,
+      tickets: [
+        {
+          ticketId: "OMIT-OK",
+          title: "Fallback works without explicit requiredRoles",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-1"],
+          status: "pending",
+        },
+        {
+          ticketId: "OMIT-REPEAT",
+          title: "Repeats cli_capability even after fallback",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-2"],
+          status: "pending",
+        },
+        {
+          ticketId: "OMIT-BLOCKED",
+          title: "Trips unfallbackable Verifier breaker while Implementer fallback is active",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-3"],
+          status: "pending",
+        },
+      ],
+      executeTicket: (ticket, ctx) => {
+        const count = (counts.get(ticket.ticketId) ?? 0) + 1;
+        counts.set(ticket.ticketId, count);
+        if (count > 3) {
+          throw new Error(`INFINITE_SPIN on ${ticket.ticketId}`);
+        }
+        if (ticket.ticketId === "OMIT-OK" && ctx.activeTiers.Implementer !== "secondary") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-omit-codex",
+              scope: "cli_capability",
+              code: "cli_quota_exhausted",
+              cli: "codex",
+              tier: "primary",
+              reason: "codex primary exhausted",
+              triggeredAt: "2026-12-04T18:00:00Z",
+            },
+            recoveryEntryPoint: "Fallback to claude",
+          };
+        }
+        if (ticket.ticketId === "OMIT-REPEAT") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: `cb-omit-repeat-${count}`,
+              scope: "cli_capability",
+              code: "cli_quota_exhausted",
+              cli: "codex",
+              tier: "primary",
+              reason: "repeated capability error",
+              triggeredAt: "2026-12-04T18:01:00Z",
+            },
+            recoveryEntryPoint: "Check Implementer CLIs",
+          };
+        }
+        if (ticket.ticketId === "OMIT-BLOCKED") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-omit-grok",
+              scope: "cli_capability",
+              code: "cli_binary_broken",
+              cli: "grok",
+              tier: "primary",
+              reason: "grok broken with no secondary",
+              triggeredAt: "2026-12-04T18:02:00Z",
+            },
+            recoveryEntryPoint: "Restore Verifier",
+          };
+        }
+        return {
+          status: "merged",
+          prNumber: 401,
+          headSha: "b".repeat(40),
+          landedSha: "c".repeat(40),
+          reviewSummary: "PASS",
+          verificationSummary: "PASS",
+        };
+      },
+    });
+
+    assert.equal(counts.get("OMIT-OK"), 2);
+    assert.equal(counts.get("OMIT-REPEAT"), 2);
+    assert.equal(counts.get("OMIT-BLOCKED"), 1);
+    assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-OK")?.status, "completed");
+    assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-REPEAT")?.status, "human_queue");
+    assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-BLOCKED")?.status, "human_queue");
+  });
+
+  it("propagates optional degradation section from runMultiTicketScheduler into Audit Digest and Markdown", async () => {
+    const transport = detectTransportMode({ env: { CLAUDECODE: "1" } });
+    const matrix = buildCapabilityMatrix({ transport });
+    const eligibility = evaluateAutoMergeEligibility({
+      matrix,
+      requestedMode: "full_auto",
+    });
+    const degradation = buildDegradedAuditSection({
+      matrix,
+      eligibility,
+      candidatePrsRoutedToHumanQueue: [
+        { ticketId: "D1", prNumber: 55, headSha: "d".repeat(40) },
+      ],
+      notes: ["Running outside Herdr with host-native subagent fallback"],
+    });
+
+    const result = await runMultiTicketScheduler({
+      runId: "run-sched-degraded",
+      specId: "spec-degraded",
+      specTitle: "Degraded transport scheduler run",
+      acceptanceCriteria: [{ id: "AC-1", description: "Candidate PR routed" }],
+      baseBranch: "main",
+      initialBaseSha: "a".repeat(40),
+      degradation,
+      tickets: [
+        {
+          ticketId: "D1",
+          title: "Deliver candidate PR",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-1"],
+          status: "pending",
+        },
+      ],
+      executeTicket: () => ({
+        status: "routed_human",
+        reason: eligibility.reason,
+        recoveryEntryPoint: "Merge PR #55 via Human Queue",
+        prNumber: 55,
+      }),
+    });
+
+    assert.ok(result.auditDigest.degradation);
+    assert.equal(result.auditDigest.degradation.degraded, true);
+    assert.equal(result.auditDigest.degradation.transportMode, "host-native-subagent");
+    assert.equal(result.auditDigest.degradation.host, "claude-code");
+    assert.equal(result.auditDigest.degradation.effectiveLandingMode, "candidate_pr_only");
+    assert.match(result.auditDigestMarkdown, /## Transport Mode & Degradation Summary/);
+    assert.match(result.auditDigestMarkdown, /PR #55/);
   });
 });

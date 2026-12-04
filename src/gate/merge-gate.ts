@@ -9,7 +9,14 @@ import {
   type ReviewRoundRecord,
   type RoundEvaluationResult,
 } from "../ledger/ledger.ts";
-import { type CheckpointStore, loadCheckpoint } from "../state/checkpoint.ts";
+import {
+  type CheckpointStore,
+  hasNonEmptyStrings,
+  isEnumString,
+  isPlainRecord,
+  isPositiveInteger,
+  loadCheckpoint,
+} from "../state/checkpoint.ts";
 import {
   buildIdempotencyKey,
   executeIdempotentWrite,
@@ -1457,4 +1464,232 @@ export async function runSafePostMergeCleanup(
     evidenceIntact: artifacts.evidenceIntact,
     errors,
   };
+}
+
+export interface MergeGateCliPayload {
+  readonly expectedEpoch: number;
+  readonly candidate: MergeGateCandidate;
+  readonly pr: PullRequestSnapshot;
+  readonly ci: CiGateConfig;
+  readonly redLine: MergeGateRedLineInput;
+  readonly circuitBreakers?: readonly CircuitBreakerSignal[];
+}
+
+const PR_STATE_SET = new Set<string>(["OPEN", "QUEUED", "MERGED", "CLOSED"]);
+const CI_CONCLUSION_SET = new Set<string>([
+  "success",
+  "pass",
+  "failure",
+  "skipped",
+  "pending",
+  "cancelled",
+  "timed_out",
+  "neutral",
+]);
+const RED_LINE_CATEGORY_LIST: readonly string[] = [
+  "auth_permissions_secrets",
+  "destructive_db_migration",
+  "production_deploy_pipeline",
+  "breaking_external_api",
+  "new_paid_dependency",
+];
+const RED_LINE_CATEGORY_SET = new Set<string>(RED_LINE_CATEGORY_LIST);
+const RED_LINE_ENFORCEMENT_SET = new Set<string>([
+  "allow",
+  "require_spec",
+  "always_human",
+]);
+const FILE_CHANGE_STATUS_SET = new Set<string>([
+  "added",
+  "modified",
+  "deleted",
+  "renamed",
+]);
+const BREAKER_SCOPE_SET = new Set<string>(["ticket", "cli_capability", "run"]);
+
+function isOptionalValue(
+  value: unknown,
+  check: (entry: unknown) => boolean,
+): boolean {
+  return value === undefined || check(value);
+}
+
+function isNonEmptyStringArray(value: unknown): boolean {
+  return Array.isArray(value) && value.every(isNonEmptyString);
+}
+
+function isEnumArray(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every((entry) => isEnumString(entry, allowed))
+  );
+}
+
+function isMergeGateCandidateShape(value: unknown): value is MergeGateCandidate {
+  return (
+    isPlainRecord(value) &&
+    isPositiveInteger(value.round) &&
+    hasNonEmptyStrings(value, [
+      "runId",
+      "ticketId",
+      "expectedHeadSha",
+      "expectedBaseBranch",
+      "expectedBaseRefOid",
+    ])
+  );
+}
+
+function isCiCheckRunShape(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    isNonEmptyString(value.name) &&
+    isEnumString(value.conclusion, CI_CONCLUSION_SET) &&
+    typeof value.trustedSource === "boolean" &&
+    isOptionalValue(value.source, isNonEmptyString)
+  );
+}
+
+function isPullRequestSnapshotShape(value: unknown): value is PullRequestSnapshot {
+  return (
+    isPlainRecord(value) &&
+    isPositiveInteger(value.prNumber) &&
+    hasNonEmptyStrings(value, [
+      "headBranch",
+      "headSha",
+      "baseBranch",
+      "baseRefOid",
+    ]) &&
+    isEnumString(value.state, PR_STATE_SET) &&
+    typeof value.mergeable === "boolean" &&
+    Array.isArray(value.checks) &&
+    value.checks.every(isCiCheckRunShape)
+  );
+}
+
+function isCiGateConfigShape(value: unknown): value is CiGateConfig {
+  return (
+    isPlainRecord(value) &&
+    (value.mode === "required_checks" || value.mode === "none") &&
+    isOptionalValue(value.requiredChecks, isNonEmptyStringArray) &&
+    isOptionalValue(value.noCiAccepted, (entry) => typeof entry === "boolean") &&
+    isOptionalValue(value.noCiReason, isNonEmptyString)
+  );
+}
+
+function isCategoryRulesShape(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    RED_LINE_CATEGORY_LIST.every((cat) =>
+      isEnumString(value[cat], RED_LINE_ENFORCEMENT_SET),
+    ) &&
+    Object.keys(value).every((key) => RED_LINE_CATEGORY_SET.has(key))
+  );
+}
+
+function isCustomRulesShape(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    Object.entries(value).every(
+      ([key, val]) =>
+        isNonEmptyString(key) && isEnumString(val, RED_LINE_ENFORCEMENT_SET),
+    )
+  );
+}
+
+function isRedLinePolicyShape(value: unknown): value is RedLinePolicy {
+  return (
+    isPlainRecord(value) &&
+    typeof value.blockWorkflowChanges === "boolean" &&
+    isNonEmptyStringArray(value.absoluteProtectedPaths) &&
+    isCategoryRulesShape(value.categoryRules) &&
+    isCustomRulesShape(value.customRules)
+  );
+}
+
+function isChangesetMetadataValid(value: Record<string, unknown>): boolean {
+  return (
+    isOptionalValue(value.diffContent, (entry) => typeof entry === "string") &&
+    isOptionalValue(value.declaredCategories, (entry) =>
+      isEnumArray(entry, RED_LINE_CATEGORY_SET),
+    ) &&
+    isOptionalValue(value.matchedCustomRules, isNonEmptyStringArray)
+  );
+}
+
+function isChangesetFileShape(value: unknown): boolean {
+  if (
+    !isPlainRecord(value) ||
+    !isNonEmptyString(value.path) ||
+    !isEnumString(value.status, FILE_CHANGE_STATUS_SET)
+  ) {
+    return false;
+  }
+  const validOldPath =
+    value.status === "renamed"
+      ? isNonEmptyString(value.oldPath)
+      : isOptionalValue(value.oldPath, isNonEmptyString);
+  return validOldPath && isChangesetMetadataValid(value);
+}
+
+function isSpecAuthorizationShape(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    hasNonEmptyStrings(value, ["specId", "specSnapshotHash"]) &&
+    isOptionalValue(value.authorizedCategories, (entry) =>
+      isEnumArray(entry, RED_LINE_CATEGORY_SET),
+    ) &&
+    isOptionalValue(value.authorizedCustomRules, isNonEmptyStringArray)
+  );
+}
+
+function isAbsoluteHumanRuleShape(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    hasNonEmptyStrings(value, ["id", "description"]) &&
+    isOptionalValue(value.pathPatterns, isNonEmptyStringArray) &&
+    isOptionalValue(value.contentPattern, (entry) => entry instanceof RegExp)
+  );
+}
+
+function isMergeGateRedLineShape(value: unknown): value is MergeGateRedLineInput {
+  return (
+    isPlainRecord(value) &&
+    isRedLinePolicyShape(value.policy) &&
+    Array.isArray(value.changeset) &&
+    value.changeset.every(isChangesetFileShape) &&
+    isOptionalValue(value.specAuthorization, isSpecAuthorizationShape) &&
+    isOptionalValue(
+      value.absoluteHumanRules,
+      (entry) => Array.isArray(entry) && entry.every(isAbsoluteHumanRuleShape),
+    )
+  );
+}
+
+function isCircuitBreakerSignalShape(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    typeof value.active === "boolean" &&
+    isEnumString(value.scope, BREAKER_SCOPE_SET) &&
+    isNonEmptyString(value.reason) &&
+    isOptionalValue(value.ticketId, isNonEmptyString)
+  );
+}
+
+export function isMergeGateCliPayload(raw: unknown): raw is MergeGateCliPayload {
+  return (
+    isPlainRecord(raw) &&
+    isPositiveInteger(raw.expectedEpoch) &&
+    isMergeGateCandidateShape(raw.candidate) &&
+    isPullRequestSnapshotShape(raw.pr) &&
+    isCiGateConfigShape(raw.ci) &&
+    isMergeGateRedLineShape(raw.redLine) &&
+    isOptionalValue(
+      raw.circuitBreakers,
+      (entry) =>
+        Array.isArray(entry) && entry.every(isCircuitBreakerSignalShape),
+    )
+  );
 }

@@ -16,6 +16,12 @@ import {
   type RoleSpawnSpec,
   type SpawnedSubagentHandle,
 } from "../src/dispatch/herdr-patmat.ts";
+import {
+  buildCapabilityMatrix,
+  detectTransportMode,
+  type NativeSubagentRequest,
+  type NativeSubagentRunner,
+} from "../src/dispatch/native-fallback.ts";
 import { loadRunLedger, openReviewRound } from "../src/ledger/ledger.ts";
 import {
   buildUbModeDisciplineContext,
@@ -4400,6 +4406,547 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       if (emptyActorsRes.status === "circuit_breaker") {
         assert.equal(emptyActorsRes.code, "invalid_premise_attack");
       }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves inherit-parent cli, model, afkArgs, and reasoningBudget from parentSession across primary and secondary tier fallback dispatches", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-single-inherit-"));
+    try {
+      const baseSha = "1".repeat(40);
+      const headSha = "2".repeat(40);
+      const baseConfig = makeTestConfig();
+      const inheritTier = {
+        cli: "inherit-parent",
+        model: "inherit-parent",
+        reasoningBudget: "inherit-parent" as const,
+        afkArgs: "inherit-parent" as const,
+      };
+      const config: LinearModeConfig = {
+        ...baseConfig,
+        roles: {
+          ...baseConfig.roles,
+          Researcher: {
+            primary: inheritTier,
+            secondary: baseConfig.roles.Researcher.secondary,
+          },
+          Implementer: {
+            primary: {
+              ...baseConfig.roles.Implementer.primary,
+              cli: "codex",
+              model: "gpt-5.4",
+            },
+            secondary: inheritTier,
+          },
+          Reviewer: [
+            {
+              seatId: "rev-1",
+              primary: inheritTier,
+              secondary: baseConfig.roles.Reviewer[0]!.secondary,
+            },
+          ],
+          Verifier: [
+            {
+              seatId: "ver-1",
+              primary: inheritTier,
+              secondary: baseConfig.roles.Verifier[0]!.secondary,
+            },
+          ],
+        },
+      };
+
+      const paths = resolveRunStatePaths({ runId: "run-inherit-parent", stateRoot });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T16:30:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+
+      const gh = createFakeGh();
+      const { remote } = makeRemoteAdapter(gh, baseSha);
+      const evidencePath = join(paths.evidenceDir, "inherit-ver.log");
+      writeFileSync(evidencePath, "PASS\n", "utf8");
+
+      const spawnedSpecs: RoleSpawnSpec[] = [];
+      let implCalls = 0;
+
+      const res = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, {
+          executionMode: "candidate_pr_only",
+        }),
+        config,
+        store,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        parentSession: {
+          cli: "claude",
+          model: "claude-opus-4-6",
+          afkArgs: ["--dangerously-skip-permissions"],
+          reasoningBudget: "xhigh",
+        },
+        ticket: {
+          ticketId: "t-inherit",
+          title: "Inherit parent config",
+          body: "Verify inherit-parent propagation",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        tierFallback: {
+          buildMode: ({ cwd }) => ({
+            track: "soft",
+            handoff: {
+              schemaVersion: 1,
+              mode: "soft",
+              pointerOnly: true,
+              runId: "run-inherit-parent",
+              role: "Implementer",
+              ticketId: "t-inherit",
+              fromTier: "primary",
+              toTier: "secondary",
+              reason: "primary exhausted",
+              progressSummary: "Hand off to secondary",
+              nextSteps: ["Finish implementation"],
+              artifactPointers: [],
+              resumeTarget: { kind: "workspace", workspaceRef: cwd },
+              createdAt: "2026-12-04T16:30:00.000Z",
+            },
+          }),
+        },
+        transport: {
+          spawn: (spec) => {
+            spawnedSpecs.push(spec);
+            return {
+              agentId: spec.fullName,
+              fullName: spec.fullName,
+              paneId: `w1:p-${spawnedSpecs.length}`,
+              creatorPaneId: spec.creatorPaneId,
+            };
+          },
+          sendTask: () => ({ askId: `ask-${spawnedSpecs.length}` }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/t-inherit.md",
+                  interfaceDesignSummary: "Clean interface",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              implCalls += 1;
+              if (implCalls === 1) {
+                return {
+                  completed: false,
+                  timedOut: false,
+                  state: "blocked",
+                  error: "primary quota hit",
+                };
+              }
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: "ticket/t-inherit",
+                  headSha,
+                  changeset: [{ path: "src/app.ts", status: "modified" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "implement", reason: "done" }],
+                }),
+              };
+            }
+            if (handle.fullName.includes(":rev-1:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId: "run-inherit-parent",
+                  ticketId: "t-inherit",
+                  round: 1,
+                  headSha,
+                  seatId: "rev-1",
+                  role: "Reviewer",
+                  verdict: "PASS",
+                  summary: "Looks good",
+                  defects: [],
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId: "run-inherit-parent",
+                ticketId: "t-inherit",
+                round: 1,
+                headSha,
+                seatId: "ver-1",
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "Tests pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: headSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidencePath] },
+                  ],
+                },
+              }),
+            };
+          },
+        },
+        remote,
+        workspace: {
+          repoDir: "/tmp/mock-inherit-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: "/tmp/wt-inherit",
+            branchName: "ticket/t-inherit",
+            registeredWorktree: { runId: "run-inherit-parent", worktreePath: "/tmp/wt-inherit" },
+          }),
+          prepareVerifierCheckout: ({ headSha: sha }) => ({
+            cwd: "/tmp/ver-inherit",
+            checkoutState: {
+              checkoutSha: sha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        },
+        toolProbe: { isInstalled: () => true },
+      });
+
+      assert.equal(res.status, "candidate_pr_ready");
+
+      // Researcher (primary inherit-parent)
+      const resSpec = spawnedSpecs.find((s) => s.role === "Researcher")!;
+      assert.equal(resSpec.cli, "claude");
+      assert.equal(resSpec.model, "claude-opus-4-6");
+      assert.deepEqual(resSpec.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+      ]);
+
+      // Implementer attempt 1 (explicit codex/gpt-5.4 must NOT be overwritten)
+      const implSpecs = spawnedSpecs.filter((s) => s.role === "Implementer");
+      assert.equal(implSpecs.length, 2);
+      assert.equal(implSpecs[0]!.cli, "codex");
+      assert.equal(implSpecs[0]!.model, "gpt-5.4");
+
+      // Implementer attempt 2 (secondary tier fallback inherit-parent)
+      assert.equal(implSpecs[1]!.cli, "claude");
+      assert.equal(implSpecs[1]!.model, "claude-opus-4-6");
+      assert.deepEqual(implSpecs[1]!.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+      ]);
+
+      // Reviewer (inherit-parent + read-only sandbox for resolved claude CLI)
+      const revSpec = spawnedSpecs.find((s) => s.role === "Reviewer")!;
+      assert.equal(revSpec.cli, "claude");
+      assert.equal(revSpec.model, "claude-opus-4-6");
+      assert.deepEqual(revSpec.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+        "--permission-mode",
+        "plan",
+      ]);
+
+      // Verifier (inherit-parent)
+      const verSpec = spawnedSpecs.find((s) => s.role === "Verifier")!;
+      assert.equal(verSpec.cli, "claude");
+      assert.equal(verSpec.model, "claude-opus-4-6");
+      assert.deepEqual(verSpec.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+      ]);
+
+      // Run Ledger requiredSeats recorded resolved cli & model (never literal "inherit-parent")
+      const ledger = loadRunLedger(store);
+      assert.deepEqual(
+        ledger.rounds[0]!.contract.requiredSeats.map((s) => ({
+          seatId: s.seatId,
+          cli: s.cli,
+          model: s.model,
+        })),
+        [
+          { seatId: "rev-1", cli: "claude", model: "claude-opus-4-6" },
+          { seatId: "ver-1", cli: "claude", model: "claude-opus-4-6" },
+        ],
+      );
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("dispatches roles via dispatchNativeSubagent when nativeFallback is provided and enforces candidate_pr_only when auto-merge safeguards are missing", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-single-native-"));
+    try {
+      const baseSha = "3".repeat(40);
+      const headSha = "4".repeat(40);
+      const config = makeTestConfig();
+
+      const makeNativeHarness = (
+        runId: string,
+        matrixOverrides?: Parameters<typeof buildCapabilityMatrix>[0]["overrides"],
+        failResearch?: boolean,
+      ) => {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-04T17:00:00.000Z",
+        });
+        initCheckpoint(store, {
+          holderId: "coord",
+          tier: "primary",
+          budget: createRunBudgetState({
+            limits: {
+              maxRunWallClockMs: 600_000,
+              maxRunSubagentSpawns: 20,
+              maxTicketWallClockMs: 300_000,
+              maxTicketSubagentSpawns: 20,
+            },
+            startedAtMs: 1_000,
+          }),
+        });
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const evidencePath = join(paths.evidenceDir, "native-ver.log");
+        writeFileSync(evidencePath, "PASS\n", "utf8");
+        const requests: NativeSubagentRequest[] = [];
+        const matrix = buildCapabilityMatrix({
+          transport: detectTransportMode({ env: { CLAUDECODE: "1" } }),
+          ...(matrixOverrides !== undefined ? { overrides: matrixOverrides } : {}),
+        });
+        const runner: NativeSubagentRunner = {
+          invoke: (request) => {
+            requests.push(request);
+            if (request.role === "Researcher") {
+              if (failResearch) {
+                return { ok: false, error: "host subagent crashed" };
+              }
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  researchNotesPath: "docs/research/native.md",
+                  interfaceDesignSummary: "Native subagent design",
+                }),
+              };
+            }
+            if (request.role === "Implementer") {
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  headBranch: `ticket/${runId}`,
+                  headSha,
+                  changeset: [{ path: "src/native.ts", status: "added" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "implement", reason: "native slice" }],
+                }),
+              };
+            }
+            if (request.role === "Reviewer") {
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  runId,
+                  ticketId: "t-native",
+                  round: 1,
+                  headSha,
+                  seatId: request.taskTag.seat,
+                  role: "Reviewer",
+                  verdict: "PASS",
+                  summary: "Review PASS",
+                  defects: [],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              output: JSON.stringify({
+                runId,
+                ticketId: "t-native",
+                round: 1,
+                headSha,
+                seatId: request.taskTag.seat,
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "Verify PASS",
+                defects: [],
+                evidence: {
+                  checkoutSha: headSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidencePath] },
+                  ],
+                },
+              }),
+            };
+          },
+        };
+        const workspace: SingleTicketWorkspaceAdapter = {
+          repoDir: "/tmp/mock-native-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: `/tmp/wt-${runId}`,
+            branchName: `ticket/${runId}`,
+            registeredWorktree: { runId, worktreePath: `/tmp/wt-${runId}` },
+          }),
+          prepareVerifierCheckout: ({ headSha: sha }) => ({
+            cwd: `/tmp/ver-${runId}`,
+            checkoutState: {
+              checkoutSha: sha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        };
+        return { store, remote, matrix, runner, requests, workspace };
+      };
+
+      // 1. Degraded native host with full_auto requested MUST lock to candidate_pr_only and never merge
+      const degraded = makeNativeHarness("run-native-degraded");
+      let mergeCalled = false;
+      const guardedRemote: SingleTicketRemoteAdapter = {
+        ...degraded.remote,
+        mergePullRequest: (cmd) => {
+          mergeCalled = true;
+          return degraded.remote.mergePullRequest(cmd);
+        },
+      };
+      const degradedRes = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
+        config,
+        store: degraded.store,
+        expectedEpoch: 1,
+        creatorPaneId: "native-host",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-native",
+          title: "Native fallback ticket",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        nativeFallback: { matrix: degraded.matrix, runner: degraded.runner },
+        remote: guardedRemote,
+        workspace: degraded.workspace,
+        toolProbe: { isInstalled: () => true },
+        nowMs: () => 2_000,
+      });
+
+      assert.equal(degradedRes.status, "candidate_pr_ready");
+      assert.equal(mergeCalled, false);
+      assert.ok(degraded.requests.length >= 4);
+      assert.ok(degraded.requests.every((r) => r.host === "claude-code"));
+      assert.ok(degraded.requests.every((r) => r.gitHubWriteTokensStripped && r.env.GH_TOKEN === undefined));
+      assert.ok(
+        degraded.requests
+          .filter((r) => r.role === "Reviewer")
+          .every((r) => r.readOnlyRequested && r.readOnlyEnforced),
+      );
+      assert.ok(
+        degradedRes.actionLog.some(
+          (entry) =>
+            entry.action === "stop_candidate_pr_only" &&
+            entry.reason.includes("Unattended auto-merge refused"),
+        ),
+      );
+
+      // 2. Native subagent execution failure increments techRetries and returns circuit_breaker
+      const failing = makeNativeHarness("run-native-fail", undefined, true);
+      const failRes = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
+        config,
+        store: failing.store,
+        expectedEpoch: 1,
+        creatorPaneId: "native-host",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-native",
+          title: "Native failure",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        nativeFallback: { matrix: failing.matrix, runner: failing.runner },
+        remote: failing.remote,
+        workspace: failing.workspace,
+        toolProbe: { isInstalled: () => true },
+        nowMs: () => 2_000,
+      });
+      assert.equal(failRes.status, "circuit_breaker");
+      if (failRes.status === "circuit_breaker") {
+        assert.equal(failRes.code, "execution_failed");
+        assert.equal(failRes.reason, "host subagent crashed");
+      }
+      assert.equal(
+        loadCheckpoint(failing.store).budget?.tickets["t-native"]?.techRetries,
+        1,
+      );
+
+      // 3. Native host with all auto-merge safeguards verified permits full_auto Merge Gate landing
+      const eligible = makeNativeHarness("run-native-eligible", {
+        crossVendorBlindReview: true,
+        paneHardExhaustionTakeover: true,
+        independentProcessCancel: true,
+      });
+      const eligibleRes = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
+        config,
+        store: eligible.store,
+        expectedEpoch: 1,
+        creatorPaneId: "native-host",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-native",
+          title: "Native eligible auto-merge",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        nativeFallback: { matrix: eligible.matrix, runner: eligible.runner },
+        remote: eligible.remote,
+        workspace: eligible.workspace,
+        toolProbe: { isInstalled: () => true },
+        nowMs: () => 2_000,
+      });
+      assert.equal(eligibleRes.status, "merged");
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }

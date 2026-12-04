@@ -1,12 +1,13 @@
 import type { AgentLifecycleState } from "../domain/types.ts";
 import { isNonEmptyString } from "../ledger/ledger.ts";
+import { isPlainRecord } from "../state/checkpoint.ts";
 
-const VALID_AGENT_STATES = new Set<string>([
-  "idle",
-  "working",
-  "blocked",
-  "done",
-  "unknown",
+const VALID_AGENT_STATES: ReadonlyMap<string, AgentLifecycleState> = new Map([
+  ["idle", "idle"],
+  ["working", "working"],
+  ["blocked", "blocked"],
+  ["done", "done"],
+  ["unknown", "unknown"],
 ]);
 
 const DEFAULT_SOFT_WARNING_THRESHOLD_PERCENT = 80;
@@ -163,6 +164,25 @@ function validatePercentOption(
   }
 }
 
+function validateHealthTimings(
+  elapsedSinceLastProgressMs: number,
+  turnTimeoutMs: number,
+): void {
+  if (
+    !Number.isFinite(elapsedSinceLastProgressMs) ||
+    elapsedSinceLastProgressMs < 0
+  ) {
+    throw new HealthValidationError(
+      "elapsedSinceLastProgressMs must be a finite non-negative number",
+    );
+  }
+  if (!Number.isFinite(turnTimeoutMs) || turnTimeoutMs <= 0) {
+    throw new HealthValidationError(
+      "turnTimeoutMs must be a strictly positive finite number",
+    );
+  }
+}
+
 function validateHealthObservation(obs: AgentHealthObservation): void {
   if (!isNonEmptyString(obs.cli)) {
     throw new HealthValidationError("cli must be a non-empty string");
@@ -170,25 +190,149 @@ function validateHealthObservation(obs: AgentHealthObservation): void {
   if (!VALID_AGENT_STATES.has(obs.state)) {
     throw new HealthValidationError(`Invalid agent lifecycle state "${String(obs.state)}"`);
   }
-  if (
-    !Number.isFinite(obs.elapsedSinceLastProgressMs) ||
-    obs.elapsedSinceLastProgressMs < 0
-  ) {
-    throw new HealthValidationError(
-      "elapsedSinceLastProgressMs must be a finite non-negative number",
-    );
-  }
-  if (!Number.isFinite(obs.turnTimeoutMs) || obs.turnTimeoutMs <= 0) {
-    throw new HealthValidationError(
-      "turnTimeoutMs must be a strictly positive finite number",
-    );
-  }
+  validateHealthTimings(obs.elapsedSinceLastProgressMs, obs.turnTimeoutMs);
   validatePercentOption("contextUsagePercent", obs.contextUsagePercent, 0);
   validatePercentOption(
     "softWarningThresholdPercent",
     obs.softWarningThresholdPercent,
     1,
   );
+}
+
+function parseRequiredField<T>(
+  value: unknown,
+  guard: (candidate: unknown) => candidate is T,
+  errorMessage: string,
+): T {
+  if (!guard(value)) {
+    throw new HealthValidationError(errorMessage);
+  }
+  return value;
+}
+
+function parseOptionalField<T>(
+  value: unknown,
+  guard: (candidate: unknown) => candidate is T,
+  errorMessage: string,
+): T | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return parseRequiredField(value, guard, errorMessage);
+}
+
+function isStringValue(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function isBooleanValue(value: unknown): value is boolean {
+  return typeof value === "boolean";
+}
+
+function isNumberValue(value: unknown): value is number {
+  return typeof value === "number";
+}
+
+function isExitCodeValue(value: unknown): value is number | null {
+  return (
+    value === null || (typeof value === "number" && Number.isSafeInteger(value))
+  );
+}
+
+function parseHealthCoreFields(raw: Record<string, unknown>): {
+  readonly cli: string;
+  readonly state: AgentLifecycleState;
+  readonly paneOutput: string;
+  readonly elapsedSinceLastProgressMs: number;
+  readonly turnTimeoutMs: number;
+} {
+  const cli = parseRequiredField(
+    raw.cli,
+    isNonEmptyString,
+    "cli must be a non-empty string",
+  );
+  const state =
+    typeof raw.state === "string"
+      ? VALID_AGENT_STATES.get(raw.state)
+      : undefined;
+  if (state === undefined) {
+    throw new HealthValidationError(
+      `Invalid agent lifecycle state "${String(raw.state)}"`,
+    );
+  }
+  const paneOutput = parseRequiredField(
+    raw.paneOutput,
+    isStringValue,
+    "paneOutput must be a string",
+  );
+  const elapsedSinceLastProgressMs = parseRequiredField(
+    raw.elapsedSinceLastProgressMs,
+    isNumberValue,
+    "elapsedSinceLastProgressMs must be a finite non-negative number",
+  );
+  const turnTimeoutMs = parseRequiredField(
+    raw.turnTimeoutMs,
+    isNumberValue,
+    "turnTimeoutMs must be a strictly positive finite number",
+  );
+  validateHealthTimings(elapsedSinceLastProgressMs, turnTimeoutMs);
+  return {
+    cli,
+    state,
+    paneOutput,
+    elapsedSinceLastProgressMs,
+    turnTimeoutMs,
+  };
+}
+
+export function parseAgentHealthObservation(
+  raw: unknown,
+): AgentHealthObservation {
+  if (!isPlainRecord(raw)) {
+    throw new HealthValidationError("Agent health observation must be a JSON object");
+  }
+  const core = parseHealthCoreFields(raw);
+  const cliStderr = parseOptionalField(
+    raw.cliStderr,
+    isStringValue,
+    "cliStderr must be a string",
+  );
+  const exitCode = parseOptionalField(
+    raw.exitCode,
+    isExitCodeValue,
+    "exitCode must be an integer or null",
+  );
+  const canStillOutput = parseOptionalField(
+    raw.canStillOutput,
+    isBooleanValue,
+    "canStillOutput must be a boolean",
+  );
+  const contextUsagePercent = parseOptionalField(
+    raw.contextUsagePercent,
+    isNumberValue,
+    "contextUsagePercent must be a finite number",
+  );
+  const softWarningThresholdPercent = parseOptionalField(
+    raw.softWarningThresholdPercent,
+    isNumberValue,
+    "softWarningThresholdPercent must be a finite number",
+  );
+  validatePercentOption("contextUsagePercent", contextUsagePercent, 0);
+  validatePercentOption(
+    "softWarningThresholdPercent",
+    softWarningThresholdPercent,
+    1,
+  );
+  return {
+    ...core,
+    ...(cliStderr !== undefined ? { cliStderr } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(canStillOutput !== undefined ? { canStillOutput } : {}),
+    ...(contextUsagePercent !== undefined ? { contextUsagePercent } : {}),
+    ...(softWarningThresholdPercent !== undefined
+      ? { softWarningThresholdPercent }
+      : {}),
+  };
 }
 
 function extractCliSignalText(obs: AgentHealthObservation): string {

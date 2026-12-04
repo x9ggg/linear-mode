@@ -848,10 +848,10 @@ export async function runSmokeVerification(
 
     if (requireLiveHerdr) {
       const tabOk =
-        !inHerdrEnv ||
-        (liveTabExercise !== undefined &&
-          liveTabExercise.matchedHeadSha &&
-          liveTabExercise.tabClosed);
+        inHerdrEnv &&
+        liveTabExercise !== undefined &&
+        liveTabExercise.matchedHeadSha &&
+        liveTabExercise.tabClosed;
       const notifyOk = !liveNotify || notificationSent;
       const liveOk =
         cliProbes.herdrAvailable &&
@@ -861,7 +861,7 @@ export async function runSmokeVerification(
       stages.push({
         stage: "herdr_patmat_live",
         ok: liveOk,
-        detail: `herdrAvailable=${String(cliProbes.herdrAvailable)}, patmatAvailable=${String(cliProbes.patmatAvailable)}, herdrEnv=${String(inHerdrEnv)}, tabExercise=${liveTabExercise !== undefined ? liveTabExercise.detail : "skipped"}, notificationSent=${String(notificationSent)}`,
+        detail: `herdrAvailable=${String(cliProbes.herdrAvailable)}, patmatAvailable=${String(cliProbes.patmatAvailable)}, herdrEnv=${String(inHerdrEnv)}, tabExercise=${liveTabExercise !== undefined ? liveTabExercise.detail : "skipped (requires HERDR_ENV=1)"}, notificationSent=${String(notificationSent)}`,
       });
     } else {
       stages.push({

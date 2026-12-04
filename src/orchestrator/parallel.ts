@@ -3,6 +3,7 @@ import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
 import type { CheckpointStore, ModelTierLevel } from "../state/checkpoint.ts";
 import { isRunPaused } from "./pause-resume.ts";
 import {
+  canRetryTicketAfterCapabilityBreaker,
   type CircuitBreakerEvent,
   type CircuitBreakerState,
   createInitialCircuitBreakerState,
@@ -323,6 +324,7 @@ interface ParallelExecutionEntry {
 interface ParallelRunState {
   readonly ticketMap: Map<string, ParallelTicketNode>;
   readonly requeueCounts: Map<string, number>;
+  readonly capabilityFallbackRetried: Set<string>;
   breakerState: CircuitBreakerState;
   currentBaseSha: string;
   pausedDuringRun: boolean;
@@ -408,15 +410,27 @@ function recordBreakerInParallelState(
     roleRoutings,
   );
   state.breakerState = evaluated.nextState;
-  if (evaluated.scope !== "run") {
-    state.ticketMap.set(ticket.ticketId, {
-      ...ticket,
-      status: "circuit_breaker",
-      humanReason: breaker.reason,
-      recoveryEntryPoint,
-      ...(prNumber !== undefined ? { prNumber } : {}),
-    });
+  if (evaluated.scope === "run") {
+    return;
   }
+  if (
+    evaluated.scope === "cli_capability" &&
+    canRetryTicketAfterCapabilityBreaker(
+      ticket,
+      evaluated,
+      state.capabilityFallbackRetried,
+    )
+  ) {
+    state.capabilityFallbackRetried.add(ticket.ticketId);
+    return;
+  }
+  state.ticketMap.set(ticket.ticketId, {
+    ...ticket,
+    status: "circuit_breaker",
+    humanReason: breaker.reason,
+    recoveryEntryPoint,
+    ...(prNumber !== undefined ? { prNumber } : {}),
+  });
 }
 
 function applyNonMergeWorktreeResult(
@@ -606,6 +620,7 @@ export async function runParallelFrontier(
       options.tickets.map((ticket) => [ticket.ticketId, { ...ticket }]),
     ),
     requeueCounts: new Map(),
+    capabilityFallbackRetried: new Set(),
     breakerState: initialBreakerState,
     currentBaseSha: options.initialBaseSha,
     pausedDuringRun: false,

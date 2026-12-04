@@ -15,6 +15,7 @@ import {
   type SpecLifecycleStatus,
   type TicketVerdictSummary,
 } from "../audit/digest.ts";
+import type { DegradedAuditSection } from "../dispatch/native-fallback.ts";
 import type { CircuitBreakerScope, RoleName } from "../domain/types.ts";
 import {
   isNonEmptyString,
@@ -320,6 +321,7 @@ export interface RunMultiTicketSchedulerOptions {
   readonly now?: () => string;
   readonly checkpointStore?: CheckpointStore;
   readonly checkPaused?: () => boolean;
+  readonly degradation?: DegradedAuditSection;
 }
 
 export interface SchedulerRunResult {
@@ -662,6 +664,42 @@ interface FrontierBuckets {
   }[];
 }
 
+export const DEFAULT_TICKET_EXECUTION_ROLES: readonly RoleName[] = [
+  "Researcher",
+  "Implementer",
+  "Reviewer",
+  "Verifier",
+];
+
+export function resolveEffectiveTicketRoles(
+  ticket: SchedulerTicketNode,
+): readonly RoleName[] {
+  return ticket.requiredRoles !== undefined
+    ? ticket.requiredRoles
+    : DEFAULT_TICKET_EXECUTION_ROLES;
+}
+
+export function canRetryTicketAfterCapabilityBreaker(
+  ticket: SchedulerTicketNode,
+  evaluated: Extract<
+    CircuitBreakerEvaluation,
+    { readonly scope: "cli_capability" }
+  >,
+  retriedTicketIds: ReadonlySet<string>,
+): boolean {
+  if (retriedTicketIds.has(ticket.ticketId)) {
+    return false;
+  }
+  const effectiveRoles = resolveEffectiveTicketRoles(ticket);
+  const ticketBlocked = effectiveRoles.some((role) =>
+    evaluated.blockedRoles.includes(role),
+  );
+  if (ticketBlocked) {
+    return false;
+  }
+  return effectiveRoles.some((role) => evaluated.fallbackRoles.includes(role));
+}
+
 function classifyPendingTicket(
   ticket: SchedulerTicketNode,
   satisfiedSet: ReadonlySet<string>,
@@ -669,7 +707,7 @@ function classifyPendingTicket(
   runHalted: boolean,
   buckets: FrontierBuckets,
 ): void {
-  const { requiredRoles = [] } = ticket;
+  const effectiveRoles = resolveEffectiveTicketRoles(ticket);
   const unsatisfied = ticket.blockedBy.filter((b) => !satisfiedSet.has(b));
   if (unsatisfied.length > 0) {
     buckets.blockedByUpstream.push({
@@ -679,7 +717,7 @@ function classifyPendingTicket(
     return;
   }
 
-  const blockedRoles = requiredRoles.filter((role) =>
+  const blockedRoles = effectiveRoles.filter((role) =>
     blockedRolesSet.has(role),
   );
   if (blockedRoles.length > 0) {
@@ -909,6 +947,7 @@ interface SchedulerMutableState {
   readonly tradeoffs: AuditTradeoffEntry[];
   readonly residualRisks: AuditRiskEntry[];
   readonly evidenceIssues: EvidenceInventoryEntry[];
+  readonly capabilityFallbackRetried: Set<string>;
 }
 
 function appendAuditContributions(
@@ -1057,11 +1096,14 @@ function applyCircuitBreakerOutcome(
   }
 
   if (evaluated.scope === "cli_capability") {
-    const { requiredRoles = [] } = ticket;
-    const ticketBlocked = requiredRoles.some((role) =>
-      evaluated.blockedRoles.includes(role),
-    );
-    if (!ticketBlocked) {
+    if (
+      canRetryTicketAfterCapabilityBreaker(
+        ticket,
+        evaluated,
+        state.capabilityFallbackRetried,
+      )
+    ) {
+      state.capabilityFallbackRetried.add(ticket.ticketId);
       return;
     }
     state.tickets = replaceTicketNode(state.tickets, {
@@ -1392,6 +1434,9 @@ async function buildAndDeliverRunDigest(
           },
         }
       : {}),
+    ...(options.degradation !== undefined
+      ? { degradation: options.degradation }
+      : {}),
   });
 
   if (options.notifier !== undefined) {
@@ -1435,6 +1480,7 @@ export async function runMultiTicketScheduler(
     tradeoffs: [],
     residualRisks: [],
     evidenceIssues: [...staleOrInaccessibleEvidence],
+    capabilityFallbackRetried: new Set(),
   };
 
   await runFrontierLoop(state, options, roleRoutings);

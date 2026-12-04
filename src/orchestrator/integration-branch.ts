@@ -1,3 +1,4 @@
+import type { RoleName } from "../domain/types.ts";
 import {
   type CiGateConfig,
   type CircuitBreakerSignal,
@@ -14,9 +15,10 @@ import type {
   FrozenRunSnapshot,
   IntegrationBranchMode,
 } from "../preflight/gate.ts";
-import type { CheckpointStore } from "../state/checkpoint.ts";
+import type { CheckpointStore, ModelTierLevel } from "../state/checkpoint.ts";
 import { isRunPaused } from "./pause-resume.ts";
 import {
+  canRetryTicketAfterCapabilityBreaker,
   type CircuitBreakerEvent,
   type CircuitBreakerState,
   createInitialCircuitBreakerState,
@@ -25,6 +27,7 @@ import {
   evaluateSpecCloseout,
   isUpstreamDependencySatisfied,
   type RequiredHumanItem,
+  resolveRoleAvailability,
   type RoleCapabilityRouting,
   type SchedulerTicketNode,
   selectFrontierTickets,
@@ -202,6 +205,8 @@ export interface RunIntegrationBranchModeOptions {
     readonly targetBranch: string;
     readonly expectedIntegrationSha: string;
     readonly defaultBranch: string;
+    readonly activeTiers: Readonly<Partial<Record<RoleName, ModelTierLevel>>>;
+    readonly breakerState: CircuitBreakerState;
   }) => IntegrationChildOutcome | Promise<IntegrationChildOutcome>;
   readonly runIntegratedAcceptance: (input: {
     readonly specId: string;
@@ -445,6 +450,7 @@ export async function executeFinalIntegrationMerge(
 interface IntegrationChildLoopState {
   readonly ticketMap: Map<string, SchedulerTicketNode>;
   readonly landedChildren: IntegrationChildLandingReceipt[];
+  readonly capabilityFallbackRetried: Set<string>;
   breakerState: CircuitBreakerState;
   integrationHeadSha: string;
 }
@@ -495,14 +501,26 @@ function applyNonMergeChildOutcome(
     roleRoutings,
   );
   state.breakerState = evaluated.nextState;
-  if (evaluated.scope !== "run") {
-    state.ticketMap.set(ticket.ticketId, {
-      ...ticket,
-      status: "circuit_breaker",
-      humanReason: outcome.breaker.reason,
-      ...(outcome.prNumber !== undefined ? { prNumber: outcome.prNumber } : {}),
-    });
+  if (evaluated.scope === "run") {
+    return;
   }
+  if (
+    evaluated.scope === "cli_capability" &&
+    canRetryTicketAfterCapabilityBreaker(
+      ticket,
+      evaluated,
+      state.capabilityFallbackRetried,
+    )
+  ) {
+    state.capabilityFallbackRetried.add(ticket.ticketId);
+    return;
+  }
+  state.ticketMap.set(ticket.ticketId, {
+    ...ticket,
+    status: "circuit_breaker",
+    humanReason: outcome.breaker.reason,
+    ...(outcome.prNumber !== undefined ? { prNumber: outcome.prNumber } : {}),
+  });
 }
 
 function applyIntegrationChildOutcome(
@@ -563,11 +581,17 @@ async function runChildrenOntoIntegrationBranch(
       return { stop: "done" };
     }
     const nextTicket = frontier.runnable[0]!;
+    const availability = resolveRoleAvailability(
+      roleRoutings,
+      state.breakerState.disabledCapabilities,
+    );
     const outcome = await options.executeChildTicket({
       ticket: nextTicket,
       targetBranch: plan.integrationBranch,
       expectedIntegrationSha: state.integrationHeadSha,
       defaultBranch: plan.defaultBranch,
+      activeTiers: availability.activeTiers,
+      breakerState: state.breakerState,
     });
     const abortStop = applyIntegrationChildOutcome(
       state,
@@ -711,6 +735,7 @@ export async function runIntegrationBranchMode(
       options.tickets.map((ticket) => [ticket.ticketId, { ...ticket }]),
     ),
     landedChildren: [],
+    capabilityFallbackRetried: new Set(),
     breakerState: initialBreakerState,
     integrationHeadSha: branchInfo.headSha,
   };

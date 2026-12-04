@@ -1562,6 +1562,137 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
     assert.equal(cap1?.prNumber, 610);
     assert.equal(cap2?.status, "completed");
   });
+
+  it("retries once on healthy Secondary Tier fallback for cli_capability in parallel mode and halts cleanly on repeated or unfallbackable capability breakers", async () => {
+    const observedTiers: string[] = [];
+    const dispatchCounts = new Map<string, number>();
+    const result = await runParallelFrontier({
+      runId: "run-parallel-cli-cap-fallback",
+      roleRoutings: [
+        { role: "Implementer", primaryCli: "codex", secondaryCli: "claude" },
+        { role: "Verifier", primaryCli: "grok" },
+      ],
+      tickets: [
+        makeParallelTicket("FB-OK", {
+          touchedAreas: ["src/fb-ok"],
+          requiredRoles: ["Implementer"],
+        }),
+        makeParallelTicket("FB-REPEAT", {
+          touchedAreas: ["src/fb-repeat"],
+          requiredRoles: ["Implementer"],
+        }),
+        makeParallelTicket("FB-BLOCKED", {
+          touchedAreas: ["src/fb-blocked"],
+          requiredRoles: ["Verifier"],
+        }),
+      ],
+      baseBranch: "main",
+      initialBaseSha: SHA_BASE_1,
+      maxParallelTickets: 1,
+      allocateWorktree: ({ ticketId }) => ({
+        worktreePath: `/tmp/wt-fb/${ticketId}`,
+        branchName: `ticket/${ticketId}`,
+      }),
+      executeWorktreeTask: async ({ ticket, worktree, activeTiers }) => {
+        const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
+        dispatchCounts.set(ticket.ticketId, count);
+        observedTiers.push(
+          `${ticket.ticketId}#${count}:impl=${activeTiers.Implementer ?? "none"}:ver=${activeTiers.Verifier ?? "none"}`,
+        );
+        if (count > 3) {
+          throw new Error(`INFINITE_LOOP for ${ticket.ticketId}`);
+        }
+        if (ticket.ticketId === "FB-OK" && activeTiers.Implementer !== "secondary") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-codex-primary",
+              scope: "cli_capability",
+              code: "cli_quota_exhausted",
+              cli: "codex",
+              tier: "primary",
+              role: "Implementer",
+              reason: "codex primary exhausted",
+              triggeredAt: "2026-12-04T16:00:00Z",
+              ticketId: "FB-OK",
+            },
+            recoveryEntryPoint: "Fallback to claude secondary",
+          };
+        }
+        if (ticket.ticketId === "FB-REPEAT") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: `cb-repeat-${count}`,
+              scope: "cli_capability",
+              code: "cli_quota_exhausted",
+              cli: "codex",
+              tier: "primary",
+              role: "Implementer",
+              reason: "repeated capability failure even after fallback",
+              triggeredAt: "2026-12-04T16:01:00Z",
+              ticketId: "FB-REPEAT",
+            },
+            recoveryEntryPoint: "Inspect Implementer CLIs",
+          };
+        }
+        if (ticket.ticketId === "FB-BLOCKED") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-grok-none",
+              scope: "cli_capability",
+              code: "cli_binary_broken",
+              cli: "grok",
+              tier: "primary",
+              role: "Verifier",
+              reason: "grok broken with no secondary",
+              triggeredAt: "2026-12-04T16:02:00Z",
+              ticketId: "FB-BLOCKED",
+            },
+            recoveryEntryPoint: "Configure secondary Verifier",
+          };
+        }
+        return {
+          status: "ready_to_merge",
+          prNumber: 620,
+          headBranch: worktree.branchName,
+          headSha: SHA_HEAD_1,
+          reviewSummary: "PASS",
+          verificationSummary: "PASS",
+        };
+      },
+      landVerifiedPr: async ({ prNumber }) => ({
+        status: "merged",
+        prNumber,
+        landedSha: SHA_LANDED_1,
+      }),
+    });
+
+    assert.equal(result.status, "completed");
+    assert.equal(dispatchCounts.get("FB-OK"), 2);
+    assert.equal(dispatchCounts.get("FB-REPEAT"), 2);
+    assert.equal(dispatchCounts.get("FB-BLOCKED"), 1);
+    assert.deepEqual(observedTiers, [
+      "FB-OK#1:impl=primary:ver=primary",
+      "FB-OK#2:impl=secondary:ver=primary",
+      "FB-REPEAT#1:impl=secondary:ver=primary",
+      "FB-REPEAT#2:impl=secondary:ver=primary",
+      "FB-BLOCKED#1:impl=secondary:ver=primary",
+    ]);
+    assert.equal(
+      result.tickets.find((t) => t.ticketId === "FB-OK")?.status,
+      "completed",
+    );
+    assert.equal(
+      result.tickets.find((t) => t.ticketId === "FB-REPEAT")?.status,
+      "circuit_breaker",
+    );
+    assert.equal(
+      result.tickets.find((t) => t.ticketId === "FB-BLOCKED")?.status,
+      "circuit_breaker",
+    );
+  });
 });
 
 function makeFrozenSnapshot(
@@ -2665,5 +2796,149 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     assert.equal(ic1?.status, "circuit_breaker");
     assert.equal(ic1?.humanReason, "grok CLI trust prompt blocked");
     assert.equal(ic1?.prNumber, 790);
+  });
+
+  it("retries once on healthy Secondary Tier fallback for cli_capability in integration-branch mode and stops cleanly on repeated or unfallbackable breakers", async () => {
+    const { store } = createTempStore("run-int-branch-cli-fb");
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-cli-fb");
+    const dispatchCounts = new Map<string, number>();
+    const observedTiers: string[] = [];
+
+    const result = await runIntegrationBranchMode({
+      runId: "run-int-branch-cli-fb",
+      store,
+      expectedEpoch: 1,
+      snapshot,
+      landingStrategy: "spec_integration_branch",
+      roleRoutings: [
+        { role: "Implementer", primaryCli: "codex", secondaryCli: "claude" },
+        { role: "Verifier", primaryCli: "grok" },
+      ],
+      acceptanceCriteria: [
+        { id: "ac-1", description: "Child 1 fallback" },
+        { id: "ac-2", description: "Child 2 repeated" },
+        { id: "ac-3", description: "Child 3 blocked" },
+      ],
+      tickets: [
+        makeParallelTicket("IFB-1", {
+          acceptanceCriteriaIds: ["ac-1"],
+          requiredRoles: ["Implementer"],
+        }),
+        makeParallelTicket("IFB-2", {
+          acceptanceCriteriaIds: ["ac-2"],
+          requiredRoles: ["Implementer"],
+        }),
+        makeParallelTicket("IFB-3", {
+          acceptanceCriteriaIds: ["ac-3"],
+          requiredRoles: ["Verifier"],
+        }),
+      ],
+      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+        branchName: integrationBranch,
+        headSha: baseSha,
+      }),
+      executeChildTicket: ({ ticket, targetBranch, activeTiers }) => {
+        const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
+        dispatchCounts.set(ticket.ticketId, count);
+        observedTiers.push(
+          `${ticket.ticketId}#${count}:impl=${activeTiers?.Implementer ?? "none"}`,
+        );
+        if (count > 3) {
+          throw new Error(`INFINITE_LOOP for ${ticket.ticketId}`);
+        }
+        if (ticket.ticketId === "IFB-1" && activeTiers?.Implementer !== "secondary") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-int-codex",
+              scope: "cli_capability",
+              code: "cli_quota_exhausted",
+              cli: "codex",
+              tier: "primary",
+              role: "Implementer",
+              reason: "codex primary exhausted",
+              triggeredAt: "2026-12-04T16:10:00Z",
+              ticketId: "IFB-1",
+            },
+          };
+        }
+        if (ticket.ticketId === "IFB-2") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: `cb-int-repeat-${count}`,
+              scope: "cli_capability",
+              code: "cli_quota_exhausted",
+              cli: "codex",
+              tier: "primary",
+              role: "Implementer",
+              reason: "repeated capability failure",
+              triggeredAt: "2026-12-04T16:11:00Z",
+              ticketId: "IFB-2",
+            },
+          };
+        }
+        if (ticket.ticketId === "IFB-3") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-int-grok",
+              scope: "cli_capability",
+              code: "cli_binary_broken",
+              cli: "grok",
+              tier: "primary",
+              role: "Verifier",
+              reason: "grok broken with no secondary",
+              triggeredAt: "2026-12-04T16:12:00Z",
+              ticketId: "IFB-3",
+            },
+          };
+        }
+        return {
+          status: "merged_to_integration",
+          prNumber: 795,
+          targetBranch,
+          headSha: SHA_HEAD_1,
+          landedSha: SHA_LANDED_1,
+        };
+      },
+      runIntegratedAcceptance: () => {
+        throw new Error("acceptance must not run while IFB-2/IFB-3 are incomplete");
+      },
+      prepareFinalIntegrationPr: () => {
+        throw new Error("main PR must not open while children are incomplete");
+      },
+      remote: {
+        getPullRequest: () => undefined,
+        mergePullRequest: () => ({ ok: false, error: "never" }),
+        getMergeStatus: () => undefined,
+      },
+    });
+
+    assert.equal(result.status, "blocked_incomplete_children");
+    assert.equal(dispatchCounts.get("IFB-1"), 2);
+    assert.equal(dispatchCounts.get("IFB-2"), 2);
+    assert.equal(dispatchCounts.get("IFB-3"), 1);
+    assert.deepEqual(observedTiers, [
+      "IFB-1#1:impl=primary",
+      "IFB-1#2:impl=secondary",
+      "IFB-2#1:impl=secondary",
+      "IFB-2#2:impl=secondary",
+      "IFB-3#1:impl=secondary",
+    ]);
+    assert.equal(
+      result.tickets.find((t) => t.ticketId === "IFB-1")?.status,
+      "completed",
+    );
+    assert.equal(
+      result.tickets.find((t) => t.ticketId === "IFB-2")?.status,
+      "circuit_breaker",
+    );
+    assert.equal(
+      result.tickets.find((t) => t.ticketId === "IFB-3")?.status,
+      "circuit_breaker",
+    );
   });
 });

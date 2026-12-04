@@ -1,5 +1,9 @@
 import { execFileSync } from "node:child_process";
-import type { ModelTierConfig, RoleName } from "../domain/types.ts";
+import type {
+  ModelTierConfig,
+  ReasoningBudget,
+  RoleName,
+} from "../domain/types.ts";
 import {
   buildRoleSpawnSpec,
   type DispatchSubagentResult,
@@ -204,6 +208,8 @@ export interface ExecuteSubagentTierFallbackOptions {
   readonly seat: string;
   readonly attempt: number;
   readonly secondaryTier: ModelTierConfig;
+  readonly parentAfkArgs?: readonly string[] | undefined;
+  readonly parentReasoningBudget?: ReasoningBudget | undefined;
   readonly workspaceDir: string;
   readonly baseRef?: string | undefined;
   readonly creatorPaneId: string;
@@ -814,6 +820,13 @@ export async function executeSubagentTierFallback(
     cli: options.secondaryTier.cli,
     model: options.secondaryTier.model,
     afkArgs: options.secondaryTier.afkArgs,
+    reasoningBudget: options.secondaryTier.reasoningBudget,
+    ...(options.parentAfkArgs !== undefined
+      ? { parentAfkArgs: options.parentAfkArgs }
+      : {}),
+    ...(options.parentReasoningBudget !== undefined
+      ? { parentReasoningBudget: options.parentReasoningBudget }
+      : {}),
     cwd: prepared.workspaceDir,
     creatorPaneId: options.creatorPaneId,
     taskTag: {
