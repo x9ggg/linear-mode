@@ -2475,15 +2475,102 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         assert.equal(defaultFeature.decision.nonCodeInvestigation, false);
       }
 
+      const validDecision = loadPersistedPlaybookRoutes(env.store).routes["t-default"]!;
+      const validEnabledOptionalMode = {
+        enabled: true,
+        mode: "hillclimb",
+        triggers: ["perf_optimization"],
+        quantitativeMetric: "p95_ms",
+        stopCondition: "p95 < 50ms",
+        budgetCap: {
+          maxIterations: 3,
+          maxSubagentSpawns: 6,
+          maxWallClockMs: 60_000,
+        },
+        reason: "Enabled for perf ticket",
+      };
+      const validDisabledMode = {
+        enabled: false,
+        mode: "arena",
+        missingRequirements: ["budget_cap"],
+        reason: "Missing budget_cap",
+      };
+
       const routesFile = join(env.store.paths.runDir, "playbook-routes.json");
+      writeFileSync(
+        routesFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: "run-router-edge",
+          routes: {
+            "t-default": validDecision,
+            "t-enabled": {
+              ...validDecision,
+              ticketId: "t-enabled",
+              optionalMode: validEnabledOptionalMode,
+            },
+            "t-disabled": {
+              ...validDecision,
+              ticketId: "t-disabled",
+              checklist: {
+                ...validDecision.checklist,
+                mandatoryStages: ["single_stage"],
+                checklistItems: ["single_item"],
+              },
+              optionalMode: validDisabledMode,
+            },
+          },
+        }),
+        "utf8",
+      );
+      assert.equal(
+        loadPersistedPlaybookRoutes(env.store).routes["t-enabled"]?.optionalMode.enabled,
+        true,
+      );
+
       writeFileSync(routesFile, "{not-valid-json", "utf8");
       assert.throws(() => loadPersistedPlaybookRoutes(env.store), /malformed JSON/);
+
+      const wrapRoute = (entry: unknown) => ({
+        schemaVersion: 1,
+        runId: "run-router-edge",
+        routes: { "t-default": entry },
+      });
 
       for (const badDoc of [
         "not-an-object",
         { schemaVersion: 2, runId: "run-router-edge", routes: {} },
         { schemaVersion: 1, runId: "wrong-run", routes: {} },
         { schemaVersion: 1, runId: "run-router-edge", routes: null },
+        wrapRoute(null),
+        wrapRoute({ ...validDecision, runId: "wrong-run" }),
+        wrapRoute({ ...validDecision, ticketId: "wrong-ticket" }),
+        wrapRoute({ ...validDecision, playbook: "unknown-playbook" }),
+        wrapRoute({ ...validDecision, routingReason: "" }),
+        wrapRoute({ ...validDecision, nonCodeInvestigation: "no" }),
+        wrapRoute({ ...validDecision, lockedAt: "" }),
+        wrapRoute({ ...validDecision, lockedAtEpoch: 0 }),
+        wrapRoute({ ...validDecision, checklist: null }),
+        wrapRoute({ ...validDecision, checklist: { ...validDecision.checklist, playbook: "bug-fix" } }),
+        wrapRoute({ ...validDecision, checklist: { ...validDecision.checklist, docPath: "" } }),
+        wrapRoute({ ...validDecision, checklist: { ...validDecision.checklist, requiresCodePr: "yes" } }),
+        wrapRoute({ ...validDecision, checklist: { ...validDecision.checklist, mandatoryStages: [] } }),
+        wrapRoute({ ...validDecision, checklist: { ...validDecision.checklist, mandatoryStages: [""] } }),
+        wrapRoute({ ...validDecision, checklist: { ...validDecision.checklist, checklistItems: [] } }),
+        wrapRoute({ ...validDecision, checklist: { ...validDecision.checklist, checklistItems: [" "] } }),
+        wrapRoute({ ...validDecision, optionalMode: null }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validDisabledMode, reason: "" } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validDisabledMode, enabled: "false" } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validDisabledMode, mode: "bogus" } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validDisabledMode, missingRequirements: "bad" } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validDisabledMode, missingRequirements: [""] } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validEnabledOptionalMode, mode: "none" } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validEnabledOptionalMode, triggers: [] } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validEnabledOptionalMode, triggers: ["bogus_trigger"] } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validEnabledOptionalMode, quantitativeMetric: "" } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validEnabledOptionalMode, stopCondition: "" } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validEnabledOptionalMode, budgetCap: null } }),
+        wrapRoute({ ...validDecision, optionalMode: { ...validEnabledOptionalMode, budgetCap: { ...validEnabledOptionalMode.budgetCap, maxIterations: 0 } } }),
       ]) {
         writeFileSync(routesFile, JSON.stringify(badDoc), "utf8");
         assert.throws(() => loadPersistedPlaybookRoutes(env.store), /schemaVersion 1/);

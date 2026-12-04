@@ -4,6 +4,7 @@ import {
   type CheckpointStore,
   CheckpointValidationError,
   hasNonEmptyStrings,
+  isEnumString,
   isNonEmptyString,
   isPlainRecord,
   isPositiveInteger as isPositiveSafeInt,
@@ -16,6 +17,7 @@ const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
 const VALID_SEAT_ROLES = new Set<string>(["Reviewer", "Verifier"]);
 const VALID_VERDICT_VALUES = new Set<string>(["PASS", "FAIL"]);
 const VALID_DEFECT_SEVERITIES = new Set<string>(["blocking", "non_blocking"]);
+const VALID_ROUND_STATUSES = new Set<string>(["open", "passed", "failed"]);
 const REQUIRED_DEFECT_STRINGS = ["id", "gate", "premise", "summary"] as const;
 const REQUIRED_ENVELOPE_STRINGS = [
   "runId",
@@ -329,6 +331,73 @@ function validateContractFields(
   return { ok: true, seats: seatCheck.seats };
 }
 
+function isValidStoredSeatSpec(raw: unknown): boolean {
+  return (
+    isPlainRecord(raw) &&
+    isNonEmptyString(raw.seatId) &&
+    isEnumString(raw.role, VALID_SEAT_ROLES) &&
+    isValidOptionalString(raw.model) &&
+    isValidOptionalString(raw.cli)
+  );
+}
+
+function isValidStoredContract(raw: unknown, expectedRunId: string): boolean {
+  return (
+    isPlainRecord(raw) &&
+    raw.runId === expectedRunId &&
+    hasNonEmptyStrings(raw, ["ticketId", "policyVersion", "openedAt"]) &&
+    isPositiveSafeInt(raw.round) &&
+    isPositiveSafeInt(raw.openedAtEpoch) &&
+    isValidGitSha(raw.headSha) &&
+    Array.isArray(raw.requiredSeats) &&
+    raw.requiredSeats.length > 0 &&
+    raw.requiredSeats.every((seat) => isValidStoredSeatSpec(seat))
+  );
+}
+
+function isValidStoredVerifierEvidence(raw: unknown): boolean {
+  return (
+    isPlainRecord(raw) &&
+    isValidGitSha(raw.checkoutSha) &&
+    raw.cleanCheckout === true &&
+    parseCommandEvidenceList(raw.commands, true) !== undefined
+  );
+}
+
+function isValidStoredVerdict(raw: unknown, seatKey: string): boolean {
+  if (
+    !isPlainRecord(raw) ||
+    !hasValidEnvelopeShape(raw) ||
+    raw.seatId !== seatKey ||
+    !isEnumString(raw.verdict, VALID_VERDICT_VALUES) ||
+    !isNonEmptyString(raw.recordedAt) ||
+    !isPositiveSafeInt(raw.recordedAtEpoch) ||
+    parseDefectsList(raw.defects) === undefined
+  ) {
+    return false;
+  }
+  return raw.role !== "Verifier" || isValidStoredVerifierEvidence(raw.evidence);
+}
+
+function isValidStoredRoundRecord(
+  raw: unknown,
+  expectedRunId: string,
+): boolean {
+  if (
+    !isPlainRecord(raw) ||
+    !isValidStoredContract(raw.contract, expectedRunId) ||
+    !isEnumString(raw.status, VALID_ROUND_STATUSES) ||
+    !isValidOptionalString(raw.finalizedAt) ||
+    !isValidOptionalString(raw.finalizationReason) ||
+    !isPlainRecord(raw.verdicts)
+  ) {
+    return false;
+  }
+  return Object.entries(raw.verdicts).every(([seatKey, entry]) =>
+    isValidStoredVerdict(entry, seatKey),
+  );
+}
+
 function isLedgerDocument(
   value: unknown,
   expectedRunId: string,
@@ -337,7 +406,8 @@ function isLedgerDocument(
     isPlainRecord(value) &&
     value.schemaVersion === 1 &&
     value.runId === expectedRunId &&
-    Array.isArray(value.rounds)
+    Array.isArray(value.rounds) &&
+    value.rounds.every((round) => isValidStoredRoundRecord(round, expectedRunId))
   );
 }
 
@@ -530,27 +600,20 @@ function parseDefectsList(raw: unknown): readonly ReviewDefect[] | undefined {
   return parsed;
 }
 
-function isNonEmptyStringArray(value: unknown): value is readonly string[] {
-  return (
-    Array.isArray(value) &&
-    value.length > 0 &&
-    value.every((entry) => isNonEmptyString(entry))
-  );
-}
-
 function parseCommandEvidence(
   raw: unknown,
+  allowEmptyArtifactRefs: boolean,
 ): VerificationCommandEvidence | undefined {
   if (!isPlainRecord(raw)) {
     return undefined;
   }
   const validExitCode =
     typeof raw.exitCode === "number" && Number.isSafeInteger(raw.exitCode);
-  if (
-    !isNonEmptyString(raw.command) ||
-    !validExitCode ||
-    !isNonEmptyStringArray(raw.artifactRefs)
-  ) {
+  const validRefs =
+    Array.isArray(raw.artifactRefs) &&
+    (allowEmptyArtifactRefs || raw.artifactRefs.length > 0) &&
+    raw.artifactRefs.every((entry) => isNonEmptyString(entry));
+  if (!isNonEmptyString(raw.command) || !validExitCode || !validRefs) {
     return undefined;
   }
   return {
@@ -562,13 +625,14 @@ function parseCommandEvidence(
 
 function parseCommandEvidenceList(
   rawCommands: unknown,
+  allowEmptyArtifactRefs = false,
 ): readonly VerificationCommandEvidence[] | undefined {
   if (!Array.isArray(rawCommands) || rawCommands.length === 0) {
     return undefined;
   }
   const commands: VerificationCommandEvidence[] = [];
   for (const item of rawCommands) {
-    const parsedCmd = parseCommandEvidence(item);
+    const parsedCmd = parseCommandEvidence(item, allowEmptyArtifactRefs);
     if (!parsedCmd) {
       return undefined;
     }

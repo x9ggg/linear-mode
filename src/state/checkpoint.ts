@@ -21,6 +21,13 @@ const VALID_RUN_STATUSES = new Set<string>([
 ]);
 
 const VALID_TIERS = new Set<string>(["primary", "secondary"]);
+const VALID_ROLE_NAMES = new Set<string>([
+  "Coordinator",
+  "Researcher",
+  "Implementer",
+  "Reviewer",
+  "Verifier",
+]);
 
 let tempFileSequence = 0;
 
@@ -181,6 +188,10 @@ export function isEnumString(
   return typeof value === "string" && allowed.has(value);
 }
 
+function isFiniteNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function assertPositiveIntegerEpoch(epoch: number, path: string): void {
   if (!isPositiveInteger(epoch)) {
     throw new CheckpointValidationError(
@@ -302,17 +313,117 @@ export function createCheckpointStore(
   };
 }
 
-function hasValidCheckpointBody(raw: Record<string, unknown>): boolean {
+function isValidPauseRecord(value: unknown): value is PauseRecord {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  const validTicket =
+    value.ticketId === undefined || isNonEmptyString(value.ticketId);
+  return hasNonEmptyStrings(value, ["code", "message", "pausedAt"]) && validTicket;
+}
+
+function isValidBudgetLimits(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    [
+      "maxRunWallClockMs",
+      "maxRunSubagentSpawns",
+      "maxTicketWallClockMs",
+      "maxTicketSubagentSpawns",
+    ].every((key) => isPositiveInteger(value[key]))
+  );
+}
+
+function isValidTierSwitchRecord(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    isEnumString(value.role, VALID_ROLE_NAMES) &&
+    isEnumString(value.fromTier, VALID_TIERS) &&
+    isEnumString(value.toTier, VALID_TIERS) &&
+    hasNonEmptyStrings(value, ["reason", "switchedAt"]) &&
+    isNonNegativeInteger(value.codeFixRoundsAtSwitch) &&
+    isNonNegativeInteger(value.techRetriesAtSwitch)
+  );
+}
+
+function isValidActiveTiers(value: unknown): boolean {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return Object.entries(value).every(
+    ([role, tier]) =>
+      VALID_ROLE_NAMES.has(role) && isEnumString(tier, VALID_TIERS),
+  );
+}
+
+function isValidTicketBudgetState(
+  value: unknown,
+  expectedTicketId: string,
+): boolean {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  const hasCounts = ["subagentSpawns", "techRetries", "codeFixRounds"].every(
+    (key) => isNonNegativeInteger(value[key]),
+  );
+  return (
+    value.ticketId === expectedTicketId &&
+    isFiniteNonNegativeNumber(value.startedAtMs) &&
+    hasCounts &&
+    isValidActiveTiers(value.activeTiers) &&
+    Array.isArray(value.tierSwitches) &&
+    value.tierSwitches.every((entry) => isValidTierSwitchRecord(entry))
+  );
+}
+
+function isValidRunBudgetState(value: unknown): value is RunBudgetState {
+  if (
+    !isPlainRecord(value) ||
+    !isValidBudgetLimits(value.limits) ||
+    !isFiniteNonNegativeNumber(value.startedAtMs) ||
+    !isNonNegativeInteger(value.totalSubagentSpawns) ||
+    !isPlainRecord(value.tickets)
+  ) {
+    return false;
+  }
   const validStatus =
-    typeof raw.status === "string" && VALID_RUN_STATUSES.has(raw.status);
-  const validTimestamps =
-    isNonEmptyString(raw.createdAt) && isNonEmptyString(raw.updatedAt);
+    value.runStatus === "running" ||
+    (value.runStatus === "paused" && isValidPauseRecord(value.pauseReason));
   return (
     validStatus &&
+    Object.entries(value.tickets).every(([ticketId, entry]) =>
+      isValidTicketBudgetState(entry, ticketId),
+    )
+  );
+}
+
+function hasValidCheckpointBody(raw: Record<string, unknown>): boolean {
+  return (
+    isEnumString(raw.status, VALID_RUN_STATUSES) &&
     isPositiveInteger(raw.leaseEpoch) &&
     isValidCoordinator(raw.coordinator) &&
     isPlainRecord(raw.metadata) &&
-    validTimestamps
+    hasNonEmptyStrings(raw, ["createdAt", "updatedAt"])
+  );
+}
+
+function isRunCheckpointDocument(
+  raw: unknown,
+  expectedRunId: string,
+): raw is RunCheckpoint {
+  if (!isPlainRecord(raw)) {
+    return false;
+  }
+  const validPause =
+    raw.pauseReason === undefined || isValidPauseRecord(raw.pauseReason);
+  const validBudget =
+    raw.budget === undefined || isValidRunBudgetState(raw.budget);
+  return (
+    raw.schemaVersion === 1 &&
+    raw.runId === expectedRunId &&
+    hasValidCheckpointBody(raw) &&
+    validPause &&
+    validBudget
   );
 }
 
@@ -321,22 +432,13 @@ function parseCheckpointDocument(
   expectedRunId: string,
   filePath: string,
 ): RunCheckpoint {
-  if (!isPlainRecord(raw)) {
-    throw new CheckpointValidationError(filePath, "root must be an object");
-  }
-  if (raw.schemaVersion !== 1 || raw.runId !== expectedRunId) {
+  if (!isRunCheckpointDocument(raw, expectedRunId)) {
     throw new CheckpointValidationError(
       filePath,
-      `schemaVersion must be 1 and runId must match "${expectedRunId}"`,
+      `missing or malformed checkpoint fields for runId "${expectedRunId}"`,
     );
   }
-  if (!hasValidCheckpointBody(raw)) {
-    throw new CheckpointValidationError(
-      filePath,
-      "missing or malformed checkpoint fields",
-    );
-  }
-  return raw as unknown as RunCheckpoint;
+  return raw;
 }
 
 export function loadCheckpoint(store: CheckpointStore): RunCheckpoint {
