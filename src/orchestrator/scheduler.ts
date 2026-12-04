@@ -29,7 +29,8 @@ import {
   type SpecAcceptanceCriterion,
   WONTFIX_LABEL,
 } from "../planner/splitter.ts";
-import type { ModelTierLevel } from "../state/checkpoint.ts";
+import type { CheckpointStore, ModelTierLevel } from "../state/checkpoint.ts";
+import { isRunPaused } from "./pause-resume.ts";
 
 export interface RemoteIssueRecord {
   readonly number: number;
@@ -317,6 +318,8 @@ export interface RunMultiTicketSchedulerOptions {
   }) => void | Promise<void>;
   readonly notifier?: HerdrNotifier;
   readonly now?: () => string;
+  readonly checkpointStore?: CheckpointStore;
+  readonly checkPaused?: () => boolean;
 }
 
 export interface SchedulerRunResult {
@@ -324,6 +327,7 @@ export interface SchedulerRunResult {
   readonly specId: string;
   readonly specStatus: SpecLifecycleStatus;
   readonly specClosed: boolean;
+  readonly pausedDuringRun: boolean;
   readonly externalSideEffectsHalted: boolean;
   readonly integratedBaseSha: string;
   readonly dispatchedTicketIds: readonly string[];
@@ -895,6 +899,7 @@ interface SchedulerMutableState {
   tickets: SchedulerTicketNode[];
   breakerState: CircuitBreakerState;
   currentBaseSha: string;
+  pausedDuringRun: boolean;
   externalSideEffectsHalted: boolean;
   runHaltRecoveryEntryPoint?: string;
   readonly dispatchedTicketIds: string[];
@@ -1239,12 +1244,27 @@ function toCircuitBreakerSummaries(
   }));
 }
 
+function isSchedulerPaused(options: RunMultiTicketSchedulerOptions): boolean {
+  if (options.checkPaused !== undefined && options.checkPaused()) {
+    return true;
+  }
+  return (
+    options.checkpointStore !== undefined &&
+    isRunPaused(options.checkpointStore)
+  );
+}
+
 async function runFrontierLoop(
   state: SchedulerMutableState,
   options: RunMultiTicketSchedulerOptions,
   roleRoutings: readonly RoleCapabilityRouting[],
 ): Promise<void> {
   while (!state.breakerState.runHalted) {
+    if (isSchedulerPaused(options)) {
+      state.pausedDuringRun = true;
+      state.externalSideEffectsHalted = true;
+      return;
+    }
     const frontier = selectFrontierTickets(state.tickets, state.breakerState, {
       roleRoutings,
     });
@@ -1273,6 +1293,7 @@ async function maybeRunCrossTicketAcceptance(
   preCheckReason: SpecCloseoutReason,
 ): Promise<CrossTicketAcceptanceReport | undefined> {
   if (
+    state.pausedDuringRun ||
     preCheckReason !== "missing_cross_ticket_acceptance" ||
     options.runCrossTicketAcceptance === undefined
   ) {
@@ -1349,7 +1370,8 @@ async function buildAndDeliverRunDigest(
     generatedAt: now(),
     integratedBaseSha: state.currentBaseSha,
     specStatus: closeout.specStatus,
-    automatableFrontierExhausted: !state.breakerState.runHalted,
+    automatableFrontierExhausted:
+      !state.breakerState.runHalted && !state.pausedDuringRun,
     mergedPrs: state.mergedPrs,
     closedInvestigations: state.closedInvestigations,
     verdictSummaries: state.verdictSummaries,
@@ -1404,6 +1426,7 @@ export async function runMultiTicketScheduler(
     tickets: options.tickets.map((t) => ({ ...t })),
     breakerState: initialBreakerState,
     currentBaseSha: options.initialBaseSha,
+    pausedDuringRun: false,
     externalSideEffectsHalted: initialBreakerState.runHalted,
     dispatchedTicketIds: [],
     mergedPrs: [],
@@ -1433,6 +1456,7 @@ export async function runMultiTicketScheduler(
     specId: options.specId,
     specStatus: closeout.specStatus,
     specClosed,
+    pausedDuringRun: state.pausedDuringRun,
     externalSideEffectsHalted: state.externalSideEffectsHalted,
     integratedBaseSha: state.currentBaseSha,
     dispatchedTicketIds: state.dispatchedTicketIds,

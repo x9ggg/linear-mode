@@ -37,7 +37,11 @@ import {
   initCheckpoint,
   withLeaseWrite,
 } from "../src/state/checkpoint.ts";
-import { loadIntentJournal } from "../src/state/intents.ts";
+import {
+  buildIdempotencyKey,
+  executeIdempotentWrite,
+  loadIntentJournal,
+} from "../src/state/intents.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 import { createFakeGh, createTempGitRepo } from "./helpers/fakes.ts";
 
@@ -1912,6 +1916,150 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       });
       assert.equal(notFound.status, "pr_not_found");
       assert.equal(notFound.unlockDownstream, false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("settling PR #1 merge intent NEVER aborts unrelated parallel PR #2 merge_pr or create_pr pending intents", async () => {
+    const fixture = createPassingMergeGateFixture();
+    const gh = createFakeGh();
+    try {
+      gh.setBranchProtection("main", {
+        requiredApprovals: 0,
+        allowSquashMerge: true,
+        requireMergeQueue: true,
+        requiredChecks: ["ci/test"],
+      });
+
+      const pr1 = gh.createPr({
+        title: "Ticket #6 PR 1",
+        body: "pr1",
+        headBranch: "ticket/6-pr1",
+        headSha: fixture.headSha,
+        baseBranch: "main",
+        baseSha: fixture.baseSha,
+      });
+      gh.setCheckRuns(pr1.number, [
+        { name: "ci/test", conclusion: "success", trustedSource: true },
+        { name: "ci/lint", conclusion: "success", trustedSource: true },
+      ]);
+
+      // Queue PR #1 -> leaves a pending merge_pr intent for PR #1 in journal
+      const remote = createRemoteAdapterFromFakeGh(gh);
+      const queuedPr1 = await executeMergeGate({
+        store: fixture.store,
+        expectedEpoch: 1,
+        prNumber: pr1.number,
+        candidate: fixture.baseInput.candidate,
+        ci: fixture.baseInput.ci,
+        redLine: fixture.baseInput.redLine,
+        remote: remote.adapter,
+      });
+      assert.equal(queuedPr1.status, "queued");
+
+      // Record unrelated in-flight pending intents for PR #2 (merge_pr) and Ticket #2 (create_pr)
+      const unrelatedMergePre = {
+        kind: "merge_pr" as const,
+        ticketId: "ticket-parallel-2",
+        prNumber: 202,
+        matchHeadCommit: "2222222aaaaaaa3333333bbbbbbb4444444ccccc",
+        baseBranch: "main",
+        expectedBaseSha: fixture.baseSha,
+      };
+      const unrelatedCreatePrPre = {
+        kind: "create_pr" as const,
+        ticketId: "ticket-parallel-3",
+        headBranch: "ticket/parallel-3",
+        headSha: "3333333aaaaaaa4444444bbbbbbb5555555ccccc",
+        baseBranch: "main",
+      };
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store: fixture.store,
+            expectedEpoch: 1,
+            precondition: unrelatedMergePre,
+            executeRemote() {
+              throw new Error("IN_FLIGHT_PR2_MERGE");
+            },
+          }),
+        /IN_FLIGHT_PR2_MERGE/,
+      );
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store: fixture.store,
+            expectedEpoch: 1,
+            precondition: unrelatedCreatePrPre,
+            executeRemote() {
+              throw new Error("IN_FLIGHT_T3_CREATE_PR");
+            },
+          }),
+        /IN_FLIGHT_T3_CREATE_PR/,
+      );
+
+      // Reconcile PR #1 as MERGED -> settles ONLY PR #1, leaving PR #2 and Ticket #3 strictly pending
+      const landedSha = "9999999aaaaaaa8888888bbbbbbb7777777ccccc";
+      gh.completeMergeQueue(pr1.number, landedSha);
+      const mergedPr1 = await reconcileRemoteMerge({
+        runId: fixture.runId,
+        ticketId: fixture.ticketId,
+        prNumber: pr1.number,
+        expectedBaseBranch: "main",
+        remote: remote.adapter,
+        intentFence: { store: fixture.store, expectedEpoch: 1 },
+      });
+      assert.equal(mergedPr1.status, "merged");
+
+      const journalAfterMerge = loadIntentJournal(fixture.store);
+      const statusByKey = new Map(
+        journalAfterMerge.intents.map((entry) => [entry.idempotencyKey, entry.status]),
+      );
+      assert.equal(statusByKey.get(queuedPr1.idempotencyKey), "reconciled");
+      assert.equal(
+        statusByKey.get(buildIdempotencyKey(fixture.runId, unrelatedMergePre)),
+        "pending",
+      );
+      assert.equal(
+        statusByKey.get(buildIdempotencyKey(fixture.runId, unrelatedCreatePrPre)),
+        "pending",
+      );
+
+      // Also verify DEQUEUED settlement of PR #2 does NOT abort unrelated Ticket #3 create_pr intent
+      const dequeuePr2Remote = createRemoteAdapterFromFakeGh(gh, {
+        statusSequence: [
+          {
+            prNumber: 202,
+            state: "DEQUEUED",
+            baseBranch: "main",
+            headSha: unrelatedMergePre.matchHeadCommit,
+            dequeueReason: "Merge queue evicted PR #202",
+          },
+        ],
+      });
+      const dequeuedPr2 = await reconcileRemoteMerge({
+        runId: fixture.runId,
+        ticketId: "ticket-parallel-2",
+        prNumber: 202,
+        expectedBaseBranch: "main",
+        remote: dequeuePr2Remote.adapter,
+        intentFence: { store: fixture.store, expectedEpoch: 1 },
+      });
+      assert.equal(dequeuedPr2.status, "dequeued");
+
+      const journalAfterDequeue = loadIntentJournal(fixture.store);
+      const statusAfterDequeue = new Map(
+        journalAfterDequeue.intents.map((entry) => [entry.idempotencyKey, entry.status]),
+      );
+      assert.equal(
+        statusAfterDequeue.get(buildIdempotencyKey(fixture.runId, unrelatedMergePre)),
+        "aborted",
+      );
+      assert.equal(
+        statusAfterDequeue.get(buildIdempotencyKey(fixture.runId, unrelatedCreatePrPre)),
+        "pending",
+      );
     } finally {
       fixture.cleanup();
     }

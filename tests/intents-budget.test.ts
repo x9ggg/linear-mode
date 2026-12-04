@@ -484,6 +484,146 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
     }
   });
 
+  it("scopes reconcilePendingIntents with filter without touching unrelated pending intents", async () => {
+    const temp = makeTempStateRoot();
+    const gh = createFakeGh();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-scoped-reconcile",
+        stateRoot: temp.dir,
+      });
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T13:25:00Z",
+      });
+      initCheckpoint(store, { holderId: "coord-primary" });
+
+      const pr1 = gh.createPr({
+        title: "PR 1",
+        body: "pr1",
+        headBranch: "ticket/1",
+        headSha: "sha-pr1",
+        baseBranch: "main",
+        baseSha: "sha-main",
+      });
+      const pr2 = gh.createPr({
+        title: "PR 2",
+        body: "pr2",
+        headBranch: "ticket/2",
+        headSha: "sha-pr2",
+        baseBranch: "main",
+        baseSha: "sha-main",
+      });
+
+      const mergePr1: MergePrPrecondition = {
+        kind: "merge_pr",
+        ticketId: "T-1",
+        prNumber: pr1.number,
+        matchHeadCommit: "sha-pr1",
+        baseBranch: "main",
+        expectedBaseSha: "sha-main",
+      };
+      const mergePr2: MergePrPrecondition = {
+        kind: "merge_pr",
+        ticketId: "T-2",
+        prNumber: pr2.number,
+        matchHeadCommit: "sha-pr2",
+        baseBranch: "main",
+        expectedBaseSha: "sha-main",
+      };
+      const createPr3: CreatePrPrecondition = {
+        kind: "create_pr",
+        ticketId: "T-3",
+        headBranch: "ticket/3",
+        headSha: "sha-pr3",
+        baseBranch: "main",
+      };
+
+      // Leave all three intents in pending state (PR #1 merged on remote before crash, PR #2 & T-3 still in-flight)
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: mergePr1,
+            executeRemote() {
+              gh.mergePr(pr1.number, { method: "squash", matchHeadCommit: "sha-pr1" });
+              const merged = gh.viewPr(pr1.number)!;
+              return {
+                kind: "merge_pr" as const,
+                prNumber: pr1.number,
+                mergeCommitSha: merged.mergeCommitSha!,
+                state: "MERGED" as const,
+              };
+            },
+            onBeforeCommit() {
+              throw new Error("CRASH_PR1");
+            },
+          }),
+        /CRASH_PR1/,
+      );
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: mergePr2,
+            executeRemote() {
+              throw new Error("IN_FLIGHT_PR2");
+            },
+          }),
+        /IN_FLIGHT_PR2/,
+      );
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: createPr3,
+            executeRemote() {
+              throw new Error("IN_FLIGHT_CREATE_PR3");
+            },
+          }),
+        /IN_FLIGHT_CREATE_PR3/,
+      );
+
+      // Scoped reconciliation for PR #1 ONLY must not probe or abort PR #2 or T-3
+      const probedKeys: string[] = [];
+      const scoped = await reconcilePendingIntents({
+        store,
+        expectedEpoch: 1,
+        filter: (intent) =>
+          intent.precondition.kind === "merge_pr" &&
+          intent.precondition.prNumber === pr1.number,
+        reconciler: createFakeGhReconciler(gh, probedKeys),
+      });
+
+      assert.equal(scoped.reconciled.length, 1);
+      assert.equal(scoped.aborted.length, 0);
+      assert.equal(scoped.unchangedCount, 2);
+      assert.deepEqual(probedKeys, [buildIdempotencyKey("run-scoped-reconcile", mergePr1)]);
+
+      const journal = loadIntentJournal(store);
+      const statusByKey = new Map(
+        journal.intents.map((entry) => [entry.idempotencyKey, entry.status]),
+      );
+      assert.equal(
+        statusByKey.get(buildIdempotencyKey("run-scoped-reconcile", mergePr1)),
+        "reconciled",
+      );
+      assert.equal(
+        statusByKey.get(buildIdempotencyKey("run-scoped-reconcile", mergePr2)),
+        "pending",
+      );
+      assert.equal(
+        statusByKey.get(buildIdempotencyKey("run-scoped-reconcile", createPr3)),
+        "pending",
+      );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
   it("enforces Lease Epoch fencing across Coordinator failover, mid-flight takeover, and Secondary exhaustion (Spec #1 Testing Decision #2)", async () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
@@ -649,6 +789,270 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         [],
         { schemaVersion: 1, runId: "wrong-run", intents: [] },
         { schemaVersion: 1, runId: "run-intent-invalid", intents: "not-array" },
+        { schemaVersion: 1, runId: "run-intent-invalid", intents: [null] },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_issue", specId: "s", ticketKey: "t", title: "x" },
+              status: "pending",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "wrong-run",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_issue", specId: "s", ticketKey: "t", title: "x" },
+              status: "pending",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "bogus_kind",
+              leaseEpoch: 1,
+              precondition: { kind: "bogus_kind" },
+              status: "pending",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 0,
+              precondition: { kind: "create_issue", specId: "s", ticketKey: "t", title: "x" },
+              status: "pending",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_issue", specId: "", ticketKey: "t", title: "x" },
+              status: "pending",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_pr",
+              leaseEpoch: 1,
+              precondition: { kind: "create_pr", ticketId: "t", headBranch: "", headSha: "a", baseBranch: "main" },
+              status: "pending",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "merge_pr",
+              leaseEpoch: 1,
+              precondition: { kind: "merge_pr", ticketId: "t", prNumber: 0, matchHeadCommit: "a", baseBranch: "main", expectedBaseSha: "b" },
+              status: "pending",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_pr", specId: "s", ticketKey: "t", title: "x" },
+              status: "pending",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_issue", specId: "s", ticketKey: "t", title: "x" },
+              status: "committed",
+              remoteRef: null,
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_issue", specId: "s", ticketKey: "t", title: "x" },
+              status: "committed",
+              remoteRef: { kind: "create_issue", issueNumber: 0 },
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_pr",
+              leaseEpoch: 1,
+              precondition: { kind: "create_pr", ticketId: "t", headBranch: "b", headSha: "a", baseBranch: "main" },
+              status: "reconciled",
+              remoteRef: { kind: "create_pr", prNumber: 1, headSha: "" },
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_pr",
+              leaseEpoch: 1,
+              precondition: { kind: "create_pr", ticketId: "t", headBranch: "b", headSha: "a", baseBranch: "main" },
+              status: "reconciled",
+              remoteRef: { kind: "create_pr", prNumber: 1, headSha: "a", url: "" },
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "merge_pr",
+              leaseEpoch: 1,
+              precondition: { kind: "merge_pr", ticketId: "t", prNumber: 1, matchHeadCommit: "a", baseBranch: "main", expectedBaseSha: "b" },
+              status: "committed",
+              remoteRef: { kind: "merge_pr", prNumber: 1, mergeCommitSha: "m", state: "OPEN" },
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_issue", specId: "s", ticketKey: "t", title: "x" },
+              status: "committed",
+              remoteRef: { kind: "create_pr", prNumber: 1, headSha: "a" },
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_issue", specId: "s", ticketKey: "t", title: "x" },
+              status: "aborted",
+              abortReason: "",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
+        {
+          schemaVersion: 1,
+          runId: "run-intent-invalid",
+          intents: [
+            {
+              idempotencyKey: "k1",
+              runId: "run-intent-invalid",
+              kind: "create_issue",
+              leaseEpoch: 1,
+              precondition: { kind: "create_issue", specId: "s", ticketKey: "t", title: "x" },
+              status: "bogus_status",
+              createdAt: "2026-12-04T13:40:00Z",
+              updatedAt: "2026-12-04T13:40:00Z",
+            },
+          ],
+        },
       ]) {
         writeJsonAtomic(paths.intentsFile, badDoc);
         assert.throws(

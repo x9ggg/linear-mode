@@ -5,6 +5,8 @@ import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
 import {
   type CheckpointStore,
   CheckpointValidationError,
+  hasNonEmptyStrings,
+  isEnumString,
   isPlainRecord,
   withLeaseLock,
   writeJsonAtomic,
@@ -302,8 +304,8 @@ export function getPlaybookChecklist(playbook: PlaybookKind): PlaybookChecklist 
   };
 }
 
-function isValidBudgetCap(cap: OptionalModeBudgetCap | undefined): cap is OptionalModeBudgetCap {
-  if (cap === undefined) {
+function isValidBudgetCap(cap: unknown): cap is OptionalModeBudgetCap {
+  if (!isPlainRecord(cap)) {
     return false;
   }
   return (
@@ -381,6 +383,94 @@ function resolveRoutesFilePath(store: CheckpointStore): string {
   return join(store.paths.runDir, "playbook-routes.json");
 }
 
+function isNonEmptyStringArray(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((entry) => isNonEmptyString(entry))
+  );
+}
+
+function isValidPlaybookChecklist(
+  raw: unknown,
+  expectedPlaybook: string,
+): boolean {
+  return (
+    isPlainRecord(raw) &&
+    raw.playbook === expectedPlaybook &&
+    isNonEmptyString(raw.docPath) &&
+    typeof raw.requiresCodePr === "boolean" &&
+    isNonEmptyStringArray(raw.mandatoryStages) &&
+    isNonEmptyStringArray(raw.checklistItems)
+  );
+}
+
+function isValidDisabledOptionalMode(raw: Record<string, unknown>): boolean {
+  const validMode =
+    raw.mode === "none" || isEnumString(raw.mode, VALID_OPTIONAL_MODES);
+  return (
+    validMode &&
+    Array.isArray(raw.missingRequirements) &&
+    raw.missingRequirements.every((item) => isNonEmptyString(item))
+  );
+}
+
+function isValidEnabledOptionalMode(raw: Record<string, unknown>): boolean {
+  return (
+    isEnumString(raw.mode, VALID_OPTIONAL_MODES) &&
+    Array.isArray(raw.triggers) &&
+    raw.triggers.length > 0 &&
+    raw.triggers.every((entry) => isEnumString(entry, VALID_OPTIONAL_TRIGGERS)) &&
+    hasNonEmptyStrings(raw, ["quantitativeMetric", "stopCondition"]) &&
+    isValidBudgetCap(raw.budgetCap)
+  );
+}
+
+function isValidOptionalModeGateResult(raw: unknown): boolean {
+  if (!isPlainRecord(raw) || !isNonEmptyString(raw.reason)) {
+    return false;
+  }
+  if (raw.enabled === false) {
+    return isValidDisabledOptionalMode(raw);
+  }
+  return raw.enabled === true && isValidEnabledOptionalMode(raw);
+}
+
+function isValidPersistedPlaybookDecision(
+  raw: unknown,
+  expectedRunId: string,
+  expectedTicketId: string,
+): boolean {
+  return (
+    isPlainRecord(raw) &&
+    raw.runId === expectedRunId &&
+    raw.ticketId === expectedTicketId &&
+    isEnumString(raw.playbook, VALID_PLAYBOOK_SET) &&
+    hasNonEmptyStrings(raw, ["routingReason", "lockedAt"]) &&
+    typeof raw.nonCodeInvestigation === "boolean" &&
+    isPositiveSafeInt(raw.lockedAtEpoch) &&
+    isValidPlaybookChecklist(raw.checklist, raw.playbook) &&
+    isValidOptionalModeGateResult(raw.optionalMode)
+  );
+}
+
+function isPlaybookRouteStoreDocument(
+  raw: unknown,
+  expectedRunId: string,
+): raw is PlaybookRouteStoreDocument {
+  if (
+    !isPlainRecord(raw) ||
+    raw.schemaVersion !== 1 ||
+    raw.runId !== expectedRunId ||
+    !isPlainRecord(raw.routes)
+  ) {
+    return false;
+  }
+  return Object.entries(raw.routes).every(([ticketId, entry]) =>
+    isValidPersistedPlaybookDecision(entry, expectedRunId, ticketId),
+  );
+}
+
 export function loadPersistedPlaybookRoutes(
   store: CheckpointStore,
 ): PlaybookRouteStoreDocument {
@@ -401,18 +491,13 @@ export function loadPersistedPlaybookRoutes(
       "malformed JSON in playbook routes file",
     );
   }
-  if (
-    !isPlainRecord(raw) ||
-    raw.schemaVersion !== 1 ||
-    raw.runId !== store.paths.runId ||
-    !isPlainRecord(raw.routes)
-  ) {
+  if (!isPlaybookRouteStoreDocument(raw, store.paths.runId)) {
     throw new PlaybookRouterValidationError(
       routesPath,
-      "playbook route store must have schemaVersion 1, matching runId, and routes record",
+      "playbook route store must have schemaVersion 1, matching runId, and valid routes record",
     );
   }
-  return raw as unknown as PlaybookRouteStoreDocument;
+  return raw;
 }
 
 function classifyByLabels(

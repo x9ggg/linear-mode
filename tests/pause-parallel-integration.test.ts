@@ -43,7 +43,7 @@ import {
   StaleLeaseEpochError,
   withLeaseWrite,
 } from "../src/state/checkpoint.ts";
-import { executeIdempotentWrite } from "../src/state/intents.ts";
+import { executeIdempotentWrite, loadIntentJournal } from "../src/state/intents.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 
 const SHA_BASE_1 = "1111111111111111111111111111111111111111";
@@ -715,6 +715,189 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(terminalPause.accepted, false);
     assert.equal(terminalPause.code, "run_already_terminal");
   });
+
+  it("derives monotonic restart-safe pauseId and reconcileId from persisted state and rejects corrupt nested humanPause metadata", async () => {
+    const { stateRoot, store } = createTempStore("run-pause-restart-safe");
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const specText = "# Spec #1\nRestart-safe pause IDs.\n";
+    const baseline: PauseBaselineSnapshot = {
+      specId: "spec-1",
+      specSnapshotHash: computeSpecSnapshotHash(specText),
+      baseBranch: "main",
+      baseSha: SHA_BASE_1,
+      tickets: [
+        {
+          ticketId: "T-1",
+          status: "pending",
+          issueState: "OPEN",
+          labels: ["ready-for-agent"],
+          landedSha: SHA_BASE_1,
+        },
+      ],
+    };
+
+    // Pause #1 -> reconcile #1 -> reconcile #2 -> resume
+    const pause1 = await requestHumanPause({
+      store,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "First pause",
+      baseline,
+    });
+    assert.equal(pause1.accepted, true);
+    assert.equal(pause1.pauseId, "pause-1-1");
+
+    const rec1 = reconcileBeforeResume({
+      store,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec1.ok, true);
+    assert.equal(rec1.report.reconcileId, "reconcile-1-1");
+
+    const rec2 = reconcileBeforeResume({
+      store,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec2.ok, true);
+    assert.equal(rec2.report.reconcileId, "reconcile-1-2");
+
+    const resumed1 = resumeAfterReconcile({
+      store,
+      expectedEpoch: 1,
+      reconcileId: rec2.report.reconcileId,
+    });
+    assert.equal(resumed1.resumed, true);
+
+    // Reload from disk via a fresh CheckpointStore (simulating process restart) -> Pause #2 & Reconcile #3 keep monotonic IDs
+    const reloadedStore = createCheckpointStore({
+      paths: resolveRunStatePaths({ runId: "run-pause-restart-safe", stateRoot }),
+      now: () => "2026-12-04T15:55:00Z",
+    });
+    const pause2 = await requestHumanPause({
+      store: reloadedStore,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "Second pause after restart",
+      baseline,
+    });
+    assert.equal(pause2.accepted, true);
+    assert.equal(pause2.pauseId, "pause-1-2");
+
+    const rec3 = reconcileBeforeResume({
+      store: reloadedStore,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec3.ok, true);
+    assert.equal(rec3.report.reconcileId, "reconcile-1-3");
+
+    // Pre-persisted checkpoint from another process with pauseSeq=7, reconcileSeq=4 continues monotonically at 8 & 5
+    const { store: seededStore } = createTempStore("run-pause-seeded");
+    initCheckpoint(seededStore, { holderId: "coord-primary", tier: "primary" });
+    withLeaseWrite(seededStore, 1, (current) => ({
+      ...current,
+      status: "running",
+      metadata: {
+        humanPause: {
+          pauseId: "pause-1-7",
+          pauseSeq: 7,
+          reconcileSeq: 4,
+          initiator: "human",
+          message: "Prior process pause",
+          pausedAt: "2026-12-04T14:00:00Z",
+          pausedAtEpoch: 1,
+          baseline,
+          inFlightOperations: [],
+          resumedAt: "2026-12-04T14:05:00Z",
+          confirmedDriftIds: [],
+        },
+      },
+    }));
+    const pause8 = await requestHumanPause({
+      store: seededStore,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "Pause after cold restart",
+      baseline,
+    });
+    assert.equal(pause8.accepted, true);
+    assert.equal(pause8.pauseId, "pause-1-8");
+
+    const rec5 = reconcileBeforeResume({
+      store: seededStore,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec5.ok, true);
+    assert.equal(rec5.report.reconcileId, "reconcile-1-5");
+
+    // Corrupt nested persisted arrays/fields in metadata.humanPause are rejected safely (never trusted via blind cast)
+    const validHumanPause = loadCheckpoint(seededStore).metadata.humanPause as Record<
+      string,
+      unknown
+    >;
+    const validReconcile = validHumanPause.lastReconcile as Record<string, unknown>;
+    const corruptHumanPauseVariants: readonly Record<string, unknown>[] = [
+      { ...validHumanPause, initiator: "agent" },
+      { ...validHumanPause, message: "" },
+      { ...validHumanPause, pausedAt: "" },
+      { ...validHumanPause, pausedAtEpoch: 0 },
+      { ...validHumanPause, pauseSeq: 0 },
+      { ...validHumanPause, reconcileSeq: -1 },
+      { ...validHumanPause, baseline: null },
+      { ...validHumanPause, baseline: { ...baseline, baseSha: "" } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: "not-array" } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [null] } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "", status: "pending" }] } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", issueState: "BOGUS" }] } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", labels: [123] }] } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", landedSha: 42 }] } },
+      { ...validHumanPause, inFlightOperations: "not-array" },
+      { ...validHumanPause, inFlightOperations: [null] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "", category: "pending_intent", description: "d", abortAuthorized: false, status: "in_flight", detail: "x" }] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "bad", description: "d", abortAuthorized: false, status: "in_flight", detail: "x" }] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: "no", status: "in_flight", detail: "x" }] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: false, status: "bad", detail: "x" }] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: false, status: "in_flight", detail: 42 }] },
+      { ...validHumanPause, lastReconcile: "bad" },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, reconcileId: "" } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, hasDrift: "yes" } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [null] } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [{ driftId: "d", kind: "bogus", subjectId: "s", expected: "e", actual: "a", summary: "x" }] } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [{ driftId: "d", kind: "spec_modified", subjectId: "s", expected: 1, actual: "a", summary: "x" }] } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, liveBaseline: null } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, unreconciledPendingIntentKeys: [42] } },
+      { ...validHumanPause, resumedAt: "" },
+      { ...validHumanPause, confirmedDriftIds: [42] },
+      { ...validHumanPause, lastLandedOperation: "bad" },
+      { ...validHumanPause, lastLandedOperation: { idempotencyKey: "k", kind: "bad", status: "committed", settledAt: "t", remoteRef: {} } },
+    ];
+
+    for (const [idx, corrupt] of corruptHumanPauseVariants.entries()) {
+      withLeaseWrite(seededStore, 1, (current) => ({
+        ...current,
+        status: "paused",
+        metadata: { humanPause: corrupt },
+      }));
+      const badResume = resumeAfterReconcile({
+        store: seededStore,
+        expectedEpoch: 1,
+      });
+      assert.equal(badResume.resumed, false, `Expected corrupt variant #${idx} rejected`);
+      assert.equal(badResume.code, "run_not_paused", `Expected run_not_paused for #${idx}`);
+    }
+  });
 });
 
 function makeParallelTicket(
@@ -1314,6 +1497,70 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
     assert.equal(exhausted.batches.length, 2);
     assert.equal(exhausted.tickets[0]?.status, "human_queue");
     assert.ok(exhausted.tickets[0]?.humanReason?.includes("Exceeded max"));
+  });
+
+  it("marks cli_capability breaker tickets as circuit_breaker in parallel mode without infinite re-dispatch loops", async () => {
+    const dispatchCounts = new Map<string, number>();
+    const result = await runParallelFrontier({
+      runId: "run-parallel-cli-cap-no-loop",
+      tickets: [
+        makeParallelTicket("CAP-1", { touchedAreas: ["src/a"] }),
+        makeParallelTicket("CAP-2", { touchedAreas: ["src/b"] }),
+      ],
+      baseBranch: "main",
+      initialBaseSha: SHA_BASE_1,
+      maxParallelTickets: 2,
+      allocateWorktree: ({ ticketId }) => ({
+        worktreePath: `/tmp/wt-cap/${ticketId}`,
+        branchName: `ticket/${ticketId}`,
+      }),
+      executeWorktreeTask: async ({ ticket, worktree }) => {
+        const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
+        dispatchCounts.set(ticket.ticketId, count);
+        if (count > 2) {
+          throw new Error(`INFINITE_REDISPATCH_LOOP for ${ticket.ticketId}`);
+        }
+        if (ticket.ticketId === "CAP-1") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-cli-cap-1",
+              scope: "cli_capability",
+              code: "cli_binary_broken",
+              cli: "grok",
+              reason: "grok CLI capability unavailable",
+              triggeredAt: "2026-12-04T15:30:00Z",
+              ticketId: "CAP-1",
+            },
+            recoveryEntryPoint: "Fix grok CLI then resume CAP-1",
+            prNumber: 610,
+          };
+        }
+        return {
+          status: "ready_to_merge",
+          prNumber: 611,
+          headBranch: worktree.branchName,
+          headSha: SHA_HEAD_1,
+          reviewSummary: "PASS",
+          verificationSummary: "PASS",
+        };
+      },
+      landVerifiedPr: async ({ prNumber }) => ({
+        status: "merged",
+        prNumber,
+        landedSha: SHA_LANDED_1,
+      }),
+    });
+
+    assert.equal(result.status, "completed");
+    assert.equal(dispatchCounts.get("CAP-1"), 1);
+    assert.equal(dispatchCounts.get("CAP-2"), 1);
+    const cap1 = result.tickets.find((t) => t.ticketId === "CAP-1");
+    const cap2 = result.tickets.find((t) => t.ticketId === "CAP-2");
+    assert.equal(cap1?.status, "circuit_breaker");
+    assert.equal(cap1?.humanReason, "grok CLI capability unavailable");
+    assert.equal(cap1?.prNumber, 610);
+    assert.equal(cap2?.status, "completed");
   });
 });
 
@@ -2153,5 +2400,270 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     });
     assert.equal(pausedDirectFinal.status, "paused");
     assert.equal(pausedDirectFinal.mainBranchMerged, false);
+  });
+
+  it("handles Merge Queue queued final integration merge for both QUEUED->MERGED and QUEUED->DEQUEUED", async () => {
+    const { store } = createTempStore("run-int-branch-mq");
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-mq");
+    const integrationHeadSha = "55555555555555555555555555555555555555aa";
+    const mainLandedSha = "66666666666666666666666666666666666666bb";
+    let statusCalls = 0;
+
+    const mergedViaQueue = await runIntegrationBranchMode({
+      runId: "run-int-branch-mq",
+      store,
+      expectedEpoch: 1,
+      snapshot,
+      landingStrategy: "spec_integration_branch",
+      acceptanceCriteria: [{ id: "ac-1", description: "Queue landing works" }],
+      tickets: [makeParallelTicket("MQ-1", { acceptanceCriteriaIds: ["ac-1"] })],
+      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+        branchName: integrationBranch,
+        headSha: baseSha,
+      }),
+      executeChildTicket: ({ targetBranch }) => ({
+        status: "merged_to_integration",
+        prNumber: 801,
+        targetBranch,
+        headSha: SHA_HEAD_1,
+        landedSha: integrationHeadSha,
+      }),
+      runIntegratedAcceptance: ({ integrationHeadSha: headSha }) => ({
+        integratedBaseSha: headSha,
+        passed: true,
+        criteriaEvidence: [
+          {
+            criterionId: "ac-1",
+            passed: true,
+            evidenceRef: "evidence/mq-ac1.log",
+            summary: "Verified on integration branch",
+          },
+        ],
+        verifiedAt: "2026-12-04T15:20:00Z",
+      }),
+      prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
+        recordPassingFinalRound(
+          store,
+          "run-int-branch-mq",
+          "spec-integration:spec-mq",
+          headSha,
+        );
+        return {
+          prNumber: 950,
+          round: 1,
+          expectedDefaultBranchSha: SHA_BASE_1,
+          ci: { mode: "required_checks", requiredChecks: ["ci"] },
+          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+        };
+      },
+      reconcileOptions: { maxPolls: 3 },
+      remote: {
+        getPullRequest: (prNumber) => ({
+          prNumber,
+          headBranch: "integration/spec-mq",
+          headSha: integrationHeadSha,
+          baseBranch: "main",
+          baseRefOid: SHA_BASE_1,
+          state: "OPEN",
+          mergeable: true,
+          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
+        }),
+        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
+        getMergeStatus: (prNumber) => {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            return {
+              prNumber,
+              state: "QUEUED",
+              baseBranch: "main",
+              headSha: integrationHeadSha,
+            };
+          }
+          return {
+            prNumber,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha: integrationHeadSha,
+            mergeCommitSha: mainLandedSha,
+          };
+        },
+      },
+    });
+
+    assert.equal(mergedViaQueue.status, "merged_to_default");
+    assert.equal(mergedViaQueue.mainBranchMerged, true);
+    assert.equal(mergedViaQueue.mergeResult.status, "queued");
+    assert.equal(mergedViaQueue.reconciliation.status, "merged");
+    assert.equal(mergedViaQueue.mainLandedSha, mainLandedSha);
+    assert.equal(statusCalls, 2);
+    assert.equal(loadIntentJournal(store).intents[0]?.status, "reconciled");
+
+    // Also verify QUEUED -> DEQUEUED proceeds through reconciliation and settles intent as aborted
+    const { store: dqStore } = createTempStore("run-int-branch-mq-dq");
+    initCheckpoint(dqStore, { holderId: "coord-primary", tier: "primary" });
+    const dqSnapshot = makeFrozenSnapshot("spec_integration_branch", "spec-mq-dq");
+    const dqPlan = createIntegrationBranchPlan({ snapshot: dqSnapshot });
+    assert.equal(dqPlan.ok, true);
+
+    const dequeued = await executeFinalIntegrationMerge({
+      runId: "run-int-branch-mq-dq",
+      store: dqStore,
+      expectedEpoch: 1,
+      plan: dqPlan.plan,
+      tickets: [
+        makeParallelTicket("MQ-2", {
+          status: "completed",
+          deliveryProof: {
+            kind: "merged_pr",
+            prNumber: 802,
+            remoteState: "MERGED",
+            landedSha: integrationHeadSha,
+          },
+        }),
+      ],
+      acceptanceCriteria: [{ id: "ac-1", description: "Queue dequeue check" }],
+      integrationHeadSha,
+      breakerState: {
+        runHalted: false,
+        haltedTicketIds: [],
+        disabledCapabilities: [],
+        events: [],
+      },
+      acceptanceReport: {
+        integratedBaseSha: integrationHeadSha,
+        passed: true,
+        criteriaEvidence: [
+          {
+            criterionId: "ac-1",
+            passed: true,
+            evidenceRef: "evidence/mq-dq.log",
+            summary: "Verified",
+          },
+        ],
+        verifiedAt: "2026-12-04T15:21:00Z",
+      },
+      prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
+        recordPassingFinalRound(
+          dqStore,
+          "run-int-branch-mq-dq",
+          "spec-integration:spec-mq-dq",
+          headSha,
+        );
+        return {
+          prNumber: 951,
+          round: 1,
+          expectedDefaultBranchSha: SHA_BASE_1,
+          ci: { mode: "required_checks", requiredChecks: ["ci"] },
+          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+        };
+      },
+      reconcileOptions: { maxPolls: 2 },
+      remote: {
+        getPullRequest: (prNumber) => ({
+          prNumber,
+          headBranch: "integration/spec-mq-dq",
+          headSha: integrationHeadSha,
+          baseBranch: "main",
+          baseRefOid: SHA_BASE_1,
+          state: "OPEN",
+          mergeable: true,
+          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
+        }),
+        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
+        getMergeStatus: (prNumber) => ({
+          prNumber,
+          state: "DEQUEUED",
+          baseBranch: "main",
+          headSha: integrationHeadSha,
+          dequeueReason: "Merge queue check failed on base tip",
+        }),
+      },
+    });
+
+    assert.equal(dequeued.status, "final_merge_blocked");
+    assert.equal(dequeued.mainBranchMerged, false);
+    assert.equal(dequeued.mergeResult.status, "queued");
+    assert.equal(dequeued.reconciliation?.status, "dequeued");
+    assert.equal(loadIntentJournal(dqStore).intents[0]?.status, "aborted");
+  });
+
+  it("marks cli_capability breaker child tickets as circuit_breaker in integration-branch mode without infinite re-dispatch loops", async () => {
+    const { store } = createTempStore("run-int-branch-cli-cap");
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-cli-cap");
+    const dispatchCounts = new Map<string, number>();
+
+    const result = await runIntegrationBranchMode({
+      runId: "run-int-branch-cli-cap",
+      store,
+      expectedEpoch: 1,
+      snapshot,
+      landingStrategy: "spec_integration_branch",
+      acceptanceCriteria: [
+        { id: "ac-1", description: "Child 1" },
+        { id: "ac-2", description: "Child 2" },
+      ],
+      tickets: [
+        makeParallelTicket("IC-1", { acceptanceCriteriaIds: ["ac-1"] }),
+        makeParallelTicket("IC-2", { acceptanceCriteriaIds: ["ac-2"] }),
+      ],
+      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+        branchName: integrationBranch,
+        headSha: baseSha,
+      }),
+      executeChildTicket: ({ ticket, targetBranch }) => {
+        const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
+        dispatchCounts.set(ticket.ticketId, count);
+        if (count > 2) {
+          throw new Error(`INFINITE_REDISPATCH_LOOP for ${ticket.ticketId}`);
+        }
+        if (ticket.ticketId === "IC-1") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-int-cli-cap",
+              scope: "cli_capability",
+              code: "cli_trust_blocked",
+              cli: "grok",
+              reason: "grok CLI trust prompt blocked",
+              triggeredAt: "2026-12-04T15:31:00Z",
+              ticketId: "IC-1",
+            },
+            prNumber: 790,
+          };
+        }
+        return {
+          status: "merged_to_integration",
+          prNumber: 791,
+          targetBranch,
+          headSha: SHA_HEAD_1,
+          landedSha: SHA_LANDED_1,
+        };
+      },
+      runIntegratedAcceptance: () => {
+        throw new Error("acceptance must not run while IC-1 is incomplete");
+      },
+      prepareFinalIntegrationPr: () => {
+        throw new Error("main PR must not open while IC-1 is incomplete");
+      },
+      remote: {
+        getPullRequest: () => undefined,
+        mergePullRequest: () => ({ ok: false, error: "never" }),
+        getMergeStatus: () => undefined,
+      },
+    });
+
+    assert.equal(result.status, "blocked_incomplete_children");
+    assert.equal(result.mainBranchMerged, false);
+    assert.equal(dispatchCounts.get("IC-1"), 1);
+    assert.equal(dispatchCounts.get("IC-2"), 1);
+    assert.deepEqual(result.incompleteTicketIds, ["IC-1"]);
+    const ic1 = result.tickets.find((t) => t.ticketId === "IC-1");
+    assert.equal(ic1?.status, "circuit_breaker");
+    assert.equal(ic1?.humanReason, "grok CLI trust prompt blocked");
+    assert.equal(ic1?.prNumber, 790);
   });
 });

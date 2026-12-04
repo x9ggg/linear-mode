@@ -16,6 +16,7 @@ import {
   type PreflightBranchProtectionProbe,
   type PreflightSkillProbe,
   type PreflightWorktreeParentProbe,
+  resolveProbeCliArgs,
   runPreflight,
 } from "../src/preflight/probe.ts";
 import {
@@ -413,6 +414,30 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
       assert.ok(squashFinding !== undefined);
       assert.equal(squashFinding.severity, "blocking");
       assert.equal(squashFinding.degradableToCandidatePrOnly, true);
+
+      // Single degradable finding (findings.length === 1) still transitions status to "degraded"
+      const singleDegraded = await runPreflight({
+        repoId: "x9ggg/protected-repo",
+        baseBranch: "main",
+        config: makeValidConfig(),
+        worktreeParentDir: "/trusted/worktrees",
+        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        repoProbe: createGitPreflightRepoProbe(repo.workDir),
+        branchProtectionProbe: {
+          getBranchProtection: () => ({
+            requiredApprovals: 0,
+            allowSquashMerge: false,
+          }),
+        },
+        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
+        skillProbe: makeAllSkillsPresentProbe(),
+        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
+        cliTransport: makeReadyCliTransport(),
+      });
+      assert.equal(singleDegraded.findings.length, 1);
+      assert.equal(singleDegraded.status, "degraded");
+      assert.equal(singleDegraded.canRunFullAuto, false);
+      assert.equal(singleDegraded.canRunCandidatePrOnly, true);
     } finally {
       repo.cleanup();
     }
@@ -871,7 +896,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     });
 
     assert.equal(report.status, "ready");
-    assert.equal(report.cliProbes.length, 3);
+    assert.equal(report.cliProbes.length, 5);
     assert.ok(report.cliProbes.every((p) => p.status === "ready"));
     assert.ok(report.cliProbes.every((p) => p.trustScopeExpanded === false));
     const claudeProbe = report.cliProbes.find((p) => p.cli === "claude");
@@ -989,8 +1014,8 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     assert.equal(report.trustScopeExpanded, false);
     assert.equal(report.remoteWritesExecuted, 0);
 
-    assert.equal(report.blockedCapabilities.length, 1);
-    assert.equal(report.blockedCapabilities[0]?.cli, "codex");
+    assert.equal(report.blockedCapabilities.length, 2);
+    assert.ok(report.blockedCapabilities.every((p) => p.cli === "codex"));
     assert.equal(report.blockedCapabilities[0]?.status, "blocked_trust_prompt");
     assert.equal(report.blockedCapabilities[0]?.trustScopeExpanded, false);
     const cliBlockedFinding = report.findings.find(
@@ -1008,7 +1033,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       budgets: makeDefaultBudgets(),
     });
     assert.equal(cliDegradedPrompt.blockingReasons.length, 0);
-    assert.equal(cliDegradedPrompt.degradedReasons.length, 1);
+    assert.equal(cliDegradedPrompt.degradedReasons.length, 2);
 
     // Reviewer[reviewer-1] uses claude + grok, so it is completely unaffected!
     assert.equal(report.unaffectedRoles.length, 1);
@@ -1108,7 +1133,123 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     assert.ok(
       roleBlockedFindings.every((f) => f.degradableToCandidatePrOnly === false),
     );
-    assert.equal(cleanedUp.length, 3);
+    assert.equal(cleanedUp.length, 5);
+  });
+
+  it("propagates resolved 'auto', 'inherit-parent', explicit afkArgs, and reasoningBudget flags into Preflight CLI probes", async () => {
+    const config = makeValidConfig();
+    const customConfig: LinearModeConfig = {
+      ...config,
+      roles: {
+        ...config.roles,
+        Coordinator: {
+          primary: {
+            cli: "inherit-parent",
+            model: "inherit-parent",
+            reasoningBudget: "inherit-parent",
+            afkArgs: "inherit-parent",
+          },
+          secondary: {
+            cli: "gemini",
+            model: "gemini-2.5-pro",
+            reasoningBudget: "medium",
+            afkArgs: "auto",
+          },
+        },
+        Researcher: {
+          primary: {
+            cli: "codex",
+            model: "gpt-5.4",
+            reasoningBudget: "auto",
+            afkArgs: ["--custom-afk"],
+          },
+          secondary: {
+            cli: "claude",
+            model: "claude-opus-4-6",
+            reasoningBudget: "high",
+            afkArgs: "auto",
+          },
+        },
+      },
+    };
+
+    const probeRequests: { readonly cli: string; readonly afkArgs: readonly string[] }[] = [];
+    const baseTransport = makeReadyCliTransport();
+    const recordingTransport: CliProbeTransport = {
+      ...baseTransport,
+      spawnProbe(req) {
+        probeRequests.push({ cli: req.cli, afkArgs: req.afkArgs });
+        return baseTransport.spawnProbe(req);
+      },
+    };
+
+    const report = await runPreflight({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      config: customConfig,
+      parentSession: {
+        cli: "codex",
+        model: "gpt-5.4",
+        afkArgs: ["--parent-auto"],
+        reasoningBudget: "xhigh",
+      },
+      worktreeParentDir: "/trusted/worktrees",
+      timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
+      repoProbe: {
+        inspectRemote: () => ({
+          ok: true,
+          isEmpty: false,
+          branches: ["main"],
+          baseBranchSha: "a".repeat(40),
+        }),
+      },
+      branchProtectionProbe: { getBranchProtection: () => undefined },
+      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
+      skillProbe: makeAllSkillsPresentProbe(),
+      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
+      cliTransport: recordingTransport,
+    });
+
+    assert.equal(report.status, "ready");
+    assert.ok(
+      probeRequests.some(
+        (req) =>
+          req.cli === "codex" &&
+          JSON.stringify(req.afkArgs) ===
+            JSON.stringify(["--parent-auto", "--reasoning-effort", "xhigh"]),
+      ),
+    );
+    assert.ok(
+      probeRequests.some(
+        (req) =>
+          req.cli === "gemini" &&
+          JSON.stringify(req.afkArgs) ===
+            JSON.stringify(["--yolo", "--thinking-budget", "medium"]),
+      ),
+    );
+    assert.ok(
+      probeRequests.some(
+        (req) =>
+          req.cli === "codex" &&
+          JSON.stringify(req.afkArgs) === JSON.stringify(["--custom-afk"]),
+      ),
+    );
+    assert.ok(
+      probeRequests.some(
+        (req) =>
+          req.cli === "claude" &&
+          JSON.stringify(req.afkArgs) ===
+            JSON.stringify(["--dangerously-skip-permissions", "--effort", "high"]),
+      ),
+    );
+    assert.deepEqual(
+      resolveProbeCliArgs(
+        customConfig.roles.Coordinator.secondary,
+        "gemini",
+        undefined,
+      ),
+      ["--yolo", "--thinking-budget", "medium"],
+    );
   });
 });
 
@@ -1902,7 +2043,12 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       const agyReq = seenRequests.find((r) => r.cli === "agy");
       assert.ok(agyReq !== undefined);
       assert.equal(agyReq.model, "gemini-2.5-pro");
-      assert.deepEqual(agyReq.afkArgs, ["--yes", "--non-interactive"]);
+      assert.deepEqual(agyReq.afkArgs, [
+        "--yes",
+        "--non-interactive",
+        "--reasoning-budget",
+        "high",
+      ]);
       const codexReq = seenRequests.find((r) => r.cli === "codex");
       assert.equal(codexReq?.model, "gpt-5.4");
 

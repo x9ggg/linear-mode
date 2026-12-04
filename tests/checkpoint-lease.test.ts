@@ -383,6 +383,59 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
         updatedAt: "2026-12-04T12:00:00Z",
       };
 
+      const validTierSwitch = {
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "quota_exhausted",
+        switchedAt: "2026-12-04T12:02:00Z",
+        codeFixRoundsAtSwitch: 1,
+        techRetriesAtSwitch: 0,
+      };
+      const validTicketBudget = {
+        ticketId: "T-1",
+        startedAtMs: 1_000,
+        subagentSpawns: 2,
+        techRetries: 1,
+        codeFixRounds: 0,
+        activeTiers: { Implementer: "secondary" },
+        tierSwitches: [validTierSwitch],
+      };
+      const validPauseReason = {
+        code: "run_spawn_limit_exceeded",
+        message: "Spawn cap hit",
+        ticketId: "T-1",
+        pausedAt: "2026-12-04T12:03:00Z",
+      };
+      const validRunningBudget = {
+        limits: {
+          maxRunWallClockMs: 60_000,
+          maxRunSubagentSpawns: 10,
+          maxTicketWallClockMs: 30_000,
+          maxTicketSubagentSpawns: 4,
+        },
+        startedAtMs: 0,
+        totalSubagentSpawns: 2,
+        runStatus: "running",
+        tickets: { "T-1": validTicketBudget },
+      };
+
+      // Valid optional pauseReason and running/paused budget documents load cleanly
+      writeJsonAtomic(paths.checkpointFile, {
+        ...validBase,
+        pauseReason: validPauseReason,
+        budget: validRunningBudget,
+      });
+      assert.equal(loadCheckpoint(store).budget?.tickets["T-1"]?.subagentSpawns, 2);
+
+      writeJsonAtomic(paths.checkpointFile, {
+        ...validBase,
+        status: "paused",
+        pauseReason: { code: "human_pause", message: "Paused", pausedAt: "2026-12-04T12:04:00Z" },
+        budget: { ...validRunningBudget, runStatus: "paused", pauseReason: validPauseReason },
+      });
+      assert.equal(loadCheckpoint(store).budget?.runStatus, "paused");
+
       const invalidVariants = [
         { ...validBase, runId: "wrong-run-id" },
         { ...validBase, status: "bogus" },
@@ -393,6 +446,44 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
         { ...validBase, metadata: [] },
         { ...validBase, createdAt: "" },
         { ...validBase, updatedAt: "" },
+        // Corrupt pauseReason variants
+        { ...validBase, pauseReason: "not-an-object" },
+        { ...validBase, pauseReason: { ...validPauseReason, code: "" } },
+        { ...validBase, pauseReason: { ...validPauseReason, message: " " } },
+        { ...validBase, pauseReason: { ...validPauseReason, pausedAt: "" } },
+        { ...validBase, pauseReason: { ...validPauseReason, ticketId: "" } },
+        // Corrupt budget variants
+        { ...validBase, budget: "not-an-object" },
+        { ...validBase, budget: { ...validRunningBudget, limits: null } },
+        { ...validBase, budget: { ...validRunningBudget, limits: { ...validRunningBudget.limits, maxRunWallClockMs: 0 } } },
+        { ...validBase, budget: { ...validRunningBudget, limits: { ...validRunningBudget.limits, maxRunSubagentSpawns: -1 } } },
+        { ...validBase, budget: { ...validRunningBudget, limits: { ...validRunningBudget.limits, maxTicketWallClockMs: 1.5 } } },
+        { ...validBase, budget: { ...validRunningBudget, limits: { ...validRunningBudget.limits, maxTicketSubagentSpawns: "4" } } },
+        { ...validBase, budget: { ...validRunningBudget, startedAtMs: -1 } },
+        { ...validBase, budget: { ...validRunningBudget, startedAtMs: "0" } },
+        { ...validBase, budget: { ...validRunningBudget, totalSubagentSpawns: -1 } },
+        { ...validBase, budget: { ...validRunningBudget, runStatus: "unknown" } },
+        { ...validBase, budget: { ...validRunningBudget, runStatus: "paused" } },
+        { ...validBase, budget: { ...validRunningBudget, runStatus: "paused", pauseReason: { ...validPauseReason, code: "" } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: [] } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": null } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, ticketId: "T-OTHER" } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, startedAtMs: -5 } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, subagentSpawns: -1 } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, techRetries: 1.2 } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, codeFixRounds: -1 } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: [] } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: { UnknownRole: "primary" } } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: { Implementer: "tertiary" } } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: "bad" } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [null] } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, role: "Bogus" }] } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, fromTier: "tertiary" }] } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, toTier: "tertiary" }] } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, reason: "" }] } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, switchedAt: "" }] } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, codeFixRoundsAtSwitch: -1 }] } } } },
+        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, techRetriesAtSwitch: -1 }] } } } },
       ];
 
       for (const variant of invalidVariants) {

@@ -1721,12 +1721,115 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       assert.equal(finIdempotent.finalized, true);
       assert.equal(finIdempotent.round.finalizationReason, "finalized_with_missing_seats");
 
-      // Ledger file schema errors (each field broken individually)
+      // Ledger file schema errors (each root and nested round field broken individually)
+      const validRound = loadRunLedger(env.store).rounds[0]!;
+      const validReviewerVerdict = {
+        runId: "run-contract-edge",
+        ticketId: "ticket-5",
+        round: 1,
+        headSha: SHA_1,
+        seatId: "r-min",
+        role: "Reviewer",
+        verdict: "PASS",
+        summary: "clean review",
+        defects: [],
+        recordedAt: "2026-12-04T00:00:05.000Z",
+        recordedAtEpoch: 1,
+      };
+      const validVerifierVerdict = {
+        runId: "run-contract-edge",
+        ticketId: "ticket-5",
+        round: 1,
+        headSha: SHA_1,
+        seatId: "v-min",
+        role: "Verifier",
+        verdict: "PASS",
+        summary: "tests pass",
+        defects: [],
+        evidence: makeCleanEvidence(SHA_1, 0),
+        recordedAt: "2026-12-04T00:00:06.000Z",
+        recordedAtEpoch: 1,
+      };
+      const populatedRound = {
+        ...validRound,
+        status: "passed",
+        verdicts: { "r-min": validReviewerVerdict, "v-min": validVerifierVerdict },
+        finalizedAt: "2026-12-04T00:00:07.000Z",
+        finalizationReason: "all_required_seats_passed",
+      };
+      writeFileSync(
+        env.paths.ledgerFile,
+        JSON.stringify({ schemaVersion: 1, runId: "run-contract-edge", rounds: [populatedRound] }),
+        "utf8",
+      );
+      assert.equal(loadRunLedger(env.store).rounds.length, 1);
+
+      // Structural load preserves single-seat contracts and empty artifactRefs so Merge Gate can classify semantic rejections
+      writeFileSync(
+        env.paths.ledgerFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: "run-contract-edge",
+          rounds: [
+            {
+              ...populatedRound,
+              contract: {
+                ...populatedRound.contract,
+                requiredSeats: [{ seatId: "r-min", role: "Reviewer" }],
+              },
+              verdicts: {
+                ...populatedRound.verdicts,
+                "v-min": {
+                  ...validVerifierVerdict,
+                  evidence: {
+                    ...validVerifierVerdict.evidence,
+                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [] }],
+                  },
+                },
+              },
+            },
+          ],
+        }),
+        "utf8",
+      );
+      assert.equal(loadRunLedger(env.store).rounds.length, 1);
+
       const corruptDocs: readonly unknown[] = [
         "not-an-object",
         { schemaVersion: 2, runId: "run-contract-edge", rounds: [] },
         { schemaVersion: 1, runId: "wrong-run", rounds: [] },
         { schemaVersion: 1, runId: "run-contract-edge", rounds: "not-array" },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [null] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, status: "bogus" }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, finalizedAt: "" }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, finalizationReason: " " }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: null }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, runId: "wrong-run" } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, ticketId: "" } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, round: 0 } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, headSha: "bad-sha" } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, policyVersion: "" } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, openedAt: "" } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, openedAtEpoch: 0 } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [] } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [null] } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [{ seatId: "", role: "Reviewer" }] } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [{ seatId: "r1", role: "Implementer" }] } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [{ seatId: "r1", role: "Reviewer", model: "" }] } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [{ seatId: "r1", role: "Reviewer", cli: "" }] } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: [] }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": null } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, seatId: "other-seat" } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, summary: "" } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, verdict: "MAYBE" } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, recordedAt: "" } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, recordedAtEpoch: 0 } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, defects: "bad" } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: null } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: { ...validVerifierVerdict.evidence, cleanCheckout: false } } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: { ...validVerifierVerdict.evidence, checkoutSha: "not-a-sha" } } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: { ...validVerifierVerdict.evidence, commands: [] } } } }] },
+        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: { ...validVerifierVerdict.evidence, commands: [{ command: "node --test", exitCode: 0, artifactRefs: [""] }] } } } }] },
       ];
       for (const doc of corruptDocs) {
         writeFileSync(env.paths.ledgerFile, JSON.stringify(doc), "utf8");

@@ -357,7 +357,10 @@ async function submitAndReconcileFinalMerge(
     breakerState: input.breakerState,
   };
 
-  if (mergeResult.status !== "merge_submitted") {
+  if (
+    mergeResult.status !== "merge_submitted" &&
+    mergeResult.status !== "queued"
+  ) {
     return { status: "final_merge_blocked", mainBranchMerged: false, ...shared };
   }
 
@@ -492,7 +495,7 @@ function applyNonMergeChildOutcome(
     roleRoutings,
   );
   state.breakerState = evaluated.nextState;
-  if (evaluated.scope === "ticket") {
+  if (evaluated.scope !== "run") {
     state.ticketMap.set(ticket.ticketId, {
       ...ticket,
       status: "circuit_breaker",

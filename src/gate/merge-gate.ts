@@ -15,7 +15,6 @@ import {
   executeIdempotentWrite,
   loadIntentJournal,
   type MergePrPrecondition,
-  type PendingIntent,
   type PendingIntentRecord,
   reconcilePendingIntents,
   type RemoteArtifactRef,
@@ -956,22 +955,16 @@ function isPendingMergeForPr(
   prNumber: number,
 ): boolean {
   return (
-    entry.status === "pending" &&
     entry.precondition.kind === "merge_pr" &&
     entry.precondition.prNumber === prNumber
   );
 }
 
 function probePendingMerge(
-  pending: PendingIntent,
   prNumber: number,
   resolution: MergeIntentResolution,
 ): RemoteReconcileProbeResult {
-  if (
-    resolution.landed &&
-    pending.precondition.kind === "merge_pr" &&
-    pending.precondition.prNumber === prNumber
-  ) {
+  if (resolution.landed) {
     return {
       found: true,
       remoteRef: {
@@ -984,9 +977,7 @@ function probePendingMerge(
   }
   return {
     found: false,
-    reason: resolution.landed
-      ? "Pending intent does not match reconciled PR"
-      : resolution.reason,
+    reason: resolution.reason,
   };
 }
 
@@ -998,19 +989,13 @@ async function settleMergeIntentIfPresent(
     return;
   }
   const { store, expectedEpoch } = input.intentFence;
-  const journal = loadIntentJournal(store);
-  const hasPendingForPr = journal.intents.some((entry) =>
-    isPendingMergeForPr(entry, input.prNumber),
-  );
-  if (!hasPendingForPr) {
-    return;
-  }
   await reconcilePendingIntents({
     store,
     expectedEpoch,
     holderId: MERGE_GATE_LOCK_HOLDER,
+    filter: (entry) => isPendingMergeForPr(entry, input.prNumber),
     reconciler: {
-      probe: (pending) => probePendingMerge(pending, input.prNumber, resolution),
+      probe: () => probePendingMerge(input.prNumber, resolution),
     },
   });
 }

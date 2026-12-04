@@ -9,6 +9,7 @@ import {
   deliverAuditDigestAndNotify,
   formatAuditDigestMarkdown,
 } from "../src/audit/digest.ts";
+import { requestHumanPause } from "../src/orchestrator/pause-resume.ts";
 import {
   createInitialCircuitBreakerState,
   evaluateCircuitBreaker,
@@ -2656,5 +2657,180 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(missingCriterionEvidence.canCloseSpec, false);
     assert.equal(missingCriterionEvidence.reason, "missing_criterion_evidence");
     assert.deepEqual(missingCriterionEvidence.missingCriteriaIds, ["AC-2"]);
+  });
+
+  it("halts frontier dispatch immediately when paused via checkpointStore or checkPaused without closing Spec", async () => {
+    const stateRoot = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({ runId: "run-sched-paused", stateRoot });
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T18:10:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+      // 1. Pre-paused checkpointStore -> dispatches 0 tickets
+      await requestHumanPause({
+        store,
+        expectedEpoch: 1,
+        initiator: "human",
+        message: "Pause before scheduling",
+        baseline: {
+          specId: "spec-pause",
+          specSnapshotHash: "a".repeat(64),
+          baseBranch: "main",
+          baseSha: "1".repeat(40),
+          tickets: [],
+        },
+      });
+
+      const prePaused = await runMultiTicketScheduler({
+        runId: "run-sched-paused",
+        specId: "spec-pause",
+        specTitle: "Paused Spec",
+        acceptanceCriteria: [{ id: "AC-1", description: "One" }],
+        baseBranch: "main",
+        initialBaseSha: "1".repeat(40),
+        checkpointStore: store,
+        tickets: [
+          {
+            ticketId: "P1",
+            title: "Should not run while paused",
+            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-1"],
+            status: "pending",
+          },
+        ],
+        executeTicket: () => {
+          throw new Error("Must not dispatch tickets while paused");
+        },
+      });
+
+      assert.equal(prePaused.pausedDuringRun, true);
+      assert.equal(prePaused.externalSideEffectsHalted, true);
+      assert.deepEqual(prePaused.dispatchedTicketIds, []);
+      assert.equal(prePaused.specClosed, false);
+      assert.equal(prePaused.auditDigest.automatableFrontierExhausted, false);
+
+      // 2. Mid-run pause via checkpointStore after T1 lands -> halts before T2
+      const midPaths = resolveRunStatePaths({ runId: "run-sched-mid-pause", stateRoot });
+      const midStore = createCheckpointStore({
+        paths: midPaths,
+        now: () => "2026-12-04T18:11:00.000Z",
+      });
+      initCheckpoint(midStore, { holderId: "coord-primary", tier: "primary" });
+
+      const midPaused = await runMultiTicketScheduler({
+        runId: "run-sched-mid-pause",
+        specId: "spec-pause-mid",
+        specTitle: "Mid-Paused Spec",
+        acceptanceCriteria: [
+          { id: "AC-1", description: "One" },
+          { id: "AC-2", description: "Two" },
+        ],
+        baseBranch: "main",
+        initialBaseSha: "1".repeat(40),
+        checkpointStore: midStore,
+        tickets: [
+          {
+            ticketId: "M1",
+            title: "First ticket",
+            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-1"],
+            status: "pending",
+          },
+          {
+            ticketId: "M2",
+            title: "Second ticket blocked by pause",
+            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-2"],
+            status: "pending",
+          },
+        ],
+        executeTicket: async (ticket) => {
+          assert.equal(ticket.ticketId, "M1");
+          await requestHumanPause({
+            store: midStore,
+            expectedEpoch: 1,
+            initiator: "human",
+            message: "Pause after M1",
+            baseline: {
+              specId: "spec-pause-mid",
+              specSnapshotHash: "a".repeat(64),
+              baseBranch: "main",
+              baseSha: "2".repeat(40),
+              tickets: [],
+            },
+          });
+          return {
+            status: "merged",
+            prNumber: 301,
+            headSha: "a".repeat(40),
+            landedSha: "2".repeat(40),
+            reviewSummary: "PASS",
+            verificationSummary: "PASS",
+          };
+        },
+      });
+
+      assert.equal(midPaused.pausedDuringRun, true);
+      assert.equal(midPaused.externalSideEffectsHalted, true);
+      assert.deepEqual(midPaused.dispatchedTicketIds, ["M1"]);
+      assert.equal(midPaused.tickets.find((t) => t.ticketId === "M2")?.status, "pending");
+
+      // 3. checkPaused flipping true right as the last ticket finishes skips cross-ticket acceptance & closeSpecIssue
+      let pausedFlag = false;
+      let acceptanceCalled = false;
+      let closeCalled = false;
+      const tailPaused = await runMultiTicketScheduler({
+        runId: "run-sched-tail-pause",
+        specId: "spec-pause-tail",
+        specTitle: "Tail-Paused Spec",
+        acceptanceCriteria: [{ id: "AC-1", description: "One" }],
+        baseBranch: "main",
+        initialBaseSha: "1".repeat(40),
+        checkPaused: () => pausedFlag,
+        tickets: [
+          {
+            ticketId: "L1",
+            title: "Only ticket",
+            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-1"],
+            status: "pending",
+          },
+        ],
+        executeTicket: () => {
+          pausedFlag = true;
+          return {
+            status: "merged",
+            prNumber: 302,
+            headSha: "b".repeat(40),
+            landedSha: "3".repeat(40),
+            reviewSummary: "PASS",
+            verificationSummary: "PASS",
+          };
+        },
+        runCrossTicketAcceptance: () => {
+          acceptanceCalled = true;
+          throw new Error("Must not run cross-ticket acceptance while paused");
+        },
+        closeSpecIssue: () => {
+          closeCalled = true;
+        },
+      });
+
+      assert.equal(tailPaused.pausedDuringRun, true);
+      assert.equal(tailPaused.externalSideEffectsHalted, true);
+      assert.equal(acceptanceCalled, false);
+      assert.equal(closeCalled, false);
+      assert.equal(tailPaused.specClosed, false);
+      assert.equal(tailPaused.auditDigest.automatableFrontierExhausted, false);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { ok as assertOk } from "node:assert/strict";
 import { isAbsolute, join } from "node:path";
 import {
   buildRoleSpawnSpec,
@@ -10,7 +11,9 @@ import type {
   LinearModeConfig,
   ModelTierConfig,
   PlaybookKind,
+  RedLineCategory,
   RoleName,
+  RoleTierPair,
 } from "../domain/types.ts";
 import {
   type CiGateConfig,
@@ -29,6 +32,7 @@ import {
   type AbsoluteHumanRule,
   type ChangesetFile,
   evaluateRedLines,
+  type FileChangeStatus,
   type SpecRedLineAuthorization,
 } from "../gate/redline.ts";
 import {
@@ -53,10 +57,13 @@ import {
 } from "../playbook/router.ts";
 import type { FrozenRunSnapshot } from "../preflight/gate.ts";
 import {
+  executeSubagentTierFallback,
+  type SubagentFallbackMode,
+} from "../resilience/handoff.ts";
+import {
   type ConvergenceAwaitingRoundState,
   type ConvergenceNeedsFixState,
   type ConvergenceNeedsPremiseAttackState,
-  type ConvergenceState,
   createConvergenceState,
   planRoundDispatches,
   type PremiseAttackInput,
@@ -71,11 +78,13 @@ import {
 import {
   dispatchSubagentWithBudget,
   recordCodeFixRound,
+  recordTechRetry,
 } from "../state/budget.ts";
 import {
   type CheckpointStore,
   isPlainRecord,
   loadCheckpoint,
+  type ModelTierLevel,
   withLeaseWrite,
 } from "../state/checkpoint.ts";
 import {
@@ -247,6 +256,28 @@ export interface SingleTicketInput {
   readonly absoluteHumanRules?: readonly AbsoluteHumanRule[];
 }
 
+export type ActiveTierResolver = (input: {
+  readonly role: RoleName;
+  readonly seatId?: string;
+}) => ModelTierLevel;
+
+export interface SubagentTierFallbackTrigger {
+  readonly role: RoleName;
+  readonly seat: string;
+  readonly attempt: number;
+  readonly cwd: string;
+  readonly primaryTier: ModelTierConfig;
+  readonly secondaryTier: ModelTierConfig;
+  readonly failure: Extract<DispatchSubagentResult, { readonly ok: false }>;
+}
+
+export interface SubagentTierFallbackHandler {
+  readonly shouldFallback?: (trigger: SubagentTierFallbackTrigger) => boolean;
+  readonly buildMode: (
+    trigger: SubagentTierFallbackTrigger,
+  ) => SubagentFallbackMode | Promise<SubagentFallbackMode>;
+}
+
 export interface RunSingleTicketLoopOptions {
   readonly snapshot: FrozenRunSnapshot;
   readonly config: LinearModeConfig;
@@ -263,6 +294,9 @@ export interface RunSingleTicketLoopOptions {
   readonly toolProbe: UbModeToolProbe;
   readonly repoExplicitStandards?: readonly string[];
   readonly circuitBreakers?: readonly CircuitBreakerSignal[];
+  readonly activeTiers?: Readonly<Partial<Record<RoleName, ModelTierLevel>>>;
+  readonly resolveActiveTier?: ActiveTierResolver;
+  readonly tierFallback?: SubagentTierFallbackHandler;
   readonly policyVersion?: string;
   readonly nowMs?: () => number;
   readonly cleanupMaxAttempts?: number;
@@ -361,6 +395,7 @@ interface LoopContext {
   readonly runId: string;
   readonly policyVersion: string;
   readonly actionLog: ActionLogEntry[];
+  readonly switchedTiers: Map<string, ModelTierLevel>;
   readonly log: (
     phase: string,
     actor: string,
@@ -414,6 +449,7 @@ function createLoopContext(options: RunSingleTicketLoopOptions): LoopContext {
         ? options.policyVersion
         : options.snapshot.snapshotHash,
     actionLog,
+    switchedTiers: new Map(),
     log(phase, actor, action, reason) {
       actionLog.push({
         timestamp: options.store.now(),
@@ -503,13 +539,105 @@ function buildPostPrBreaker(
   });
 }
 
+const FILE_CHANGE_STATUS_MAP: ReadonlyMap<string, FileChangeStatus> = new Map([
+  ["added", "added"],
+  ["modified", "modified"],
+  ["deleted", "deleted"],
+  ["renamed", "renamed"],
+]);
+
+const RED_LINE_CATEGORY_MAP: ReadonlyMap<string, RedLineCategory> = new Map([
+  ["auth_permissions_secrets", "auth_permissions_secrets"],
+  ["destructive_db_migration", "destructive_db_migration"],
+  ["production_deploy_pipeline", "production_deploy_pipeline"],
+  ["breaking_external_api", "breaking_external_api"],
+  ["new_paid_dependency", "new_paid_dependency"],
+]);
+
 function parseJsonRecord(raw: string): Record<string, unknown> | undefined {
   try {
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed: unknown = JSON.parse(raw);
     return isPlainRecord(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
+}
+
+function parseTypedArray<T>(
+  raw: unknown,
+  parseItem: (entry: unknown) => T | undefined,
+): readonly T[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const items: T[] = [];
+  for (const entry of raw) {
+    const parsed = parseItem(entry);
+    if (parsed === undefined) {
+      return undefined;
+    }
+    items.push(parsed);
+  }
+  return items;
+}
+
+function parseString(raw: unknown): string | undefined {
+  return typeof raw === "string" ? raw : undefined;
+}
+
+function parseStringArray(raw: unknown): readonly string[] | undefined {
+  return parseTypedArray(raw, parseString);
+}
+
+function parseOptionalWith<T>(
+  raw: unknown,
+  parser: (value: unknown) => T | undefined,
+): { readonly ok: true; readonly value?: T } | { readonly ok: false } {
+  if (raw === undefined) {
+    return { ok: true };
+  }
+  const parsed = parser(raw);
+  return parsed !== undefined ? { ok: true, value: parsed } : { ok: false };
+}
+
+function parseInvestigationArtifact(
+  raw: unknown,
+): InvestigationArtifactEvidence | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  const verifiableRefs = parseStringArray(raw.verifiableRefs);
+  if (
+    typeof raw.id !== "string" ||
+    typeof raw.path !== "string" ||
+    typeof raw.summary !== "string" ||
+    verifiableRefs === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    id: raw.id,
+    path: raw.path,
+    summary: raw.summary,
+    verifiableRefs,
+  };
+}
+
+function parseEvidenceMapping(
+  raw: unknown,
+): Readonly<Record<string, readonly string[]>> | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  const mapping: Record<string, readonly string[]> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const refs = parseStringArray(value);
+    if (refs === undefined) {
+      return undefined;
+    }
+    mapping[key] = refs;
+  }
+  return mapping;
 }
 
 function parseResearcherReport(raw: string): ResearcherReport | undefined {
@@ -521,53 +649,200 @@ function parseResearcherReport(raw: string): ResearcherReport | undefined {
   ) {
     return undefined;
   }
-  const artifacts = Array.isArray(obj.artifacts)
-    ? (obj.artifacts as InvestigationArtifactEvidence[])
-    : [];
-  const evidenceMapping = isPlainRecord(obj.evidenceMapping)
-    ? (obj.evidenceMapping as Record<string, readonly string[]>)
-    : {};
+  const artifacts = parseOptionalWith(obj.artifacts, (value) =>
+    parseTypedArray(value, parseInvestigationArtifact),
+  );
+  const evidenceMapping = parseOptionalWith(
+    obj.evidenceMapping,
+    parseEvidenceMapping,
+  );
+  if (!artifacts.ok || !evidenceMapping.ok) {
+    return undefined;
+  }
   return {
     researchNotesPath: obj.researchNotesPath,
     interfaceDesignSummary: obj.interfaceDesignSummary,
     hasCodeChanges: obj.hasCodeChanges === true,
-    artifacts,
-    evidenceMapping,
+    artifacts: artifacts.value !== undefined ? artifacts.value : [],
+    evidenceMapping:
+      evidenceMapping.value !== undefined ? evidenceMapping.value : {},
   };
 }
 
-function hasValidImplementerFields(obj: Record<string, unknown>): boolean {
-  return (
-    isNonEmptyString(obj.headBranch) &&
-    isNonEmptyString(obj.headSha) &&
-    Array.isArray(obj.changeset) &&
-    typeof obj.unslopCompleted === "boolean" &&
-    typeof obj.redundantCommentsCleaned === "boolean" &&
-    Array.isArray(obj.actionLog)
-  );
+function parseRedLineCategory(raw: unknown): RedLineCategory | undefined {
+  return typeof raw === "string" ? RED_LINE_CATEGORY_MAP.get(raw) : undefined;
+}
+
+function parseRedLineCategories(
+  raw: unknown,
+): readonly RedLineCategory[] | undefined {
+  return parseTypedArray(raw, parseRedLineCategory);
+}
+
+function parseChangesetFileStrings(
+  raw: Record<string, unknown>,
+): { readonly oldPath?: string; readonly diffContent?: string } | undefined {
+  const oldPath = parseOptionalWith(raw.oldPath, parseString);
+  const diffContent = parseOptionalWith(raw.diffContent, parseString);
+  if (!oldPath.ok || !diffContent.ok) {
+    return undefined;
+  }
+  return {
+    ...(oldPath.value !== undefined ? { oldPath: oldPath.value } : {}),
+    ...(diffContent.value !== undefined ? { diffContent: diffContent.value } : {}),
+  };
+}
+
+function parseChangesetFileRules(
+  raw: Record<string, unknown>,
+):
+  | {
+      readonly declaredCategories?: readonly RedLineCategory[];
+      readonly matchedCustomRules?: readonly string[];
+    }
+  | undefined {
+  const declared = parseOptionalWith(raw.declaredCategories, parseRedLineCategories);
+  const custom = parseOptionalWith(raw.matchedCustomRules, parseStringArray);
+  if (!declared.ok || !custom.ok) {
+    return undefined;
+  }
+  return {
+    ...(declared.value !== undefined ? { declaredCategories: declared.value } : {}),
+    ...(custom.value !== undefined ? { matchedCustomRules: custom.value } : {}),
+  };
+}
+
+function parseChangesetFile(raw: unknown): ChangesetFile | undefined {
+  if (!isPlainRecord(raw) || !isNonEmptyString(raw.path)) {
+    return undefined;
+  }
+  const status =
+    typeof raw.status === "string"
+      ? FILE_CHANGE_STATUS_MAP.get(raw.status)
+      : undefined;
+  const strings = parseChangesetFileStrings(raw);
+  const rules = parseChangesetFileRules(raw);
+  if (status === undefined || strings === undefined || rules === undefined) {
+    return undefined;
+  }
+  return {
+    status,
+    path: raw.path,
+    ...strings,
+    ...rules,
+  };
+}
+
+function parseActionLogEntry(
+  raw: unknown,
+): { readonly action: string; readonly reason: string } | undefined {
+  if (
+    !isPlainRecord(raw) ||
+    !isNonEmptyString(raw.action) ||
+    !isNonEmptyString(raw.reason)
+  ) {
+    return undefined;
+  }
+  return { action: raw.action, reason: raw.reason };
+}
+
+function parsePremiseAttackRequiredFields(
+  raw: Record<string, unknown>,
+):
+  | {
+      readonly gate: string;
+      readonly premise: string;
+      readonly premiseStatement: string;
+      readonly removalAction: string;
+      readonly recordedAt: string;
+    }
+  | undefined {
+  if (
+    typeof raw.gate !== "string" ||
+    typeof raw.premise !== "string" ||
+    typeof raw.premiseStatement !== "string" ||
+    typeof raw.removalAction !== "string" ||
+    typeof raw.recordedAt !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    gate: raw.gate,
+    premise: raw.premise,
+    premiseStatement: raw.premiseStatement,
+    removalAction: raw.removalAction,
+    recordedAt: raw.recordedAt,
+  };
+}
+
+function parsePremiseAttackInput(raw: unknown): PremiseAttackInput | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  const core = parsePremiseAttackRequiredFields(raw);
+  const actors = parseOptionalWith(raw.imbalanceActors, parseStringArray);
+  if (core === undefined || !actors.ok) {
+    return undefined;
+  }
+  return {
+    ...core,
+    ...(actors.value !== undefined ? { imbalanceActors: actors.value } : {}),
+  };
+}
+
+function parseImplementerScalars(
+  obj: Record<string, unknown>,
+):
+  | {
+      readonly headBranch: string;
+      readonly headSha: string;
+      readonly unslopCompleted: boolean;
+      readonly redundantCommentsCleaned: boolean;
+    }
+  | undefined {
+  if (
+    !isNonEmptyString(obj.headBranch) ||
+    !isNonEmptyString(obj.headSha) ||
+    typeof obj.unslopCompleted !== "boolean" ||
+    typeof obj.redundantCommentsCleaned !== "boolean"
+  ) {
+    return undefined;
+  }
+  return {
+    headBranch: obj.headBranch,
+    headSha: obj.headSha,
+    unslopCompleted: obj.unslopCompleted,
+    redundantCommentsCleaned: obj.redundantCommentsCleaned,
+  };
 }
 
 function parseImplementerSubmission(
   raw: string,
 ): ImplementerSubmission | undefined {
   const obj = parseJsonRecord(raw);
-  if (!obj || !hasValidImplementerFields(obj)) {
+  if (!obj) {
     return undefined;
   }
-  const premiseAttacks = Array.isArray(obj.premiseAttacks)
-    ? (obj.premiseAttacks as PremiseAttackInput[])
-    : [];
+  const scalars = parseImplementerScalars(obj);
+  const changeset = parseTypedArray(obj.changeset, parseChangesetFile);
+  const actionLog = parseTypedArray(obj.actionLog, parseActionLogEntry);
+  const premiseAttacks = parseOptionalWith(obj.premiseAttacks, (value) =>
+    parseTypedArray(value, parsePremiseAttackInput),
+  );
+  if (
+    scalars === undefined ||
+    changeset === undefined ||
+    actionLog === undefined ||
+    !premiseAttacks.ok
+  ) {
+    return undefined;
+  }
   return {
-    headBranch: obj.headBranch as string,
-    headSha: obj.headSha as string,
-    changeset: obj.changeset as ChangesetFile[],
-    unslopCompleted: obj.unslopCompleted as boolean,
-    redundantCommentsCleaned: obj.redundantCommentsCleaned as boolean,
-    actionLog: obj.actionLog as {
-      readonly action: string;
-      readonly reason: string;
-    }[],
-    premiseAttacks,
+    ...scalars,
+    changeset,
+    actionLog,
+    premiseAttacks:
+      premiseAttacks.value !== undefined ? premiseAttacks.value : [],
   };
 }
 
@@ -586,30 +861,147 @@ function checkAndRecordBudget(ctx: LoopContext): string | undefined {
   return check.allowed ? undefined : `${check.code}: ${check.message}`;
 }
 
+function recordBudgetCounterIfEnabled(
+  ctx: LoopContext,
+  recorder: typeof recordCodeFixRound,
+): void {
+  const checkpoint = loadCheckpoint(ctx.options.store);
+  if (!checkpoint.budget) {
+    return;
+  }
+  withLeaseWrite(
+    ctx.options.store,
+    ctx.options.expectedEpoch,
+    (current) => ({
+      ...current,
+      budget: recorder(current.budget!, {
+        ticketId: ctx.options.ticket.ticketId,
+        nowMs: ctx.nowMs(),
+      }),
+    }),
+    "single-ticket-orchestrator",
+  );
+}
+
+function buildTierKey(role: RoleName, seatId: string): string {
+  return `${role}:${seatId}`;
+}
+
+function resolveRoleTierLevel(
+  ctx: LoopContext,
+  role: RoleName,
+  seatId: string,
+): ModelTierLevel {
+  const switched = ctx.switchedTiers.get(buildTierKey(role, seatId));
+  if (switched !== undefined) {
+    return switched;
+  }
+  if (ctx.options.resolveActiveTier !== undefined) {
+    return ctx.options.resolveActiveTier({ role, seatId });
+  }
+  const configured = ctx.options.activeTiers?.[role];
+  if (configured !== undefined) {
+    return configured;
+  }
+  return "primary";
+}
+
+interface DispatchManagedRoleParams {
+  readonly role: RoleName;
+  readonly pair: RoleTierPair;
+  readonly seat: string;
+  readonly attempt: number;
+  readonly cwd: string;
+  readonly subject: string;
+  readonly prompt: string;
+}
+
+type ManagedRoleDispatchResult =
+  | { readonly ok: true; readonly result: Extract<DispatchSubagentResult, { readonly ok: true }> }
+  | { readonly ok: false; readonly code: string; readonly reason: string };
+
+async function attemptSubagentTierFallback(
+  ctx: LoopContext,
+  params: DispatchManagedRoleParams,
+  primaryFailure: Extract<DispatchSubagentResult, { readonly ok: false }>,
+): Promise<
+  | { readonly attempted: false }
+  | { readonly attempted: true; readonly outcome: ManagedRoleDispatchResult }
+> {
+  const handler = ctx.options.tierFallback;
+  if (handler === undefined) {
+    return { attempted: false };
+  }
+  const trigger: SubagentTierFallbackTrigger = {
+    role: params.role,
+    seat: params.seat,
+    attempt: params.attempt,
+    cwd: params.cwd,
+    primaryTier: params.pair.primary,
+    secondaryTier: params.pair.secondary,
+    failure: primaryFailure,
+  };
+  if (handler.shouldFallback !== undefined && !handler.shouldFallback(trigger)) {
+    return { attempted: false };
+  }
+  const mode = await handler.buildMode(trigger);
+  const fallbackResult = await executeSubagentTierFallback({
+    store: ctx.options.store,
+    expectedEpoch: ctx.options.expectedEpoch,
+    runId: ctx.runId,
+    ticketId: ctx.options.ticket.ticketId,
+    role: params.role,
+    seat: params.seat,
+    attempt: params.attempt,
+    secondaryTier: params.pair.secondary,
+    workspaceDir: params.cwd,
+    baseRef: ctx.options.snapshot.baseBranch,
+    creatorPaneId: ctx.options.creatorPaneId,
+    baseEnv: ctx.options.baseEnv,
+    timeouts: ctx.options.timeouts,
+    transport: ctx.options.transport,
+    nowMs: ctx.nowMs(),
+    mode,
+  });
+  if (!fallbackResult.ok) {
+    return {
+      attempted: true,
+      outcome: {
+        ok: false,
+        code: fallbackResult.status,
+        reason: fallbackResult.reason,
+      },
+    };
+  }
+  ctx.switchedTiers.set(buildTierKey(params.role, params.seat), "secondary");
+  ctx.log(
+    "tier_fallback",
+    "Coordinator",
+    `switch_${params.role.toLowerCase()}_secondary`,
+    `Switched ${params.role} (${params.seat}) from primary to secondary via ${fallbackResult.mode} handoff`,
+  );
+  return {
+    attempted: true,
+    outcome: { ok: true, result: fallbackResult.dispatch },
+  };
+}
+
 async function dispatchManagedRole(
   ctx: LoopContext,
-  params: {
-    readonly role: RoleName;
-    readonly tier: ModelTierConfig;
-    readonly seat: string;
-    readonly attempt: number;
-    readonly cwd: string;
-    readonly subject: string;
-    readonly prompt: string;
-  },
-): Promise<
-  | { readonly ok: true; readonly result: Extract<DispatchSubagentResult, { readonly ok: true }> }
-  | { readonly ok: false; readonly code: string; readonly reason: string }
-> {
+  params: DispatchManagedRoleParams,
+): Promise<ManagedRoleDispatchResult> {
   const budgetError = checkAndRecordBudget(ctx);
   if (budgetError !== undefined) {
     return { ok: false, code: "budget_exceeded", reason: budgetError };
   }
+  const tierLevel = resolveRoleTierLevel(ctx, params.role, params.seat);
+  const tier = params.pair[tierLevel];
   const spec = buildRoleSpawnSpec({
     role: params.role,
-    cli: params.tier.cli,
-    model: params.tier.model,
-    afkArgs: params.tier.afkArgs,
+    cli: tier.cli,
+    model: tier.model,
+    afkArgs: tier.afkArgs,
+    reasoningBudget: tier.reasoningBudget,
     cwd: params.cwd,
     creatorPaneId: ctx.options.creatorPaneId,
     taskTag: {
@@ -629,6 +1021,13 @@ async function dispatchManagedRole(
     transport: ctx.options.transport,
   });
   if (!result.ok) {
+    recordBudgetCounterIfEnabled(ctx, recordTechRetry);
+    if (tierLevel === "primary") {
+      const fallback = await attemptSubagentTierFallback(ctx, params, result);
+      if (fallback.attempted) {
+        return fallback.outcome;
+      }
+    }
     return { ok: false, code: result.status, reason: result.reason };
   }
   return { ok: true, result };
@@ -658,7 +1057,7 @@ async function runResearchPhase(
   });
   const dispatched = await dispatchManagedRole(ctx, {
     role: "Researcher",
-    tier: ctx.options.config.roles.Researcher.primary,
+    pair: ctx.options.config.roles.Researcher,
     seat: "researcher",
     attempt: 1,
     cwd: ctx.options.workspace.repoDir,
@@ -699,7 +1098,7 @@ async function runInvestigationClosurePhase(
   );
   const dispatched = await dispatchManagedRole(ctx, {
     role: "Verifier",
-    tier: verifierSeat.primary,
+    pair: verifierSeat,
     seat: verifierSeat.seatId,
     attempt: 1,
     cwd: ctx.options.workspace.repoDir,
@@ -877,7 +1276,7 @@ async function runImplementerAttempt(
 
   const dispatched = await dispatchManagedRole(ctx, {
     role: "Implementer",
-    tier: ctx.options.config.roles.Implementer.primary,
+    pair: ctx.options.config.roles.Implementer,
     seat: "implementer",
     attempt: params.attempt,
     cwd: params.cwd,
@@ -961,56 +1360,81 @@ async function createPrIdempotent(
   return { ok: true, prNumber: writeResult.remoteRef.prNumber };
 }
 
-function buildRequiredSeats(config: LinearModeConfig): readonly RequiredSeatSpec[] {
+function buildRequiredSeats(ctx: LoopContext): readonly RequiredSeatSpec[] {
+  const { config } = ctx.options;
   return [
-    ...config.roles.Reviewer.map((seat) => ({
-      seatId: seat.seatId,
-      role: "Reviewer" as const,
-      model: seat.primary.model,
-      cli: seat.primary.cli,
-    })),
-    ...config.roles.Verifier.map((seat) => ({
-      seatId: seat.seatId,
-      role: "Verifier" as const,
-      model: seat.primary.model,
-      cli: seat.primary.cli,
-    })),
+    ...config.roles.Reviewer.map((seat) => {
+      const active = seat[resolveRoleTierLevel(ctx, "Reviewer", seat.seatId)];
+      return {
+        seatId: seat.seatId,
+        role: "Reviewer" as const,
+        model: active.model,
+        cli: active.cli,
+      };
+    }),
+    ...config.roles.Verifier.map((seat) => {
+      const active = seat[resolveRoleTierLevel(ctx, "Verifier", seat.seatId)];
+      return {
+        seatId: seat.seatId,
+        role: "Verifier" as const,
+        model: active.model,
+        cli: active.cli,
+      };
+    }),
   ];
 }
 
-function findPanelTier(
+function findPanelPair(
   config: LinearModeConfig,
   role: "Reviewer" | "Verifier",
   seatId: string,
-): ModelTierConfig {
+): RoleTierPair {
   const panel = role === "Reviewer" ? config.roles.Reviewer : config.roles.Verifier;
-  const seat = panel.find((entry) => entry.seatId === seatId)!;
-  return seat.primary;
+  return panel.find((entry) => entry.seatId === seatId)!;
 }
+
+type SeatExecutionOutcome =
+  | { readonly kind: "verdict"; readonly payload: unknown }
+  | { readonly kind: "checkout_rejected" }
+  | {
+      readonly kind: "dispatch_failed";
+      readonly code: string;
+      readonly reason: string;
+    };
 
 async function executeReviewerSeat(
   ctx: LoopContext,
   spec: ReviewerDispatchSpec,
   contract: ReviewRoundContract,
-): Promise<unknown | undefined> {
-  const tier = findPanelTier(ctx.options.config, "Reviewer", spec.seatId);
+): Promise<SeatExecutionOutcome> {
+  const pair = findPanelPair(ctx.options.config, "Reviewer", spec.seatId);
   const dispatched = await dispatchManagedRole(ctx, {
     role: "Reviewer",
-    tier,
+    pair,
     seat: spec.seatId,
     attempt: contract.round,
     cwd: ctx.options.workspace.repoDir,
     subject: `Review ${contract.ticketId} round ${contract.round}`,
     prompt: JSON.stringify(spec),
   });
-  return dispatched.ok ? parseJsonRecord(dispatched.result.replyBody) : undefined;
+  if (!dispatched.ok) {
+    return {
+      kind: "dispatch_failed",
+      code: dispatched.code,
+      reason: dispatched.reason,
+    };
+  }
+  return {
+    kind: "verdict",
+    payload: parseJsonRecord(dispatched.result.replyBody),
+  };
 }
 
 async function executeVerifierSeat(
   ctx: LoopContext,
   spec: VerifierDispatchSpec,
   contract: ReviewRoundContract,
-): Promise<unknown | undefined> {
+): Promise<SeatExecutionOutcome> {
   const checkout = await ctx.options.workspace.prepareVerifierCheckout({
     runId: contract.runId,
     ticketId: contract.ticketId,
@@ -1021,19 +1445,42 @@ async function executeVerifierSeat(
   const check = validateVerifierCheckout(checkout.checkoutState, contract.headSha);
   if (!check.valid) {
     ctx.log("verify", spec.seatId, "checkout_rejected", check.reason);
-    return undefined;
+    return { kind: "checkout_rejected" };
   }
-  const tier = findPanelTier(ctx.options.config, "Verifier", spec.seatId);
+  const pair = findPanelPair(ctx.options.config, "Verifier", spec.seatId);
   const dispatched = await dispatchManagedRole(ctx, {
     role: "Verifier",
-    tier,
+    pair,
     seat: spec.seatId,
     attempt: contract.round,
     cwd: checkout.cwd,
     subject: `Verify ${contract.ticketId} round ${contract.round}`,
     prompt: JSON.stringify(spec),
   });
-  return dispatched.ok ? parseJsonRecord(dispatched.result.replyBody) : undefined;
+  if (!dispatched.ok) {
+    return {
+      kind: "dispatch_failed",
+      code: dispatched.code,
+      reason: dispatched.reason,
+    };
+  }
+  return {
+    kind: "verdict",
+    payload: parseJsonRecord(dispatched.result.replyBody),
+  };
+}
+
+function findSeatDispatchFailure(
+  outcomes: readonly SeatExecutionOutcome[],
+): Extract<SeatExecutionOutcome, { readonly kind: "dispatch_failed" }> | undefined {
+  const failures = outcomes.filter(
+    (
+      outcome,
+    ): outcome is Extract<SeatExecutionOutcome, { readonly kind: "dispatch_failed" }> =>
+      outcome.kind === "dispatch_failed",
+  );
+  const budgetFailure = failures.find((entry) => entry.code === "budget_exceeded");
+  return budgetFailure !== undefined ? budgetFailure : failures[0];
 }
 
 function recordAndFinalizeRound(
@@ -1067,9 +1514,8 @@ function recordAndFinalizeRound(
     round: openedRound.contract.round,
     reason: "incomplete_seat_verdicts",
   });
-  return (
-    finalized as Extract<typeof finalized, { readonly finalized: true }>
-  ).round;
+  assertOk(finalized.finalized, "Opened round must exist in Run Ledger");
+  return finalized.round;
 }
 
 async function executeReviewAndVerificationRound(
@@ -1088,7 +1534,7 @@ async function executeReviewAndVerificationRound(
     ticketId: state.ticketId,
     round: state.currentRound,
     headSha: state.currentHeadSha,
-    requiredSeats: buildRequiredSeats(ctx.options.config),
+    requiredSeats: buildRequiredSeats(ctx),
     policyVersion: ctx.policyVersion,
   });
   if (!opened.opened) {
@@ -1100,7 +1546,7 @@ async function executeReviewAndVerificationRound(
     priorBlockingDefects: state.regressionChecklist,
   });
 
-  const rawVerdicts = await Promise.all([
+  const seatOutcomes = await Promise.all([
     ...plan.reviewers.map((revSpec) =>
       executeReviewerSeat(ctx, revSpec, opened.round.contract),
     ),
@@ -1109,6 +1555,26 @@ async function executeReviewAndVerificationRound(
     ),
   ]);
 
+  const dispatchFailure = findSeatDispatchFailure(seatOutcomes);
+  if (dispatchFailure !== undefined) {
+    finalizeReviewRound({
+      store: ctx.options.store,
+      expectedEpoch: ctx.options.expectedEpoch,
+      holderId: "single-ticket-orchestrator",
+      ticketId: opened.round.contract.ticketId,
+      round: opened.round.contract.round,
+      reason: dispatchFailure.code,
+    });
+    return {
+      ok: false,
+      code: dispatchFailure.code,
+      reason: dispatchFailure.reason,
+    };
+  }
+
+  const rawVerdicts = seatOutcomes.map((outcome) =>
+    outcome.kind === "verdict" ? outcome.payload : undefined,
+  );
   const latestRound = recordAndFinalizeRound(ctx, opened.round, rawVerdicts);
 
   if (ctx.options.snapshot.authorizedWrites.includes("comment_pr")) {
@@ -1131,25 +1597,6 @@ async function executeReviewAndVerificationRound(
     evaluation.reason,
   );
   return { ok: true, evaluation };
-}
-
-function recordFixRoundInBudgetIfEnabled(ctx: LoopContext): void {
-  const checkpoint = loadCheckpoint(ctx.options.store);
-  if (!checkpoint.budget) {
-    return;
-  }
-  withLeaseWrite(
-    ctx.options.store,
-    ctx.options.expectedEpoch,
-    (current) => ({
-      ...current,
-      budget: recordCodeFixRound(current.budget!, {
-        ticketId: ctx.options.ticket.ticketId,
-        nowMs: ctx.nowMs(),
-      }),
-    }),
-    "single-ticket-orchestrator",
-  );
 }
 
 function applyPremiseAttacks(
@@ -1202,7 +1649,7 @@ async function executeFixRoundStep(
     }
   | { readonly ok: false; readonly breaker: SingleTicketLoopResult }
 > {
-  recordFixRoundInBudgetIfEnabled(ctx);
+  recordBudgetCounterIfEnabled(ctx, recordCodeFixRound);
   const fixResult = await runImplementerAttempt(ctx, {
     attempt: convergence.nextFixRound + 1,
     cwd: params.worktreePath,
@@ -1245,9 +1692,10 @@ async function executeFixRoundStep(
   const started = startFixAttempt(attacked.state, {
     nextHeadSha: fixResult.submission.headSha,
   });
+  assertOk(started.ok, "Fix attempt transition must succeed on valid candidate SHA");
   return {
     ok: true,
-    nextState: (started as { readonly ok: true; readonly state: ConvergenceAwaitingRoundState }).state,
+    nextState: started.state,
     changeset: fixResult.submission.changeset,
   };
 }
@@ -1291,9 +1739,8 @@ async function runConvergenceLoop(
     }
 
     const transitioned = recordRoundEvaluation(awaiting, roundRes.evaluation);
-    const nextState: ConvergenceState = (
-      transitioned as { readonly ok: true; readonly state: ConvergenceState }
-    ).state;
+    assertOk(transitioned.ok, "Round evaluation transition must match awaiting round");
+    const nextState = transitioned.state;
 
     if (nextState.status === "approved") {
       return {
@@ -1322,11 +1769,11 @@ async function runConvergenceLoop(
       };
     }
 
-    const fixed = await executeFixRoundStep(
-      ctx,
-      params,
-      nextState as ConvergenceNeedsFixState | ConvergenceNeedsPremiseAttackState,
+    assertOk(
+      nextState.status !== "awaiting_round",
+      "Failed evaluation must transition to fix or premise-attack state",
     );
+    const fixed = await executeFixRoundStep(ctx, params, nextState);
     if (!fixed.ok) {
       return { converged: false, breaker: fixed.breaker };
     }

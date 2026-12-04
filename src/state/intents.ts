@@ -2,7 +2,10 @@ import { existsSync, readFileSync } from "node:fs";
 import {
   type CheckpointStore,
   CheckpointValidationError,
+  hasNonEmptyStrings,
+  isNonEmptyString,
   isPlainRecord,
+  isPositiveInteger,
   withLeaseLock,
   writeJsonAtomic,
 } from "./checkpoint.ts";
@@ -174,6 +177,7 @@ export interface ReconcilePendingIntentsOptions {
   readonly expectedEpoch: number;
   readonly reconciler: RemoteIntentReconciler;
   readonly holderId?: string;
+  readonly filter?: (intent: PendingIntentRecord) => boolean;
 }
 
 export interface ReconcilePendingIntentsResult {
@@ -196,6 +200,109 @@ export function buildIdempotencyKey(
   }
 }
 
+const VALID_WRITE_KIND_MAP: ReadonlyMap<string, ExternalWriteKind> = new Map([
+  ["create_issue", "create_issue"],
+  ["create_pr", "create_pr"],
+  ["merge_pr", "merge_pr"],
+]);
+
+function isOptionalNonEmptyString(value: unknown): boolean {
+  return value === undefined || isNonEmptyString(value);
+}
+
+const PRECONDITION_REQUIRED_STRINGS: Readonly<
+  Record<ExternalWriteKind, readonly string[]>
+> = {
+  create_issue: ["specId", "ticketKey", "title"],
+  create_pr: ["ticketId", "headBranch", "headSha", "baseBranch"],
+  merge_pr: ["ticketId", "matchHeadCommit", "baseBranch", "expectedBaseSha"],
+};
+
+function isValidPreconditionForKind(
+  kind: ExternalWriteKind,
+  raw: unknown,
+): boolean {
+  if (!isPlainRecord(raw) || raw.kind !== kind) {
+    return false;
+  }
+  const hasStrings = hasNonEmptyStrings(raw, PRECONDITION_REQUIRED_STRINGS[kind]);
+  return hasStrings && (kind !== "merge_pr" || isPositiveInteger(raw.prNumber));
+}
+
+function isValidCreateIssueRef(raw: Record<string, unknown>): boolean {
+  return (
+    isPositiveInteger(raw.issueNumber) && isOptionalNonEmptyString(raw.url)
+  );
+}
+
+function isValidCreatePrRef(raw: Record<string, unknown>): boolean {
+  return (
+    isPositiveInteger(raw.prNumber) &&
+    isNonEmptyString(raw.headSha) &&
+    isOptionalNonEmptyString(raw.url)
+  );
+}
+
+function isValidMergePrRef(raw: Record<string, unknown>): boolean {
+  return (
+    isPositiveInteger(raw.prNumber) &&
+    isNonEmptyString(raw.mergeCommitSha) &&
+    raw.state === "MERGED"
+  );
+}
+
+export function isValidRemoteArtifactRef(
+  raw: unknown,
+): raw is RemoteArtifactRef {
+  if (!isPlainRecord(raw)) {
+    return false;
+  }
+  if (raw.kind === "create_issue") {
+    return isValidCreateIssueRef(raw);
+  }
+  if (raw.kind === "create_pr") {
+    return isValidCreatePrRef(raw);
+  }
+  return raw.kind === "merge_pr" && isValidMergePrRef(raw);
+}
+
+function resolveValidIntentKind(
+  raw: Record<string, unknown>,
+  expectedRunId: string,
+): ExternalWriteKind | undefined {
+  const kind =
+    typeof raw.kind === "string" ? VALID_WRITE_KIND_MAP.get(raw.kind) : undefined;
+  if (
+    kind === undefined ||
+    raw.runId !== expectedRunId ||
+    !isPositiveInteger(raw.leaseEpoch) ||
+    !hasNonEmptyStrings(raw, ["idempotencyKey", "createdAt", "updatedAt"])
+  ) {
+    return undefined;
+  }
+  return isValidPreconditionForKind(kind, raw.precondition) ? kind : undefined;
+}
+
+function isValidIntentRecord(
+  raw: unknown,
+  expectedRunId: string,
+): raw is PendingIntentRecord {
+  if (!isPlainRecord(raw)) {
+    return false;
+  }
+  const kind = resolveValidIntentKind(raw, expectedRunId);
+  if (kind === undefined) {
+    return false;
+  }
+  if (raw.status === "pending") {
+    return true;
+  }
+  if (raw.status === "committed" || raw.status === "reconciled") {
+    return isValidRemoteArtifactRef(raw.remoteRef) && raw.remoteRef.kind === kind;
+  }
+  return raw.status === "aborted" && isNonEmptyString(raw.abortReason);
+}
+
 function isJournalRecord(
   value: unknown,
   expectedRunId: string,
@@ -206,7 +313,8 @@ function isJournalRecord(
   return (
     value.schemaVersion === 1 &&
     value.runId === expectedRunId &&
-    Array.isArray(value.intents)
+    Array.isArray(value.intents) &&
+    value.intents.every((entry) => isValidIntentRecord(entry, expectedRunId))
   );
 }
 
@@ -421,6 +529,58 @@ function resolvePendingEntry(
   };
 }
 
+function selectPendingEntries(
+  intents: readonly PendingIntentRecord[],
+  filter?: (intent: PendingIntentRecord) => boolean,
+): PendingIntent[] {
+  return intents.filter(
+    (entry): entry is PendingIntent =>
+      entry.status === "pending" && (filter === undefined || filter(entry)),
+  );
+}
+
+function applyPendingResolutions(
+  current: IntentJournal,
+  resolutions: ReadonlyMap<string, RemoteReconcileProbeResult>,
+  expectedEpoch: number,
+  now: string,
+): {
+  readonly updatedIntents: PendingIntentRecord[];
+  readonly result: ReconcilePendingIntentsResult;
+} {
+  const reconciled: ReconciledIntent[] = [];
+  const aborted: AbortedIntent[] = [];
+  let unchangedCount = 0;
+
+  const updatedIntents = current.intents.map((entry): PendingIntentRecord => {
+    const probeResult =
+      entry.status === "pending"
+        ? resolutions.get(entry.idempotencyKey)
+        : undefined;
+    if (!probeResult) {
+      unchangedCount += 1;
+      return entry;
+    }
+    const resolved = resolvePendingEntry(
+      entry as PendingIntent,
+      probeResult,
+      expectedEpoch,
+      now,
+    );
+    if (resolved.status === "reconciled") {
+      reconciled.push(resolved);
+    } else {
+      aborted.push(resolved);
+    }
+    return resolved;
+  });
+
+  return {
+    updatedIntents,
+    result: { reconciled, aborted, unchangedCount },
+  };
+}
+
 export async function reconcilePendingIntents(
   options: ReconcilePendingIntentsOptions,
 ): Promise<ReconcilePendingIntentsResult> {
@@ -431,9 +591,7 @@ export async function reconcilePendingIntents(
     options.holderId,
   );
 
-  const pendingEntries = snapshot.intents.filter(
-    (entry): entry is PendingIntent => entry.status === "pending",
-  );
+  const pendingEntries = selectPendingEntries(snapshot.intents, options.filter);
   if (pendingEntries.length === 0) {
     return {
       reconciled: [],
@@ -460,40 +618,17 @@ export async function reconcilePendingIntents(
     options.expectedEpoch,
     () => {
       const current = loadIntentJournal(options.store);
-      const now = options.store.now();
-      const reconciled: ReconciledIntent[] = [];
-      const aborted: AbortedIntent[] = [];
-      let unchangedCount = 0;
-
-      const updatedIntents = current.intents.map((entry): PendingIntentRecord => {
-        const probeResult =
-          entry.status === "pending"
-            ? resolutions.get(entry.idempotencyKey)
-            : undefined;
-        if (!probeResult) {
-          unchangedCount += 1;
-          return entry;
-        }
-        const resolved = resolvePendingEntry(
-          entry as PendingIntent,
-          probeResult,
-          options.expectedEpoch,
-          now,
-        );
-        if (resolved.status === "reconciled") {
-          reconciled.push(resolved);
-        } else {
-          aborted.push(resolved);
-        }
-        return resolved;
-      });
-
+      const { updatedIntents, result } = applyPendingResolutions(
+        current,
+        resolutions,
+        options.expectedEpoch,
+        options.store.now(),
+      );
       writeJournal(options.store, {
         ...current,
         intents: updatedIntents,
       });
-
-      return { reconciled, aborted, unchangedCount };
+      return result;
     },
     options.holderId,
   );
