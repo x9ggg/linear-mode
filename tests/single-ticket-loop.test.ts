@@ -12,6 +12,7 @@ import {
   formatDispatchTaskTag,
   GITHUB_WRITE_TOKEN_ENV_VARS,
   type HerdrPatmatTransport,
+  resolveTierCliArgs,
   type RoleSpawnSpec,
   type SpawnedSubagentHandle,
 } from "../src/dispatch/herdr-patmat.ts";
@@ -298,7 +299,11 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       "--permission-mode",
       "plan",
     ]);
-    assert.deepEqual(claudeReviewer.args, ["--permission-mode", "plan"]);
+    assert.deepEqual(claudeReviewer.args, [
+      "--dangerously-skip-permissions",
+      "--permission-mode",
+      "plan",
+    ]);
 
     const cursorReviewer = buildRoleSpawnSpec({
       role: "Reviewer",
@@ -355,6 +360,157 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
     });
     assert.equal(coordinator.gitHubWriteTokensStripped, false);
     assert.equal(coordinator.env.GH_TOKEN, baseEnv.GH_TOKEN);
+  });
+
+  it("resolves afkArgs ('auto', 'inherit-parent', explicit array) and CLI-aware reasoningBudget in resolveTierCliArgs and buildRoleSpawnSpec", () => {
+    // 1. "auto" resolves to per-CLI non-interactive flags + fallback
+    assert.deepEqual(resolveTierCliArgs({ cli: "codex", afkArgs: "auto" }), [
+      "--full-auto",
+    ]);
+    assert.deepEqual(resolveTierCliArgs({ cli: "claude", afkArgs: "auto" }), [
+      "--dangerously-skip-permissions",
+    ]);
+    assert.deepEqual(resolveTierCliArgs({ cli: "gemini", afkArgs: "auto" }), [
+      "--yolo",
+    ]);
+    assert.deepEqual(resolveTierCliArgs({ cli: "agy", afkArgs: "auto" }), [
+      "--non-interactive",
+    ]);
+    assert.deepEqual(resolveTierCliArgs({ cli: "grok", afkArgs: "auto" }), [
+      "--non-interactive",
+    ]);
+    assert.deepEqual(resolveTierCliArgs({ cli: "opencode", afkArgs: "auto" }), [
+      "--non-interactive",
+    ]);
+
+    // 2. "inherit-parent" forwards parentAfkArgs or falls back to []
+    assert.deepEqual(
+      resolveTierCliArgs(
+        { cli: "codex", afkArgs: "inherit-parent" },
+        { parentAfkArgs: ["--approval-mode", "full-auto"] },
+      ),
+      ["--approval-mode", "full-auto"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs({ cli: "codex", afkArgs: "inherit-parent" }),
+      [],
+    );
+
+    // 3. Explicit array passes flags verbatim
+    assert.deepEqual(
+      resolveTierCliArgs({ cli: "codex", afkArgs: ["--yes", "--quiet"] }),
+      ["--yes", "--quiet"],
+    );
+
+    // 4. reasoningBudget appends CLI-aware effort/budget flags when explicit, inherits parent, and skips 'auto'/undefined
+    assert.deepEqual(
+      resolveTierCliArgs({
+        cli: "codex",
+        afkArgs: "auto",
+        reasoningBudget: "high",
+      }),
+      ["--full-auto", "--reasoning-effort", "high"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs({
+        cli: "claude",
+        afkArgs: "auto",
+        reasoningBudget: "xhigh",
+      }),
+      ["--dangerously-skip-permissions", "--effort", "xhigh"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs({
+        cli: "gemini",
+        afkArgs: "auto",
+        reasoningBudget: "medium",
+      }),
+      ["--yolo", "--thinking-budget", "medium"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs({
+        cli: "agy",
+        afkArgs: "auto",
+        reasoningBudget: "low",
+      }),
+      ["--non-interactive", "--reasoning-budget", "low"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs({
+        cli: "opencode",
+        afkArgs: "auto",
+        reasoningBudget: "none",
+      }),
+      ["--non-interactive", "--reasoning-effort", "none"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs({
+        cli: "codex",
+        afkArgs: "auto",
+        reasoningBudget: "auto",
+      }),
+      ["--full-auto"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs(
+        {
+          cli: "codex",
+          afkArgs: "inherit-parent",
+          reasoningBudget: "inherit-parent",
+        },
+        {
+          parentAfkArgs: ["--parent-afk"],
+          parentReasoningBudget: "high",
+        },
+      ),
+      ["--parent-afk", "--reasoning-effort", "high"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs(
+        { cli: "codex", reasoningBudget: "inherit-parent" },
+        { parentReasoningBudget: "inherit-parent" },
+      ),
+      [],
+    );
+
+    // 5. buildRoleSpawnSpec propagates resolved afkArgs + reasoningBudget + Reviewer read-only sandbox flags
+    const reviewerWithBudget = buildRoleSpawnSpec({
+      role: "Reviewer",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: "auto",
+      reasoningBudget: "high",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { runId: "run-700", ticketId: "ticket-7", attempt: 1, seat: "rev-1" },
+      baseEnv: makeBaseEnv(),
+    });
+    assert.deepEqual(reviewerWithBudget.args, [
+      "--full-auto",
+      "--reasoning-effort",
+      "high",
+      "--sandbox",
+      "read-only",
+    ]);
+
+    const inheritedImplementer = buildRoleSpawnSpec({
+      role: "Implementer",
+      cli: "claude",
+      model: "claude-opus-4-6",
+      afkArgs: "inherit-parent",
+      reasoningBudget: "inherit-parent",
+      parentAfkArgs: ["--dangerously-skip-permissions"],
+      parentReasoningBudget: "medium",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { runId: "run-700", ticketId: "ticket-7", attempt: 1, seat: "impl" },
+      baseEnv: makeBaseEnv(),
+    });
+    assert.deepEqual(inheritedImplementer.args, [
+      "--dangerously-skip-permissions",
+      "--effort",
+      "medium",
+    ]);
   });
 
   it("validates task tags and spawn spec fields at the boundary", () => {

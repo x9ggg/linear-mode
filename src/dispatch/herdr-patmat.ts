@@ -1,6 +1,7 @@
 import type {
   AfkArgs,
   AgentLifecycleState,
+  ReasoningBudget,
   RoleName,
 } from "../domain/types.ts";
 import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
@@ -27,6 +28,45 @@ const DEFAULT_READ_ONLY_SANDBOX_FLAGS: readonly string[] = [
   "read-only",
 ];
 
+const CLI_AUTO_AFK_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  codex: ["--full-auto"],
+  claude: ["--dangerously-skip-permissions"],
+  gemini: ["--yolo"],
+  agy: ["--non-interactive"],
+  grok: ["--non-interactive"],
+};
+
+const DEFAULT_AUTO_AFK_FLAGS: readonly string[] = ["--non-interactive"];
+
+const CLI_REASONING_BUDGET_FLAGS: Readonly<Record<string, string>> = {
+  codex: "--reasoning-effort",
+  claude: "--effort",
+  gemini: "--thinking-budget",
+  agy: "--reasoning-budget",
+  grok: "--reasoning-effort",
+};
+
+const DEFAULT_REASONING_BUDGET_FLAG = "--reasoning-effort";
+
+const EXPLICIT_REASONING_BUDGETS = new Set<string>([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
+
+export interface TierCliArgsInput {
+  readonly cli: string;
+  readonly afkArgs?: AfkArgs | undefined;
+  readonly reasoningBudget?: ReasoningBudget | undefined;
+}
+
+export interface ResolveTierCliArgsOptions {
+  readonly parentAfkArgs?: readonly string[] | undefined;
+  readonly parentReasoningBudget?: ReasoningBudget | undefined;
+}
+
 export class DispatchValidationError extends Error {
   override readonly name = "DispatchValidationError";
 
@@ -47,6 +87,9 @@ export interface BuildRoleSpawnSpecInput {
   readonly cli: string;
   readonly model: string;
   readonly afkArgs?: AfkArgs;
+  readonly reasoningBudget?: ReasoningBudget;
+  readonly parentAfkArgs?: readonly string[];
+  readonly parentReasoningBudget?: ReasoningBudget;
   readonly cwd: string;
   readonly creatorPaneId: string;
   readonly taskTag: DispatchTaskTag;
@@ -193,6 +236,56 @@ export function resolveReadOnlySandboxArgs(cli: string): readonly string[] {
   return custom !== undefined ? [...custom] : [...DEFAULT_READ_ONLY_SANDBOX_FLAGS];
 }
 
+function resolveAfkArgs(
+  cli: string,
+  afkArgs: AfkArgs | undefined,
+  parentAfkArgs: readonly string[] | undefined,
+): readonly string[] {
+  if (afkArgs === undefined) {
+    return [];
+  }
+  if (Array.isArray(afkArgs)) {
+    return [...afkArgs];
+  }
+  if (afkArgs === "inherit-parent") {
+    return parentAfkArgs !== undefined ? [...parentAfkArgs] : [];
+  }
+  const autoFlags = CLI_AUTO_AFK_FLAGS[cli.trim().toLowerCase()];
+  return autoFlags !== undefined ? [...autoFlags] : [...DEFAULT_AUTO_AFK_FLAGS];
+}
+
+function resolveReasoningBudgetArgs(
+  cli: string,
+  reasoningBudget: ReasoningBudget | undefined,
+  parentReasoningBudget: ReasoningBudget | undefined,
+): readonly string[] {
+  const effective =
+    reasoningBudget === "inherit-parent"
+      ? parentReasoningBudget
+      : reasoningBudget;
+  if (effective === undefined || !EXPLICIT_REASONING_BUDGETS.has(effective)) {
+    return [];
+  }
+  const customFlag = CLI_REASONING_BUDGET_FLAGS[cli.trim().toLowerCase()];
+  const flag =
+    customFlag !== undefined ? customFlag : DEFAULT_REASONING_BUDGET_FLAG;
+  return [flag, effective];
+}
+
+export function resolveTierCliArgs(
+  tier: TierCliArgsInput,
+  options?: ResolveTierCliArgsOptions,
+): readonly string[] {
+  return [
+    ...resolveAfkArgs(tier.cli, tier.afkArgs, options?.parentAfkArgs),
+    ...resolveReasoningBudgetArgs(
+      tier.cli,
+      tier.reasoningBudget,
+      options?.parentReasoningBudget,
+    ),
+  ];
+}
+
 export function buildRoleEnv(
   role: RoleName,
   baseEnv: Readonly<Record<string, string | undefined>>,
@@ -229,7 +322,17 @@ export function buildRoleSpawnSpec(
   const readOnlySandboxArgs = readOnlySandbox
     ? resolveReadOnlySandboxArgs(input.cli)
     : [];
-  const baseAfkArgs = Array.isArray(input.afkArgs) ? [...input.afkArgs] : [];
+  const tierArgs = resolveTierCliArgs(
+    {
+      cli: input.cli,
+      afkArgs: input.afkArgs,
+      reasoningBudget: input.reasoningBudget,
+    },
+    {
+      parentAfkArgs: input.parentAfkArgs,
+      parentReasoningBudget: input.parentReasoningBudget,
+    },
+  );
   const name = isNonEmptyString(input.name)
     ? input.name
     : `${input.role.toLowerCase()}-${input.taskTag.seat}`;
@@ -245,7 +348,7 @@ export function buildRoleSpawnSpec(
     creatorPaneId: input.creatorPaneId,
     taskTag: { ...input.taskTag },
     formattedTag,
-    args: [...baseAfkArgs, ...readOnlySandboxArgs],
+    args: [...tierArgs, ...readOnlySandboxArgs],
     readOnlySandbox,
     readOnlySandboxArgs,
     gitHubWriteTokensStripped: input.role !== "Coordinator",

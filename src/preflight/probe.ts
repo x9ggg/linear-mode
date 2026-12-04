@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { resolveTierCliArgs } from "../dispatch/herdr-patmat.ts";
 import type {
   AgentLifecycleState,
   LinearModeConfig,
@@ -598,6 +599,24 @@ export function listRolePairs(roles: RolesConfig): readonly RolePairDescriptor[]
   ];
 }
 
+export function resolveProbeCliArgs(
+  tier: ModelTierConfig,
+  cli: string,
+  parent?: ParentSessionContext,
+): readonly string[] {
+  return resolveTierCliArgs(
+    {
+      cli,
+      afkArgs: tier.afkArgs,
+      reasoningBudget: tier.reasoningBudget,
+    },
+    {
+      parentAfkArgs: parent?.afkArgs,
+      parentReasoningBudget: parent?.reasoningBudget,
+    },
+  );
+}
+
 export function resolveCapabilityFields(
   tier: ModelTierConfig,
   parent: ParentSessionContext | undefined,
@@ -613,7 +632,7 @@ export function resolveCapabilityFields(
     tier.model === "inherit-parent" && parent !== undefined
       ? parent.model
       : tier.model;
-  const afkArgs = Array.isArray(tier.afkArgs) ? tier.afkArgs : [];
+  const afkArgs = resolveProbeCliArgs(tier, cli, parent);
   const capabilityKey = `${cli}::${model}::${afkArgs.join("\0")}`;
   return { capabilityKey, cli, model, afkArgs };
 }

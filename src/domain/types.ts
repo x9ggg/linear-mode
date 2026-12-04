@@ -104,6 +104,8 @@ export interface ParentSessionContext {
   readonly model: string;
   readonly vendor?: string;
   readonly quotaPool?: string;
+  readonly afkArgs?: readonly string[];
+  readonly reasoningBudget?: ReasoningBudget;
 }
 
 export interface ValidationIssue {
