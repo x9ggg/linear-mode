@@ -1,0 +1,74 @@
+import { isPlainRecord } from "../state/checkpoint.ts";
+
+const REDACTED_PREFIX = "[REDACTED:";
+
+const SECRET_ENV_ASSIGNMENT_PATTERN =
+  /\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY)[A-Za-z0-9_]*)(\s*=\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi;
+
+const AUTH_HEADER_PATTERN =
+  /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+
+const GITHUB_TOKEN_PATTERN =
+  /\b(?:gh[pos]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g;
+
+const API_KEY_PATTERN = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
+
+const POSIX_HOME_PATH_PATTERN =
+  /\/(?:Users|home)\/[^/\s"'`),;\]]+(?:\/[^\s"'`),;\]]*)*/g;
+
+const WINDOWS_HOME_PATH_PATTERN =
+  /\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`),;\]]+(?:[\\/][^\\/\s"'`),;\]]*)*/gi;
+
+const SENSITIVE_KEY_PATTERN =
+  /(?:token|secret|password|api_?key|authorization)/i;
+
+function redactEnvAssignments(text: string): string {
+  return text.replace(
+    SECRET_ENV_ASSIGNMENT_PATTERN,
+    (fullMatch, key: string, separator: string, value: string) =>
+      value.startsWith(REDACTED_PREFIX)
+        ? fullMatch
+        : `${key}${separator}[REDACTED:ENV]`,
+  );
+}
+
+export function redactSensitiveText(text: string): string {
+  return redactEnvAssignments(text)
+    .replace(AUTH_HEADER_PATTERN, "$1 [REDACTED:AUTH]")
+    .replace(GITHUB_TOKEN_PATTERN, "[REDACTED:TOKEN]")
+    .replace(API_KEY_PATTERN, "[REDACTED:API_KEY]")
+    .replace(WINDOWS_HOME_PATH_PATTERN, "[REDACTED:PATH]")
+    .replace(POSIX_HOME_PATH_PATTERN, "[REDACTED:PATH]");
+}
+
+function redactEntryValue(key: string, value: unknown): unknown {
+  if (
+    SENSITIVE_KEY_PATTERN.test(key) &&
+    typeof value === "string" &&
+    value !== ""
+  ) {
+    return value.startsWith(REDACTED_PREFIX) ? value : "[REDACTED:SECRET]";
+  }
+  return redactUnknownValue(value);
+}
+
+function redactUnknownValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return redactSensitiveText(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactUnknownValue(item));
+  }
+  if (isPlainRecord(value)) {
+    const output: Record<string, unknown> = {};
+    for (const [key, entryValue] of Object.entries(value)) {
+      output[key] = redactEntryValue(key, entryValue);
+    }
+    return output;
+  }
+  return value;
+}
+
+export function redactStructuredObject<T>(value: T): T {
+  return redactUnknownValue(value) as T;
+}
