@@ -1,6 +1,6 @@
 ---
 name: linear-mode
-description: Launch unattended Linear Mode delivery from a finalized Spec by running zero-side-effect Preflight probes, locking an immutable Startup Gate snapshot, running reviewless machine-validated Spec splitting, executing paginated Push-Right multi-Ticket scheduling with 3-tier Circuit Breakers, Herdr + patmat layered trust, ub-mode discipline, blind Review/Verification, SHA-bound Merge Gate landing, redacted Audit Digest + Herdr notification, and Spec-level cross-ticket acceptance closeout.
+description: Launch unattended Linear Mode delivery from a finalized Spec by running zero-side-effect Preflight probes, locking an immutable Startup Gate snapshot, running reviewless machine-validated Spec splitting, executing paginated Push-Right multi-Ticket scheduling (with optional conflict-free parallel frontier, serialized Verification lock, ADR-0002 Spec integration branch mode, and human-initiated pause/resume drift Reconcile), 3-tier Circuit Breakers, Herdr + patmat layered trust, ub-mode discipline, blind Review/Verification, SHA-bound Merge Gate landing, redacted Audit Digest + Herdr notification, and Spec-level cross-ticket acceptance closeout.
 ---
 
 # `/linear-mode`
@@ -129,3 +129,27 @@ Strictly separate "automatable frontier exhausted" from "parent **Spec** accepte
 
 - Keep the parent **Spec** **OPEN** whenever any child **Ticket** or required **Human Queue** item remains incomplete or a `run` **Circuit Breaker** is active.
 - Close the parent **Spec** **ONLY** after ALL child **Ticket**s and required human items have verified landed delivery AND a cross-**Ticket** integration acceptance check passes on the exact integrated base SHA with passing per-criterion evidence for 100% of parent **Spec** acceptance criteria.
+
+## Step 10: Human-Initiated Pause & Mandatory Pre-Resume Drift Reconcile
+
+Handle active mid-run human intervention through `src/orchestrator/pause-resume.ts`:
+
+- **Strict Human-Only Trigger (`requestHumanPause`)**: Enter `paused` ONLY when the human actively sends an intervention message (`initiator: "human"`). Reject self-initiated routine confirmation pauses so unattended execution stays zero-interruption.
+- **Immediate Blocking & Operation Accounting**: Atomically persist pause intent and pause-time baseline into **Run Checkpoint** under the active **Lease Epoch** fence BEFORE inspecting external work, immediately blocking all new dispatches (`isRunPaused`) and all new **Merge Gate** merges (`checkpoint_not_running`). Query in-flight `pending_intent` entries and active subagents, abort ONLY operations explicitly authorized for abort, and report both the last-landed external operation and every still-in-flight external operation.
+- **Mandatory Pre-Resume Reconcile (`reconcileBeforeResume`, `resumeAfterReconcile`)**: Before resuming, deterministically reconcile (a) live **Spec** SHA-256 hash, (b) live base branch commit SHA, and (c) live **Ticket** states against the pause-time **Run Checkpoint** baseline. Refuse blind resume without a completed Reconcile; if ANY drift is detected, surface the structured drift report and require explicit human confirmation covering every detected `driftId` before transitioning back to `running` with refreshed baseline.
+
+## Step 11: Configurable Parallel Frontier & Serialized Verification Switch
+
+Scale throughput safely on multi-slice **Spec**s via `src/orchestrator/parallel.ts`:
+
+- **Conflict-Free Parallel Batching (`selectConflictFreeBatch`, `runParallelFrontier`)**: Default `max_parallel_tickets` is `1`. When configured `> 1`, select up to `max_parallel_tickets` mutually conflict-free frontier **Ticket**s (checking `touchedAreas` prefix/wildcard overlap, explicit `conflictWith`, and `conflictGroup`) and assign each its own isolated worktree (rejecting duplicate worktree paths).
+- **Deterministic Sequential Merge Gate**: Execute independent worktrees concurrently, then land verified candidate PRs strictly sequentially in deterministic batch order so `baseRefOid` progression stays race-free (re-queuing base-drifted candidates up to a bounded retry cap before routing to the **Human Queue**). Respect `isRunPaused` and **Circuit Breaker** halts before every batch dispatch and before every sequential merge.
+- **Serialized Verification Switch (`serialize_verification` / `createSerializedVerificationLock`)**: For repositories sharing a local database, fixture store, or test ports, enable `serialize_verification: true` so concurrent **Verifier** executions acquire the FIFO verification mutex strictly one at a time (zero overlap) while **Implementer** worktrees continue running in parallel.
+
+## Step 12: ADR-0002 All-or-Nothing Spec Integration Branch Mode
+
+Apply ADR-0002 Exception #1 through `src/orchestrator/integration-branch.ts`:
+
+- **Startup Gate Authorization Only (`createIntegrationBranchPlan`)**: Activate ONLY when the frozen Startup Gate snapshot explicitly authorizes `integrationBranchMode: "spec_integration_branch"` (all-or-nothing **Spec**). Reject activation under default `per_ticket_pr` runs and require an integration branch name distinct from the default branch.
+- **Child Landing Isolation (`runIntegrationBranchMode`)**: Land every child **Ticket** after independent **Review** and **Verification** via **Merge Gate** strictly into the single `integration/<spec>` branch—never directly into the default main branch.
+- **Final Default-Branch Merge Gate (`executeFinalIntegrationMerge`)**: Reject any attempt to merge into the default branch while any child **Ticket** or required human item remains unfinished or before integrated cross-**Ticket** acceptance passes with 100% criterion evidence on the exact integration branch `HEAD` SHA. Once all children land and integrated acceptance passes, execute the final deterministic SHA-bound **Merge Gate** (`--squash --match-head-commit`) into the default branch and reconcile remote `MERGED` status + landed SHA.
