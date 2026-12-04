@@ -43,7 +43,7 @@ import {
   StaleLeaseEpochError,
   withLeaseWrite,
 } from "../src/state/checkpoint.ts";
-import { executeIdempotentWrite } from "../src/state/intents.ts";
+import { executeIdempotentWrite, loadIntentJournal } from "../src/state/intents.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 
 const SHA_BASE_1 = "1111111111111111111111111111111111111111";
@@ -2153,5 +2153,192 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     });
     assert.equal(pausedDirectFinal.status, "paused");
     assert.equal(pausedDirectFinal.mainBranchMerged, false);
+  });
+
+  it("handles Merge Queue queued final integration merge for both QUEUED->MERGED and QUEUED->DEQUEUED", async () => {
+    const { store } = createTempStore("run-int-branch-mq");
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-mq");
+    const integrationHeadSha = "55555555555555555555555555555555555555aa";
+    const mainLandedSha = "66666666666666666666666666666666666666bb";
+    let statusCalls = 0;
+
+    const mergedViaQueue = await runIntegrationBranchMode({
+      runId: "run-int-branch-mq",
+      store,
+      expectedEpoch: 1,
+      snapshot,
+      landingStrategy: "spec_integration_branch",
+      acceptanceCriteria: [{ id: "ac-1", description: "Queue landing works" }],
+      tickets: [makeParallelTicket("MQ-1", { acceptanceCriteriaIds: ["ac-1"] })],
+      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+        branchName: integrationBranch,
+        headSha: baseSha,
+      }),
+      executeChildTicket: ({ targetBranch }) => ({
+        status: "merged_to_integration",
+        prNumber: 801,
+        targetBranch,
+        headSha: SHA_HEAD_1,
+        landedSha: integrationHeadSha,
+      }),
+      runIntegratedAcceptance: ({ integrationHeadSha: headSha }) => ({
+        integratedBaseSha: headSha,
+        passed: true,
+        criteriaEvidence: [
+          {
+            criterionId: "ac-1",
+            passed: true,
+            evidenceRef: "evidence/mq-ac1.log",
+            summary: "Verified on integration branch",
+          },
+        ],
+        verifiedAt: "2026-12-04T15:20:00Z",
+      }),
+      prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
+        recordPassingFinalRound(
+          store,
+          "run-int-branch-mq",
+          "spec-integration:spec-mq",
+          headSha,
+        );
+        return {
+          prNumber: 950,
+          round: 1,
+          expectedDefaultBranchSha: SHA_BASE_1,
+          ci: { mode: "required_checks", requiredChecks: ["ci"] },
+          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+        };
+      },
+      reconcileOptions: { maxPolls: 3 },
+      remote: {
+        getPullRequest: (prNumber) => ({
+          prNumber,
+          headBranch: "integration/spec-mq",
+          headSha: integrationHeadSha,
+          baseBranch: "main",
+          baseRefOid: SHA_BASE_1,
+          state: "OPEN",
+          mergeable: true,
+          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
+        }),
+        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
+        getMergeStatus: (prNumber) => {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            return {
+              prNumber,
+              state: "QUEUED",
+              baseBranch: "main",
+              headSha: integrationHeadSha,
+            };
+          }
+          return {
+            prNumber,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha: integrationHeadSha,
+            mergeCommitSha: mainLandedSha,
+          };
+        },
+      },
+    });
+
+    assert.equal(mergedViaQueue.status, "merged_to_default");
+    assert.equal(mergedViaQueue.mainBranchMerged, true);
+    assert.equal(mergedViaQueue.mergeResult.status, "queued");
+    assert.equal(mergedViaQueue.reconciliation.status, "merged");
+    assert.equal(mergedViaQueue.mainLandedSha, mainLandedSha);
+    assert.equal(statusCalls, 2);
+    assert.equal(loadIntentJournal(store).intents[0]?.status, "reconciled");
+
+    // Also verify QUEUED -> DEQUEUED proceeds through reconciliation and settles intent as aborted
+    const { store: dqStore } = createTempStore("run-int-branch-mq-dq");
+    initCheckpoint(dqStore, { holderId: "coord-primary", tier: "primary" });
+    const dqSnapshot = makeFrozenSnapshot("spec_integration_branch", "spec-mq-dq");
+    const dqPlan = createIntegrationBranchPlan({ snapshot: dqSnapshot });
+    assert.equal(dqPlan.ok, true);
+
+    const dequeued = await executeFinalIntegrationMerge({
+      runId: "run-int-branch-mq-dq",
+      store: dqStore,
+      expectedEpoch: 1,
+      plan: dqPlan.plan,
+      tickets: [
+        makeParallelTicket("MQ-2", {
+          status: "completed",
+          deliveryProof: {
+            kind: "merged_pr",
+            prNumber: 802,
+            remoteState: "MERGED",
+            landedSha: integrationHeadSha,
+          },
+        }),
+      ],
+      acceptanceCriteria: [{ id: "ac-1", description: "Queue dequeue check" }],
+      integrationHeadSha,
+      breakerState: {
+        runHalted: false,
+        haltedTicketIds: [],
+        disabledCapabilities: [],
+        events: [],
+      },
+      acceptanceReport: {
+        integratedBaseSha: integrationHeadSha,
+        passed: true,
+        criteriaEvidence: [
+          {
+            criterionId: "ac-1",
+            passed: true,
+            evidenceRef: "evidence/mq-dq.log",
+            summary: "Verified",
+          },
+        ],
+        verifiedAt: "2026-12-04T15:21:00Z",
+      },
+      prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
+        recordPassingFinalRound(
+          dqStore,
+          "run-int-branch-mq-dq",
+          "spec-integration:spec-mq-dq",
+          headSha,
+        );
+        return {
+          prNumber: 951,
+          round: 1,
+          expectedDefaultBranchSha: SHA_BASE_1,
+          ci: { mode: "required_checks", requiredChecks: ["ci"] },
+          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+        };
+      },
+      reconcileOptions: { maxPolls: 2 },
+      remote: {
+        getPullRequest: (prNumber) => ({
+          prNumber,
+          headBranch: "integration/spec-mq-dq",
+          headSha: integrationHeadSha,
+          baseBranch: "main",
+          baseRefOid: SHA_BASE_1,
+          state: "OPEN",
+          mergeable: true,
+          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
+        }),
+        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
+        getMergeStatus: (prNumber) => ({
+          prNumber,
+          state: "DEQUEUED",
+          baseBranch: "main",
+          headSha: integrationHeadSha,
+          dequeueReason: "Merge queue check failed on base tip",
+        }),
+      },
+    });
+
+    assert.equal(dequeued.status, "final_merge_blocked");
+    assert.equal(dequeued.mainBranchMerged, false);
+    assert.equal(dequeued.mergeResult.status, "queued");
+    assert.equal(dequeued.reconciliation?.status, "dequeued");
+    assert.equal(loadIntentJournal(dqStore).intents[0]?.status, "aborted");
   });
 });
