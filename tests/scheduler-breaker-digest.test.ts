@@ -9,6 +9,12 @@ import {
   deliverAuditDigestAndNotify,
   formatAuditDigestMarkdown,
 } from "../src/audit/digest.ts";
+import {
+  buildCapabilityMatrix,
+  buildDegradedAuditSection,
+  detectTransportMode,
+  evaluateAutoMergeEligibility,
+} from "../src/dispatch/native-fallback.ts";
 import { requestHumanPause } from "../src/orchestrator/pause-resume.ts";
 import {
   createInitialCircuitBreakerState,
@@ -2960,5 +2966,56 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-OK")?.status, "completed");
     assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-REPEAT")?.status, "human_queue");
     assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-BLOCKED")?.status, "human_queue");
+  });
+
+  it("propagates optional degradation section from runMultiTicketScheduler into Audit Digest and Markdown", async () => {
+    const transport = detectTransportMode({ env: { CLAUDECODE: "1" } });
+    const matrix = buildCapabilityMatrix({ transport });
+    const eligibility = evaluateAutoMergeEligibility({
+      matrix,
+      requestedMode: "full_auto",
+    });
+    const degradation = buildDegradedAuditSection({
+      matrix,
+      eligibility,
+      candidatePrsRoutedToHumanQueue: [
+        { ticketId: "D1", prNumber: 55, headSha: "d".repeat(40) },
+      ],
+      notes: ["Running outside Herdr with host-native subagent fallback"],
+    });
+
+    const result = await runMultiTicketScheduler({
+      runId: "run-sched-degraded",
+      specId: "spec-degraded",
+      specTitle: "Degraded transport scheduler run",
+      acceptanceCriteria: [{ id: "AC-1", description: "Candidate PR routed" }],
+      baseBranch: "main",
+      initialBaseSha: "a".repeat(40),
+      degradation,
+      tickets: [
+        {
+          ticketId: "D1",
+          title: "Deliver candidate PR",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-1"],
+          status: "pending",
+        },
+      ],
+      executeTicket: () => ({
+        status: "routed_human",
+        reason: eligibility.reason,
+        recoveryEntryPoint: "Merge PR #55 via Human Queue",
+        prNumber: 55,
+      }),
+    });
+
+    assert.ok(result.auditDigest.degradation);
+    assert.equal(result.auditDigest.degradation.degraded, true);
+    assert.equal(result.auditDigest.degradation.transportMode, "host-native-subagent");
+    assert.equal(result.auditDigest.degradation.host, "claude-code");
+    assert.equal(result.auditDigest.degradation.effectiveLandingMode, "candidate_pr_only");
+    assert.match(result.auditDigestMarkdown, /## Transport Mode & Degradation Summary/);
+    assert.match(result.auditDigestMarkdown, /PR #55/);
   });
 });

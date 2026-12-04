@@ -15,6 +15,7 @@ import {
   type SpecLifecycleStatus,
   type TicketVerdictSummary,
 } from "../audit/digest.ts";
+import type { DegradedAuditSection } from "../dispatch/native-fallback.ts";
 import type { CircuitBreakerScope, RoleName } from "../domain/types.ts";
 import {
   isNonEmptyString,
@@ -320,6 +321,7 @@ export interface RunMultiTicketSchedulerOptions {
   readonly now?: () => string;
   readonly checkpointStore?: CheckpointStore;
   readonly checkPaused?: () => boolean;
+  readonly degradation?: DegradedAuditSection;
 }
 
 export interface SchedulerRunResult {
@@ -1431,6 +1433,9 @@ async function buildAndDeliverRunDigest(
             verifiedAt: acceptanceReport.verifiedAt,
           },
         }
+      : {}),
+    ...(options.degradation !== undefined
+      ? { degradation: options.degradation }
       : {}),
   });
 

@@ -16,6 +16,12 @@ import {
   type RoleSpawnSpec,
   type SpawnedSubagentHandle,
 } from "../src/dispatch/herdr-patmat.ts";
+import {
+  buildCapabilityMatrix,
+  detectTransportMode,
+  type NativeSubagentRequest,
+  type NativeSubagentRunner,
+} from "../src/dispatch/native-fallback.ts";
 import { loadRunLedger, openReviewRound } from "../src/ledger/ledger.ts";
 import {
   buildUbModeDisciplineContext,
@@ -4691,6 +4697,256 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           { seatId: "ver-1", cli: "claude", model: "claude-opus-4-6" },
         ],
       );
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("dispatches roles via dispatchNativeSubagent when nativeFallback is provided and enforces candidate_pr_only when auto-merge safeguards are missing", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-single-native-"));
+    try {
+      const baseSha = "3".repeat(40);
+      const headSha = "4".repeat(40);
+      const config = makeTestConfig();
+
+      const makeNativeHarness = (
+        runId: string,
+        matrixOverrides?: Parameters<typeof buildCapabilityMatrix>[0]["overrides"],
+        failResearch?: boolean,
+      ) => {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-04T17:00:00.000Z",
+        });
+        initCheckpoint(store, {
+          holderId: "coord",
+          tier: "primary",
+          budget: createRunBudgetState({
+            limits: {
+              maxRunWallClockMs: 600_000,
+              maxRunSubagentSpawns: 20,
+              maxTicketWallClockMs: 300_000,
+              maxTicketSubagentSpawns: 20,
+            },
+            startedAtMs: 1_000,
+          }),
+        });
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const evidencePath = join(paths.evidenceDir, "native-ver.log");
+        writeFileSync(evidencePath, "PASS\n", "utf8");
+        const requests: NativeSubagentRequest[] = [];
+        const matrix = buildCapabilityMatrix({
+          transport: detectTransportMode({ env: { CLAUDECODE: "1" } }),
+          ...(matrixOverrides !== undefined ? { overrides: matrixOverrides } : {}),
+        });
+        const runner: NativeSubagentRunner = {
+          invoke: (request) => {
+            requests.push(request);
+            if (request.role === "Researcher") {
+              if (failResearch) {
+                return { ok: false, error: "host subagent crashed" };
+              }
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  researchNotesPath: "docs/research/native.md",
+                  interfaceDesignSummary: "Native subagent design",
+                }),
+              };
+            }
+            if (request.role === "Implementer") {
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  headBranch: `ticket/${runId}`,
+                  headSha,
+                  changeset: [{ path: "src/native.ts", status: "added" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "implement", reason: "native slice" }],
+                }),
+              };
+            }
+            if (request.role === "Reviewer") {
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  runId,
+                  ticketId: "t-native",
+                  round: 1,
+                  headSha,
+                  seatId: request.taskTag.seat,
+                  role: "Reviewer",
+                  verdict: "PASS",
+                  summary: "Review PASS",
+                  defects: [],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              output: JSON.stringify({
+                runId,
+                ticketId: "t-native",
+                round: 1,
+                headSha,
+                seatId: request.taskTag.seat,
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "Verify PASS",
+                defects: [],
+                evidence: {
+                  checkoutSha: headSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidencePath] },
+                  ],
+                },
+              }),
+            };
+          },
+        };
+        const workspace: SingleTicketWorkspaceAdapter = {
+          repoDir: "/tmp/mock-native-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: `/tmp/wt-${runId}`,
+            branchName: `ticket/${runId}`,
+            registeredWorktree: { runId, worktreePath: `/tmp/wt-${runId}` },
+          }),
+          prepareVerifierCheckout: ({ headSha: sha }) => ({
+            cwd: `/tmp/ver-${runId}`,
+            checkoutState: {
+              checkoutSha: sha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        };
+        return { store, remote, matrix, runner, requests, workspace };
+      };
+
+      // 1. Degraded native host with full_auto requested MUST lock to candidate_pr_only and never merge
+      const degraded = makeNativeHarness("run-native-degraded");
+      let mergeCalled = false;
+      const guardedRemote: SingleTicketRemoteAdapter = {
+        ...degraded.remote,
+        mergePullRequest: (cmd) => {
+          mergeCalled = true;
+          return degraded.remote.mergePullRequest(cmd);
+        },
+      };
+      const degradedRes = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
+        config,
+        store: degraded.store,
+        expectedEpoch: 1,
+        creatorPaneId: "native-host",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-native",
+          title: "Native fallback ticket",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        nativeFallback: { matrix: degraded.matrix, runner: degraded.runner },
+        remote: guardedRemote,
+        workspace: degraded.workspace,
+        toolProbe: { isInstalled: () => true },
+        nowMs: () => 2_000,
+      });
+
+      assert.equal(degradedRes.status, "candidate_pr_ready");
+      assert.equal(mergeCalled, false);
+      assert.ok(degraded.requests.length >= 4);
+      assert.ok(degraded.requests.every((r) => r.host === "claude-code"));
+      assert.ok(degraded.requests.every((r) => r.gitHubWriteTokensStripped && r.env.GH_TOKEN === undefined));
+      assert.ok(
+        degraded.requests
+          .filter((r) => r.role === "Reviewer")
+          .every((r) => r.readOnlyRequested && r.readOnlyEnforced),
+      );
+      assert.ok(
+        degradedRes.actionLog.some(
+          (entry) =>
+            entry.action === "stop_candidate_pr_only" &&
+            entry.reason.includes("Unattended auto-merge refused"),
+        ),
+      );
+
+      // 2. Native subagent execution failure increments techRetries and returns circuit_breaker
+      const failing = makeNativeHarness("run-native-fail", undefined, true);
+      const failRes = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
+        config,
+        store: failing.store,
+        expectedEpoch: 1,
+        creatorPaneId: "native-host",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-native",
+          title: "Native failure",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        nativeFallback: { matrix: failing.matrix, runner: failing.runner },
+        remote: failing.remote,
+        workspace: failing.workspace,
+        toolProbe: { isInstalled: () => true },
+        nowMs: () => 2_000,
+      });
+      assert.equal(failRes.status, "circuit_breaker");
+      if (failRes.status === "circuit_breaker") {
+        assert.equal(failRes.code, "execution_failed");
+        assert.equal(failRes.reason, "host subagent crashed");
+      }
+      assert.equal(
+        loadCheckpoint(failing.store).budget?.tickets["t-native"]?.techRetries,
+        1,
+      );
+
+      // 3. Native host with all auto-merge safeguards verified permits full_auto Merge Gate landing
+      const eligible = makeNativeHarness("run-native-eligible", {
+        crossVendorBlindReview: true,
+        paneHardExhaustionTakeover: true,
+        independentProcessCancel: true,
+      });
+      const eligibleRes = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
+        config,
+        store: eligible.store,
+        expectedEpoch: 1,
+        creatorPaneId: "native-host",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-native",
+          title: "Native eligible auto-merge",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        nativeFallback: { matrix: eligible.matrix, runner: eligible.runner },
+        remote: eligible.remote,
+        workspace: eligible.workspace,
+        toolProbe: { isInstalled: () => true },
+        nowMs: () => 2_000,
+      });
+      assert.equal(eligibleRes.status, "merged");
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }

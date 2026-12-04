@@ -7,6 +7,12 @@ import {
   dispatchSubagent,
   type HerdrPatmatTransport,
 } from "../dispatch/herdr-patmat.ts";
+import {
+  type CapabilityMatrixDeclaration,
+  dispatchNativeSubagent,
+  evaluateAutoMergeEligibility,
+  type NativeSubagentRunner,
+} from "../dispatch/native-fallback.ts";
 import type {
   LinearModeConfig,
   ModelTierConfig,
@@ -280,7 +286,12 @@ export interface SubagentTierFallbackHandler {
   ) => SubagentFallbackMode | Promise<SubagentFallbackMode>;
 }
 
-export interface RunSingleTicketLoopOptions {
+export interface SingleTicketNativeFallbackOptions {
+  readonly matrix: CapabilityMatrixDeclaration;
+  readonly runner: NativeSubagentRunner;
+}
+
+interface RunSingleTicketLoopBaseOptions {
   readonly snapshot: FrozenRunSnapshot;
   readonly config: LinearModeConfig;
   readonly store: CheckpointStore;
@@ -290,7 +301,6 @@ export interface RunSingleTicketLoopOptions {
   readonly ticket: SingleTicketInput;
   readonly ci: CiGateConfig;
   readonly timeouts: DispatchTimeouts;
-  readonly transport: HerdrPatmatTransport;
   readonly remote: SingleTicketRemoteAdapter;
   readonly workspace: SingleTicketWorkspaceAdapter;
   readonly toolProbe: UbModeToolProbe;
@@ -307,6 +317,18 @@ export interface RunSingleTicketLoopOptions {
   readonly reconcilePollIntervalMs?: number;
   readonly sleep?: (ms: number) => Promise<void>;
 }
+
+export type RunSingleTicketLoopOptions = RunSingleTicketLoopBaseOptions &
+  (
+    | {
+        readonly transport: HerdrPatmatTransport;
+        readonly nativeFallback?: undefined;
+      }
+    | {
+        readonly nativeFallback: SingleTicketNativeFallbackOptions;
+        readonly transport?: HerdrPatmatTransport;
+      }
+  );
 
 export type SingleTicketLoopResult =
   | {
@@ -952,13 +974,14 @@ interface DispatchManagedRoleParams {
 }
 
 type ManagedRoleDispatchResult =
-  | { readonly ok: true; readonly result: Extract<DispatchSubagentResult, { readonly ok: true }> }
+  | { readonly ok: true; readonly replyBody: string }
   | { readonly ok: false; readonly code: string; readonly reason: string };
 
 async function attemptSubagentTierFallback(
   ctx: LoopContext,
   params: DispatchManagedRoleParams,
   primaryFailure: Extract<DispatchSubagentResult, { readonly ok: false }>,
+  transport: HerdrPatmatTransport,
 ): Promise<
   | { readonly attempted: false }
   | { readonly attempted: true; readonly outcome: ManagedRoleDispatchResult }
@@ -1002,7 +1025,7 @@ async function attemptSubagentTierFallback(
     creatorPaneId: ctx.options.creatorPaneId,
     baseEnv: ctx.options.baseEnv,
     timeouts: ctx.options.timeouts,
-    transport: ctx.options.transport,
+    transport,
     nowMs: ctx.nowMs(),
     mode,
   });
@@ -1025,8 +1048,41 @@ async function attemptSubagentTierFallback(
   );
   return {
     attempted: true,
-    outcome: { ok: true, result: fallbackResult.dispatch },
+    outcome: { ok: true, replyBody: fallbackResult.dispatch.replyBody },
   };
+}
+
+async function dispatchManagedRoleNative(
+  ctx: LoopContext,
+  params: DispatchManagedRoleParams,
+  tier: ModelTierConfig,
+  nativeFallback: SingleTicketNativeFallbackOptions,
+): Promise<ManagedRoleDispatchResult> {
+  const nativeResult = await dispatchNativeSubagent({
+    matrix: nativeFallback.matrix,
+    role: params.role,
+    model: tier.model,
+    cwd: params.cwd,
+    prompt: params.prompt,
+    taskTag: {
+      runId: ctx.runId,
+      ticketId: ctx.options.ticket.ticketId,
+      attempt: params.attempt,
+      seat: params.seat,
+    },
+    baseEnv: ctx.options.baseEnv,
+    timeoutMs: ctx.options.timeouts.completionTimeoutMs,
+    runner: nativeFallback.runner,
+  });
+  if (!nativeResult.ok) {
+    recordBudgetCounterIfEnabled(ctx, recordTechRetry);
+    return {
+      ok: false,
+      code: nativeResult.status,
+      reason: nativeResult.reason,
+    };
+  }
+  return { ok: true, replyBody: nativeResult.output };
 }
 
 async function dispatchManagedRole(
@@ -1042,6 +1098,10 @@ async function dispatchManagedRole(
     params.pair[tierLevel],
     ctx.options.parentSession,
   );
+  if (ctx.options.nativeFallback !== undefined) {
+    return dispatchManagedRoleNative(ctx, params, tier, ctx.options.nativeFallback);
+  }
+  const transport = ctx.options.transport;
   const spec = buildRoleSpawnSpec({
     role: params.role,
     cli: tier.cli,
@@ -1065,19 +1125,24 @@ async function dispatchManagedRole(
     subject: params.subject,
     prompt: params.prompt,
     timeouts: ctx.options.timeouts,
-    transport: ctx.options.transport,
+    transport,
   });
   if (!result.ok) {
     recordBudgetCounterIfEnabled(ctx, recordTechRetry);
     if (tierLevel === "primary") {
-      const fallback = await attemptSubagentTierFallback(ctx, params, result);
+      const fallback = await attemptSubagentTierFallback(
+        ctx,
+        params,
+        result,
+        transport,
+      );
       if (fallback.attempted) {
         return fallback.outcome;
       }
     }
     return { ok: false, code: result.status, reason: result.reason };
   }
-  return { ok: true, result };
+  return { ok: true, replyBody: result.replyBody };
 }
 
 async function runResearchPhase(
@@ -1114,7 +1179,7 @@ async function runResearchPhase(
   if (!dispatched.ok) {
     return dispatched;
   }
-  const report = parseResearcherReport(dispatched.result.replyBody);
+  const report = parseResearcherReport(dispatched.replyBody);
   if (!report) {
     return {
       ok: false,
@@ -1162,7 +1227,7 @@ async function runInvestigationClosurePhase(
       decision,
     });
   }
-  const parsed = parseJsonRecord(dispatched.result.replyBody);
+  const parsed = parseJsonRecord(dispatched.replyBody);
   const verifierApproved = parsed?.approved === true;
   const closure = validateInvestigationClosure({
     ticketId: ctx.options.ticket.ticketId,
@@ -1336,7 +1401,7 @@ async function runImplementerAttempt(
   if (!dispatched.ok) {
     return dispatched;
   }
-  const submission = parseImplementerSubmission(dispatched.result.replyBody);
+  const submission = parseImplementerSubmission(dispatched.replyBody);
   if (!submission) {
     return {
       ok: false,
@@ -1479,7 +1544,7 @@ async function executeReviewerSeat(
   }
   return {
     kind: "verdict",
-    payload: parseJsonRecord(dispatched.result.replyBody),
+    payload: parseJsonRecord(dispatched.replyBody),
   };
 }
 
@@ -1519,7 +1584,7 @@ async function executeVerifierSeat(
   }
   return {
     kind: "verdict",
-    payload: parseJsonRecord(dispatched.result.replyBody),
+    payload: parseJsonRecord(dispatched.replyBody),
   };
 }
 
@@ -1925,45 +1990,59 @@ async function submitGateMerge(
   });
 }
 
-async function runMergeReconcileCleanupPhase(
+function resolveEffectiveLandingMode(
   ctx: LoopContext,
-  params: MergePhaseParams,
-): Promise<SingleTicketLoopResult> {
-  if (ctx.options.snapshot.executionMode === "candidate_pr_only") {
-    ctx.log(
-      "merge_gate",
-      "Coordinator",
-      "stop_candidate_pr_only",
-      `Verified PR #${params.prNumber} ready for Human Queue under candidate_pr_only mode`,
-    );
+  prNumber: number,
+): {
+  readonly landingMode: "full_auto" | "candidate_pr_only";
+  readonly reason: string;
+} {
+  const requestedMode = ctx.options.snapshot.executionMode;
+  if (ctx.options.nativeFallback !== undefined) {
+    const eligibility = evaluateAutoMergeEligibility({
+      matrix: ctx.options.nativeFallback.matrix,
+      requestedMode,
+    });
     return {
-      status: "candidate_pr_ready",
-      ticketId: ctx.options.ticket.ticketId,
-      playbook: params.decision.playbook,
-      playbookDecision: params.decision,
-      ubModeDiscipline: params.discipline,
-      prCreated: true,
-      prNumber: params.prNumber,
-      headBranch: params.headBranch,
-      headSha: params.approvedHeadSha,
-      roundsExecuted: params.roundsExecuted,
-      fixRoundsUsed: params.fixRoundsUsed,
-      unlockDownstream: false,
-      routeToHumanQueue: true,
-      actionLog: [...ctx.actionLog],
+      landingMode: eligibility.effectiveLandingMode,
+      reason: eligibility.reason,
     };
   }
+  return {
+    landingMode: requestedMode,
+    reason: `Verified PR #${prNumber} ready for Human Queue under candidate_pr_only mode`,
+  };
+}
 
-  const mergeResult = await submitGateMerge(ctx, params);
-  if (mergeResult.status !== "merge_submitted" && mergeResult.status !== "queued") {
-    const reason =
-      mergeResult.status === "merge_failed"
-        ? mergeResult.error
-        : mergeResult.reason;
-    return buildMergeBlockedResult(ctx, params, reason, mergeResult);
-  }
+function buildCandidatePrReadyResult(
+  ctx: LoopContext,
+  params: MergePhaseParams,
+  reason: string,
+): Extract<SingleTicketLoopResult, { readonly status: "candidate_pr_ready" }> {
+  ctx.log("merge_gate", "Coordinator", "stop_candidate_pr_only", reason);
+  return {
+    status: "candidate_pr_ready",
+    ticketId: ctx.options.ticket.ticketId,
+    playbook: params.decision.playbook,
+    playbookDecision: params.decision,
+    ubModeDiscipline: params.discipline,
+    prCreated: true,
+    prNumber: params.prNumber,
+    headBranch: params.headBranch,
+    headSha: params.approvedHeadSha,
+    roundsExecuted: params.roundsExecuted,
+    fixRoundsUsed: params.fixRoundsUsed,
+    unlockDownstream: false,
+    routeToHumanQueue: true,
+    actionLog: [...ctx.actionLog],
+  };
+}
 
-  const reconciliation = await reconcileRemoteMerge({
+function buildReconcileMergeOptions(
+  ctx: LoopContext,
+  params: MergePhaseParams,
+): Parameters<typeof reconcileRemoteMerge>[0] {
+  return {
     runId: ctx.runId,
     ticketId: ctx.options.ticket.ticketId,
     prNumber: params.prNumber,
@@ -1980,7 +2059,30 @@ async function runMergeReconcileCleanupPhase(
       store: ctx.options.store,
       expectedEpoch: ctx.options.expectedEpoch,
     },
-  });
+  };
+}
+
+async function runMergeReconcileCleanupPhase(
+  ctx: LoopContext,
+  params: MergePhaseParams,
+): Promise<SingleTicketLoopResult> {
+  const landing = resolveEffectiveLandingMode(ctx, params.prNumber);
+  if (landing.landingMode === "candidate_pr_only") {
+    return buildCandidatePrReadyResult(ctx, params, landing.reason);
+  }
+
+  const mergeResult = await submitGateMerge(ctx, params);
+  if (mergeResult.status !== "merge_submitted" && mergeResult.status !== "queued") {
+    const reason =
+      mergeResult.status === "merge_failed"
+        ? mergeResult.error
+        : mergeResult.reason;
+    return buildMergeBlockedResult(ctx, params, reason, mergeResult);
+  }
+
+  const reconciliation = await reconcileRemoteMerge(
+    buildReconcileMergeOptions(ctx, params),
+  );
 
   if (reconciliation.status !== "merged") {
     return buildMergeBlockedResult(
