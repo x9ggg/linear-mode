@@ -1,0 +1,3098 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { describe, it } from "node:test";
+import type { LinearModeConfig } from "../src/domain/types.ts";
+import {
+  buildRoleEnv,
+  buildRoleSpawnSpec,
+  DispatchValidationError,
+  dispatchSubagent,
+  formatDispatchTaskTag,
+  GITHUB_WRITE_TOKEN_ENV_VARS,
+  type HerdrPatmatTransport,
+  type RoleSpawnSpec,
+  type SpawnedSubagentHandle,
+} from "../src/dispatch/herdr-patmat.ts";
+import { loadRunLedger, openReviewRound } from "../src/ledger/ledger.ts";
+import {
+  buildUbModeDisciplineContext,
+  runSingleTicketLoop,
+  type SingleTicketRemoteAdapter,
+  type SingleTicketWorkspaceAdapter,
+  type UbModeQualityTool,
+} from "../src/orchestrator/single-ticket.ts";
+import {
+  evaluateOptionalModeGate,
+  getPlaybookChecklist,
+  loadPersistedPlaybookRoutes,
+  routeTicketPlaybook,
+  validateInvestigationClosure,
+} from "../src/playbook/router.ts";
+import type { FrozenRunSnapshot } from "../src/preflight/gate.ts";
+import { createRunBudgetState } from "../src/state/budget.ts";
+import {
+  createCheckpointStore,
+  initCheckpoint,
+} from "../src/state/checkpoint.ts";
+import { loadIntentJournal } from "../src/state/intents.ts";
+import {
+  ensureRunStateDirs,
+  resolveRunStatePaths,
+} from "../src/state/paths.ts";
+import {
+  createFakeGh,
+  createFakeHerdr,
+  createFakePatmat,
+  createTempGitRepo,
+} from "./helpers/fakes.ts";
+
+function makeBaseEnv(): Record<string, string | undefined> {
+  return {
+    PATH: "/usr/bin:/bin",
+    HOME: "/tmp/test-home",
+    GH_TOKEN: "ghp_secret_write_token_1234567890",
+    GITHUB_TOKEN: "github_pat_secret_write_token_1234567890",
+    GH_ENTERPRISE_TOKEN: "ghp_enterprise_secret_1234567890",
+    GITHUB_API_TOKEN: "ghp_api_secret_1234567890",
+    LINEAR_MODE_LOG: "info",
+    EMPTY_UNSET: undefined,
+  };
+}
+
+function makeFakeTransport(options?: {
+  readonly ackMode?: "card" | "reply" | "wrong_tag" | "unacked" | "hang";
+  readonly completionMode?: "completed" | "failed" | "timeout" | "hang";
+  readonly spawnError?: string;
+  readonly replyBody?: string;
+}): {
+  readonly transport: HerdrPatmatTransport;
+  readonly herdr: ReturnType<typeof createFakeHerdr>;
+  readonly patmat: ReturnType<typeof createFakePatmat>;
+  readonly spawnedSpecs: RoleSpawnSpec[];
+  readonly dismissedHandles: SpawnedSubagentHandle[];
+  readonly receivedTasks: {
+    readonly subject: string;
+    readonly body: string;
+    readonly formattedTag: string;
+  }[];
+} {
+  const herdr = createFakeHerdr();
+  const patmat = createFakePatmat();
+  const spawnedSpecs: RoleSpawnSpec[] = [];
+  const dismissedHandles: SpawnedSubagentHandle[] = [];
+  const receivedTasks: {
+    readonly subject: string;
+    readonly body: string;
+    readonly formattedTag: string;
+  }[] = [];
+  const ackMode = options?.ackMode ?? "card";
+  const completionMode = options?.completionMode ?? "completed";
+
+  const transport: HerdrPatmatTransport = {
+    spawn(spec) {
+      if (options?.spawnError !== undefined) {
+        throw new Error(options.spawnError);
+      }
+      spawnedSpecs.push(spec);
+      const agent = patmat.spawn({
+        kind: spec.cli,
+        name: spec.name,
+        fullName: spec.fullName,
+        cwd: spec.cwd,
+        role: spec.role,
+        creatorPaneId: spec.creatorPaneId,
+        args: spec.args,
+        env: spec.env,
+      });
+      herdr.agents.register({
+        id: agent.fullName,
+        kind: spec.cli,
+        paneId: agent.paneId,
+        state: "working",
+      });
+      return {
+        agentId: agent.fullName,
+        fullName: agent.fullName,
+        paneId: agent.paneId,
+        creatorPaneId: spec.creatorPaneId,
+      };
+    },
+    sendTask(handle, message) {
+      receivedTasks.push({
+        subject: message.subject,
+        body: message.body,
+        formattedTag: message.formattedTag,
+      });
+      const askId = patmat.ask({
+        from: message.from,
+        target: handle.fullName,
+        subject: message.subject,
+        body: message.body,
+      });
+      if (ackMode === "card") {
+        patmat.card({
+          agent: handle.fullName,
+          doing: `ACK ${message.formattedTag}`,
+        });
+      } else if (ackMode === "reply") {
+        patmat.reply({
+          from: handle.fullName,
+          target: message.from,
+          re: askId,
+          body: `ACK ${message.formattedTag}`,
+        });
+      } else if (ackMode === "wrong_tag") {
+        patmat.card({
+          agent: handle.fullName,
+          doing: "ACK [linear-mode run=other ticket=99 attempt=1 seat=x]",
+        });
+      }
+      return { askId };
+    },
+    waitForAck(handle, expectedTag, askId, _timeoutMs) {
+      if (ackMode === "hang") {
+        return new Promise(() => {});
+      }
+      if (ackMode === "unacked") {
+        return { acked: false, timedOut: true };
+      }
+      const agent = patmat.who().find((a) => a.fullName === handle.fullName);
+      if (agent && agent.doing.length > 0) {
+        return {
+          acked: true,
+          source: "patmat_card",
+          tagText: agent.doing,
+        };
+      }
+      const reply = patmat.messages.find(
+        (m) => m.kind === "reply" && m.re === askId && m.from === handle.fullName,
+      );
+      if (reply) {
+        return {
+          acked: true,
+          source: "patmat_reply",
+          tagText: reply.body,
+        };
+      }
+      return { acked: false, timedOut: true, tagText: expectedTag };
+    },
+    waitForCompletion(handle, _askId, _timeoutMs) {
+      if (completionMode === "hang") {
+        return new Promise(() => {});
+      }
+      if (completionMode === "timeout") {
+        return { completed: false, timedOut: true, state: "working" };
+      }
+      if (completionMode === "failed") {
+        herdr.agents.setState(handle.agentId, "blocked");
+        return {
+          completed: false,
+          timedOut: false,
+          state: "blocked",
+          error: "subagent exited with non-zero status",
+        };
+      }
+      herdr.agents.setState(handle.agentId, "done");
+      return {
+        completed: true,
+        timedOut: false,
+        state: "done",
+        replyBody: options?.replyBody ?? JSON.stringify({ ok: true }),
+      };
+    },
+    dismiss(handle) {
+      dismissedHandles.push(handle);
+      patmat.dismiss({
+        callerPaneId: handle.creatorPaneId,
+        fullName: handle.fullName,
+      });
+      herdr.panes.close(handle.paneId);
+    },
+  };
+
+  return {
+    transport,
+    herdr,
+    patmat,
+    spawnedSpecs,
+    dismissedHandles,
+    receivedTasks,
+  };
+}
+
+describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
+  it("strips GitHub write credentials on non-Coordinator roles and preserves them only on Coordinator", () => {
+    const baseEnv = makeBaseEnv();
+
+    for (const role of [
+      "Implementer",
+      "Verifier",
+      "Reviewer",
+      "Researcher",
+    ] as const) {
+      const stripped = buildRoleEnv(role, baseEnv);
+      for (const tokenKey of GITHUB_WRITE_TOKEN_ENV_VARS) {
+        assert.equal(tokenKey in stripped, false, `${role} must strip ${tokenKey}`);
+      }
+      assert.equal(stripped.PATH, "/usr/bin:/bin");
+      assert.equal(stripped.LINEAR_MODE_LOG, "info");
+      assert.equal("EMPTY_UNSET" in stripped, false);
+    }
+
+    const coordinatorEnv = buildRoleEnv("Coordinator", baseEnv);
+    for (const tokenKey of GITHUB_WRITE_TOKEN_ENV_VARS) {
+      assert.equal(coordinatorEnv[tokenKey], baseEnv[tokenKey]);
+    }
+    assert.equal(baseEnv.GH_TOKEN, "ghp_secret_write_token_1234567890");
+  });
+
+  it("builds Reviewer spawn specs with per-CLI read-only sandbox flags and stripped write tokens, while non-Reviewers omit sandbox flags", () => {
+    const baseEnv = makeBaseEnv();
+    const tag = {
+      runId: "run-700",
+      ticketId: "ticket-7",
+      attempt: 1,
+      seat: "rev-1",
+    };
+
+    const codexReviewer = buildRoleSpawnSpec({
+      role: "Reviewer",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: ["--full-auto"],
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: tag,
+      baseEnv,
+    });
+    assert.equal(codexReviewer.readOnlySandbox, true);
+    assert.equal(codexReviewer.gitHubWriteTokensStripped, true);
+    assert.deepEqual(codexReviewer.readOnlySandboxArgs, [
+      "--sandbox",
+      "read-only",
+    ]);
+    assert.deepEqual(codexReviewer.args, [
+      "--full-auto",
+      "--sandbox",
+      "read-only",
+    ]);
+    assert.equal("GH_TOKEN" in codexReviewer.env, false);
+    assert.equal(
+      codexReviewer.formattedTag,
+      "[linear-mode run=run-700 ticket=ticket-7 attempt=1 seat=rev-1]",
+    );
+
+    const claudeReviewer = buildRoleSpawnSpec({
+      role: "Reviewer",
+      cli: "claude",
+      model: "claude-opus-4-6",
+      afkArgs: "auto",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { ...tag, seat: "rev-2" },
+      baseEnv,
+    });
+    assert.deepEqual(claudeReviewer.readOnlySandboxArgs, [
+      "--permission-mode",
+      "plan",
+    ]);
+    assert.deepEqual(claudeReviewer.args, ["--permission-mode", "plan"]);
+
+    const cursorReviewer = buildRoleSpawnSpec({
+      role: "Reviewer",
+      cli: "cursor",
+      model: "cursor-fast",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { ...tag, seat: "rev-3" },
+      baseEnv,
+    });
+    assert.deepEqual(cursorReviewer.readOnlySandboxArgs, [
+      "--mode",
+      "read-only",
+    ]);
+
+    const genericReviewer = buildRoleSpawnSpec({
+      role: "Reviewer",
+      cli: "grok",
+      model: "grok-4",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { ...tag, seat: "rev-4" },
+      baseEnv,
+    });
+    assert.deepEqual(genericReviewer.readOnlySandboxArgs, [
+      "--sandbox",
+      "read-only",
+    ]);
+
+    const implementer = buildRoleSpawnSpec({
+      role: "Implementer",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: ["--full-auto"],
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { ...tag, seat: "implementer" },
+      baseEnv,
+    });
+    assert.equal(implementer.readOnlySandbox, false);
+    assert.equal(implementer.gitHubWriteTokensStripped, true);
+    assert.deepEqual(implementer.readOnlySandboxArgs, []);
+    assert.deepEqual(implementer.args, ["--full-auto"]);
+    assert.equal("GITHUB_TOKEN" in implementer.env, false);
+
+    const coordinator = buildRoleSpawnSpec({
+      role: "Coordinator",
+      cli: "codex",
+      model: "gpt-5.4",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { ...tag, seat: "coordinator" },
+      baseEnv,
+    });
+    assert.equal(coordinator.gitHubWriteTokensStripped, false);
+    assert.equal(coordinator.env.GH_TOKEN, baseEnv.GH_TOKEN);
+  });
+
+  it("validates task tags and spawn spec fields at the boundary", () => {
+    assert.throws(
+      () =>
+        formatDispatchTaskTag({
+          runId: "",
+          ticketId: "t-7",
+          attempt: 1,
+          seat: "s-1",
+        }),
+      DispatchValidationError,
+    );
+    assert.throws(
+      () =>
+        formatDispatchTaskTag({
+          runId: "run-1",
+          ticketId: "t-7",
+          attempt: 0,
+          seat: "s-1",
+        }),
+      DispatchValidationError,
+    );
+    assert.throws(
+      () =>
+        buildRoleSpawnSpec({
+          role: "Implementer",
+          cli: " ",
+          model: "gpt-5.4",
+          cwd: "/tmp/wt",
+          creatorPaneId: "w1:p1",
+          taskTag: { runId: "r", ticketId: "t", attempt: 1, seat: "impl" },
+          baseEnv: {},
+        }),
+      DispatchValidationError,
+    );
+  });
+
+  it("rejects non-positive or infinite timeouts before spawning any subagent", async () => {
+    const fake = makeFakeTransport();
+    const spec = buildRoleSpawnSpec({
+      role: "Implementer",
+      cli: "codex",
+      model: "gpt-5.4",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { runId: "run-1", ticketId: "ticket-7", attempt: 1, seat: "impl" },
+      baseEnv: makeBaseEnv(),
+    });
+
+    for (const badTimeouts of [
+      { ackTimeoutMs: 0, completionTimeoutMs: 100 },
+      { ackTimeoutMs: -5, completionTimeoutMs: 100 },
+      { ackTimeoutMs: Number.POSITIVE_INFINITY, completionTimeoutMs: 100 },
+      { ackTimeoutMs: 50, completionTimeoutMs: 0 },
+      { ackTimeoutMs: 50, completionTimeoutMs: Number.NaN },
+    ]) {
+      const result = await dispatchSubagent({
+        spec,
+        from: "coordinator",
+        subject: "Implement slice",
+        prompt: "Do work",
+        timeouts: badTimeouts,
+        transport: fake.transport,
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.status, "invalid_timeout");
+    }
+    assert.equal(fake.spawnedSpecs.length, 0);
+  });
+
+  it("tags dispatch, verifies immediate ACK via patmat card or reply, and cleans up handle", async () => {
+    const baseEnv = makeBaseEnv();
+    const spec = buildRoleSpawnSpec({
+      role: "Verifier",
+      cli: "codex",
+      model: "gpt-5.4",
+      cwd: "/tmp/wt/clean",
+      creatorPaneId: "w1:p1",
+      taskTag: { runId: "run-7", ticketId: "ticket-7", attempt: 2, seat: "ver-1" },
+      baseEnv,
+    });
+
+    const cardFake = makeFakeTransport({
+      ackMode: "card",
+      replyBody: '{"verdict":"PASS"}',
+    });
+    const cardRes = await dispatchSubagent({
+      spec,
+      from: "coordinator",
+      subject: "Verify ticket 7",
+      prompt: "Run tests on clean checkout",
+      timeouts: { ackTimeoutMs: 1, completionTimeoutMs: 1 },
+      transport: cardFake.transport,
+    });
+    assert.equal(cardRes.ok, true);
+    if (cardRes.ok) {
+      assert.equal(cardRes.ackSource, "patmat_card");
+      assert.equal(cardRes.replyBody, '{"verdict":"PASS"}');
+      assert.equal(cardRes.state, "done");
+      assert.equal(
+        cardFake.receivedTasks[0]!.subject.includes(spec.formattedTag),
+        true,
+      );
+      assert.equal(
+        cardFake.receivedTasks[0]!.body.includes(spec.formattedTag),
+        true,
+      );
+    }
+    assert.equal(cardFake.dismissedHandles.length, 1);
+
+    const replyFake = makeFakeTransport({
+      ackMode: "reply",
+      replyBody: '{"ok":true}',
+    });
+    const replyRes = await dispatchSubagent({
+      spec,
+      from: "coordinator",
+      subject: "Verify ticket 7",
+      prompt: "Run tests",
+      timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+      transport: replyFake.transport,
+    });
+    assert.equal(replyRes.ok, true);
+    if (replyRes.ok) {
+      assert.equal(replyRes.ackSource, "patmat_reply");
+    }
+  });
+
+  it("returns explicit delivery_unacked when ACK is missing, tag-mismatched, or exceeds bounded timeout", async () => {
+    const spec = buildRoleSpawnSpec({
+      role: "Implementer",
+      cli: "codex",
+      model: "gpt-5.4",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { runId: "run-7", ticketId: "ticket-7", attempt: 1, seat: "impl" },
+      baseEnv: makeBaseEnv(),
+    });
+
+    for (const ackMode of ["unacked", "wrong_tag", "hang"] as const) {
+      const fake = makeFakeTransport({ ackMode });
+      const res = await dispatchSubagent({
+        spec,
+        from: "coordinator",
+        subject: "Implement",
+        prompt: "Build feature",
+        timeouts: { ackTimeoutMs: 25, completionTimeoutMs: 100 },
+        transport: fake.transport,
+      });
+      assert.equal(res.ok, false, `ackMode=${ackMode} must fail`);
+      assert.equal(res.status, "delivery_unacked", `ackMode=${ackMode}`);
+      if (!res.ok) {
+        assert.equal(
+          res.reason.includes(
+            ackMode === "wrong_tag"
+              ? "matching task tag"
+              : "before bounded ACK timeout",
+          ),
+          true,
+          `ackMode=${ackMode} reason=${res.reason}`,
+        );
+      }
+      assert.equal(fake.dismissedHandles.length, 1);
+    }
+  });
+
+  it("reports spawn_failed, completion_timeout, and execution_failed explicitly within timeout bounds", async () => {
+    const spec = buildRoleSpawnSpec({
+      role: "Researcher",
+      cli: "codex",
+      model: "gpt-5.4",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { runId: "run-7", ticketId: "ticket-7", attempt: 1, seat: "res" },
+      baseEnv: makeBaseEnv(),
+    });
+
+    const spawnFail = makeFakeTransport({ spawnError: "pane limit exceeded" });
+    const spawnRes = await dispatchSubagent({
+      spec,
+      from: "coordinator",
+      subject: "Research",
+      prompt: "Explore",
+      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
+      transport: spawnFail.transport,
+    });
+    assert.equal(spawnRes.ok, false);
+    assert.equal(spawnRes.status, "spawn_failed");
+
+    const hangComp = makeFakeTransport({ completionMode: "hang" });
+    const hangRes = await dispatchSubagent({
+      spec,
+      from: "coordinator",
+      subject: "Research",
+      prompt: "Explore",
+      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 25 },
+      transport: hangComp.transport,
+    });
+    assert.equal(hangRes.ok, false);
+    assert.equal(hangRes.status, "completion_timeout");
+    assert.equal(hangComp.dismissedHandles.length, 1);
+
+    const execFail = makeFakeTransport({ completionMode: "failed" });
+    const failRes = await dispatchSubagent({
+      spec,
+      from: "coordinator",
+      subject: "Research",
+      prompt: "Explore",
+      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
+      transport: execFail.transport,
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.status, "execution_failed");
+    assert.equal(execFail.dismissedHandles.length, 1);
+  });
+});
+
+
+function createTestRunStore(runId: string): {
+  readonly stateRoot: string;
+  readonly store: ReturnType<typeof createCheckpointStore>;
+  readonly cleanup: () => void;
+} {
+  const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-t7-state-"));
+  const paths = resolveRunStatePaths({ runId, stateRoot });
+  ensureRunStateDirs(paths);
+  const store = createCheckpointStore({
+    paths,
+    now: () => "2026-12-04T14:00:00.000Z",
+  });
+  initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+  return {
+    stateRoot,
+    store,
+    cleanup() {
+      rmSync(stateRoot, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("Single-shot persisted 5-Playbook router, optional modes & investigation closure", () => {
+  it("routes each of the 5 Playbooks, persists outside worktrees, loads mandatory checklists, and locks against mid-ticket oscillation or drift", () => {
+    const env = createTestRunStore("run-playbook-1");
+    try {
+      const cases = [
+        {
+          ticketId: "T-feat",
+          title: "Add user export endpoint",
+          body: "Deliver CSV export vertical slice",
+          labels: ["feature"],
+          expected: "feature" as const,
+          expectedDoc: "playbooks/feature.md",
+          requiresCodePr: true,
+        },
+        {
+          ticketId: "T-bug",
+          title: "Crash when parsing empty ledger",
+          body: "Reproduce defect and fix root cause",
+          labels: ["bug"],
+          expected: "bug-fix" as const,
+          expectedDoc: "playbooks/bug-fix.md",
+          requiresCodePr: true,
+        },
+        {
+          ticketId: "T-ref",
+          title: "Refactor state path helper",
+          body: "Restructure without behavior change",
+          labels: [],
+          expected: "refactoring" as const,
+          expectedDoc: "playbooks/refactoring.md",
+          requiresCodePr: true,
+        },
+        {
+          ticketId: "T-perf",
+          title: "Reduce p95 latency in index builder",
+          body: "Benchmark throughput bottleneck",
+          labels: ["perf-issue"],
+          expected: "perf-issue" as const,
+          expectedDoc: "playbooks/perf-issue.md",
+          requiresCodePr: true,
+        },
+        {
+          ticketId: "T-inv",
+          title: "Investigate SQLite WAL contention",
+          body: "Produce analysis report with measurements",
+          labels: ["investigation"],
+          nonCodeInvestigation: true,
+          expected: "investigation" as const,
+          expectedDoc: "playbooks/investigation.md",
+          requiresCodePr: false,
+        },
+      ];
+
+      for (const tc of cases) {
+        const res = routeTicketPlaybook({
+          store: env.store,
+          expectedEpoch: 1,
+          ticket: {
+            ticketId: tc.ticketId,
+            title: tc.title,
+            body: tc.body,
+            labels: tc.labels,
+            ...(tc.nonCodeInvestigation !== undefined
+              ? { nonCodeInvestigation: tc.nonCodeInvestigation }
+              : {}),
+          },
+        });
+        assert.equal(res.ok, true);
+        if (res.ok) {
+          assert.equal(res.idempotent, false);
+          assert.equal(res.locked, true);
+          assert.equal(res.decision.playbook, tc.expected);
+          assert.equal(res.decision.checklist.docPath, tc.expectedDoc);
+          assert.equal(res.decision.checklist.requiresCodePr, tc.requiresCodePr);
+          assert.ok(res.decision.checklist.checklistItems.length >= 3);
+        }
+      }
+
+      // Re-routing mid-ticket with mutated labels/body returns the locked decision (zero oscillation)
+      const reread = routeTicketPlaybook({
+        store: env.store,
+        expectedEpoch: 1,
+        ticket: {
+          ticketId: "T-feat",
+          title: "Crash bug regression in export",
+          body: "Mutated body attempting to flip to bug-fix",
+          labels: ["bug"],
+        },
+      });
+      assert.equal(reread.ok, true);
+      if (reread.ok) {
+        assert.equal(reread.idempotent, true);
+        assert.equal(reread.locked, true);
+        assert.equal(reread.decision.playbook, "feature");
+      }
+
+      // Explicitly attempting to switch Playbook mid-ticket rejects drift and leaves persisted route untouched
+      const drift = routeTicketPlaybook({
+        store: env.store,
+        expectedEpoch: 1,
+        ticket: {
+          ticketId: "T-feat",
+          title: "Add user export endpoint",
+          body: "Attempt explicit switch",
+          explicitPlaybook: "bug-fix",
+        },
+      });
+      assert.equal(drift.ok, false);
+      if (!drift.ok) {
+        assert.equal(drift.code, "playbook_drift_rejected");
+        assert.equal(drift.lockedDecision?.playbook, "feature");
+      }
+
+      // Persisted routes file survives outside worktree and matches locked decisions
+      const persisted = loadPersistedPlaybookRoutes(env.store);
+      assert.equal(persisted.routes["T-feat"]?.playbook, "feature");
+      assert.equal(persisted.routes["T-inv"]?.nonCodeInvestigation, true);
+
+      // Direct checklist lookup covers all 5 Playbooks
+      assert.equal(getPlaybookChecklist("perf-issue").playbook, "perf-issue");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("keeps arena and hillclimb OFF by default and enables only when trigger + quantitative metric + stop condition + budget cap are all supplied", () => {
+    const defaultOff = evaluateOptionalModeGate();
+    assert.equal(defaultOff.enabled, false);
+    assert.equal(defaultOff.mode, "none");
+
+    const missingTrigger = evaluateOptionalModeGate({
+      mode: "arena",
+      quantitativeMetric: "error rate %",
+      stopCondition: "winner beats baseline by >= 5%",
+      budgetCap: { maxIterations: 2, maxSubagentSpawns: 4, maxWallClockMs: 60_000 },
+    });
+    assert.equal(missingTrigger.enabled, false);
+    if (!missingTrigger.enabled) {
+      assert.ok(missingTrigger.missingRequirements.includes("explicit_trigger"));
+    }
+
+    const missingMetric = evaluateOptionalModeGate({
+      mode: "hillclimb",
+      triggers: ["perf_optimization"],
+      stopCondition: "p95 <= 20ms",
+      budgetCap: { maxIterations: 3, maxSubagentSpawns: 6, maxWallClockMs: 60_000 },
+    });
+    assert.equal(missingMetric.enabled, false);
+    if (!missingMetric.enabled) {
+      assert.ok(missingMetric.missingRequirements.includes("quantitative_metric"));
+    }
+
+    const missingStop = evaluateOptionalModeGate({
+      mode: "hillclimb",
+      triggers: ["perf_optimization"],
+      quantitativeMetric: "p95 latency ms",
+      budgetCap: { maxIterations: 3, maxSubagentSpawns: 6, maxWallClockMs: 60_000 },
+    });
+    assert.equal(missingStop.enabled, false);
+    if (!missingStop.enabled) {
+      assert.ok(missingStop.missingRequirements.includes("stop_condition"));
+    }
+
+    const badBudget = evaluateOptionalModeGate({
+      mode: "arena",
+      triggers: ["divergent_design"],
+      quantitativeMetric: "throughput req/s",
+      stopCondition: "2 rounds complete",
+      budgetCap: { maxIterations: 0, maxSubagentSpawns: 2, maxWallClockMs: 10_000 },
+    });
+    assert.equal(badBudget.enabled, false);
+    if (!badBudget.enabled) {
+      assert.ok(badBudget.missingRequirements.includes("budget_cap"));
+    }
+
+    const enabled = evaluateOptionalModeGate({
+      mode: "hillclimb",
+      triggers: ["perf_optimization", "high_risk"],
+      quantitativeMetric: "p95 latency ms",
+      stopCondition: "p95 <= 25ms or <1% gain for 2 iterations",
+      budgetCap: { maxIterations: 4, maxSubagentSpawns: 8, maxWallClockMs: 120_000 },
+    });
+    assert.equal(enabled.enabled, true);
+    if (enabled.enabled) {
+      assert.equal(enabled.mode, "hillclimb");
+      assert.equal(enabled.quantitativeMetric, "p95 latency ms");
+      assert.equal(enabled.budgetCap.maxIterations, 4);
+    }
+  });
+
+  it("validates non-code investigation closure on verifiable research evidence without forcing an empty PR", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "linear-mode-inv-art-"));
+    try {
+      const reportPath = join(tmpDir, "wal-investigation.md");
+      writeFileSync(reportPath, "# WAL Contention Analysis\nEvidence...\n", "utf8");
+
+      const valid = validateInvestigationClosure({
+        ticketId: "T-inv",
+        playbook: "investigation",
+        hasCodeChanges: false,
+        acceptanceCriteria: ["Identify lock root cause", "Provide mitigation options"],
+        artifacts: [
+          {
+            id: "art-wal-report",
+            path: reportPath,
+            summary: "Root cause and benchmark traces for WAL lock contention",
+            verifiableRefs: ["sqlite3 --version", "evidence/wal-trace.log"],
+          },
+        ],
+        evidenceMapping: {
+          "Identify lock root cause": ["art-wal-report"],
+          "Provide mitigation options": ["art-wal-report"],
+        },
+        verifierApproved: true,
+        verifyArtifactExists: (p) => existsSync(p),
+      });
+      assert.equal(valid.ok, true);
+      if (valid.ok) {
+        assert.equal(valid.canCloseWithoutPr, true);
+        assert.equal(valid.prRequired, false);
+        assert.deepEqual(valid.verifiedArtifactIds, ["art-wal-report"]);
+      }
+
+      // Rejects non-investigation playbook
+      const wrongPlaybook = validateInvestigationClosure({
+        ticketId: "T-feat",
+        playbook: "feature",
+        hasCodeChanges: false,
+        acceptanceCriteria: ["AC1"],
+        artifacts: [
+          { id: "a1", path: reportPath, summary: "notes", verifiableRefs: ["ref1"] },
+        ],
+        evidenceMapping: { AC1: ["a1"] },
+        verifierApproved: true,
+      });
+      assert.equal(wrongPlaybook.ok, false);
+      assert.equal(wrongPlaybook.canCloseWithoutPr, false);
+      if (!wrongPlaybook.ok) {
+        assert.equal(wrongPlaybook.code, "not_investigation_playbook");
+      }
+
+      // Rejects investigation ticket that actually has code changes (must open PR)
+      const withCode = validateInvestigationClosure({
+        ticketId: "T-inv",
+        playbook: "investigation",
+        hasCodeChanges: true,
+        acceptanceCriteria: ["AC1"],
+        artifacts: [
+          { id: "a1", path: reportPath, summary: "notes", verifiableRefs: ["ref1"] },
+        ],
+        evidenceMapping: { AC1: ["a1"] },
+        verifierApproved: true,
+      });
+      assert.equal(withCode.ok, false);
+      if (!withCode.ok) {
+        assert.equal(withCode.code, "code_changes_require_pr");
+      }
+
+      // Rejects missing artifact on disk
+      const missingFile = validateInvestigationClosure({
+        ticketId: "T-inv",
+        playbook: "investigation",
+        hasCodeChanges: false,
+        acceptanceCriteria: ["AC1"],
+        artifacts: [
+          {
+            id: "a1",
+            path: join(tmpDir, "missing.md"),
+            summary: "notes",
+            verifiableRefs: ["ref1"],
+          },
+        ],
+        evidenceMapping: { AC1: ["a1"] },
+        verifierApproved: true,
+        verifyArtifactExists: (p) => existsSync(p),
+      });
+      assert.equal(missingFile.ok, false);
+      if (!missingFile.ok) {
+        assert.equal(missingFile.code, "missing_research_artifact");
+      }
+
+      // Rejects unmapped acceptance criteria and unapproved verifier
+      const unmapped = validateInvestigationClosure({
+        ticketId: "T-inv",
+        playbook: "investigation",
+        hasCodeChanges: false,
+        acceptanceCriteria: ["AC1", "AC2"],
+        artifacts: [
+          { id: "a1", path: reportPath, summary: "notes", verifiableRefs: ["ref1"] },
+        ],
+        evidenceMapping: { AC1: ["a1"] },
+        verifierApproved: true,
+      });
+      assert.equal(unmapped.ok, false);
+      if (!unmapped.ok) {
+        assert.equal(unmapped.code, "unverified_acceptance_criteria");
+      }
+
+      const unapproved = validateInvestigationClosure({
+        ticketId: "T-inv",
+        playbook: "investigation",
+        hasCodeChanges: false,
+        acceptanceCriteria: ["AC1"],
+        artifacts: [
+          { id: "a1", path: reportPath, summary: "notes", verifiableRefs: ["ref1"] },
+        ],
+        evidenceMapping: { AC1: ["a1"] },
+        verifierApproved: false,
+      });
+      assert.equal(unapproved.ok, false);
+      if (!unapproved.ok) {
+        assert.equal(unapproved.code, "acceptance_not_verified");
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+
+function makeTestConfig(): LinearModeConfig {
+  return {
+    schemaVersion: 1,
+    roles: {
+      Coordinator: {
+        primary: { cli: "codex", model: "gpt-5.4", reasoningBudget: "high", afkArgs: ["--full-auto"], vendor: "openai" },
+        secondary: { cli: "claude", model: "claude-opus-4-6", reasoningBudget: "high", afkArgs: "auto", vendor: "anthropic" },
+      },
+      Researcher: {
+        primary: { cli: "codex", model: "gpt-5.4", reasoningBudget: "medium", afkArgs: ["--full-auto"], vendor: "openai" },
+        secondary: { cli: "grok", model: "grok-4", reasoningBudget: "medium", afkArgs: "auto", vendor: "xai" },
+      },
+      Implementer: {
+        primary: { cli: "codex", model: "gpt-5.4", reasoningBudget: "high", afkArgs: ["--full-auto"], vendor: "openai" },
+        secondary: { cli: "claude", model: "claude-sonnet-4-6", reasoningBudget: "high", afkArgs: "auto", vendor: "anthropic" },
+      },
+      Reviewer: [
+        {
+          seatId: "rev-openai",
+          primary: { cli: "codex", model: "gpt-5.4", reasoningBudget: "high", afkArgs: ["--full-auto"], vendor: "openai" },
+          secondary: { cli: "grok", model: "grok-4", reasoningBudget: "high", afkArgs: "auto", vendor: "xai" },
+        },
+        {
+          seatId: "rev-anthropic",
+          primary: { cli: "claude", model: "claude-opus-4-6", reasoningBudget: "high", afkArgs: "auto", vendor: "anthropic" },
+          secondary: { cli: "cursor", model: "cursor-fast", reasoningBudget: "medium", afkArgs: "auto", vendor: "cursor" },
+        },
+      ],
+      Verifier: [
+        {
+          seatId: "ver-clean",
+          primary: { cli: "codex", model: "gpt-5.4", reasoningBudget: "medium", afkArgs: ["--full-auto"], vendor: "openai" },
+          secondary: { cli: "grok", model: "grok-4", reasoningBudget: "medium", afkArgs: "auto", vendor: "xai" },
+        },
+      ],
+    },
+    redLine: {
+      categoryRules: {
+        auth_permissions_secrets: "require_spec",
+        destructive_db_migration: "require_spec",
+        production_deploy_pipeline: "require_spec",
+        breaking_external_api: "require_spec",
+        new_paid_dependency: "require_spec",
+      },
+      absoluteProtectedPaths: ["secrets/**", ".github/CODEOWNERS"],
+      customRules: {},
+      blockWorkflowChanges: true,
+    },
+    modelAliases: {},
+    cliDefaultModels: {},
+  };
+}
+
+function makeFrozenSnapshot(
+  config: LinearModeConfig,
+  baseSha: string,
+  overrides?: Partial<FrozenRunSnapshot>,
+): FrozenRunSnapshot {
+  return {
+    schemaVersion: 1,
+    snapshotHash: "a".repeat(64),
+    frozenAt: "2026-12-04T14:00:00.000Z",
+    repoId: "x9ggg/linear-mode",
+    baseBranch: "main",
+    baseSha,
+    specId: "spec-1",
+    specSnapshotHash: "b".repeat(64),
+    executionMode: "full_auto",
+    integrationBranchMode: "per_ticket_pr",
+    degraded: false,
+    degradedReasons: [],
+    authorizedWrites: ["push_branch", "create_pr", "comment_pr", "merge_pr"],
+    effectiveRedLine: config.redLine,
+    confirmedRedLineRelaxations: [],
+    budgets: {
+      runWallClockMs: 600_000,
+      ticketWallClockMs: 300_000,
+      maxSubagentSpawns: 30,
+      maxFixRounds: 3,
+    },
+    skillSnapshot: [],
+    modelSnapshot: [],
+    blockedCapabilities: [],
+    ...overrides,
+  };
+}
+
+function makeRemoteAdapter(
+  gh: ReturnType<typeof createFakeGh>,
+  baseSha: string,
+  options?: {
+    readonly ciChecks?: readonly {
+      readonly name: string;
+      readonly conclusion: "success" | "failure" | "skipped" | "pending";
+      readonly trustedSource?: boolean;
+    }[];
+  },
+): {
+  readonly remote: SingleTicketRemoteAdapter;
+  readonly closedIssues: { readonly ticketId: string; readonly artifactIds: readonly string[] }[];
+  readonly mergeCommands: { readonly prNumber: number; readonly matchHeadCommit: string }[];
+  readonly createdPrNumbers: number[];
+} {
+  const closedIssues: { readonly ticketId: string; readonly artifactIds: readonly string[] }[] = [];
+  const mergeCommands: { readonly prNumber: number; readonly matchHeadCommit: string }[] = [];
+  const createdPrNumbers: number[] = [];
+  const ciChecks = options?.ciChecks ?? [
+    { name: "unit-tests", conclusion: "success" as const, trustedSource: true },
+  ];
+
+  const remote: SingleTicketRemoteAdapter = {
+    createPullRequest(input) {
+      const pr = gh.createPr({
+        title: input.title,
+        body: input.body,
+        headBranch: input.headBranch,
+        headSha: input.headSha,
+        baseBranch: input.baseBranch,
+        baseSha: input.baseSha,
+      });
+      gh.setCheckRuns(pr.number, ciChecks);
+      createdPrNumbers.push(pr.number);
+      return {
+        prNumber: pr.number,
+        headSha: pr.headSha,
+        url: `https://github.com/x9ggg/linear-mode/pull/${pr.number}`,
+      };
+    },
+    updatePullRequestHead(input) {
+      gh.updatePrHead(input.prNumber, input.headSha);
+    },
+    commentPullRequest(prNumber, body) {
+      gh.commentPr(prNumber, body);
+    },
+    closeTicketIssue(input) {
+      closedIssues.push({ ticketId: input.ticketId, artifactIds: input.artifactIds });
+    },
+    getPullRequest(prNumber) {
+      const pr = gh.viewPr(prNumber);
+      if (!pr) return undefined;
+      return {
+        prNumber: pr.number,
+        headBranch: pr.headBranch,
+        headSha: pr.headSha,
+        baseBranch: pr.baseBranch,
+        baseRefOid: gh.getBaseSha(pr.baseBranch) ?? baseSha,
+        state: pr.state,
+        mergeable: pr.mergeable,
+        checks: pr.checks.map((c) => ({
+          name: c.name,
+          conclusion: c.conclusion,
+          trustedSource: c.trustedSource !== false,
+        })),
+      };
+    },
+    mergePullRequest(command) {
+      mergeCommands.push({
+        prNumber: command.prNumber,
+        matchHeadCommit: command.matchHeadCommit,
+      });
+      const res = gh.mergePr(command.prNumber, {
+        method: command.method,
+        matchHeadCommit: command.matchHeadCommit,
+      });
+      if (!res.ok) {
+        return { ok: false, error: res.error ?? "merge failed" };
+      }
+      if (res.state === "QUEUED") {
+        return { ok: true, state: "QUEUED" };
+      }
+      const pr = gh.viewPr(command.prNumber)!;
+      return {
+        ok: true,
+        state: "MERGED",
+        mergeCommitSha: pr.mergeCommitSha!,
+      };
+    },
+    getMergeStatus(prNumber) {
+      const pr = gh.viewPr(prNumber);
+      if (!pr) return undefined;
+      return {
+        prNumber: pr.number,
+        state: pr.state,
+        baseBranch: pr.baseBranch,
+        headSha: pr.headSha,
+        ...(pr.mergeCommitSha !== undefined
+          ? { mergeCommitSha: pr.mergeCommitSha }
+          : {}),
+      };
+    },
+  };
+
+  return { remote, closedIssues, mergeCommands, createdPrNumbers };
+}
+
+describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => {
+  it("enforces repo standards precedence and degrades gracefully when crapper/dryer/mutator are absent without false Circuit Breaker", () => {
+    const installedTools = new Set<UbModeQualityTool>(["crapper"]);
+    const ctx = buildUbModeDisciplineContext({
+      repoExplicitStandards: ["AGENTS.md", "docs/coding-style.md"],
+      toolProbe: { isInstalled: (tool) => installedTools.has(tool) },
+    });
+
+    assert.deepEqual(ctx.precedence, [
+      "repo_explicit_standards",
+      "ub_mode_baseline",
+    ]);
+    assert.deepEqual(ctx.repoExplicitStandards, [
+      "AGENTS.md",
+      "docs/coding-style.md",
+    ]);
+    assert.equal(ctx.triggerCircuitBreakerOnMissingTools, false);
+    assert.equal(ctx.requireUnslop, true);
+    assert.equal(ctx.requireRedundantCommentCleanup, true);
+    assert.equal(ctx.requireActionReasonLog, true);
+    assert.equal(ctx.landingPolicy, "branch_pr_merge_gate_only");
+    assert.equal(ctx.forbidDirectDefaultBranchPush, true);
+
+    const byTool = new Map(ctx.tools.map((t) => [t.tool, t]));
+    assert.equal(byTool.get("crapper")?.mode, "run_tool");
+    assert.equal(byTool.get("dryer")?.mode, "principle_fallback");
+    assert.equal(byTool.get("mutator")?.mode, "principle_fallback");
+    for (const resolution of ctx.tools) {
+      assert.equal(resolution.triggerCircuitBreaker, false);
+    }
+  });
+
+  it("runs a full E2E single-ticket loop with Round-1 blocking defect -> Implementer fix -> Round-2 blind Review + clean Verification PASS -> SHA-bound Merge Gate -> MERGED reconcile -> safe worktree cleanup & surviving external ledger/evidence", async () => {
+    const repo = createTempGitRepo();
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-e2e-state-"));
+    const worktreesDir = mkdtempSync(join(tmpdir(), "linear-mode-e2e-wt-"));
+    try {
+      const runId = "run-e2e-7";
+      const ticketId = "ticket-7";
+      const baseSha = repo.headSha()!;
+      const config = makeTestConfig();
+      const snapshot = makeFrozenSnapshot(config, baseSha);
+      const paths = resolveRunStatePaths({
+        runId,
+        stateRoot,
+        worktreePaths: [repo.workDir, worktreesDir],
+      });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T14:10:00.000Z",
+      });
+      initCheckpoint(store, {
+        holderId: "coord-primary",
+        tier: "primary",
+        budget: createRunBudgetState({
+          limits: {
+            maxRunWallClockMs: 600_000,
+            maxRunSubagentSpawns: 30,
+            maxTicketWallClockMs: 300_000,
+            maxTicketSubagentSpawns: 20,
+          },
+          startedAtMs: 1_000,
+        }),
+      });
+
+      const gh = createFakeGh();
+      const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
+      const herdr = createFakeHerdr();
+      const patmat = createFakePatmat();
+
+      let ticketWorktreePath = "";
+      let ticketBranchName = "";
+      const deletedBranches: string[] = [];
+
+      const workspace: SingleTicketWorkspaceAdapter = {
+        repoDir: repo.workDir,
+        prepareTicketWorktree({ ticketId: tid, baseBranch }) {
+          ticketBranchName = `ticket/${tid}-impl`;
+          ticketWorktreePath = join(worktreesDir, `${tid}-wt`);
+          repo.createWorktree(ticketWorktreePath, ticketBranchName, baseBranch);
+          return {
+            worktreePath: ticketWorktreePath,
+            branchName: ticketBranchName,
+            registeredWorktree: {
+              runId,
+              worktreePath: ticketWorktreePath,
+              ticketId: tid,
+            },
+          };
+        },
+        prepareVerifierCheckout({ headSha, round, seatId }) {
+          return {
+            cwd: join(worktreesDir, `clean-r${round}-${seatId}`),
+            checkoutState: {
+              checkoutSha: headSha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          };
+        },
+        cleanupExecutor: {
+          deleteRemoteBranch(branchName) {
+            deletedBranches.push(branchName);
+            return { ok: true };
+          },
+          inspectWorktreeDirty() {
+            return { dirty: false, entries: [] };
+          },
+          removeWorktree(wtPath) {
+            repo.removeWorktree(wtPath);
+            return { ok: true };
+          },
+        },
+      };
+
+      const spawnedSpecs: RoleSpawnSpec[] = [];
+      const seenPrompts: {
+        readonly role: string;
+        readonly seat: string;
+        readonly subject: string;
+        readonly body: string;
+      }[] = [];
+      let currentCandidateSha = "";
+      let round1Sha = "";
+      let round2Sha = "";
+      let evidenceFileRound2 = "";
+
+      const transport: HerdrPatmatTransport = {
+        spawn(spec) {
+          spawnedSpecs.push(spec);
+          const agent = patmat.spawn({
+            kind: spec.cli,
+            name: spec.name,
+            fullName: spec.fullName,
+            cwd: spec.cwd,
+            role: spec.role,
+            creatorPaneId: spec.creatorPaneId,
+            args: spec.args,
+            env: spec.env,
+          });
+          herdr.agents.register({
+            id: agent.fullName,
+            kind: spec.cli,
+            paneId: agent.paneId,
+            state: "working",
+          });
+          return {
+            agentId: agent.fullName,
+            fullName: agent.fullName,
+            paneId: agent.paneId,
+            creatorPaneId: spec.creatorPaneId,
+          };
+        },
+        sendTask(handle, message) {
+          const askId = patmat.ask({
+            from: message.from,
+            target: handle.fullName,
+            subject: message.subject,
+            body: message.body,
+          });
+          patmat.card({
+            agent: handle.fullName,
+            doing: `ACK ${message.formattedTag}`,
+          });
+          const spec = spawnedSpecs.find((s) => s.fullName === handle.fullName)!;
+          seenPrompts.push({
+            role: spec.role,
+            seat: spec.taskTag.seat,
+            subject: message.subject,
+            body: message.body,
+          });
+          return { askId };
+        },
+        waitForAck(handle) {
+          const agent = patmat.who().find((a) => a.fullName === handle.fullName);
+          return {
+            acked: true,
+            source: "patmat_card",
+            tagText: agent?.doing ?? "",
+          };
+        },
+        waitForCompletion(handle) {
+          const spec = spawnedSpecs.find((s) => s.fullName === handle.fullName)!;
+          herdr.agents.setState(handle.agentId, "done");
+
+          if (spec.role === "Researcher") {
+            const notesPath = join(paths.evidenceDir, "research-notes.md");
+            writeFileSync(notesPath, "# Research Notes\nInterface design ready.\n", "utf8");
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                researchNotesPath: notesPath,
+                interfaceDesignSummary: "Pure router + dispatch transport + loop",
+              }),
+            };
+          }
+
+          if (spec.role === "Implementer") {
+            if (spec.taskTag.attempt === 1) {
+              round1Sha = repo.commitFile(
+                "src/feature.ts",
+                "export const answer = 41;\n",
+                "feat: initial candidate slice",
+                ticketWorktreePath,
+              );
+              currentCandidateSha = round1Sha;
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: ticketBranchName,
+                  headSha: round1Sha,
+                  changeset: [
+                    { status: "added", path: "src/feature.ts", diffContent: "+export const answer = 41;" },
+                  ],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [
+                    { action: "implement_initial", reason: "Delivered initial TDD vertical slice" },
+                  ],
+                }),
+              };
+            }
+            round2Sha = repo.commitFile(
+              "src/feature.ts",
+              "export const answer = 42;\n",
+              "fix: return 42 to satisfy acceptance criterion",
+              ticketWorktreePath,
+            );
+            currentCandidateSha = round2Sha;
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                headBranch: ticketBranchName,
+                headSha: round2Sha,
+                changeset: [
+                  { status: "modified", path: "src/feature.ts", diffContent: "+export const answer = 42;" },
+                ],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [
+                  { action: "fix_round_1", reason: "Fixed blocking defect def-1 from Round 1" },
+                ],
+              }),
+            };
+          }
+
+          const round = spec.taskTag.attempt;
+          if (spec.role === "Reviewer") {
+            if (round === 1 && spec.taskTag.seat === "rev-openai") {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId,
+                  round: 1,
+                  headSha: currentCandidateSha,
+                  seatId: spec.taskTag.seat,
+                  role: "Reviewer",
+                  verdict: "FAIL",
+                  summary: "Found off-by-one answer (41 instead of 42); leaked GH_TOKEN=ghp_should_redact_12345678",
+                  defects: [
+                    {
+                      id: "def-1",
+                      gate: "spec_fit",
+                      premise: "answer returns 41",
+                      severity: "blocking",
+                      summary: "Expected answer to equal 42",
+                      filePath: "src/feature.ts",
+                      line: 1,
+                      recommendation: "Update answer to 42",
+                    },
+                  ],
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId,
+                round,
+                headSha: currentCandidateSha,
+                seatId: spec.taskTag.seat,
+                role: "Reviewer",
+                verdict: "PASS",
+                summary: `Round ${round} static review passed cleanly`,
+                defects: [],
+              }),
+            };
+          }
+
+          const evidencePath = join(paths.evidenceDir, `round-${round}-verify.log`);
+          if (round === 2) {
+            mkdirSync(dirname(evidencePath), { recursive: true });
+            writeFileSync(evidencePath, `round=${round} sha=${currentCandidateSha} OK\n`, "utf8");
+            evidenceFileRound2 = evidencePath;
+          }
+          return {
+            completed: true,
+            timedOut: false,
+            state: "done",
+            replyBody: JSON.stringify({
+              runId,
+              ticketId,
+              round,
+              headSha: currentCandidateSha,
+              seatId: spec.taskTag.seat,
+              role: "Verifier",
+              verdict: "PASS",
+              summary: `Clean checkout verification passed on round ${round}`,
+              defects: [],
+              evidence: {
+                checkoutSha: currentCandidateSha,
+                cleanCheckout: true,
+                commands: [
+                  {
+                    command: "node --test tests/feature.test.ts",
+                    exitCode: 0,
+                    artifactRefs: [evidencePath],
+                  },
+                ],
+              },
+            }),
+          };
+        },
+        dismiss(handle) {
+          patmat.dismiss({
+            callerPaneId: handle.creatorPaneId,
+            fullName: handle.fullName,
+          });
+          herdr.panes.close(handle.paneId);
+        },
+      };
+
+      const result = await runSingleTicketLoop({
+        snapshot,
+        config,
+        store,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId,
+          title: "Add feature answer constant",
+          body: "Implement feature vertical slice returning 42",
+          labels: ["feature"],
+          acceptanceCriteria: ["answer equals 42"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 500 },
+        transport,
+        remote,
+        workspace,
+        toolProbe: { isInstalled: (tool) => tool !== "mutator" },
+        repoExplicitStandards: ["AGENTS.md"],
+        nowMs: () => 2_000,
+      });
+
+      assert.equal(result.status, "merged");
+      if (result.status !== "merged") return;
+
+      assert.equal(result.prCreated, true);
+      assert.equal(result.playbook, "feature");
+      assert.equal(result.roundsExecuted, 2);
+      assert.equal(result.fixRoundsUsed, 1);
+      assert.equal(result.headSha, round2Sha);
+      assert.equal(result.unlockDownstream, true);
+      assert.equal(result.reconciliation.status, "merged");
+      assert.equal(result.cleanup.ok, true);
+      assert.equal(result.cleanup.worktreeRemoved, true);
+      assert.equal(result.cleanup.branchDeleted, true);
+      assert.equal(result.cleanup.ledgerIntact, true);
+      assert.equal(result.cleanup.evidenceIntact, true);
+
+      // Worktree is actually removed while external ledger & evidence survive!
+      assert.equal(existsSync(ticketWorktreePath), false);
+      assert.equal(existsSync(paths.ledgerFile), true);
+      assert.equal(existsSync(evidenceFileRound2), true);
+      assert.deepEqual(deletedBranches, [ticketBranchName]);
+
+      // Merge Gate executed with exact Round-2 headSha (never Round-1 SHA)
+      assert.equal(mergeCommands.length, 1);
+      assert.equal(mergeCommands[0]!.matchHeadCommit, round2Sha);
+      assert.notEqual(round1Sha, round2Sha);
+
+      // Authoritative Run Ledger contains both rounds with exact SHAs
+      const ledger = loadRunLedger(store);
+      assert.equal(ledger.rounds.length, 2);
+      assert.equal(ledger.rounds[0]!.status, "failed");
+      assert.equal(ledger.rounds[1]!.status, "passed");
+
+      // Redacted PR comments were mirrored without leaking secrets
+      const pr = gh.viewPr(result.prNumber)!;
+      assert.equal(pr.comments.length, 2);
+      assert.equal(pr.comments[0]!.includes("ghp_should_redact_12345678"), false);
+      assert.equal(pr.comments[0]!.includes("[REDACTED:"), true);
+
+      // Trust boundaries enforced on EVERY subagent spawn
+      for (const spec of spawnedSpecs) {
+        assert.equal(spec.gitHubWriteTokensStripped, true);
+        assert.equal("GH_TOKEN" in spec.env, false);
+        assert.equal("GITHUB_TOKEN" in spec.env, false);
+        if (spec.role === "Reviewer") {
+          assert.equal(spec.readOnlySandbox, true);
+          assert.ok(spec.readOnlySandboxArgs.length > 0);
+        } else {
+          assert.equal(spec.readOnlySandbox, false);
+        }
+      }
+
+      // Round 2 Reviewer prompt carries prior regression checklist without sibling reviewer IDs
+      const round2AnthropicPrompt = seenPrompts.find(
+        (p) => p.role === "Reviewer" && p.seat === "rev-anthropic" && p.body.includes("attempt=2"),
+      );
+      assert.ok(round2AnthropicPrompt);
+      assert.equal(round2AnthropicPrompt.body.includes("def-1"), true);
+      assert.equal(round2AnthropicPrompt.body.includes("rev-openai"), false);
+
+      // Playbook persisted outside worktrees, PR url recorded in intent journal, & subjects match attempts
+      assert.equal(loadPersistedPlaybookRoutes(store).routes[ticketId]?.playbook, "feature");
+      assert.deepEqual(result.ubModeDiscipline.repoExplicitStandards, ["AGENTS.md"]);
+      assert.ok(result.actionLog.length >= 6);
+      const createPrIntent = loadIntentJournal(store).intents.find(
+        (entry) => entry.kind === "create_pr",
+      );
+      assert.ok(createPrIntent && createPrIntent.status === "committed");
+      if (createPrIntent && createPrIntent.status === "committed" && createPrIntent.remoteRef.kind === "create_pr") {
+        assert.equal(
+          createPrIntent.remoteRef.url,
+          `https://github.com/x9ggg/linear-mode/pull/${result.prNumber}`,
+        );
+      }
+      const implPrompts = seenPrompts.filter((p) => p.role === "Implementer");
+      assert.equal(implPrompts.length, 2);
+      assert.ok(implPrompts[0]!.subject.includes("Implement ticket-7"));
+      assert.ok(implPrompts[1]!.subject.includes("Fix round 1 for ticket-7"));
+    } finally {
+      repo.cleanup();
+      rmSync(stateRoot, { recursive: true, force: true });
+      rmSync(worktreesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes non-code investigation tickets on verifiable research evidence with ZERO PR created", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-inv-e2e-"));
+    try {
+      const runId = "run-inv-1";
+      const ticketId = "ticket-inv-1";
+      const baseSha = "0".repeat(40);
+      const config = makeTestConfig();
+      const snapshot = makeFrozenSnapshot(config, baseSha);
+      const paths = resolveRunStatePaths({ runId, stateRoot });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T14:20:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+      const gh = createFakeGh();
+      const { remote, closedIssues, createdPrNumbers, mergeCommands } =
+        makeRemoteAdapter(gh, baseSha);
+      const spawnedRoles: string[] = [];
+      const reportPath = join(paths.evidenceDir, "investigation-report.md");
+
+      const transport: HerdrPatmatTransport = {
+        spawn(spec) {
+          spawnedRoles.push(spec.role);
+          return {
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p20",
+            creatorPaneId: spec.creatorPaneId,
+          };
+        },
+        sendTask() {
+          return { askId: "ask-inv" };
+        },
+        waitForAck(_handle, expectedTag) {
+          return { acked: true, source: "patmat_card", tagText: `ACK ${expectedTag}` };
+        },
+        waitForCompletion(handle) {
+          if (handle.fullName.includes(":researcher:")) {
+            writeFileSync(reportPath, "# Cache Eviction Findings\n", "utf8");
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                researchNotesPath: reportPath,
+                interfaceDesignSummary: "No code changes required; recommendation documented",
+                hasCodeChanges: false,
+                artifacts: [
+                  {
+                    id: "art-cache-study",
+                    path: reportPath,
+                    summary: "Measured eviction latency across 3 workloads",
+                    verifiableRefs: ["bench/cache-trace.json"],
+                  },
+                ],
+                evidenceMapping: {
+                  "Measure baseline cache hit rate": ["art-cache-study"],
+                },
+              }),
+            };
+          }
+          return {
+            completed: true,
+            timedOut: false,
+            state: "done",
+            replyBody: JSON.stringify({
+              approved: true,
+              summary: "Verified cache study artifact exists and satisfies criterion",
+            }),
+          };
+        },
+      };
+
+      const workspace: SingleTicketWorkspaceAdapter = {
+        repoDir: "/tmp/mock-inv-repo",
+        prepareTicketWorktree() {
+          throw new Error("Non-code investigation must not create code worktree");
+        },
+        prepareVerifierCheckout() {
+          throw new Error("Non-code investigation must not create code checkout");
+        },
+        verifyArtifactExists: (p) => existsSync(p),
+        cleanupExecutor: {
+          deleteRemoteBranch: () => ({ ok: true }),
+          inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+          removeWorktree: () => ({ ok: true }),
+        },
+      };
+
+      const result = await runSingleTicketLoop({
+        snapshot,
+        config,
+        store,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId,
+          title: "Investigate cache eviction spikes",
+          body: "Non-code spike to produce verifiable evidence report",
+          labels: ["investigation"],
+          nonCodeInvestigation: true,
+          acceptanceCriteria: ["Measure baseline cache hit rate"],
+        },
+        ci: { mode: "none", noCiAccepted: true },
+        timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 500 },
+        transport,
+        remote,
+        workspace,
+        toolProbe: { isInstalled: () => false },
+      });
+
+      assert.equal(result.status, "closed_investigation");
+      if (result.status === "closed_investigation") {
+        assert.equal(result.prCreated, false);
+        assert.equal(result.closure.canCloseWithoutPr, true);
+        assert.equal(result.unlockDownstream, true);
+      }
+      assert.deepEqual(spawnedRoles, ["Researcher", "Verifier"]);
+      assert.equal(createdPrNumbers.length, 0);
+      assert.equal(mergeCommands.length, 0);
+      assert.equal(closedIssues.length, 1);
+      assert.equal(closedIssues[0]!.ticketId, ticketId);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks pre-side-effect Red Line violations, enforces Attack the Premise + max fix cap Circuit Breaker, and supports candidate_pr_only mode", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-guards-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const config = makeTestConfig();
+
+      // 1. Pre-side-effect Red Line violation triggers Ticket Circuit Breaker BEFORE PR creation
+      {
+        const runId = "run-redline-block";
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({ paths, now: () => "2026-12-04T14:30:00.000Z" });
+        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const gh = createFakeGh();
+        const { remote, createdPrNumbers } = makeRemoteAdapter(gh, baseSha);
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p30",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-rl" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion(handle) {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "notes.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                headBranch: "ticket/t-rl",
+                headSha: "1".repeat(40),
+                changeset: [
+                  {
+                    status: "modified",
+                    path: "secrets/prod.env",
+                    diffContent: "+API_KEY=bad",
+                  },
+                ],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "edit", reason: "touch secret" }],
+              }),
+            };
+          },
+        };
+
+        const res = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-rl",
+            title: "Update helper",
+            body: "Small change",
+            acceptanceCriteria: ["done"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          workspace: {
+            repoDir: "/tmp/mock-rl-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: "/tmp/wt-rl",
+              branchName: "ticket/t-rl",
+              registeredWorktree: { runId, worktreePath: "/tmp/wt-rl" },
+            }),
+            prepareVerifierCheckout: ({ headSha }) => ({
+              cwd: "/tmp/ver-rl",
+              checkoutState: {
+                checkoutSha: headSha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+        });
+
+        assert.equal(res.status, "circuit_breaker");
+        if (res.status === "circuit_breaker") {
+          assert.equal(res.code, "red_line_blocked");
+          assert.equal(res.prCreated, false);
+          assert.equal(res.routeToHumanQueue, true);
+          assert.equal(res.unlockDownstream, false);
+          assert.equal(res.roundsExecuted, 0);
+          assert.equal(res.fixRoundsUsed, 0);
+          assert.ok(res.ubModeDiscipline !== undefined);
+        }
+        assert.equal(createdPrNumbers.length, 0);
+      }
+
+      // 2. Attack the Premise + max fix rounds (3) exceeded -> Ticket Circuit Breaker, ZERO merges
+      {
+        const runId = "run-max-fix";
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({ paths, now: () => "2026-12-04T14:35:00.000Z" });
+        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const gh = createFakeGh();
+        const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
+
+        const shas = ["a".repeat(40), "b".repeat(40), "c".repeat(40), "d".repeat(40)];
+        let currentSha = shas[0]!;
+        let sawPremiseAttackPrompt = false;
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p31",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask(_h, msg) {
+            if (msg.body.includes("ATTACK_THE_PREMISE_REQUIRED")) {
+              sawPremiseAttackPrompt = true;
+            }
+            return { askId: "ask-fix" };
+          },
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion(handle) {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "notes.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              const attempt = Number(handle.fullName.split(":a")[1]!);
+              currentSha = shas[attempt - 1]!;
+              const needsAttack = attempt === 4;
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: "ticket/t-maxfix",
+                  headSha: currentSha,
+                  changeset: [{ status: "modified", path: "src/app.ts" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: `attempt-${attempt}`, reason: "fix attempt" }],
+                  ...(needsAttack
+                    ? {
+                        premiseAttacks: [
+                          {
+                            gate: "spec_fit",
+                            premise: "shared mutex solves deadlock",
+                            premiseStatement: "Using a shared mutex across writers causes inversion",
+                            removalAction: "Replaced shared mutex with isolated per-worker queues",
+                            recordedAt: "2026-12-04T14:36:00.000Z",
+                          },
+                        ],
+                      }
+                    : {}),
+                }),
+              };
+            }
+            const round = Number(handle.fullName.split(":a")[1]!);
+            const seatId = handle.fullName.split(":")[2]!;
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: "t-maxfix",
+                  round,
+                  headSha: currentSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "Tests pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: currentSha,
+                    cleanCheckout: true,
+                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-maxfix",
+                round,
+                headSha: currentSha,
+                seatId,
+                role: "Reviewer",
+                verdict: "FAIL",
+                summary: "Deadlock premise remains",
+                defects: [
+                  {
+                    id: `d-${round}`,
+                    gate: "spec_fit",
+                    premise: "shared mutex solves deadlock",
+                    severity: "blocking",
+                    summary: "Still deadlocks under contention",
+                  },
+                ],
+              }),
+            };
+          },
+        };
+
+        const res = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-maxfix",
+            title: "Fix concurrency bug",
+            body: "Resolve deadlock",
+            labels: ["bug-fix"],
+            acceptanceCriteria: ["no deadlock"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          workspace: {
+            repoDir: "/tmp/mock-rl-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: "/tmp/wt-maxfix",
+              branchName: "ticket/t-maxfix",
+              registeredWorktree: { runId, worktreePath: "/tmp/wt-maxfix" },
+            }),
+            prepareVerifierCheckout: ({ headSha }) => ({
+              cwd: "/tmp/ver-maxfix",
+              checkoutState: {
+                checkoutSha: headSha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => false },
+        });
+
+        assert.equal(sawPremiseAttackPrompt, true);
+        assert.equal(res.status, "circuit_breaker");
+        if (res.status === "circuit_breaker") {
+          assert.equal(res.code, "max_fix_rounds_exceeded");
+          assert.equal(res.prCreated, true);
+          assert.equal(res.roundsExecuted, 4);
+          assert.equal(res.fixRoundsUsed, 3);
+        }
+        assert.equal(mergeCommands.length, 0);
+      }
+
+      // 3. candidate_pr_only mode stops cleanly after Round-1 PASS without merging
+      {
+        const runId = "run-candidate-only";
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({ paths, now: () => "2026-12-04T14:40:00.000Z" });
+        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const gh = createFakeGh();
+        const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
+        const candidateSha = "e".repeat(40);
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p32",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-cand" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion(handle) {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "notes.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: "ticket/t-cand",
+                  headSha: candidateSha,
+                  changeset: [{ status: "added", path: "src/ok.ts" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "impl", reason: "ok" }],
+                }),
+              };
+            }
+            const seatId = handle.fullName.split(":")[2]!;
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: "t-cand",
+                  round: 1,
+                  headSha: candidateSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: candidateSha,
+                    cleanCheckout: true,
+                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-cand",
+                round: 1,
+                headSha: candidateSha,
+                seatId,
+                role: "Reviewer",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+              }),
+            };
+          },
+        };
+
+        const res = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha, {
+            executionMode: "candidate_pr_only",
+            authorizedWrites: ["push_branch", "create_pr", "comment_pr"],
+          }),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-cand",
+            title: "Add candidate PR",
+            body: "Safe feature",
+            acceptanceCriteria: ["works"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          workspace: {
+            repoDir: "/tmp/mock-rl-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: "/tmp/wt-cand",
+              branchName: "ticket/t-cand",
+              registeredWorktree: { runId, worktreePath: "/tmp/wt-cand" },
+            }),
+            prepareVerifierCheckout: ({ headSha }) => ({
+              cwd: "/tmp/ver-cand",
+              checkoutState: {
+                checkoutSha: headSha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+        });
+
+        assert.equal(res.status, "candidate_pr_ready");
+        if (res.status === "candidate_pr_ready") {
+          assert.equal(res.prCreated, true);
+          assert.equal(res.routeToHumanQueue, true);
+          assert.equal(res.unlockDownstream, false);
+        }
+      assert.equal(mergeCommands.length, 0);
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe("Boundary & failure-path enforcement across dispatch, router, and single-ticket loop", () => {
+  it("handles custom spawn names, non-Error spawn throws, dismissOnFinish=false, and default ack/completion metadata", async () => {
+    const spec = buildRoleSpawnSpec({
+      role: "Verifier",
+      cli: "codex",
+      model: "gpt-5.4",
+      name: "custom-ver",
+      cwd: "/tmp/wt/clean",
+      creatorPaneId: "w1:p1",
+      taskTag: { runId: "run-b1", ticketId: "t-1", attempt: 1, seat: "ver-1" },
+      baseEnv: makeBaseEnv(),
+    });
+    assert.equal(spec.name, "custom-ver");
+
+    // Non-Error throw from spawn
+    const nonErrorThrowRes = await dispatchSubagent({
+      spec,
+      from: "coordinator",
+      subject: "Verify",
+      prompt: "Run",
+      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
+      transport: {
+        spawn() {
+          throw "raw-string-spawn-failure";
+        },
+        sendTask: () => ({ askId: "a1" }),
+        waitForAck: () => ({ acked: true, tagText: spec.formattedTag }),
+        waitForCompletion: () => ({ completed: true, timedOut: false, state: "done" }),
+      },
+    });
+    assert.equal(nonErrorThrowRes.ok, false);
+    if (!nonErrorThrowRes.ok) {
+      assert.equal(nonErrorThrowRes.status, "spawn_failed");
+      assert.ok(nonErrorThrowRes.reason.includes("raw-string-spawn-failure"));
+    }
+
+    // dismissOnFinish: false skips dismiss; omitted ack source defaults to patmat_reply; omitted replyBody defaults to ""
+    let dismissed = false;
+    const keepOpenRes = await dispatchSubagent({
+      spec,
+      from: "coordinator",
+      subject: "Verify",
+      prompt: "Run",
+      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
+      dismissOnFinish: false,
+      transport: {
+        spawn: () => ({
+          agentId: spec.fullName,
+          fullName: spec.fullName,
+          paneId: "w1:p99",
+          creatorPaneId: spec.creatorPaneId,
+        }),
+        sendTask: () => ({ askId: "a2" }),
+        waitForAck: () => ({ acked: true, tagText: spec.formattedTag }),
+        waitForCompletion: () => ({ completed: true, timedOut: false, state: "done" }),
+        dismiss: () => {
+          dismissed = true;
+        },
+      },
+    });
+    assert.equal(keepOpenRes.ok, true);
+    if (keepOpenRes.ok) {
+      assert.equal(keepOpenRes.ackSource, "patmat_reply");
+      assert.equal(keepOpenRes.replyBody, "");
+    }
+    assert.equal(dismissed, false);
+
+    // Failed completion without explicit error string falls back to final state
+    const noErrorMsgFail = await dispatchSubagent({
+      spec,
+      from: "coordinator",
+      subject: "Verify",
+      prompt: "Run",
+      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
+      transport: {
+        spawn: () => ({
+          agentId: spec.fullName,
+          fullName: spec.fullName,
+          paneId: "w1:p98",
+          creatorPaneId: spec.creatorPaneId,
+        }),
+        sendTask: () => ({ askId: "a3" }),
+        waitForAck: () => ({ acked: true, source: "patmat_card", tagText: spec.formattedTag }),
+        waitForCompletion: () => ({ completed: false, timedOut: false, state: "blocked" }),
+      },
+    });
+    assert.equal(noErrorMsgFail.ok, false);
+    if (!noErrorMsgFail.ok) {
+      assert.equal(noErrorMsgFail.status, "execution_failed");
+      assert.ok(noErrorMsgFail.reason.includes("blocked"));
+    }
+  });
+
+  it("validates playbook router boundary errors, corrupt route files, optional mode edge inputs, and artifact validation", () => {
+    assert.throws(
+      () => getPlaybookChecklist("unknown-playbook" as never),
+      /Unknown playbook/,
+    );
+
+    const unsupportedMode = evaluateOptionalModeGate({
+      mode: "bogus" as never,
+    });
+    assert.equal(unsupportedMode.enabled, false);
+    if (!unsupportedMode.enabled) {
+      assert.deepEqual(unsupportedMode.missingRequirements, ["valid_mode"]);
+    }
+
+    const noBudget = evaluateOptionalModeGate({
+      mode: "arena",
+      triggers: ["high_risk", "high_risk", "invalid" as never],
+      quantitativeMetric: "score",
+      stopCondition: "done",
+    });
+    assert.equal(noBudget.enabled, false);
+    if (!noBudget.enabled) {
+      assert.deepEqual(noBudget.missingRequirements, ["budget_cap"]);
+    }
+
+    const env = createTestRunStore("run-router-edge");
+    try {
+      const blankId = routeTicketPlaybook({
+        store: env.store,
+        expectedEpoch: 1,
+        ticket: { ticketId: " ", title: "Title", body: "" },
+      });
+      assert.equal(blankId.ok, false);
+      if (!blankId.ok) assert.equal(blankId.code, "invalid_input");
+
+      const badExplicit = routeTicketPlaybook({
+        store: env.store,
+        expectedEpoch: 1,
+        ticket: {
+          ticketId: "t-bad",
+          title: "Title",
+          body: "",
+          explicitPlaybook: "nope" as never,
+        },
+      });
+      assert.equal(badExplicit.ok, false);
+      if (!badExplicit.ok) assert.equal(badExplicit.code, "invalid_input");
+
+      const explicitOk = routeTicketPlaybook({
+        store: env.store,
+        expectedEpoch: 1,
+        ticket: {
+          ticketId: "t-explicit",
+          title: "Ambiguous title",
+          body: "No keywords here",
+          explicitPlaybook: "bug-fix",
+        },
+      });
+      assert.equal(explicitOk.ok, true);
+      if (explicitOk.ok) {
+        assert.equal(explicitOk.decision.playbook, "bug-fix");
+        assert.equal(explicitOk.decision.routingReason, "explicit_playbook:bug-fix");
+      }
+
+      const defaultFeature = routeTicketPlaybook({
+        store: env.store,
+        expectedEpoch: 1,
+        ticket: {
+          ticketId: "t-default",
+          title: "Add sidebar widget",
+          body: "Display summary card",
+          nonCodeInvestigation: true,
+        },
+      });
+      assert.equal(defaultFeature.ok, true);
+      if (defaultFeature.ok) {
+        assert.equal(defaultFeature.decision.playbook, "feature");
+        assert.equal(defaultFeature.decision.nonCodeInvestigation, false);
+      }
+
+      const routesFile = join(env.store.paths.runDir, "playbook-routes.json");
+      writeFileSync(routesFile, "{not-valid-json", "utf8");
+      assert.throws(() => loadPersistedPlaybookRoutes(env.store), /malformed JSON/);
+
+      for (const badDoc of [
+        "not-an-object",
+        { schemaVersion: 2, runId: "run-router-edge", routes: {} },
+        { schemaVersion: 1, runId: "wrong-run", routes: {} },
+        { schemaVersion: 1, runId: "run-router-edge", routes: null },
+      ]) {
+        writeFileSync(routesFile, JSON.stringify(badDoc), "utf8");
+        assert.throws(() => loadPersistedPlaybookRoutes(env.store), /schemaVersion 1/);
+      }
+    } finally {
+      env.cleanup();
+    }
+
+    // Investigation closure artifact & criteria edge rejections
+    for (const badArtifacts of [
+      [],
+      [{ id: "", path: "p.md", summary: "s", verifiableRefs: ["r"] }],
+      [{ id: "a1", path: "", summary: "s", verifiableRefs: ["r"] }],
+      [{ id: "a1", path: "p.md", summary: "", verifiableRefs: ["r"] }],
+      [{ id: "a1", path: "p.md", summary: "s", verifiableRefs: [] }],
+      [{ id: "a1", path: "p.md", summary: "s", verifiableRefs: [" "] }],
+      [
+        { id: "a1", path: "p1.md", summary: "s1", verifiableRefs: ["r1"] },
+        { id: "a1", path: "p2.md", summary: "s2", verifiableRefs: ["r2"] },
+      ],
+    ]) {
+      const res = validateInvestigationClosure({
+        ticketId: "t-1",
+        playbook: "investigation",
+        hasCodeChanges: false,
+        acceptanceCriteria: ["AC1"],
+        artifacts: badArtifacts,
+        evidenceMapping: { AC1: ["a1"] },
+        verifierApproved: true,
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.code, "invalid_research_artifact");
+    }
+
+    for (const badMapping of [
+      { AC1: [] },
+      { AC1: ["missing-artifact-id"] },
+    ]) {
+      const res = validateInvestigationClosure({
+        ticketId: "t-1",
+        playbook: "investigation",
+        hasCodeChanges: false,
+        acceptanceCriteria: ["AC1"],
+        artifacts: [{ id: "a1", path: "p1.md", summary: "s1", verifiableRefs: ["r1"] }],
+        evidenceMapping: badMapping,
+        verifierApproved: true,
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.code, "unverified_acceptance_criteria");
+    }
+
+    const emptyCriteria = validateInvestigationClosure({
+      ticketId: "t-1",
+      playbook: "investigation",
+      hasCodeChanges: false,
+      acceptanceCriteria: [],
+      artifacts: [{ id: "a1", path: "p1.md", summary: "s1", verifiableRefs: ["r1"] }],
+      evidenceMapping: {},
+      verifierApproved: true,
+    });
+    assert.equal(emptyCriteria.ok, false);
+    if (!emptyCriteria.ok) assert.equal(emptyCriteria.code, "unverified_acceptance_criteria");
+  });
+
+  it("enforces Implementer discipline failures, missing write auth, budget caps, unacked dispatch, dirty verifier checkouts, missing premise attack, and merge blocks", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-edge-loop-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const config = makeTestConfig();
+
+      async function runScenario(
+        runId: string,
+        overrides: {
+          readonly ticket?: Partial<Parameters<typeof runSingleTicketLoop>[0]["ticket"]>;
+          readonly snapshot?: Partial<FrozenRunSnapshot>;
+          readonly budgetMaxSpawns?: number;
+          readonly preLockedPlaybook?: "feature" | "bug-fix";
+          readonly researcherReply?: string | "unacked";
+          readonly investigationVerifierReply?: string | "unacked";
+          readonly implementerReply?: string | ((attempt: number) => string);
+          readonly dirtyVerifierOnce?: boolean;
+          readonly ciChecks?: readonly {
+            readonly name: string;
+            readonly conclusion: "success" | "failure" | "skipped" | "pending";
+            readonly trustedSource?: boolean;
+          }[];
+          readonly requireMergeQueue?: boolean;
+          readonly writeRelativeEvidence?: boolean;
+          readonly circuitBreakers?: Parameters<typeof runSingleTicketLoop>[0]["circuitBreakers"];
+          readonly failReviewerAlways?: boolean;
+          readonly forceMergeFailure?: boolean;
+          readonly conflictLedgerRound1?: boolean;
+          readonly verifyArtifactExists?: (p: string) => boolean;
+          readonly omitCloseTicketIssue?: boolean;
+          readonly failBranchDeleteOnce?: boolean;
+          readonly sleepLog?: number[];
+        },
+      ) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-04T15:00:00.000Z",
+        });
+        initCheckpoint(store, {
+          holderId: "coord",
+          tier: "primary",
+          ...(overrides.budgetMaxSpawns !== undefined
+            ? {
+                budget: createRunBudgetState({
+                  limits: {
+                    maxRunWallClockMs: 600_000,
+                    maxRunSubagentSpawns: overrides.budgetMaxSpawns,
+                    maxTicketWallClockMs: 300_000,
+                    maxTicketSubagentSpawns: overrides.budgetMaxSpawns,
+                  },
+                  startedAtMs: 1_000,
+                }),
+              }
+            : {}),
+        });
+        if (overrides.conflictLedgerRound1) {
+          openReviewRound({
+            store,
+            expectedEpoch: 1,
+            runId,
+            ticketId: overrides.ticket?.ticketId ?? "t-edge",
+            round: 1,
+            headSha: "1".repeat(40),
+            requiredSeats: [
+              { seatId: "rev-openai", role: "Reviewer" },
+              { seatId: "ver-clean", role: "Verifier" },
+            ],
+            policyVersion: "old-policy",
+          });
+        }
+        if (overrides.preLockedPlaybook !== undefined) {
+          routeTicketPlaybook({
+            store,
+            expectedEpoch: 1,
+            ticket: {
+              ticketId: overrides.ticket?.ticketId ?? "t-edge",
+              title: "Initial locked",
+              body: "body",
+              explicitPlaybook: overrides.preLockedPlaybook,
+            },
+          });
+        }
+
+        const gh = createFakeGh();
+        if (overrides.requireMergeQueue) {
+          gh.setBranchProtection("main", {
+            requiredApprovals: 0,
+            allowSquashMerge: true,
+            requireMergeQueue: true,
+            requiredChecks: ["unit-tests"],
+          });
+        }
+        const { remote } = makeRemoteAdapter(gh, baseSha, {
+          ...(overrides.ciChecks !== undefined ? { ciChecks: overrides.ciChecks } : {}),
+        });
+        const goodSha = "9".repeat(40);
+        let verifierCheckedCount = 0;
+        let branchDeleteCalls = 0;
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p50",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-edge" }),
+          waitForAck(handle, tag) {
+            if (
+              overrides.researcherReply === "unacked" &&
+              handle.fullName.includes(":researcher:")
+            ) {
+              return { acked: false, timedOut: true };
+            }
+            if (
+              overrides.investigationVerifierReply === "unacked" &&
+              handle.fullName.includes(":ver-clean:")
+            ) {
+              return { acked: false, timedOut: true };
+            }
+            return { acked: true, source: "patmat_card", tagText: tag };
+          },
+          waitForCompletion(handle) {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody:
+                  overrides.researcherReply && overrides.researcherReply !== "unacked"
+                    ? overrides.researcherReply
+                    : JSON.stringify({
+                        researchNotesPath: "notes.md",
+                        interfaceDesignSummary: "design",
+                      }),
+              };
+            }
+            if (
+              overrides.ticket?.nonCodeInvestigation &&
+              handle.fullName.includes(":ver-clean:")
+            ) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody:
+                  overrides.investigationVerifierReply &&
+                  overrides.investigationVerifierReply !== "unacked"
+                    ? overrides.investigationVerifierReply
+                    : JSON.stringify({ approved: false, summary: "missing evidence" }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              const attempt = Number(handle.fullName.split(":a")[1]!);
+              const replyBody =
+                typeof overrides.implementerReply === "function"
+                  ? overrides.implementerReply(attempt)
+                  : overrides.implementerReply ??
+                    JSON.stringify({
+                      headBranch: "ticket/t-edge",
+                      headSha: goodSha,
+                      changeset: [{ status: "added", path: "src/edge.ts" }],
+                      unslopCompleted: true,
+                      redundantCommentsCleaned: true,
+                      actionLog: [{ action: "impl", reason: "ok" }],
+                    });
+              return { completed: true, timedOut: false, state: "done", replyBody };
+            }
+            const round = Number(handle.fullName.split(":a")[1]!);
+            const seatId = handle.fullName.split(":")[2]!;
+            if (seatId.startsWith("ver-")) {
+              const relEvidence = "evidence/rel-verify.log";
+              if (overrides.writeRelativeEvidence) {
+                writeFileSync(join(paths.runDir, relEvidence), "OK\n", "utf8");
+              }
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: overrides.ticket?.ticketId ?? "t-edge",
+                  round,
+                  headSha: goodSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: goodSha,
+                    cleanCheckout: true,
+                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [relEvidence] }],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: overrides.ticket?.ticketId ?? "t-edge",
+                round,
+                headSha: goodSha,
+                seatId,
+                role: "Reviewer",
+                verdict: overrides.failReviewerAlways ? "FAIL" : "PASS",
+                summary: overrides.failReviewerAlways ? "repeated defect" : "pass",
+                defects: overrides.failReviewerAlways
+                  ? [
+                      {
+                        id: `d-${round}`,
+                        gate: "spec_fit",
+                        premise: "same broken premise",
+                        severity: "blocking",
+                        summary: "still broken",
+                      },
+                    ]
+                  : [],
+              }),
+            };
+          },
+        };
+
+        const baseRemote: SingleTicketRemoteAdapter = overrides.omitCloseTicketIssue
+          ? {
+              createPullRequest: remote.createPullRequest,
+              updatePullRequestHead: remote.updatePullRequestHead,
+              commentPullRequest: remote.commentPullRequest,
+              getPullRequest: remote.getPullRequest,
+              mergePullRequest: remote.mergePullRequest,
+              getMergeStatus: remote.getMergeStatus,
+            }
+          : remote;
+        const effectiveRemote: SingleTicketRemoteAdapter = overrides.forceMergeFailure
+          ? {
+              ...baseRemote,
+              mergePullRequest: () => ({ ok: false, error: "remote HTTP 500" }),
+            }
+          : baseRemote;
+
+        return runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha, overrides.snapshot),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-edge",
+            title: "Edge ticket",
+            body: "Edge body",
+            acceptanceCriteria: ["AC1"],
+            ...overrides.ticket,
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote: effectiveRemote,
+          ...(overrides.circuitBreakers !== undefined
+            ? { circuitBreakers: overrides.circuitBreakers }
+            : {}),
+          workspace: {
+            repoDir: "/tmp/mock-rl-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: "/tmp/wt-edge",
+              branchName: "ticket/t-edge",
+              registeredWorktree: { runId, worktreePath: "/tmp/wt-edge" },
+            }),
+            prepareVerifierCheckout({ headSha }) {
+              verifierCheckedCount += 1;
+              const isDirty = overrides.dirtyVerifierOnce === true && verifierCheckedCount === 1;
+              return {
+                cwd: "/tmp/ver-edge",
+                checkoutState: {
+                  checkoutSha: headSha,
+                  isClean: !isDirty,
+                  stagedFiles: isDirty ? ["dirty.ts"] : [],
+                  unstagedFiles: [],
+                  untrackedFiles: [],
+                  isImplementerWorktree: false,
+                },
+              };
+            },
+            ...(overrides.verifyArtifactExists !== undefined
+              ? { verifyArtifactExists: overrides.verifyArtifactExists }
+              : {}),
+            cleanupExecutor: {
+              deleteRemoteBranch() {
+                branchDeleteCalls += 1;
+                if (overrides.failBranchDeleteOnce && branchDeleteCalls === 1) {
+                  return { ok: false, error: "transient remote error" };
+                }
+                return { ok: true };
+              },
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+          reconcileMaxPolls: 2,
+          reconcilePollIntervalMs: 1,
+          sleep: async (ms) => {
+            overrides.sleepLog?.push(ms);
+          },
+          cleanupMaxAttempts: 2,
+        });
+      }
+
+      // Playbook drift rejected in loop
+      const driftRes = await runScenario("run-e-drift", {
+        preLockedPlaybook: "feature",
+        ticket: { explicitPlaybook: "bug-fix" },
+      });
+      assert.equal(driftRes.status, "circuit_breaker");
+      if (driftRes.status === "circuit_breaker") {
+        assert.equal(driftRes.code, "playbook_drift_rejected");
+      }
+
+      // Researcher unacked & malformed output
+      const unackedRes = await runScenario("run-e-unacked", {
+        researcherReply: "unacked",
+      });
+      assert.equal(unackedRes.status, "circuit_breaker");
+      if (unackedRes.status === "circuit_breaker") {
+        assert.equal(unackedRes.code, "delivery_unacked");
+      }
+
+      for (const [idx, badResearcherReply] of [
+        "not-json",
+        JSON.stringify({ researchNotesPath: "only-path.md" }),
+      ].entries()) {
+        const badResOut = await runScenario(`run-e-bad-res-${idx}`, {
+          researcherReply: badResearcherReply,
+        });
+        assert.equal(badResOut.status, "circuit_breaker");
+        if (badResOut.status === "circuit_breaker") {
+          assert.equal(badResOut.code, "invalid_researcher_output");
+        }
+      }
+
+      // Non-code investigation closes cleanly even when remote adapter omits closeTicketIssue
+      const invNoCloser = await runScenario("run-e-inv-no-closer", {
+        ticket: { explicitPlaybook: "investigation", nonCodeInvestigation: true },
+        researcherReply: JSON.stringify({
+          researchNotesPath: "n.md",
+          interfaceDesignSummary: "s",
+          artifacts: [{ id: "a1", path: "n.md", summary: "s", verifiableRefs: ["r1"] }],
+          evidenceMapping: { AC1: ["a1"] },
+        }),
+        investigationVerifierReply: JSON.stringify({ approved: true, summary: "ok" }),
+        omitCloseTicketIssue: true,
+      });
+      assert.equal(invNoCloser.status, "closed_investigation");
+
+      // Non-code investigation verifier unacked, invalid JSON, missing file, & verifier rejected
+      const invUnacked = await runScenario("run-e-inv-unacked", {
+        ticket: { explicitPlaybook: "investigation", nonCodeInvestigation: true },
+        investigationVerifierReply: "unacked",
+      });
+      assert.equal(invUnacked.status, "circuit_breaker");
+      if (invUnacked.status === "circuit_breaker") {
+        assert.equal(invUnacked.code, "delivery_unacked");
+      }
+
+      const invBadJson = await runScenario("run-e-inv-bad-json", {
+        ticket: { explicitPlaybook: "investigation", nonCodeInvestigation: true },
+        researcherReply: JSON.stringify({
+          researchNotesPath: "n.md",
+          interfaceDesignSummary: "s",
+          artifacts: [{ id: "a1", path: "n.md", summary: "s", verifiableRefs: ["r1"] }],
+          evidenceMapping: { AC1: ["a1"] },
+        }),
+        investigationVerifierReply: "not-json",
+      });
+      assert.equal(invBadJson.status, "circuit_breaker");
+      if (invBadJson.status === "circuit_breaker") {
+        assert.equal(invBadJson.code, "acceptance_not_verified");
+      }
+
+      const invMissingArtifact = await runScenario("run-e-inv-missing-art", {
+        ticket: { explicitPlaybook: "investigation", nonCodeInvestigation: true },
+        researcherReply: JSON.stringify({
+          researchNotesPath: "n.md",
+          interfaceDesignSummary: "s",
+          artifacts: [{ id: "a1", path: "/nonexistent/report.md", summary: "s", verifiableRefs: ["r1"] }],
+          evidenceMapping: { AC1: ["a1"] },
+        }),
+        investigationVerifierReply: JSON.stringify({ approved: true, summary: "ok" }),
+        verifyArtifactExists: () => false,
+      });
+      assert.equal(invMissingArtifact.status, "circuit_breaker");
+      if (invMissingArtifact.status === "circuit_breaker") {
+        assert.equal(invMissingArtifact.code, "missing_research_artifact");
+      }
+
+      const invDenied = await runScenario("run-e-inv-denied", {
+        ticket: { explicitPlaybook: "investigation", nonCodeInvestigation: true },
+        researcherReply: JSON.stringify({
+          researchNotesPath: "n.md",
+          interfaceDesignSummary: "s",
+          artifacts: [{ id: "a1", path: "n.md", summary: "s", verifiableRefs: ["r1"] }],
+          evidenceMapping: { AC1: ["a1"] },
+        }),
+        investigationVerifierReply: JSON.stringify({ approved: false, summary: "no" }),
+      });
+      assert.equal(invDenied.status, "circuit_breaker");
+      if (invDenied.status === "circuit_breaker") {
+        assert.equal(invDenied.code, "acceptance_not_verified");
+      }
+
+      // Implementer discipline rejections
+      const directPush = await runScenario("run-e-direct-push", {
+        implementerReply: JSON.stringify({
+          headBranch: "main",
+          headSha: "1".repeat(40),
+          changeset: [],
+          unslopCompleted: true,
+          redundantCommentsCleaned: true,
+          actionLog: [{ action: "a", reason: "r" }],
+        }),
+      });
+      assert.equal(directPush.status, "circuit_breaker");
+      if (directPush.status === "circuit_breaker") {
+        assert.equal(directPush.code, "direct_default_branch_push_forbidden");
+      }
+
+      const badSha = await runScenario("run-e-bad-sha", {
+        implementerReply: JSON.stringify({
+          headBranch: "ticket/t-edge",
+          headSha: "not-a-sha",
+          changeset: [],
+          unslopCompleted: true,
+          redundantCommentsCleaned: true,
+          actionLog: [{ action: "a", reason: "r" }],
+        }),
+      });
+      assert.equal(badSha.status, "circuit_breaker");
+      if (badSha.status === "circuit_breaker") {
+        assert.equal(badSha.code, "invalid_candidate_sha");
+      }
+
+      const noUnslop = await runScenario("run-e-no-unslop", {
+        implementerReply: JSON.stringify({
+          headBranch: "ticket/t-edge",
+          headSha: "1".repeat(40),
+          changeset: [],
+          unslopCompleted: false,
+          redundantCommentsCleaned: true,
+          actionLog: [{ action: "a", reason: "r" }],
+        }),
+      });
+      assert.equal(noUnslop.status, "circuit_breaker");
+      if (noUnslop.status === "circuit_breaker") {
+        assert.equal(noUnslop.code, "ub_mode_cleanup_incomplete");
+      }
+
+      const emptyLog = await runScenario("run-e-empty-log", {
+        implementerReply: JSON.stringify({
+          headBranch: "ticket/t-edge",
+          headSha: "1".repeat(40),
+          changeset: [],
+          unslopCompleted: true,
+          redundantCommentsCleaned: true,
+          actionLog: [],
+        }),
+      });
+      assert.equal(emptyLog.status, "circuit_breaker");
+      if (emptyLog.status === "circuit_breaker") {
+        assert.equal(emptyLog.code, "missing_action_log");
+      }
+
+      const badImplPayloads = [
+        "{broken",
+        JSON.stringify({ headBranch: "", headSha: "1".repeat(40), changeset: [], unslopCompleted: true, redundantCommentsCleaned: true, actionLog: [] }),
+        JSON.stringify({ headBranch: "b", headSha: "", changeset: [], unslopCompleted: true, redundantCommentsCleaned: true, actionLog: [] }),
+        JSON.stringify({ headBranch: "b", headSha: "1".repeat(40), changeset: "no", unslopCompleted: true, redundantCommentsCleaned: true, actionLog: [] }),
+        JSON.stringify({ headBranch: "b", headSha: "1".repeat(40), changeset: [], unslopCompleted: "yes", redundantCommentsCleaned: true, actionLog: [] }),
+        JSON.stringify({ headBranch: "b", headSha: "1".repeat(40), changeset: [], unslopCompleted: true, redundantCommentsCleaned: "yes", actionLog: [] }),
+        JSON.stringify({ headBranch: "b", headSha: "1".repeat(40), changeset: [], unslopCompleted: true, redundantCommentsCleaned: true, actionLog: "no" }),
+      ];
+      for (const [idx, payload] of badImplPayloads.entries()) {
+        const badImpl = await runScenario(`run-e-bad-impl-${idx}`, {
+          implementerReply: payload,
+        });
+        assert.equal(badImpl.status, "circuit_breaker");
+        if (badImpl.status === "circuit_breaker") {
+          assert.equal(badImpl.code, "invalid_implementer_output");
+        }
+      }
+
+      // Pre-side-effect Red Line honors specAuthorization and enforces absoluteHumanRules
+      const specAuthorizedApi = await runScenario("run-e-spec-auth", {
+        writeRelativeEvidence: true,
+        ticket: {
+          specAuthorization: {
+            specId: "spec-1",
+            specSnapshotHash: "b".repeat(64),
+            authorizedCategories: ["breaking_external_api"],
+          },
+        },
+        implementerReply: JSON.stringify({
+          headBranch: "ticket/t-edge",
+          headSha: "9".repeat(40),
+          changeset: [
+            {
+              status: "modified",
+              path: "src/api.ts",
+              declaredCategories: ["breaking_external_api"],
+            },
+          ],
+          unslopCompleted: true,
+          redundantCommentsCleaned: true,
+          actionLog: [{ action: "api", reason: "authorized by spec" }],
+        }),
+      });
+      assert.equal(specAuthorizedApi.status, "merged");
+
+      const absoluteRuleBlocked = await runScenario("run-e-abs-rule", {
+        ticket: {
+          absoluteHumanRules: [
+            { id: "no-prod-key", description: "Protect prod key", pathPatterns: ["prod.key"] },
+          ],
+        },
+        implementerReply: JSON.stringify({
+          headBranch: "ticket/t-edge",
+          headSha: "9".repeat(40),
+          changeset: [{ status: "modified", path: "prod.key" }],
+          unslopCompleted: true,
+          redundantCommentsCleaned: true,
+          actionLog: [{ action: "key", reason: "touch protected key" }],
+        }),
+      });
+      assert.equal(absoluteRuleBlocked.status, "circuit_breaker");
+      if (absoluteRuleBlocked.status === "circuit_breaker") {
+        assert.equal(absoluteRuleBlocked.code, "red_line_blocked");
+      }
+
+      // Missing PR write authorization (push_branch granted, create_pr missing) & budget cap exceeded
+      const noWriteAuth = await runScenario("run-e-no-auth", {
+        snapshot: { authorizedWrites: ["push_branch"] },
+      });
+      assert.equal(noWriteAuth.status, "circuit_breaker");
+      if (noWriteAuth.status === "circuit_breaker") {
+        assert.equal(noWriteAuth.code, "write_not_authorized");
+      }
+
+      const budgetExceeded = await runScenario("run-e-budget", {
+        budgetMaxSpawns: 1,
+      });
+      assert.equal(budgetExceeded.status, "circuit_breaker");
+      if (budgetExceeded.status === "circuit_breaker") {
+        assert.equal(budgetExceeded.code, "budget_exceeded");
+      }
+
+      // Dirty verifier checkout on Round 1 finalizes incomplete round -> Round 2 clean checkout succeeds -> merges with relative evidence path & retries transient branch cleanup!
+      const dirtyRecovered = await runScenario("run-e-dirty-recover", {
+        dirtyVerifierOnce: true,
+        writeRelativeEvidence: true,
+        failBranchDeleteOnce: true,
+      });
+      assert.equal(dirtyRecovered.status, "merged");
+      if (dirtyRecovered.status === "merged") {
+        assert.equal(dirtyRecovered.roundsExecuted, 2);
+        assert.equal(dirtyRecovered.fixRoundsUsed, 1);
+        assert.equal(dirtyRecovered.cleanup.ok, true);
+        assert.equal(dirtyRecovered.cleanup.branchAttempts, 2);
+        assert.equal(dirtyRecovered.cleanup.evidenceIntact, true);
+      }
+
+      // Merge Gate rejected due to failing CI -> merge_blocked, downstream stays locked
+      const ciBlocked = await runScenario("run-e-ci-fail", {
+        ciChecks: [{ name: "unit-tests", conclusion: "failure", trustedSource: true }],
+      });
+      assert.equal(ciBlocked.status, "merge_blocked");
+      if (ciBlocked.status === "merge_blocked") {
+        assert.equal(ciBlocked.prCreated, true);
+        assert.equal(ciBlocked.routeToHumanQueue, true);
+        assert.equal(ciBlocked.unlockDownstream, false);
+        assert.equal(ciBlocked.mergeResult?.status, "rejected");
+      }
+
+      // Merge Queue stays QUEUED -> merge_blocked (not treated as merged!)
+      const sleepLog: number[] = [];
+      const queuedBlocked = await runScenario("run-e-queued", {
+        requireMergeQueue: true,
+        sleepLog,
+      });
+      assert.equal(queuedBlocked.status, "merge_blocked");
+      if (queuedBlocked.status === "merge_blocked") {
+        assert.equal(queuedBlocked.unlockDownstream, false);
+        assert.equal(queuedBlocked.reconciliation?.status, "queued");
+        assert.equal(queuedBlocked.reconciliation?.polls, 2);
+      }
+      assert.deepEqual(sleepLog, [1]);
+
+      // Remote merge failure -> merge_blocked
+      const remoteMergeFailed = await runScenario("run-e-merge-err", {
+        forceMergeFailure: true,
+        ticket: {
+          specAuthorization: {
+            specId: "spec-1",
+            specSnapshotHash: "b".repeat(64),
+            authorizedCategories: ["breaking_external_api"],
+          },
+          absoluteHumanRules: [
+            { id: "no-prod-key", description: "Protect prod key", pathPatterns: ["prod.key"] },
+          ],
+        },
+        circuitBreakers: [],
+      });
+      assert.equal(remoteMergeFailed.status, "merge_blocked");
+      if (remoteMergeFailed.status === "merge_blocked") {
+        assert.equal(remoteMergeFailed.mergeResult?.status, "merge_failed");
+        assert.ok(remoteMergeFailed.reason.includes("remote HTTP 500"));
+      }
+
+      // Active circuit breaker blocks Merge Gate
+      const activeBreaker = await runScenario("run-e-active-breaker", {
+        circuitBreakers: [
+          { active: true, scope: "run", reason: "global credential compromised" },
+        ],
+      });
+      assert.equal(activeBreaker.status, "merge_blocked");
+      if (activeBreaker.status === "merge_blocked") {
+        assert.equal(activeBreaker.mergeResult?.status, "rejected");
+      }
+
+      // Triggered Attack the Premise WITHOUT premiseAttacks -> premise_attack_required Circuit Breaker
+      const missingAttack = await runScenario("run-e-missing-attack", {
+        failReviewerAlways: true,
+      });
+      assert.equal(missingAttack.status, "circuit_breaker");
+      if (missingAttack.status === "circuit_breaker") {
+        assert.equal(missingAttack.code, "premise_attack_required");
+      }
+
+      // Triggered Attack the Premise with mismatched premise -> premise_not_triggered Circuit Breaker
+      const wrongAttack = await runScenario("run-e-wrong-attack", {
+        failReviewerAlways: true,
+        implementerReply: (attempt) =>
+          JSON.stringify({
+            headBranch: "ticket/t-edge",
+            headSha: "9".repeat(40),
+            changeset: [{ status: "modified", path: "src/edge.ts" }],
+            unslopCompleted: true,
+            redundantCommentsCleaned: true,
+            actionLog: [{ action: `fix-${attempt}`, reason: "fix" }],
+            ...(attempt === 4
+              ? {
+                  premiseAttacks: [
+                    {
+                      gate: "spec_fit",
+                      premise: "unrelated premise",
+                      premiseStatement: "Wrong premise",
+                      removalAction: "None",
+                      recordedAt: "2026-12-04T15:05:00.000Z",
+                    },
+                  ],
+                }
+              : {}),
+          }),
+      });
+      assert.equal(wrongAttack.status, "circuit_breaker");
+      if (wrongAttack.status === "circuit_breaker") {
+        assert.equal(wrongAttack.code, "premise_not_triggered");
+      }
+
+      // Fix round Implementer failure -> Circuit Breaker
+      const fixImplFailed = await runScenario("run-e-fix-fail", {
+        failReviewerAlways: true,
+        implementerReply: (attempt) =>
+          attempt === 1
+            ? JSON.stringify({
+                headBranch: "ticket/t-edge",
+                headSha: "9".repeat(40),
+                changeset: [{ status: "added", path: "src/edge.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "init", reason: "init" }],
+              })
+            : "malformed-fix-json",
+      });
+      assert.equal(fixImplFailed.status, "circuit_breaker");
+      if (fixImplFailed.status === "circuit_breaker") {
+        assert.equal(fixImplFailed.code, "invalid_implementer_output");
+      }
+
+      // Conflicting pre-existing round contract in local Run Ledger -> Circuit Breaker
+      const ledgerConflict = await runScenario("run-e-ledger-conflict", {
+        conflictLedgerRound1: true,
+      });
+      assert.equal(ledgerConflict.status, "circuit_breaker");
+      if (ledgerConflict.status === "circuit_breaker") {
+        assert.equal(ledgerConflict.code, "contract_conflict");
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+});
