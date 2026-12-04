@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createLocalCliProbe,
@@ -9,9 +10,13 @@ import {
 } from "../src/adapters/cli-probe.ts";
 import {
   DEFAULT_RED_LINE_POLICY,
+  evaluateConfigWarnings,
+  loadConfigFile,
   mergeConfigs,
   parseConfig,
   parseRepoOverride,
+  runSetupLinearMode,
+  saveConfigIdempotent,
 } from "../src/config/setup.ts";
 import type { LinearModeConfig, ModelTierConfig } from "../src/domain/types.ts";
 import {
@@ -543,4 +548,327 @@ describe("Global + per-repo config merge and Red Line guard", () => {
     assert.ok(violatedRules.includes("blockWorkflowChanges"));
   });
 });
+
+describe("Static self-check warnings (fake heterogeneity & same vendor/quota pool)", () => {
+  it("emits zero warnings for a genuinely heterogeneous cross-vendor configuration", () => {
+    const config = makeValidConfig();
+    const warnings = evaluateConfigWarnings(config);
+    assert.deepEqual(warnings, []);
+  });
+
+  it("detects Reviewer fake heterogeneity across aliases, inherit-parent, auto defaults, and cross-CLI same model", () => {
+    const base = makeValidConfig();
+    const config: LinearModeConfig = {
+      ...base,
+      modelAliases: {
+        opus: "claude-opus-4-6",
+        "best-claude": "opus",
+      },
+      cliDefaultModels: {
+        codex: "gpt-5.4",
+      },
+      roles: {
+        ...base.roles,
+        Reviewer: [
+          {
+            seatId: "seat-alias",
+            primary: makeTier("claude", "best-claude"),
+            secondary: makeTier("codex", "auto"),
+          },
+          {
+            seatId: "seat-cross-cli",
+            primary: makeTier("cursor", "claude-opus-4-6"),
+            secondary: makeTier("codex", "gpt-5.4"),
+          },
+          {
+            seatId: "seat-inherited",
+            primary: makeTier("inherit-parent", "inherit-parent"),
+            secondary: makeTier("grok", "grok-4"),
+          },
+        ],
+      },
+    };
+
+    const warnings = evaluateConfigWarnings(config, {
+      parentSession: { cli: "claude", model: "claude-opus-4-6" },
+    });
+
+    const fakeWarnings = warnings.filter(
+      (w) => w.code === "reviewer_fake_heterogeneity",
+    );
+    assert.equal(fakeWarnings.length, 2);
+
+    const primaryFake = fakeWarnings.find((w) => w.tier === "primary");
+    assert.ok(primaryFake);
+    assert.equal(primaryFake.effectiveModel, "claude-opus-4-6");
+    assert.deepEqual(primaryFake.seatIds, [
+      "seat-alias",
+      "seat-cross-cli",
+      "seat-inherited",
+    ]);
+
+    const secondaryFake = fakeWarnings.find((w) => w.tier === "secondary");
+    assert.ok(secondaryFake);
+    assert.equal(secondaryFake.effectiveModel, "gpt-5.4");
+    assert.deepEqual(secondaryFake.seatIds, ["seat-alias", "seat-cross-cli"]);
+  });
+
+  it("warns when a Role's Primary and Secondary ModelTier share the same vendor or quota pool", () => {
+    const base = makeValidConfig();
+    const config: LinearModeConfig = {
+      ...base,
+      roles: {
+        ...base.roles,
+        Coordinator: {
+          // Same inferred vendor (openai)
+          primary: makeTier("codex", "gpt-5.4"),
+          secondary: makeTier("cursor", "o3-mini"),
+        },
+        Implementer: {
+          // Different vendors, but same explicit quotaPool
+          primary: makeTier("claude", "claude-opus-4-6", {
+            quotaPool: "corp-gateway",
+          }),
+          secondary: makeTier("codex", "gpt-5.4", {
+            quotaPool: "CORP-GATEWAY",
+          }),
+        },
+        Verifier: [
+          {
+            seatId: "v-same",
+            primary: makeTier("agy", "gemini-2.5-pro", {
+              vendor: "google",
+              quotaPool: "gcp-team",
+            }),
+            secondary: makeTier("gemini", "gemini-2.5-flash", {
+              vendor: "google",
+              quotaPool: "gcp-team",
+            }),
+          },
+        ],
+      },
+    };
+
+    const warnings = evaluateConfigWarnings(config);
+    const poolWarnings = warnings.filter(
+      (w) => w.code === "same_vendor_or_quota_pool",
+    );
+
+    assert.equal(poolWarnings.length, 3);
+    const coordWarn = poolWarnings.find((w) => w.role === "Coordinator");
+    assert.equal(coordWarn?.sharedVendor, "openai");
+    assert.equal(coordWarn?.sharedQuotaPool, undefined);
+
+    const implWarn = poolWarnings.find((w) => w.role === "Implementer");
+    assert.equal(implWarn?.sharedVendor, undefined);
+    assert.equal(implWarn?.sharedQuotaPool, "corp-gateway");
+
+    const verWarn = poolWarnings.find((w) => w.role === "Verifier");
+    assert.equal(verWarn?.seatId, "v-same");
+    assert.equal(verWarn?.sharedVendor, "google");
+    assert.equal(verWarn?.sharedQuotaPool, "gcp-team");
+  });
+
+  it("handles cyclic aliases safely and warns on missing installed CLIs when detectedClis is supplied", () => {
+    const base = makeValidConfig();
+    const config: LinearModeConfig = {
+      ...base,
+      modelAliases: { a: "b", b: "a" },
+      roles: {
+        ...base.roles,
+        Reviewer: [
+          {
+            seatId: "r1",
+            primary: makeTier("claude", "a"),
+            secondary: makeTier("codex", "gpt-5.4"),
+          },
+          {
+            seatId: "r2",
+            primary: makeTier("grok", "grok-4"),
+            secondary: makeTier("agy", "gemini-2.5-pro"),
+          },
+        ],
+      },
+    };
+
+    const warnings = evaluateConfigWarnings(config, {
+      detectedClis: [
+        { cli: "codex", path: "/bin/codex", vendor: "openai", defaultModel: "gpt-5.4" },
+      ],
+    });
+    const missingCliWarnings = warnings.filter((w) => w.code === "cli_not_installed");
+    assert.ok(missingCliWarnings.some((w) => w.cli === "claude"));
+    assert.ok(missingCliWarnings.some((w) => w.cli === "grok"));
+    assert.ok(!missingCliWarnings.some((w) => w.cli === "codex"));
+  });
+});
+
+describe("End-to-end /setup-linear-mode flow & idempotent persistence", () => {
+  it("auto-probes CLIs, generates a valid 5-Role config, persists idempotently, and reloads cleanly", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-setup-"));
+    const globalPath = join(tempDir, "global", "config.json");
+    try {
+      const probe = createFakeCliProbe({
+        codex: { path: "/usr/local/bin/codex", version: "0.9.0" },
+        agy: { path: "/usr/local/bin/agy", version: "1.0.0" },
+        grok: { path: "/usr/local/bin/grok", version: "0.4.0" },
+      });
+
+      const first = await runSetupLinearMode({
+        cliProbe: probe,
+        globalConfigPath: globalPath,
+      });
+      assert.equal(first.ok, true);
+      if (!first.ok) return;
+      assert.equal(first.detectedClis.length, 3);
+      assert.equal(first.effectiveConfig.roles.Reviewer.length, 2);
+      assert.equal(first.warnings.length, 0);
+      assert.equal(first.writes.global?.changed, true);
+
+      const bytesAfterFirst = readFileSync(globalPath, "utf8");
+
+      // Second identical run is byte-for-byte idempotent
+      const second = await runSetupLinearMode({
+        cliProbe: createFakeCliProbe({
+          codex: { path: "/usr/local/bin/codex", version: "0.9.0" },
+          agy: { path: "/usr/local/bin/agy", version: "1.0.0" },
+          grok: { path: "/usr/local/bin/grok", version: "0.4.0" },
+        }),
+        globalConfigPath: globalPath,
+      });
+      assert.equal(second.ok, true);
+      if (!second.ok) return;
+      assert.equal(second.writes.global?.changed, false);
+      assert.equal(readFileSync(globalPath, "utf8"), bytesAfterFirst);
+
+      // Reload persisted file through boundary validator
+      const loaded = loadConfigFile(globalPath);
+      assert.equal(loaded.ok, true);
+      if (loaded.ok) {
+        assert.deepEqual(loaded.value, first.effectiveConfig);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles single installed CLI with same-vendor warnings and rejects when zero CLIs are installed", async () => {
+    const single = await runSetupLinearMode({
+      cliProbe: createFakeCliProbe({
+        codex: { path: "/usr/local/bin/codex" },
+      }),
+    });
+    assert.equal(single.ok, true);
+    if (single.ok) {
+      assert.equal(single.effectiveConfig.roles.Reviewer.length, 1);
+      assert.ok(
+        single.warnings.some((w) => w.code === "same_vendor_or_quota_pool"),
+      );
+    }
+
+    const none = await runSetupLinearMode({
+      cliProbe: createFakeCliProbe({}),
+    });
+    assert.equal(none.ok, false);
+    if (!none.ok) {
+      assert.equal(none.reason, "no_agent_cli_detected");
+    }
+  });
+
+  it("runs setup with explicit global config + tightening repo override and rejects Red Line relaxation", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-override-"));
+    const globalPath = join(tempDir, "global.json");
+    const repoPath = join(tempDir, "repo.json");
+    try {
+      const probe = createFakeCliProbe({
+        claude: {},
+        codex: {},
+        agy: {},
+        grok: {},
+      });
+      const base = makeValidConfig();
+
+      const okRun = await runSetupLinearMode({
+        cliProbe: probe,
+        globalConfigInput: base,
+        repoOverrideInput: {
+          redLine: { additionalProtectedPaths: ["secrets/**"] },
+        },
+        globalConfigPath: globalPath,
+        repoConfigPath: repoPath,
+      });
+      assert.equal(okRun.ok, true);
+      if (!okRun.ok) return;
+      assert.ok(
+        okRun.effectiveConfig.redLine.absoluteProtectedPaths.includes("secrets/**"),
+      );
+      assert.equal(okRun.writes.global?.changed, true);
+      assert.equal(okRun.writes.repo?.changed, true);
+
+      // Repeat with same override -> idempotent no-op writes
+      const repeatRun = await runSetupLinearMode({
+        cliProbe: probe,
+        globalConfigInput: base,
+        repoOverrideInput: {
+          redLine: { additionalProtectedPaths: ["secrets/**"] },
+        },
+        globalConfigPath: globalPath,
+        repoConfigPath: repoPath,
+      });
+      assert.equal(repeatRun.ok, true);
+      if (repeatRun.ok) {
+        assert.equal(repeatRun.writes.global?.changed, false);
+        assert.equal(repeatRun.writes.repo?.changed, false);
+      }
+
+      // Attempt Red Line relaxation -> rejected, does not overwrite repo file
+      const rejectedRun = await runSetupLinearMode({
+        cliProbe: probe,
+        globalConfigInput: base,
+        repoOverrideInput: {
+          redLine: { blockWorkflowChanges: false },
+        },
+        repoConfigPath: repoPath,
+      });
+      assert.equal(rejectedRun.ok, false);
+      if (!rejectedRun.ok) {
+        assert.equal(rejectedRun.reason, "red_line_relaxation_rejected");
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("saveConfigIdempotent produces canonical key order and loadConfigFile reports invalid JSON cleanly", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-idemp-"));
+    const filePath = join(tempDir, "cfg.json");
+    const badJsonPath = join(tempDir, "bad.json");
+    try {
+      const cfg = makeValidConfig();
+      const w1 = saveConfigIdempotent(filePath, cfg);
+      assert.equal(w1.changed, true);
+      // Same semantic data with reordered alias keys produces identical serialized output
+      const reordered: LinearModeConfig = {
+        ...cfg,
+        modelAliases: { z: "model-z", a: "model-a" },
+      };
+      const w2 = saveConfigIdempotent(filePath, reordered);
+      assert.equal(w2.changed, true);
+
+      const reorderedSame: LinearModeConfig = {
+        ...cfg,
+        modelAliases: { a: "model-a", z: "model-z" },
+      };
+      const w3 = saveConfigIdempotent(filePath, reorderedSame);
+      assert.equal(w3.changed, false);
+
+      writeFileSync(badJsonPath, "{not valid json", "utf8");
+      const badLoad = loadConfigFile(badJsonPath);
+      assert.equal(badLoad.ok, false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
 

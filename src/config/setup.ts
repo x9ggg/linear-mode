@@ -1,6 +1,21 @@
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname } from "node:path";
+import {
+  type CliProbe,
+  detectInstalledClis,
+  getCliMetadata,
+  inferVendorForCliOrModel,
+} from "../adapters/cli-probe.ts";
 import type {
   AfkArgs,
   DetectedCli,
+  IdempotentWriteResult,
   LinearModeConfig,
   MergeConfigResult,
   ModelTierConfig,
@@ -15,6 +30,7 @@ import type {
   RedLinePolicyOverride,
   RedLineRelaxationViolation,
   RepoConfigOverride,
+  RoleName,
   RolesConfig,
   RoleTierPair,
   SetupWarning,
@@ -643,10 +659,237 @@ export interface WarningEvaluationContext {
   readonly detectedClis?: readonly DetectedCli[];
 }
 
+interface EffectiveTier {
+  readonly cli: string;
+  readonly effectiveModel: string;
+  readonly vendor?: string;
+  readonly quotaPool?: string;
+}
+
+interface RoleEntry {
+  readonly role: RoleName;
+  readonly seatId?: string;
+  readonly pair: RoleTierPair;
+}
+
+function normalizeOptional(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveAlias(
+  rawModel: string,
+  aliases: Readonly<Record<string, string>>,
+): string {
+  const lowerAliases = new Map<string, string>();
+  for (const [k, v] of Object.entries(aliases)) {
+    lowerAliases.set(k.trim().toLowerCase(), v.trim());
+  }
+  let current = rawModel.trim().toLowerCase();
+  const visited = new Set<string>([current]);
+  for (let hop = 0; hop < 8; hop++) {
+    const next = lowerAliases.get(current);
+    if (next === undefined) {
+      break;
+    }
+    const normalizedNext = next.toLowerCase();
+    if (visited.has(normalizedNext)) {
+      break;
+    }
+    visited.add(normalizedNext);
+    current = normalizedNext;
+  }
+  return current;
+}
+
+function resolveAutoModel(
+  cli: string,
+  config: LinearModeConfig,
+  detectedClis: readonly DetectedCli[] | undefined,
+): string {
+  const cliLower = cli.trim().toLowerCase();
+  for (const [k, v] of Object.entries(config.cliDefaultModels)) {
+    if (k.trim().toLowerCase() === cliLower) {
+      return v;
+    }
+  }
+  const detectedMatch = detectedClis?.find(
+    (entry) => entry.cli.trim().toLowerCase() === cliLower,
+  );
+  if (detectedMatch?.defaultModel !== undefined) {
+    return detectedMatch.defaultModel;
+  }
+  return getCliMetadata(cliLower)?.defaultModel ?? `${cliLower}:auto`;
+}
+
+function resolveEffectiveTier(
+  tier: ModelTierConfig,
+  config: LinearModeConfig,
+  context: WarningEvaluationContext | undefined,
+): EffectiveTier {
+  const parent = context?.parentSession;
+  const cli =
+    tier.cli === "inherit-parent" && parent !== undefined ? parent.cli : tier.cli;
+  const rawModel =
+    tier.model === "inherit-parent" && parent !== undefined
+      ? parent.model
+      : tier.model === "auto"
+        ? resolveAutoModel(cli, config, context?.detectedClis)
+        : tier.model;
+  const effectiveModel = resolveAlias(rawModel, config.modelAliases);
+  const inheritedParent =
+    tier.cli === "inherit-parent" && tier.model === "inherit-parent";
+  const vendor =
+    normalizeOptional(tier.vendor) ??
+    (inheritedParent ? normalizeOptional(parent?.vendor) : undefined) ??
+    inferVendorForCliOrModel(cli, effectiveModel);
+  const quotaPool =
+    normalizeOptional(tier.quotaPool) ??
+    (inheritedParent ? normalizeOptional(parent?.quotaPool) : undefined);
+
+  return {
+    cli,
+    effectiveModel,
+    ...(vendor !== undefined ? { vendor } : {}),
+    ...(quotaPool !== undefined ? { quotaPool } : {}),
+  };
+}
+
+function collectRoleEntries(roles: RolesConfig): readonly RoleEntry[] {
+  const entries: RoleEntry[] = [
+    { role: "Coordinator", pair: roles.Coordinator },
+    { role: "Researcher", pair: roles.Researcher },
+    { role: "Implementer", pair: roles.Implementer },
+  ];
+  for (const seat of roles.Reviewer) {
+    entries.push({ role: "Reviewer", seatId: seat.seatId, pair: seat });
+  }
+  for (const seat of roles.Verifier) {
+    entries.push({ role: "Verifier", seatId: seat.seatId, pair: seat });
+  }
+  return entries;
+}
+
+function detectReviewerFakeHeterogeneity(
+  config: LinearModeConfig,
+  context: WarningEvaluationContext | undefined,
+  warnings: SetupWarning[],
+): void {
+  if (config.roles.Reviewer.length < 2) {
+    return;
+  }
+  for (const tier of ["primary", "secondary"] as const) {
+    const groups = new Map<string, string[]>();
+    for (const seat of config.roles.Reviewer) {
+      const resolved = resolveEffectiveTier(seat[tier], config, context);
+      const list = groups.get(resolved.effectiveModel) ?? [];
+      list.push(seat.seatId);
+      groups.set(resolved.effectiveModel, list);
+    }
+    for (const [effectiveModel, seatIds] of groups.entries()) {
+      if (seatIds.length >= 2) {
+        warnings.push({
+          code: "reviewer_fake_heterogeneity",
+          tier,
+          effectiveModel,
+          seatIds,
+          message: `Reviewer ${tier} seats [${seatIds.join(", ")}] resolve to the same effective model "${effectiveModel}" (fake heterogeneity).`,
+        });
+      }
+    }
+  }
+}
+
+function detectSameVendorOrQuotaPool(
+  entries: readonly RoleEntry[],
+  config: LinearModeConfig,
+  context: WarningEvaluationContext | undefined,
+  warnings: SetupWarning[],
+): void {
+  for (const entry of entries) {
+    const primary = resolveEffectiveTier(entry.pair.primary, config, context);
+    const secondary = resolveEffectiveTier(entry.pair.secondary, config, context);
+    const sharedVendor =
+      primary.vendor !== undefined && primary.vendor === secondary.vendor
+        ? primary.vendor
+        : undefined;
+    const sharedQuotaPool =
+      primary.quotaPool !== undefined && primary.quotaPool === secondary.quotaPool
+        ? primary.quotaPool
+        : undefined;
+    if (sharedVendor !== undefined || sharedQuotaPool !== undefined) {
+      const target =
+        entry.seatId !== undefined ? `${entry.role}[${entry.seatId}]` : entry.role;
+      warnings.push({
+        code: "same_vendor_or_quota_pool",
+        role: entry.role,
+        ...(entry.seatId !== undefined ? { seatId: entry.seatId } : {}),
+        ...(sharedVendor !== undefined ? { sharedVendor } : {}),
+        ...(sharedQuotaPool !== undefined ? { sharedQuotaPool } : {}),
+        message: `${target} Primary and Secondary Model Tiers share ${[
+          sharedVendor !== undefined ? `vendor "${sharedVendor}"` : "",
+          sharedQuotaPool !== undefined ? `quota pool "${sharedQuotaPool}"` : "",
+        ]
+          .filter((part) => part.length > 0)
+          .join(" and ")}.`,
+      });
+    }
+  }
+}
+
+function detectMissingClis(
+  entries: readonly RoleEntry[],
+  config: LinearModeConfig,
+  context: WarningEvaluationContext | undefined,
+  warnings: SetupWarning[],
+): void {
+  if (context?.detectedClis === undefined) {
+    return;
+  }
+  const installed = new Set(
+    context.detectedClis.map((entry) => entry.cli.trim().toLowerCase()),
+  );
+  for (const entry of entries) {
+    for (const tier of ["primary", "secondary"] as const) {
+      const resolved = resolveEffectiveTier(entry.pair[tier], config, context);
+      const cliLower = resolved.cli.trim().toLowerCase();
+      if (
+        cliLower !== "auto" &&
+        cliLower !== "inherit-parent" &&
+        !installed.has(cliLower)
+      ) {
+        warnings.push({
+          code: "cli_not_installed",
+          role: entry.role,
+          ...(entry.seatId !== undefined ? { seatId: entry.seatId } : {}),
+          tier,
+          cli: resolved.cli,
+          message: `Configured CLI "${resolved.cli}" for ${entry.role} (${tier}) was not detected locally.`,
+        });
+      }
+    }
+  }
+}
+
+export function evaluateConfigWarnings(
+  config: LinearModeConfig,
+  context?: WarningEvaluationContext,
+): readonly SetupWarning[] {
+  const warnings: SetupWarning[] = [];
+  const entries = collectRoleEntries(config.roles);
+  detectReviewerFakeHeterogeneity(config, context, warnings);
+  detectSameVendorOrQuotaPool(entries, config, context, warnings);
+  detectMissingClis(entries, config, context, warnings);
+  return warnings;
+}
+
 export function mergeConfigs(
   globalConfig: LinearModeConfig,
   repoOverride: RepoConfigOverride,
-  _context?: WarningEvaluationContext,
+  context?: WarningEvaluationContext,
 ): MergeConfigResult {
   const redLineMerged = mergeRedLinePolicy(
     globalConfig.redLine,
@@ -683,6 +926,261 @@ export function mergeConfigs(
     },
   };
 
-  const warnings: readonly SetupWarning[] = [];
+  const warnings = evaluateConfigWarnings(merged, context);
   return { ok: true, config: merged, warnings };
+}
+
+function tierFromDetectedCli(
+  cli: DetectedCli,
+  reasoningBudget: ReasoningBudget,
+): ModelTierConfig {
+  return {
+    cli: cli.cli,
+    model: cli.defaultModel ?? "auto",
+    reasoningBudget,
+    afkArgs: "auto",
+    ...(cli.vendor !== undefined ? { vendor: cli.vendor } : {}),
+  };
+}
+
+export function buildDefaultConfigFromClis(
+  detectedClis: readonly DetectedCli[],
+): LinearModeConfig {
+  const primaryCli = detectedClis[0]!;
+  const secondaryCli =
+    detectedClis.find(
+      (candidate) =>
+        candidate.vendor !== undefined && candidate.vendor !== primaryCli.vendor,
+    ) ??
+    detectedClis[1] ??
+    primaryCli;
+
+  const pair = (budget: ReasoningBudget): RoleTierPair => ({
+    primary: tierFromDetectedCli(primaryCli, budget),
+    secondary: tierFromDetectedCli(secondaryCli, budget),
+  });
+
+  const reviewerSeats: PanelSeatConfig[] =
+    detectedClis.length >= 2
+      ? [
+          {
+            seatId: "reviewer-1",
+            primary: tierFromDetectedCli(primaryCli, "high"),
+            secondary: tierFromDetectedCli(secondaryCli, "high"),
+          },
+          {
+            seatId: "reviewer-2",
+            primary: tierFromDetectedCli(secondaryCli, "high"),
+            secondary: tierFromDetectedCli(primaryCli, "high"),
+          },
+        ]
+      : [
+          {
+            seatId: "reviewer-1",
+            primary: tierFromDetectedCli(primaryCli, "high"),
+            secondary: tierFromDetectedCli(secondaryCli, "high"),
+          },
+        ];
+
+  return {
+    schemaVersion: 1,
+    roles: {
+      Coordinator: pair("high"),
+      Researcher: pair("medium"),
+      Implementer: pair("high"),
+      Reviewer: reviewerSeats,
+      Verifier: [{ seatId: "verifier-1", ...pair("medium") }],
+    },
+    redLine: DEFAULT_RED_LINE_POLICY,
+    modelAliases: {},
+    cliDefaultModels: {},
+  };
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonValue(item));
+  }
+  if (isRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry = value[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeJsonValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function serializeCanonicalJson(value: unknown): string {
+  return `${JSON.stringify(canonicalizeJsonValue(value), null, 2)}\n`;
+}
+
+export function saveConfigIdempotent(
+  filePath: string,
+  data: LinearModeConfig | RepoConfigOverride,
+): IdempotentWriteResult {
+  const content = serializeCanonicalJson(data);
+  if (existsSync(filePath) && readFileSync(filePath, "utf8") === content) {
+    return { path: filePath, changed: false, content };
+  }
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.tmp.${process.pid}`;
+  writeFileSync(tempPath, content, "utf8");
+  renameSync(tempPath, filePath);
+  return { path: filePath, changed: true, content };
+}
+
+export function loadConfigFile(filePath: string): ParseResult<LinearModeConfig> {
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(readFileSync(filePath, "utf8"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "invalid JSON";
+    return {
+      ok: false,
+      errors: [{ path: "$", message: `failed to read/parse JSON: ${message}` }],
+    };
+  }
+  return parseConfig(rawJson);
+}
+
+export interface RunSetupOptions {
+  readonly cliProbe: CliProbe;
+  readonly candidateClis?: readonly string[];
+  readonly globalConfigInput?: unknown;
+  readonly repoOverrideInput?: unknown;
+  readonly parentSession?: ParentSessionContext;
+  readonly globalConfigPath?: string;
+  readonly repoConfigPath?: string;
+}
+
+export type RunSetupResult =
+  | {
+      readonly ok: true;
+      readonly detectedClis: readonly DetectedCli[];
+      readonly globalConfig: LinearModeConfig;
+      readonly effectiveConfig: LinearModeConfig;
+      readonly warnings: readonly SetupWarning[];
+      readonly writes: {
+        readonly global?: IdempotentWriteResult;
+        readonly repo?: IdempotentWriteResult;
+      };
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "no_agent_cli_detected";
+      readonly message: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "validation_failed";
+      readonly errors: readonly ValidationIssue[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "red_line_relaxation_rejected";
+      readonly requiresStartupGateConfirmation: true;
+      readonly message: string;
+      readonly violations: readonly RedLineRelaxationViolation[];
+    };
+
+function resolveGlobalConfig(
+  input: unknown,
+  detectedClis: readonly DetectedCli[],
+):
+  | { readonly ok: true; readonly value: LinearModeConfig }
+  | { readonly ok: false; readonly result: RunSetupResult } {
+  if (input !== undefined) {
+    const parsed = parseConfig(input);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        result: { ok: false, reason: "validation_failed", errors: parsed.errors },
+      };
+    }
+    return { ok: true, value: parsed.value };
+  }
+  if (detectedClis.length === 0) {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        reason: "no_agent_cli_detected",
+        message:
+          "No installed Agent CLI detected locally. Install at least one Agent CLI or supply explicit globalConfigInput.",
+      },
+    };
+  }
+  return { ok: true, value: buildDefaultConfigFromClis(detectedClis) };
+}
+
+export async function runSetupLinearMode(
+  options: RunSetupOptions,
+): Promise<RunSetupResult> {
+  const detectedClis = await detectInstalledClis(
+    options.cliProbe,
+    options.candidateClis,
+  );
+  const resolvedGlobal = resolveGlobalConfig(
+    options.globalConfigInput,
+    detectedClis,
+  );
+  if (!resolvedGlobal.ok) {
+    return resolvedGlobal.result;
+  }
+
+  const warningContext: WarningEvaluationContext = {
+    detectedClis,
+    ...(options.parentSession !== undefined
+      ? { parentSession: options.parentSession }
+      : {}),
+  };
+
+  let effectiveConfig = resolvedGlobal.value;
+  let parsedOverride: RepoConfigOverride | undefined;
+  let warnings: readonly SetupWarning[];
+
+  if (options.repoOverrideInput !== undefined) {
+    const overrideResult = parseRepoOverride(options.repoOverrideInput);
+    if (!overrideResult.ok) {
+      return {
+        ok: false,
+        reason: "validation_failed",
+        errors: overrideResult.errors,
+      };
+    }
+    parsedOverride = overrideResult.value;
+    const merged = mergeConfigs(resolvedGlobal.value, parsedOverride, warningContext);
+    if (!merged.ok) {
+      return merged;
+    }
+    effectiveConfig = merged.config;
+    warnings = merged.warnings;
+  } else {
+    warnings = evaluateConfigWarnings(effectiveConfig, warningContext);
+  }
+
+  const globalWrite =
+    options.globalConfigPath !== undefined
+      ? saveConfigIdempotent(options.globalConfigPath, resolvedGlobal.value)
+      : undefined;
+  const repoWrite =
+    options.repoConfigPath !== undefined && parsedOverride !== undefined
+      ? saveConfigIdempotent(options.repoConfigPath, parsedOverride)
+      : undefined;
+
+  return {
+    ok: true,
+    detectedClis,
+    globalConfig: resolvedGlobal.value,
+    effectiveConfig,
+    warnings,
+    writes: {
+      ...(globalWrite !== undefined ? { global: globalWrite } : {}),
+      ...(repoWrite !== undefined ? { repo: repoWrite } : {}),
+    },
+  };
 }
