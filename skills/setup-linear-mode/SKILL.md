@@ -57,3 +57,24 @@ Write validated configuration via `saveConfigIdempotent` (`src/config/setup.ts`)
 - If the existing file is already byte-identical, leave disk untouched (`changed: false`).
 - Otherwise write to a sibling temporary file and atomically rename (`changed: true`).
 - Re-running `/setup-linear-mode` with the same inputs must produce zero file diff.
+
+## Step 6: Multi-Host Rule & Config Sync
+
+Synchronize the validated 5-**Role** dual **Model Tier** configuration and **Red Line** policy into host-specific artifacts via `syncHostAdapters` (`src/adapters/host-sync.ts`).
+
+Supported target hosts (`SUPPORTED_HOSTS`):
+- `claude-code` (`adapters/claude-code.md`):
+  - `.claude/linear-mode-rules.md`
+  - `.claude/linear-mode-roles.json`
+- `cursor` (`adapters/cursor.md`):
+  - `.cursor/rules/linear-mode.mdc` (`alwaysApply: true` MDC frontmatter)
+  - `.cursor/linear-mode-roles.json`
+- `agent-skills` (`adapters/agent-skills.md`, standard `.agents/skills` specification):
+  - `.agents/skills/linear-mode-rules.md`
+  - `.agents/skills/linear-mode-config.json`
+
+Sync guarantees:
+1. Validate selected target hosts and `LinearModeConfig` at entry; reject empty host lists or unknown host identifiers with `HostSyncValidationError`.
+2. Render files deterministically in canonical host order with sorted JSON keys and a trailing newline.
+3. Write atomically and idempotently: re-running `/setup-linear-mode` with identical config leaves all synced host files untouched (`changed: false`, byte-identical); updating any **Role** tier or **Red Line** rule cleanly updates the generated host files (`changed: true`).
+4. Each generated rules file documents the non-Herdr fallback boundary (`adapters/native-fallback.md`): outside Herdr, missing auto-merge prerequisites lock landing mode to `candidate_pr_only` and route verified candidate PRs to the **Human Queue**.
