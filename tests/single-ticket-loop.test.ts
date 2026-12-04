@@ -36,6 +36,7 @@ import { createRunBudgetState } from "../src/state/budget.ts";
 import {
   createCheckpointStore,
   initCheckpoint,
+  loadCheckpoint,
 } from "../src/state/checkpoint.ts";
 import { loadIntentJournal } from "../src/state/intents.ts";
 import {
@@ -3246,6 +3247,1071 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       assert.equal(ledgerConflict.status, "circuit_breaker");
       if (ledgerConflict.status === "circuit_breaker") {
         assert.equal(ledgerConflict.code, "contract_conflict");
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("handles Reviewer/Verifier delivery_unacked and budget_exceeded explicitly without miscounting codeFixRounds", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-tech-vs-fix-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const goodSha = "7".repeat(40);
+      const config = makeTestConfig();
+
+      async function runDispatchFaultScenario(
+        runId: string,
+        opts: {
+          readonly maxSpawns: number;
+          readonly unackSeat?: string;
+        },
+      ) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-04T15:40:00.000Z",
+        });
+        initCheckpoint(store, {
+          holderId: "coord",
+          tier: "primary",
+          budget: createRunBudgetState({
+            limits: {
+              maxRunWallClockMs: 600_000,
+              maxRunSubagentSpawns: opts.maxSpawns,
+              maxTicketWallClockMs: 300_000,
+              maxTicketSubagentSpawns: opts.maxSpawns,
+            },
+            startedAtMs: 1_000,
+          }),
+        });
+
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        let implementerCalls = 0;
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p70",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-tf" }),
+          waitForAck(handle, tag) {
+            if (opts.unackSeat !== undefined && handle.fullName.includes(`:${opts.unackSeat}:`)) {
+              return { acked: false, timedOut: true };
+            }
+            return { acked: true, source: "patmat_card", tagText: tag };
+          },
+          waitForCompletion(handle) {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "notes.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              implementerCalls += 1;
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: "ticket/t-tf",
+                  headSha: goodSha,
+                  changeset: [{ status: "added", path: "src/tf.ts" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "impl", reason: "ok" }],
+                }),
+              };
+            }
+            const seatId = handle.fullName.split(":")[2]!;
+            const round = Number(handle.fullName.split(":a")[1]!);
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: "t-tf",
+                  round,
+                  headSha: goodSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: goodSha,
+                    cleanCheckout: true,
+                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-tf",
+                round,
+                headSha: goodSha,
+                seatId,
+                role: "Reviewer",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+              }),
+            };
+          },
+        };
+
+        const result = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-tf",
+            title: "Tech failure vs fix rounds",
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          workspace: {
+            repoDir: "/tmp/mock-tf-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: "/tmp/wt-tf",
+              branchName: "ticket/t-tf",
+              registeredWorktree: { runId, worktreePath: "/tmp/wt-tf" },
+            }),
+            prepareVerifierCheckout: ({ headSha }) => ({
+              cwd: "/tmp/ver-tf",
+              checkoutState: {
+                checkoutSha: headSha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+          nowMs: () => 2_000,
+        });
+
+        return { result, store, implementerCalls };
+      }
+
+      // 1. Reviewer delivery_unacked -> circuit_breaker(delivery_unacked), techRetries >= 1, codeFixRounds === 0, zero fix-round Implementer spawns
+      const unackedReviewer = await runDispatchFaultScenario("run-rev-unacked", {
+        maxSpawns: 20,
+        unackSeat: "rev-openai",
+      });
+      assert.equal(unackedReviewer.result.status, "circuit_breaker");
+      if (unackedReviewer.result.status === "circuit_breaker") {
+        assert.equal(unackedReviewer.result.code, "delivery_unacked");
+        assert.equal(unackedReviewer.result.fixRoundsUsed, 0);
+        assert.equal(unackedReviewer.result.roundsExecuted, 0);
+      }
+      assert.equal(unackedReviewer.implementerCalls, 1);
+      const unackedBudget = loadCheckpoint(unackedReviewer.store).budget?.tickets["t-tf"];
+      assert.equal(unackedBudget?.codeFixRounds, 0);
+      assert.equal(unackedBudget?.techRetries, 1);
+
+      // 2. Verifier hits budget_exceeded (maxSpawns=4: Researcher(1), Impl(2), Rev1(3), Rev2(4) -> Verifier blocked on 5)
+      //    MUST return budget_exceeded (even if a Reviewer also fails!) with codeFixRounds === 0 and zero fix-round Implementer spawns!
+      const verifierBudget = await runDispatchFaultScenario("run-ver-budget", {
+        maxSpawns: 4,
+        unackSeat: "rev-openai",
+      });
+      assert.equal(verifierBudget.result.status, "circuit_breaker");
+      if (verifierBudget.result.status === "circuit_breaker") {
+        assert.equal(verifierBudget.result.code, "budget_exceeded");
+        assert.equal(verifierBudget.result.fixRoundsUsed, 0);
+      }
+      assert.equal(verifierBudget.implementerCalls, 1);
+      const budgetTicket = loadCheckpoint(verifierBudget.store).budget?.tickets["t-tf"];
+      assert.equal(budgetTicket?.codeFixRounds, 0);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("supports activeTiers, resolveActiveTier, and subagent tierFallback to secondary ModelTier via executeSubagentTierFallback", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-tier-fallback-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const shaR1 = "6".repeat(40);
+      const shaR2 = "8".repeat(40);
+      const config = makeTestConfig();
+
+      async function runTierScenario(
+        runId: string,
+        opts: {
+          readonly activeTiers?: Parameters<typeof runSingleTicketLoop>[0]["activeTiers"];
+          readonly resolveActiveTier?: Parameters<typeof runSingleTicketLoop>[0]["resolveActiveTier"];
+          readonly tierFallback?: Parameters<typeof runSingleTicketLoop>[0]["tierFallback"];
+          readonly failPrimaryImplementer?: boolean;
+          readonly failSecondaryImplementer?: boolean;
+          readonly failReviewerRound1?: boolean;
+        },
+      ) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-04T15:45:00.000Z",
+        });
+        initCheckpoint(store, {
+          holderId: "coord",
+          tier: "primary",
+          budget: createRunBudgetState({
+            limits: {
+              maxRunWallClockMs: 600_000,
+              maxRunSubagentSpawns: 30,
+              maxTicketWallClockMs: 300_000,
+              maxTicketSubagentSpawns: 30,
+            },
+            startedAtMs: 1_000,
+          }),
+        });
+
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const spawned: RoleSpawnSpec[] = [];
+        const evidenceFile = join(paths.evidenceDir, "ver-tier.log");
+        writeFileSync(evidenceFile, "PASS\n", "utf8");
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => {
+            spawned.push(spec);
+            return {
+              agentId: `${spec.fullName}|${spec.cli}|${spec.model}`,
+              fullName: spec.fullName,
+              paneId: "w1:p80",
+              creatorPaneId: spec.creatorPaneId,
+            };
+          },
+          sendTask: () => ({ askId: "ask-tier" }),
+          waitForAck: (_handle, tag) => ({
+            acked: true,
+            source: "patmat_card",
+            tagText: tag,
+          }),
+          waitForCompletion(handle) {
+            const [, cli] = handle.agentId.split("|");
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "notes.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              const attempt = Number(handle.fullName.split(":a")[1]!);
+              if (opts.failPrimaryImplementer && cli === "codex") {
+                return {
+                  completed: false,
+                  timedOut: false,
+                  state: "blocked",
+                  error: "primary quota exhausted",
+                };
+              }
+              if (opts.failSecondaryImplementer && cli === "claude") {
+                return {
+                  completed: false,
+                  timedOut: false,
+                  state: "blocked",
+                  error: "secondary also failed",
+                };
+              }
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: "ticket/t-tier",
+                  headSha: attempt === 1 ? shaR1 : shaR2,
+                  changeset: [{ status: "modified", path: "src/tier.ts" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: `impl-${cli}-a${attempt}`, reason: "ok" }],
+                }),
+              };
+            }
+            const seatId = handle.fullName.split(":")[2]!;
+            const round = Number(handle.fullName.split(":a")[1]!);
+            const activeSha = round === 1 ? shaR1 : shaR2;
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: "t-tier",
+                  round,
+                  headSha: activeSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: activeSha,
+                    cleanCheckout: true,
+                    commands: [
+                      {
+                        command: "node --test",
+                        exitCode: 0,
+                        artifactRefs: [evidenceFile],
+                      },
+                    ],
+                  },
+                }),
+              };
+            }
+            const shouldFail =
+              opts.failReviewerRound1 === true &&
+              round === 1 &&
+              seatId === "rev-openai";
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-tier",
+                round,
+                headSha: activeSha,
+                seatId,
+                role: "Reviewer",
+                verdict: shouldFail ? "FAIL" : "PASS",
+                summary: shouldFail ? "needs fix" : "pass",
+                defects: shouldFail
+                  ? [
+                      {
+                        id: "d-1",
+                        gate: "spec_fit",
+                        premise: "p-1",
+                        severity: "blocking",
+                        summary: "fix edge case",
+                      },
+                    ]
+                  : [],
+              }),
+            };
+          },
+        };
+
+        const result = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-tier",
+            title: "Tier resolution & fallback",
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          workspace: {
+            repoDir: "/tmp/mock-tier-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: "/tmp/wt-tier",
+              branchName: "ticket/t-tier",
+              registeredWorktree: { runId, worktreePath: "/tmp/wt-tier" },
+            }),
+            prepareVerifierCheckout: ({ headSha }) => ({
+              cwd: "/tmp/ver-tier",
+              checkoutState: {
+                checkoutSha: headSha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+          nowMs: () => 3_000,
+          ...(opts.activeTiers !== undefined ? { activeTiers: opts.activeTiers } : {}),
+          ...(opts.resolveActiveTier !== undefined
+            ? { resolveActiveTier: opts.resolveActiveTier }
+            : {}),
+          ...(opts.tierFallback !== undefined
+            ? { tierFallback: opts.tierFallback }
+            : {}),
+        });
+
+        return { result, store, spawned };
+      }
+
+      // 1. activeTiers routes Implementer directly to secondary tier (claude-sonnet-4-6)
+      const activeSecondary = await runTierScenario("run-tier-active", {
+        activeTiers: { Implementer: "secondary" },
+      });
+      assert.equal(activeSecondary.result.status, "merged");
+      const implSpec = activeSecondary.spawned.find((s) => s.role === "Implementer");
+      assert.equal(implSpec?.cli, "claude");
+      assert.equal(implSpec?.model, "claude-sonnet-4-6");
+
+      // 2. resolveActiveTier routes a specific Reviewer seat to secondary & reflects it in ledger contract
+      const seatResolved = await runTierScenario("run-tier-seat-resolver", {
+        resolveActiveTier: ({ role, seatId }) =>
+          role === "Reviewer" && seatId === "rev-openai" ? "secondary" : "primary",
+      });
+      assert.equal(seatResolved.result.status, "merged");
+      const revOpenAiSpec = seatResolved.spawned.find(
+        (s) => s.taskTag.seat === "rev-openai",
+      );
+      assert.equal(revOpenAiSpec?.cli, "grok");
+      assert.equal(revOpenAiSpec?.model, "grok-4");
+      const ledgerSeat = loadRunLedger(seatResolved.store).rounds[0]?.contract.requiredSeats.find(
+        (s) => s.seatId === "rev-openai",
+      );
+      assert.equal(ledgerSeat?.cli, "grok");
+      assert.equal(ledgerSeat?.model, "grok-4");
+
+      // 3. Primary Implementer exhausts -> tierFallback invokes executeSubagentTierFallback -> switches to secondary,
+      //    preserves codeFixRounds, stays on secondary for Round-2 fix attempt, and merges cleanly!
+      const fallbackMerged = await runTierScenario("run-tier-fallback-ok", {
+        failPrimaryImplementer: true,
+        failReviewerRound1: true,
+        tierFallback: {
+          shouldFallback: (trigger) => trigger.role === "Implementer",
+          buildMode: (trigger) => ({
+            track: "soft",
+            handoff: {
+              schemaVersion: 1,
+              mode: "soft",
+              pointerOnly: true,
+              runId: "run-tier-fallback-ok",
+              role: trigger.role,
+              ticketId: "t-tier",
+              fromTier: "primary",
+              toTier: "secondary",
+              reason: trigger.failure.reason,
+              progressSummary: "Handing off implementation to secondary",
+              nextSteps: ["Complete implementation"],
+              artifactPointers: [
+                { kind: "worktree", label: "wt", ref: trigger.cwd },
+              ],
+              resumeTarget: { kind: "workspace", workspaceRef: trigger.cwd },
+              createdAt: "2026-12-04T15:45:00.000Z",
+            },
+          }),
+        },
+      });
+      assert.equal(fallbackMerged.result.status, "merged");
+      if (fallbackMerged.result.status === "merged") {
+        assert.equal(fallbackMerged.result.roundsExecuted, 2);
+        assert.equal(fallbackMerged.result.fixRoundsUsed, 1);
+      }
+      const implSpawns = fallbackMerged.spawned.filter((s) => s.role === "Implementer");
+      assert.deepEqual(
+        implSpawns.map((s) => `${s.taskTag.attempt}:${s.cli}`),
+        ["1:codex", "1:claude", "2:claude"],
+      );
+      const switchedTicketBudget = loadCheckpoint(fallbackMerged.store).budget?.tickets["t-tier"];
+      assert.equal(switchedTicketBudget?.activeTiers.Implementer, "secondary");
+      assert.equal(switchedTicketBudget?.techRetries, 1);
+      assert.equal(switchedTicketBudget?.codeFixRounds, 1);
+
+      // 4. tierFallback declined by shouldFallback returns original failure without spawning secondary
+      const fallbackDeclined = await runTierScenario("run-tier-fallback-skip", {
+        failPrimaryImplementer: true,
+        tierFallback: {
+          shouldFallback: () => false,
+          buildMode: () => {
+            throw new Error("should not build mode when shouldFallback is false");
+          },
+        },
+      });
+      assert.equal(fallbackDeclined.result.status, "circuit_breaker");
+      if (fallbackDeclined.result.status === "circuit_breaker") {
+        assert.equal(fallbackDeclined.result.code, "execution_failed");
+      }
+
+      // 5. tierFallback secondary failure propagates cleanly as circuit_breaker
+      const fallbackFailed = await runTierScenario("run-tier-fallback-fail", {
+        failPrimaryImplementer: true,
+        failSecondaryImplementer: true,
+        tierFallback: {
+          buildMode: (trigger) => ({
+            track: "soft",
+            handoff: {
+              schemaVersion: 1,
+              mode: "soft",
+              pointerOnly: true,
+              runId: "run-tier-fallback-fail",
+              role: trigger.role,
+              ticketId: "t-tier",
+              fromTier: "primary",
+              toTier: "secondary",
+              reason: trigger.failure.reason,
+              progressSummary: "Handing off",
+              nextSteps: ["Finish"],
+              artifactPointers: [],
+              resumeTarget: { kind: "workspace", workspaceRef: trigger.cwd },
+              createdAt: "2026-12-04T15:45:00.000Z",
+            },
+          }),
+        },
+      });
+      assert.equal(fallbackFailed.result.status, "circuit_breaker");
+      if (fallbackFailed.result.status === "circuit_breaker") {
+        assert.equal(fallbackFailed.result.code, "secondary_dispatch_failed");
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects malformed nested JSON arrays in Researcher and Implementer outputs with strict type guards", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-parse-guards-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const goodSha = "5".repeat(40);
+      const config = makeTestConfig();
+
+      async function runPayloadCheck(
+        runId: string,
+        researcherReply: string,
+        implementerReply?: string,
+      ) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-04T15:50:00.000Z",
+        });
+        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const evidenceFile = join(paths.evidenceDir, "parse-ver.log");
+        writeFileSync(evidenceFile, "PASS\n", "utf8");
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p90",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-p" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion(handle) {
+            if (handle.fullName.includes(":researcher:")) {
+              return { completed: true, timedOut: false, state: "done", replyBody: researcherReply };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: implementerReply ?? "{}",
+              };
+            }
+            const seatId = handle.fullName.split(":")[2]!;
+            const round = Number(handle.fullName.split(":a")[1]!);
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: "t-parse",
+                  round,
+                  headSha: goodSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: goodSha,
+                    cleanCheckout: true,
+                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] }],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-parse",
+                round,
+                headSha: goodSha,
+                seatId,
+                role: "Reviewer",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+              }),
+            };
+          },
+        };
+
+        return runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-parse",
+            title: "Parse guard check",
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          workspace: {
+            repoDir: "/tmp/mock-parse-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: "/tmp/wt-parse",
+              branchName: "ticket/t-parse",
+              registeredWorktree: { runId, worktreePath: "/tmp/wt-parse" },
+            }),
+            prepareVerifierCheckout: ({ headSha }) => ({
+              cwd: "/tmp/ver-parse",
+              checkoutState: {
+                checkoutSha: headSha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+        });
+      }
+
+      const validResearcher = JSON.stringify({
+        researchNotesPath: "notes.md",
+        interfaceDesignSummary: "design",
+      });
+
+      // Malformed Researcher nested fields rejected
+      const badResearcherPayloads = [
+        JSON.stringify({ researchNotesPath: "n.md", interfaceDesignSummary: "d", artifacts: "bad" }),
+        JSON.stringify({ researchNotesPath: "n.md", interfaceDesignSummary: "d", artifacts: [null] }),
+        JSON.stringify({ researchNotesPath: "n.md", interfaceDesignSummary: "d", artifacts: [{ id: 1, path: "p", summary: "s", verifiableRefs: [] }] }),
+        JSON.stringify({ researchNotesPath: "n.md", interfaceDesignSummary: "d", artifacts: [{ id: "a", path: 1, summary: "s", verifiableRefs: [] }] }),
+        JSON.stringify({ researchNotesPath: "n.md", interfaceDesignSummary: "d", artifacts: [{ id: "a", path: "p", summary: 1, verifiableRefs: [] }] }),
+        JSON.stringify({ researchNotesPath: "n.md", interfaceDesignSummary: "d", artifacts: [{ id: "a", path: "p", summary: "s", verifiableRefs: [42] }] }),
+        JSON.stringify({ researchNotesPath: "n.md", interfaceDesignSummary: "d", evidenceMapping: "bad" }),
+        JSON.stringify({ researchNotesPath: "n.md", interfaceDesignSummary: "d", evidenceMapping: { AC1: [123] } }),
+      ];
+      for (const [idx, payload] of badResearcherPayloads.entries()) {
+        const res = await runPayloadCheck(`run-p-res-${idx}`, payload);
+        assert.equal(res.status, "circuit_breaker");
+        if (res.status === "circuit_breaker") {
+          assert.equal(res.code, "invalid_researcher_output");
+        }
+      }
+
+      // Malformed Implementer nested changeset / actionLog / premiseAttacks elements rejected
+      const baseImpl = {
+        headBranch: "ticket/t-parse",
+        headSha: goodSha,
+        changeset: [{ status: "modified", path: "src/ok.ts" }],
+        unslopCompleted: true,
+        redundantCommentsCleaned: true,
+        actionLog: [{ action: "impl", reason: "ok" }],
+      };
+      const badImplPayloads = [
+        { ...baseImpl, changeset: [null] },
+        { ...baseImpl, changeset: [{ status: "modified", path: "" }] },
+        { ...baseImpl, changeset: [{ status: 123, path: "src/ok.ts" }] },
+        { ...baseImpl, changeset: [{ status: "unknown_status", path: "src/ok.ts" }] },
+        { ...baseImpl, changeset: [{ status: "renamed", path: "src/ok.ts", oldPath: 42 }] },
+        { ...baseImpl, changeset: [{ status: "modified", path: "src/ok.ts", diffContent: 42 }] },
+        { ...baseImpl, changeset: [{ status: "modified", path: "src/ok.ts", declaredCategories: ["not_a_category"] }] },
+        { ...baseImpl, changeset: [{ status: "modified", path: "src/ok.ts", declaredCategories: [42] }] },
+        { ...baseImpl, changeset: [{ status: "modified", path: "src/ok.ts", matchedCustomRules: [42] }] },
+        { ...baseImpl, actionLog: [null] },
+        { ...baseImpl, actionLog: [{ action: "", reason: "ok" }] },
+        { ...baseImpl, actionLog: [{ action: "ok", reason: "" }] },
+        { ...baseImpl, premiseAttacks: "not-array" },
+        { ...baseImpl, premiseAttacks: [null] },
+        { ...baseImpl, premiseAttacks: [{ gate: 1, premise: "p", premiseStatement: "s", removalAction: "r", recordedAt: "t" }] },
+        { ...baseImpl, premiseAttacks: [{ gate: "g", premise: 1, premiseStatement: "s", removalAction: "r", recordedAt: "t" }] },
+        { ...baseImpl, premiseAttacks: [{ gate: "g", premise: "p", premiseStatement: 1, removalAction: "r", recordedAt: "t" }] },
+        { ...baseImpl, premiseAttacks: [{ gate: "g", premise: "p", premiseStatement: "s", removalAction: 1, recordedAt: "t" }] },
+        { ...baseImpl, premiseAttacks: [{ gate: "g", premise: "p", premiseStatement: "s", removalAction: "r", recordedAt: 1 }] },
+        { ...baseImpl, premiseAttacks: [{ gate: "g", premise: "p", premiseStatement: "s", removalAction: "r", recordedAt: "t", imbalanceActors: [99] }] },
+      ];
+      for (const [idx, payload] of badImplPayloads.entries()) {
+        const res = await runPayloadCheck(
+          `run-p-impl-${idx}`,
+          validResearcher,
+          JSON.stringify(payload),
+        );
+        assert.equal(res.status, "circuit_breaker", `Expected bad impl #${idx} to fail`);
+        if (res.status === "circuit_breaker") {
+          assert.equal(res.code, "invalid_implementer_output", `Bad impl #${idx}`);
+        }
+      }
+
+      // Valid optional fields on changeset & premiseAttacks are preserved and forwarded to Red Line & Convergence
+      const validFull = await runPayloadCheck(
+        "run-p-valid-full",
+        validResearcher,
+        JSON.stringify({
+          ...baseImpl,
+          changeset: [
+            {
+              status: "renamed",
+              oldPath: "src/old.ts",
+              path: "src/new.ts",
+              diffContent: "+export const ok = 1;\n",
+              matchedCustomRules: ["benign_rule"],
+            },
+          ],
+          premiseAttacks: [
+            {
+              gate: "spec_fit",
+              premise: "p",
+              premiseStatement: "stmt",
+              removalAction: "removed",
+              imbalanceActors: ["Implementer"],
+              recordedAt: "2026-12-04T15:50:00.000Z",
+            },
+          ],
+        }),
+      );
+      assert.equal(validFull.status, "merged");
+
+      // Preserved diffContent triggers Red Line (proving diffContent is not dropped)
+      const diffContentRedLine = await runPayloadCheck(
+        "run-p-diff-rl",
+        validResearcher,
+        JSON.stringify({
+          ...baseImpl,
+          changeset: [
+            {
+              status: "modified",
+              path: "src/public/client.ts",
+              diffContent: "+// BREAKING CHANGE: removed v1 endpoint\n",
+            },
+          ],
+        }),
+      );
+      assert.equal(diffContentRedLine.status, "circuit_breaker");
+      if (diffContentRedLine.status === "circuit_breaker") {
+        assert.equal(diffContentRedLine.code, "red_line_blocked");
+      }
+
+      // Preserved unauthorized declaredCategories triggers Red Line (proving declaredCategories is not dropped)
+      const declaredCatRedLine = await runPayloadCheck(
+        "run-p-declared-rl",
+        validResearcher,
+        JSON.stringify({
+          ...baseImpl,
+          changeset: [
+            {
+              status: "modified",
+              path: "src/clean.ts",
+              declaredCategories: ["breaking_external_api"],
+            },
+          ],
+        }),
+      );
+      assert.equal(declaredCatRedLine.status, "circuit_breaker");
+      if (declaredCatRedLine.status === "circuit_breaker") {
+        assert.equal(declaredCatRedLine.code, "red_line_blocked");
+      }
+
+      // Preserved matchedCustomRules triggers Red Line when rule is configured in effectiveRedLine
+      const customRulePaths = resolveRunStatePaths({ runId: "run-p-custom-rl", stateRoot });
+      ensureRunStateDirs(customRulePaths);
+      const customRuleStore = createCheckpointStore({
+        paths: customRulePaths,
+        now: () => "2026-12-04T15:51:00.000Z",
+      });
+      initCheckpoint(customRuleStore, { holderId: "coord", tier: "primary" });
+      const customRuleGh = createFakeGh();
+      const { remote: customRuleRemote } = makeRemoteAdapter(customRuleGh, baseSha);
+      const customRuleRes = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, {
+          effectiveRedLine: {
+            ...config.redLine,
+            customRules: { secret_rule: "require_spec" },
+          },
+        }),
+        config,
+        store: customRuleStore,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-custom-rl",
+          title: "Custom rule red line",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        transport: {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p91",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-cr" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => ({
+            completed: true,
+            timedOut: false,
+            state: "done",
+            replyBody: handle.fullName.includes(":researcher:")
+              ? validResearcher
+              : JSON.stringify({
+                  ...baseImpl,
+                  changeset: [
+                    {
+                      status: "modified",
+                      path: "src/clean.ts",
+                      matchedCustomRules: ["secret_rule"],
+                    },
+                  ],
+                }),
+          }),
+        },
+        remote: customRuleRemote,
+        workspace: {
+          repoDir: "/tmp/mock-cr-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: "/tmp/wt-cr",
+            branchName: "ticket/t-cr",
+            registeredWorktree: { runId: "run-p-custom-rl", worktreePath: "/tmp/wt-cr" },
+          }),
+          prepareVerifierCheckout: ({ headSha }) => ({
+            cwd: "/tmp/ver-cr",
+            checkoutState: {
+              checkoutSha: headSha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        },
+        toolProbe: { isInstalled: () => true },
+      });
+      assert.equal(customRuleRes.status, "circuit_breaker");
+      if (customRuleRes.status === "circuit_breaker") {
+        assert.equal(customRuleRes.code, "red_line_blocked");
+      }
+
+      // Preserved imbalanceActors: [] on a triggered Attack the Premise is forwarded to recordPremiseAttack and rejected as invalid_premise_attack
+      const emptyActorsPaths = resolveRunStatePaths({ runId: "run-p-empty-actors", stateRoot });
+      ensureRunStateDirs(emptyActorsPaths);
+      const emptyActorsStore = createCheckpointStore({
+        paths: emptyActorsPaths,
+        now: () => "2026-12-04T15:52:00.000Z",
+      });
+      initCheckpoint(emptyActorsStore, { holderId: "coord", tier: "primary" });
+      const emptyActorsGh = createFakeGh();
+      const { remote: emptyActorsRemote } = makeRemoteAdapter(emptyActorsGh, baseSha);
+      const emptyActorsEvidence = join(emptyActorsPaths.evidenceDir, "ea.log");
+      writeFileSync(emptyActorsEvidence, "PASS\n", "utf8");
+      const emptyActorsRes = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha),
+        config,
+        store: emptyActorsStore,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-ea",
+          title: "Empty actors check",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        transport: {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p92",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-ea" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              return { completed: true, timedOut: false, state: "done", replyBody: validResearcher };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              const attempt = Number(handle.fullName.split(":a")[1]!);
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  ...baseImpl,
+                  ...(attempt === 4
+                    ? {
+                        premiseAttacks: [
+                          {
+                            gate: "spec_fit",
+                            premise: "same premise",
+                            premiseStatement: "Wrong premise",
+                            removalAction: "Removed",
+                            imbalanceActors: [],
+                            recordedAt: "2026-12-04T15:52:00.000Z",
+                          },
+                        ],
+                      }
+                    : {}),
+                }),
+              };
+            }
+            const seatId = handle.fullName.split(":")[2]!;
+            const round = Number(handle.fullName.split(":a")[1]!);
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId: "run-p-empty-actors",
+                  ticketId: "t-ea",
+                  round,
+                  headSha: goodSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: goodSha,
+                    cleanCheckout: true,
+                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [emptyActorsEvidence] }],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId: "run-p-empty-actors",
+                ticketId: "t-ea",
+                round,
+                headSha: goodSha,
+                seatId,
+                role: "Reviewer",
+                verdict: "FAIL",
+                summary: "repeated",
+                defects: [
+                  {
+                    id: `d-${round}`,
+                    gate: "spec_fit",
+                    premise: "same premise",
+                    severity: "blocking",
+                    summary: "broken",
+                  },
+                ],
+              }),
+            };
+          },
+        },
+        remote: emptyActorsRemote,
+        workspace: {
+          repoDir: "/tmp/mock-ea-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: "/tmp/wt-ea",
+            branchName: "ticket/t-parse",
+            registeredWorktree: { runId: "run-p-empty-actors", worktreePath: "/tmp/wt-ea" },
+          }),
+          prepareVerifierCheckout: ({ headSha }) => ({
+            cwd: "/tmp/ver-ea",
+            checkoutState: {
+              checkoutSha: headSha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        },
+        toolProbe: { isInstalled: () => true },
+      });
+      assert.equal(emptyActorsRes.status, "circuit_breaker");
+      if (emptyActorsRes.status === "circuit_breaker") {
+        assert.equal(emptyActorsRes.code, "invalid_premise_attack");
       }
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
