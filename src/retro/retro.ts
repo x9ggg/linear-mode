@@ -1130,11 +1130,8 @@ export function createRetroOutputs(input: {
 }
 
 function slugifyTitle(title: string): string {
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return slug !== "" ? slug : "ratchet-adr";
+  const tokens = title.toLowerCase().match(/[a-z0-9]+/g);
+  return tokens !== null ? tokens.join("-") : "ratchet-adr";
 }
 
 function ratchetMarker(ratchetId: string): string {
