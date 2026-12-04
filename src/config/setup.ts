@@ -12,6 +12,10 @@ import {
   getCliMetadata,
   inferVendorForCliOrModel,
 } from "../adapters/cli-probe.ts";
+import {
+  syncHostAdapters,
+  type SyncHostAdaptersResult,
+} from "../adapters/host-sync.ts";
 import type {
   AfkArgs,
   DetectedCli,
@@ -1288,6 +1292,8 @@ export interface RunSetupOptions {
   readonly parentSession?: ParentSessionContext;
   readonly globalConfigPath?: string;
   readonly repoConfigPath?: string;
+  readonly targetHosts?: readonly string[];
+  readonly repoRoot?: string;
 }
 
 export type RunSetupResult =
@@ -1301,6 +1307,7 @@ export type RunSetupResult =
         readonly global?: IdempotentWriteResult;
         readonly repo?: IdempotentWriteResult;
       };
+      readonly hostSync?: SyncHostAdaptersResult;
     }
   | {
       readonly ok: false;
@@ -1413,6 +1420,52 @@ function persistSetupFiles(
   return writes;
 }
 
+function syncTargetHostsForSetup(
+  config: LinearModeConfig,
+  options: RunSetupOptions,
+):
+  | { readonly ok: true; readonly hostSync?: SyncHostAdaptersResult }
+  | { readonly ok: false; readonly result: RunSetupResult } {
+  if (options.targetHosts === undefined) {
+    return { ok: true };
+  }
+  if (options.repoRoot === undefined || options.repoRoot.trim() === "") {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        reason: "validation_failed",
+        errors: [
+          {
+            path: "repoRoot",
+            message: "repoRoot must be provided when targetHosts is specified",
+          },
+        ],
+      },
+    };
+  }
+  try {
+    return {
+      ok: true,
+      hostSync: syncHostAdapters({
+        repoRoot: options.repoRoot,
+        config,
+        hosts: options.targetHosts,
+      }),
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        reason: "validation_failed",
+        errors: [{ path: "targetHosts", message }],
+      },
+    };
+  }
+}
+
 export async function runSetupLinearMode(
   options: RunSetupOptions,
 ): Promise<RunSetupResult> {
@@ -1442,6 +1495,11 @@ export async function runSetupLinearMode(
     return applied.result;
   }
 
+  const synced = syncTargetHostsForSetup(applied.effectiveConfig, options);
+  if (!synced.ok) {
+    return synced.result;
+  }
+
   return {
     ok: true,
     detectedClis,
@@ -1453,5 +1511,6 @@ export async function runSetupLinearMode(
       applied.parsedOverride,
       options,
     ),
+    ...(synced.hostSync !== undefined ? { hostSync: synced.hostSync } : {}),
   };
 }

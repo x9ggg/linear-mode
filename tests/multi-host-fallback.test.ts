@@ -9,8 +9,16 @@ import {
   SUPPORTED_HOSTS,
   syncHostAdapters,
 } from "../src/adapters/host-sync.ts";
-import { buildAuditDigest } from "../src/audit/digest.ts";
+import {
+  buildAuditDigest,
+  formatAuditDigestMarkdown,
+} from "../src/audit/digest.ts";
 import { DEFAULT_RED_LINE_POLICY } from "../src/config/setup.ts";
+import {
+  buildStartupGatePrompt,
+  freezeRunSnapshot,
+} from "../src/preflight/gate.ts";
+import type { PreflightReport } from "../src/preflight/probe.ts";
 import {
   attachDegradationToAuditDigest,
   AUTO_MERGE_REQUIRED_CAPABILITIES,
@@ -1115,5 +1123,242 @@ describe("Redacted Audit Digest degradation section", () => {
       /### Candidate PRs Routed to Human Queue/,
     );
     assert.doesNotMatch(nonDegradedSection.markdown, /### Degradation Notes/);
+  });
+
+  it("wires optional degradation directly into buildAuditDigest and formatAuditDigestMarkdown with full redaction", () => {
+    const matrix = buildCapabilityMatrix({
+      transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
+    });
+    const eligibility = evaluateAutoMergeEligibility({
+      matrix,
+      requestedMode: "full_auto",
+    });
+    const degradation = buildDegradedAuditSection({
+      matrix,
+      eligibility,
+      candidatePrsRoutedToHumanQueue: [
+        { ticketId: "T-11", prNumber: 88, headSha: "abc1234" },
+      ],
+      notes: ["Secret GH_TOKEN=ghp_secretvalue12345678 in /Users/bob/project"],
+    });
+
+    const digestWithDegradation = buildAuditDigest({
+      runId: "run-degraded-1",
+      specId: "#1",
+      specTitle: "Linear Mode v1",
+      generatedAt: "2026-12-04T15:00:00Z",
+      integratedBaseSha: "e359bb0",
+      specStatus: "open_awaiting_human",
+      automatableFrontierExhausted: true,
+      mergedPrs: [],
+      verdictSummaries: [],
+      tradeoffs: [],
+      residualRisks: [],
+      evidenceIssues: [],
+      circuitBreakers: [],
+      humanQueue: [],
+      degradation,
+    });
+
+    assert.ok(digestWithDegradation.degradation);
+    assert.equal(digestWithDegradation.degradation.degraded, true);
+    assert.equal(digestWithDegradation.degradation.transportMode, "host-native-subagent");
+    assert.equal(digestWithDegradation.degradation.host, "claude-code");
+    assert.equal(digestWithDegradation.degradation.effectiveLandingMode, "candidate_pr_only");
+    assert.deepEqual(digestWithDegradation.degradation.missingAutoMergePrerequisites, [
+      "crossVendorBlindReview",
+      "paneHardExhaustionTakeover",
+      "independentProcessCancel",
+    ]);
+    assert.doesNotMatch(digestWithDegradation.degradation.notes[0] ?? "", /ghp_secretvalue12345678/);
+    assert.doesNotMatch(digestWithDegradation.degradation.notes[0] ?? "", /\/Users\/bob/);
+
+    const directMarkdown = formatAuditDigestMarkdown(digestWithDegradation);
+    assert.match(directMarkdown, /# Audit Digest — #1: Linear Mode v1/);
+    assert.match(directMarkdown, /## Transport Mode & Degradation Summary/);
+    assert.match(directMarkdown, /host-native-subagent/);
+    assert.match(directMarkdown, /crossVendorBlindReview/);
+    assert.match(directMarkdown, /PR #88/);
+    assert.doesNotMatch(directMarkdown, /ghp_secretvalue12345678/);
+    assert.doesNotMatch(directMarkdown, /\/Users\/bob/);
+
+    // Without degradation, section is omitted cleanly
+    const plainDigest = buildAuditDigest({
+      runId: "run-plain-1",
+      specId: "#1",
+      specTitle: "Linear Mode v1",
+      generatedAt: "2026-12-04T15:00:00Z",
+      integratedBaseSha: "e359bb0",
+      specStatus: "closed_accepted",
+      automatableFrontierExhausted: true,
+      mergedPrs: [],
+      verdictSummaries: [],
+      tradeoffs: [],
+      residualRisks: [],
+      evidenceIssues: [],
+      circuitBreakers: [],
+      humanQueue: [],
+    });
+    assert.equal(plainDigest.degradation, undefined);
+    assert.doesNotMatch(
+      formatAuditDigestMarkdown(plainDigest),
+      /## Transport Mode & Degradation Summary/,
+    );
+  });
+});
+
+describe("Startup Gate integration with non-Herdr Capability Matrix", () => {
+  function makeReadyPreflight(): PreflightReport {
+    return {
+      status: "ready",
+      canRunFullAuto: true,
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      baseSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      remoteWritesExecuted: 0,
+      trustScopeExpanded: false,
+      findings: [],
+      verifiedSkills: [{ skill: "tdd", version: "1.0.0" }],
+      cliProbes: [],
+      blockedCapabilities: [],
+      unaffectedRoles: ["Coordinator", "Researcher", "Implementer", "Reviewer", "Verifier"],
+      degradedRoles: [],
+      blockedRoles: [],
+    };
+  }
+
+  it("displays Capability Matrix in Startup Gate prompt, refuses full_auto when prerequisites are missing, and freezes candidate_pr_only snapshot", () => {
+    const config = makeSampleConfig();
+    const preflight = makeReadyPreflight();
+    const budgets = {
+      runWallClockMs: 600_000,
+      ticketWallClockMs: 120_000,
+      maxSubagentSpawns: 10,
+      maxFixRounds: 3,
+    };
+
+    const degradedMatrix = buildCapabilityMatrix({
+      transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
+    });
+
+    const prompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec 1\n",
+      globalConfig: config,
+      preflight,
+      budgets,
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      requestedExecutionMode: "full_auto",
+      capabilityMatrix: degradedMatrix,
+    });
+
+    assert.equal(prompt.capabilityMatrix, degradedMatrix);
+    assert.match(prompt.summaryMarkdown, /## Startup Gate Capability Matrix/);
+    assert.match(prompt.summaryMarkdown, /host-native-subagent/);
+    assert.match(prompt.summaryMarkdown, /crossVendorBlindReview.*MISSING/);
+    assert.match(prompt.summaryMarkdown, /LOCKED OUT/);
+    assert.ok(
+      prompt.degradedReasons.some((reason) =>
+        reason.includes("crossVendorBlindReview") && reason.includes("candidate_pr_only"),
+      ),
+    );
+
+    // Requesting full_auto MUST be refused even though preflight is ready and merge_pr is authorized
+    const refusedFullAuto = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec 1\n",
+      globalConfig: config,
+      preflight,
+      budgets,
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      requestedExecutionMode: "full_auto",
+      capabilityMatrix: degradedMatrix,
+      approval: {
+        specApproved: true,
+        executionMode: "full_auto",
+        degradedModeAcknowledged: true,
+      },
+    });
+    assert.equal(refusedFullAuto.ok, false);
+    if (!refusedFullAuto.ok) {
+      assert.equal(refusedFullAuto.reason, "capability_matrix_blocks_full_auto");
+      assert.match(refusedFullAuto.message, /candidate_pr_only/);
+      assert.match(refusedFullAuto.message, /crossVendorBlindReview/);
+    }
+
+    // Opting into candidate_pr_only succeeds and freezes capabilityMatrix + degraded=true onto snapshot
+    const frozenCandidateOnly = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec 1\n",
+      globalConfig: config,
+      preflight,
+      budgets,
+      authorizedWrites: ["push_branch", "create_pr"],
+      capabilityMatrix: degradedMatrix,
+      frozenAt: "2026-12-04T15:00:00.000Z",
+      approval: {
+        specApproved: true,
+        executionMode: "candidate_pr_only",
+      },
+    });
+    assert.equal(frozenCandidateOnly.ok, true);
+    if (!frozenCandidateOnly.ok) return;
+    assert.equal(frozenCandidateOnly.snapshot.executionMode, "candidate_pr_only");
+    assert.equal(frozenCandidateOnly.snapshot.degraded, true);
+    assert.ok(
+      frozenCandidateOnly.snapshot.degradedReasons.some((reason) =>
+        reason.includes("candidate_pr_only"),
+      ),
+    );
+    assert.deepEqual(frozenCandidateOnly.snapshot.capabilityMatrix, degradedMatrix);
+    assert.equal(Object.isFrozen(frozenCandidateOnly.snapshot.capabilityMatrix), true);
+
+    // Full Herdr Capability Matrix allows full_auto and freezes capabilityMatrix with degraded=false
+    const herdrMatrix = buildCapabilityMatrix({
+      transport: detectTransportMode({ env: { HERDR_ENV: "1" } }),
+    });
+    const herdrPrompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec 1\n",
+      globalConfig: config,
+      preflight,
+      budgets,
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      requestedExecutionMode: "full_auto",
+      capabilityMatrix: herdrMatrix,
+    });
+    assert.equal(herdrPrompt.degradedReasons.length, 0);
+    assert.match(herdrPrompt.summaryMarkdown, /herdr-patmat/);
+
+    const frozenHerdr = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec 1\n",
+      globalConfig: config,
+      preflight,
+      budgets,
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      requestedExecutionMode: "full_auto",
+      capabilityMatrix: herdrMatrix,
+      frozenAt: "2026-12-04T15:00:00.000Z",
+      approval: {
+        specApproved: true,
+      },
+    });
+    assert.equal(frozenHerdr.ok, true);
+    if (!frozenHerdr.ok) return;
+    assert.equal(frozenHerdr.snapshot.executionMode, "full_auto");
+    assert.equal(frozenHerdr.snapshot.degraded, false);
+    assert.deepEqual(frozenHerdr.snapshot.capabilityMatrix, herdrMatrix);
+    assert.equal(Object.isFrozen(frozenHerdr.snapshot.capabilityMatrix), true);
   });
 });

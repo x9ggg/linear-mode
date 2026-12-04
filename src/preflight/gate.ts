@@ -5,6 +5,10 @@ import {
   serializeCanonicalJson,
   type WarningEvaluationContext,
 } from "../config/setup.ts";
+import {
+  type CapabilityMatrixDeclaration,
+  evaluateAutoMergeEligibility,
+} from "../dispatch/native-fallback.ts";
 import type {
   AfkArgs,
   DetectedCli,
@@ -78,6 +82,7 @@ export interface StartupGatePromptRequest {
   readonly integrationBranchMode?: IntegrationBranchMode;
   readonly parentSession?: ParentSessionContext;
   readonly detectedClis?: readonly DetectedCli[];
+  readonly capabilityMatrix?: CapabilityMatrixDeclaration;
 }
 
 export interface FrozenRoleModelTierSnapshot {
@@ -118,6 +123,7 @@ export interface StartupGatePrompt {
   readonly configWarnings: readonly SetupWarning[];
   readonly blockingReasons: readonly string[];
   readonly degradedReasons: readonly string[];
+  readonly capabilityMatrix?: CapabilityMatrixDeclaration;
   readonly summaryMarkdown: string;
 }
 
@@ -160,6 +166,7 @@ export interface FrozenRunSnapshot {
   readonly skillSnapshot: readonly VerifiedSkillSnapshot[];
   readonly modelSnapshot: readonly FrozenRoleModelSnapshot[];
   readonly blockedCapabilities: readonly string[];
+  readonly capabilityMatrix?: CapabilityMatrixDeclaration;
 }
 
 export type FreezeRunSnapshotRejectionReason =
@@ -169,6 +176,7 @@ export type FreezeRunSnapshotRejectionReason =
   | "preflight_blocked"
   | "preflight_degraded_unacknowledged"
   | "preflight_blocks_full_auto"
+  | "capability_matrix_blocks_full_auto"
   | "spec_not_approved"
   | "external_write_authorization_required"
   | "red_line_relaxation_unconfirmed";
@@ -383,7 +391,25 @@ function renderSummaryMarkdown(
     }
   }
 
+  if (prompt.capabilityMatrix !== undefined) {
+    lines.push("", prompt.capabilityMatrix.startupGateMarkdown);
+  }
+
   return `${lines.join("\n")}\n`;
+}
+
+function getCapabilityLockoutReason(
+  matrix: CapabilityMatrixDeclaration | undefined,
+  mode: StartupExecutionMode,
+): string | undefined {
+  if (matrix === undefined) {
+    return undefined;
+  }
+  const eligibility = evaluateAutoMergeEligibility({
+    matrix,
+    requestedMode: mode,
+  });
+  return eligibility.autoMergeLockedOut ? eligibility.reason : undefined;
 }
 
 export function buildStartupGatePrompt(
@@ -405,9 +431,16 @@ export function buildStartupGatePrompt(
   const blockingReasons = request.preflight.findings
     .filter((f) => f.severity === "blocking" && !f.degradableToCandidatePrOnly)
     .map((f) => f.summary);
-  const degradedReasons = request.preflight.findings
-    .filter((f) => f.severity === "degraded" || f.degradableToCandidatePrOnly)
-    .map((f) => f.summary);
+  const capabilityLockout = getCapabilityLockoutReason(
+    request.capabilityMatrix,
+    mode,
+  );
+  const degradedReasons = [
+    ...request.preflight.findings
+      .filter((f) => f.severity === "degraded" || f.degradableToCandidatePrOnly)
+      .map((f) => f.summary),
+    ...(capabilityLockout !== undefined ? [capabilityLockout] : []),
+  ];
 
   const modelSnapshot = buildModelSnapshot(
     resolvedConfig.proposedConfig,
@@ -441,6 +474,9 @@ export function buildStartupGatePrompt(
     configWarnings: resolvedConfig.warnings,
     blockingReasons,
     degradedReasons,
+    ...(request.capabilityMatrix !== undefined
+      ? { capabilityMatrix: request.capabilityMatrix }
+      : {}),
   };
 
   return {
@@ -604,6 +640,74 @@ function validateApprovalAndWrites(
   return { ok: true, authorizedWrites };
 }
 
+function validateCapabilityMatrixGate(
+  matrix: CapabilityMatrixDeclaration | undefined,
+  mode: StartupExecutionMode,
+): FreezeRunSnapshotResult | undefined {
+  const capabilityLockout = getCapabilityLockoutReason(matrix, mode);
+  if (mode === "full_auto" && capabilityLockout !== undefined) {
+    return {
+      ok: false,
+      reason: "capability_matrix_blocks_full_auto",
+      message: capabilityLockout,
+    };
+  }
+  return undefined;
+}
+
+function buildFrozenSnapshotPayload(
+  request: FreezeRunSnapshotRequest,
+  prompt: StartupGatePrompt,
+  executionMode: StartupExecutionMode,
+  authorizedWrites: readonly ExternalWriteOperation[],
+): Omit<FrozenRunSnapshot, "snapshotHash"> {
+  return {
+    schemaVersion: 1,
+    frozenAt:
+      request.frozenAt !== undefined
+        ? request.frozenAt
+        : new Date().toISOString(),
+    repoId: request.repoId,
+    baseBranch: request.baseBranch,
+    baseSha: request.preflight.baseSha!,
+    specId: request.specId,
+    specSnapshotHash: prompt.specSnapshotHash,
+    executionMode,
+    integrationBranchMode: prompt.integrationBranchMode,
+    degraded:
+      request.preflight.status === "degraded" ||
+      request.capabilityMatrix?.degraded === true,
+    degradedReasons: prompt.degradedReasons,
+    authorizedWrites,
+    effectiveRedLine: prompt.proposedRedLine,
+    confirmedRedLineRelaxations: prompt.redLineRelaxations,
+    budgets: request.budgets,
+    skillSnapshot: prompt.skillSnapshot,
+    modelSnapshot: prompt.modelSnapshot,
+    blockedCapabilities: request.preflight.blockedCapabilities.map(
+      (c) => `${c.cli}:${c.model} (${c.status})`,
+    ),
+    ...(request.capabilityMatrix !== undefined
+      ? { capabilityMatrix: request.capabilityMatrix }
+      : {}),
+  };
+}
+
+function validateGatePreconditions(
+  request: FreezeRunSnapshotRequest,
+  executionMode: StartupExecutionMode,
+): FreezeRunSnapshotResult | undefined {
+  const preflightError = validatePreflightGate(
+    request.preflight,
+    executionMode,
+    request.approval.degradedModeAcknowledged === true,
+  );
+  if (preflightError !== undefined) {
+    return preflightError;
+  }
+  return validateCapabilityMatrixGate(request.capabilityMatrix, executionMode);
+}
+
 export function freezeRunSnapshot(
   request: FreezeRunSnapshotRequest,
 ): FreezeRunSnapshotResult {
@@ -617,13 +721,9 @@ export function freezeRunSnapshot(
     request.requestedExecutionMode ??
     "full_auto";
 
-  const preflightError = validatePreflightGate(
-    request.preflight,
-    executionMode,
-    request.approval.degradedModeAcknowledged === true,
-  );
-  if (preflightError !== undefined) {
-    return preflightError;
+  const gateError = validateGatePreconditions(request, executionMode);
+  if (gateError !== undefined) {
+    return gateError;
   }
 
   const writeCheck = validateApprovalAndWrites(request, executionMode);
@@ -651,31 +751,12 @@ export function freezeRunSnapshot(
     };
   }
 
-  const payloadWithoutHash: Omit<FrozenRunSnapshot, "snapshotHash"> = {
-    schemaVersion: 1,
-    frozenAt:
-      request.frozenAt !== undefined
-        ? request.frozenAt
-        : new Date().toISOString(),
-    repoId: request.repoId,
-    baseBranch: request.baseBranch,
-    baseSha: request.preflight.baseSha!,
-    specId: request.specId,
-    specSnapshotHash: prompt.specSnapshotHash,
+  const payloadWithoutHash = buildFrozenSnapshotPayload(
+    request,
+    prompt,
     executionMode,
-    integrationBranchMode: prompt.integrationBranchMode,
-    degraded: request.preflight.status === "degraded",
-    degradedReasons: prompt.degradedReasons,
-    authorizedWrites: writeCheck.authorizedWrites,
-    effectiveRedLine: prompt.proposedRedLine,
-    confirmedRedLineRelaxations: prompt.redLineRelaxations,
-    budgets: request.budgets,
-    skillSnapshot: prompt.skillSnapshot,
-    modelSnapshot: prompt.modelSnapshot,
-    blockedCapabilities: request.preflight.blockedCapabilities.map(
-      (c) => `${c.cli}:${c.model} (${c.status})`,
-    ),
-  };
+    writeCheck.authorizedWrites,
+  );
 
   const snapshotHash = createHash("sha256")
     .update(serializeCanonicalJson(payloadWithoutHash), "utf8")

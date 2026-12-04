@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { buildAuditDigest } from "../src/audit/digest.ts";
 import { openReviewRound, recordSeatVerdict } from "../src/ledger/ledger.ts";
@@ -20,7 +21,11 @@ import {
 } from "../src/retro/retro.ts";
 import { runCli, type CliIo } from "../src/cli.ts";
 import { createFakeCliProbe, createTempGitRepo } from "./helpers/fakes.ts";
-import { buildDefaultConfigFromClis, saveConfigIdempotent } from "../src/config/setup.ts";
+import {
+  buildDefaultConfigFromClis,
+  DEFAULT_RED_LINE_POLICY,
+  saveConfigIdempotent,
+} from "../src/config/setup.ts";
 import { createFsWorktreeParentProbe } from "../src/preflight/probe.ts";
 import { runSmokeVerification, type SmokeCommandRunner } from "../scripts/smoke-herdr-patmat.ts";
 
@@ -353,7 +358,26 @@ describe("Retro context & evidence loading (/linear-retro)", () => {
         assert.equal(corruptRes.code, "invalid_digest");
       }
 
-      // Schema-invalid digest JSON (bad version, missing strings, missing arrays)
+      // Schema-invalid digest JSON (bad version, missing strings, missing arrays, malformed array elements)
+      const validDigestBase = {
+        schemaVersion: 1,
+        runId: "run-corrupt",
+        specId: "spec-1",
+        specTitle: "Title",
+        generatedAt: "2026-12-04T10:00:00.000Z",
+        integratedBaseSha: SHA_1,
+        specStatus: "open_awaiting_human",
+        specClosed: false,
+        automatableFrontierExhausted: true,
+        mergedPrs: [],
+        closedInvestigations: [],
+        verdictSummaries: [],
+        tradeoffs: [],
+        residualRisks: [],
+        evidenceIssues: [],
+        circuitBreakers: [],
+        humanQueue: [],
+      };
       for (const badDoc of [
         { schemaVersion: 99 },
         { schemaVersion: 1 },
@@ -364,6 +388,43 @@ describe("Retro context & evidence loading (/linear-retro)", () => {
           specTitle: "Title",
           generatedAt: "2026-12-04T10:00:00.000Z",
         },
+        { ...validDigestBase, integratedBaseSha: "" },
+        { ...validDigestBase, specStatus: "unknown_status" },
+        { ...validDigestBase, mergedPrs: [null] },
+        { ...validDigestBase, mergedPrs: [{ ticketId: "T-1", title: "x", prNumber: 0, landedSha: SHA_1, reviewVerdict: "PASS", verificationVerdict: "PASS" }] },
+        { ...validDigestBase, mergedPrs: [{ ticketId: "T-1", title: "x", prNumber: 1, landedSha: SHA_1, reviewVerdict: "MAYBE", verificationVerdict: "PASS" }] },
+        { ...validDigestBase, mergedPrs: [{ ticketId: "T-1", title: "x", prNumber: 1, landedSha: SHA_1, reviewVerdict: "PASS", verificationVerdict: "MAYBE" }] },
+        { ...validDigestBase, verdictSummaries: [{ ticketId: "T-1" }] },
+        { ...validDigestBase, tradeoffs: ["not-an-object"] },
+        { ...validDigestBase, residualRisks: [{ severity: "critical", summary: "bad" }] },
+        { ...validDigestBase, evidenceIssues: [{ evidenceRef: "ref", status: "unknown", reason: "x" }] },
+        { ...validDigestBase, circuitBreakers: [{ scope: "global", code: "c", reason: "r" }] },
+        { ...validDigestBase, humanQueue: [{ itemId: "T-1", title: "x", category: "bad", reason: "r", blockingImpact: 1, blockedTicketIds: [], recoveryEntryPoint: "go" }] },
+        { ...validDigestBase, humanQueue: [{ itemId: "T-1", title: "x", category: "run_halted", reason: "r", blockingImpact: -1, blockedTicketIds: [], recoveryEntryPoint: "go" }] },
+        { ...validDigestBase, humanQueue: [{ itemId: "T-1", title: "x", category: "run_halted", reason: "r", blockingImpact: 1, blockedTicketIds: [123], recoveryEntryPoint: "go" }] },
+        { ...validDigestBase, degradation: { degraded: "yes" } },
+        {
+          ...validDigestBase,
+          degradation: {
+            transportMode: "host-native-subagent",
+            host: "claude-code",
+            effectiveLandingMode: "candidate_pr_only",
+            markdown: "## Transport",
+            degraded: "yes",
+            missingCapabilities: [],
+          },
+        },
+        {
+          ...validDigestBase,
+          degradation: {
+            transportMode: "host-native-subagent",
+            host: "claude-code",
+            effectiveLandingMode: "candidate_pr_only",
+            markdown: "## Transport",
+            degraded: true,
+            missingCapabilities: "not-an-array",
+          },
+        },
       ]) {
         writeFileSync(
           join(corruptPaths.runDir, "audit-digest.json"),
@@ -371,11 +432,46 @@ describe("Retro context & evidence loading (/linear-retro)", () => {
           "utf8",
         );
         const badSchema = loadRetroContext({ stateRoot, runId: "run-corrupt" });
-        assert.equal(badSchema.ok, false);
+        assert.equal(badSchema.ok, false, `Expected invalid_digest for ${JSON.stringify(badDoc)}`);
         if (!badSchema.ok) {
           assert.equal(badSchema.code, "invalid_digest");
         }
       }
+
+      // Valid digest with blockingImpact === 0 and valid degradation section loads cleanly
+      writeFileSync(
+        join(corruptPaths.runDir, "audit-digest.json"),
+        JSON.stringify({
+          ...validDigestBase,
+          humanQueue: [
+            {
+              itemId: "T-0",
+              title: "Leaf human task",
+              category: "inherent_human",
+              reason: "Manual DNS update",
+              blockingImpact: 0,
+              blockedTicketIds: [],
+              recoveryEntryPoint: "Update DNS",
+            },
+          ],
+          degradation: {
+            degraded: true,
+            transportMode: "host-native-subagent",
+            host: "claude-code",
+            effectiveLandingMode: "candidate_pr_only",
+            autoMergeRefused: true,
+            missingCapabilities: ["crossVendorBlindReview"],
+            missingAutoMergePrerequisites: ["crossVendorBlindReview"],
+            humanQueueRoutingReason: "Missing crossVendorBlindReview",
+            candidatePrsRouted: [],
+            notes: [],
+            markdown: "## Transport Mode & Degradation Summary",
+          },
+        }),
+        "utf8",
+      );
+      const validBoundaryRes = loadRetroContext({ stateRoot, runId: "run-corrupt" });
+      assert.equal(validBoundaryRes.ok, true);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
@@ -855,6 +951,121 @@ describe("ADR supersede protocol & future-runs-only Ratchet isolation", () => {
     }
   });
 
+  it("repairs crash-halfway-through ADR supersede when new ADR already exists but old ADR is still accepted", () => {
+    const repoDir = createTempDir("linear-retro-crash-adr-");
+    try {
+      const adrDir = join(repoDir, "docs", "adr");
+      mkdirSync(adrDir, { recursive: true });
+      const oldAdrPath = join(adrDir, "0002-merge-gate.md");
+      const prewrittenNewAdrPath = join(adrDir, "0003-crash-recovered-rule.md");
+      writeFileSync(
+        oldAdrPath,
+        [
+          "---",
+          "status: accepted",
+          "---",
+          "",
+          "# Merge Gate",
+          "",
+          "Still accepted before crash recovery; example prose mentions:",
+          "status: superseded",
+          "superseded_by: 0003-crash-recovered-rule.md",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        prewrittenNewAdrPath,
+        [
+          "---",
+          "status: accepted",
+          "supersedes: 0002-merge-gate.md",
+          "ratchet_id: ratchet-crash-adr",
+          "---",
+          "",
+          "<!-- linear-mode:ratchet-id=ratchet-crash-adr -->",
+          "",
+          "# Crash Recovered Rule",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const drafted = draftGovernanceRatchets({
+        effectiveAfterIso: "2026-12-04T15:00:00.000Z",
+        drafts: [
+          {
+            ratchetId: "ratchet-crash-adr",
+            target: "adr",
+            title: "Crash Recovered Rule",
+            adrSlug: "crash-recovered-rule",
+            ruleChange: "Ensure crash recovery completes old ADR supersede.",
+            linkedIncident: "run-50 / T-1",
+            scope: "All future runs",
+            conflictReview: "Supersedes ADR-0002 cleanly",
+            rollbackCondition: "Revert if replaced by transactional ADR store",
+            supersedesAdr: "0002-merge-gate.md",
+          },
+        ],
+      });
+      assert.equal(drafted.ok, true);
+      if (!drafted.ok) return;
+      const ratchet = drafted.ratchets[0]!;
+
+      // First retry after mid-write crash MUST repair old ADR and return changed: true
+      const recovered = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(recovered.ok, true);
+      if (!recovered.ok) return;
+      assert.equal(recovered.changed, true);
+      assert.equal(recovered.newAdrFilename, "0003-crash-recovered-rule.md");
+      assert.equal(recovered.supersededAdrFilename, "0002-merge-gate.md");
+      assert.equal(recovered.updatedPath, oldAdrPath);
+
+      const repairedOldAdr = readFileSync(oldAdrPath, "utf8");
+      assert.ok(repairedOldAdr.includes("status: superseded"));
+      assert.ok(repairedOldAdr.includes("superseded_by: 0003-crash-recovered-rule.md"));
+      assert.ok(!repairedOldAdr.includes("status: accepted"));
+
+      // Subsequent retry when BOTH files are in final idempotent state returns changed: false
+      const idempotent = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(idempotent.ok, true);
+      if (!idempotent.ok) return;
+      assert.equal(idempotent.changed, false);
+      assert.equal(idempotent.newAdrFilename, "0003-crash-recovered-rule.md");
+      assert.equal(idempotent.supersededAdrFilename, "0002-merge-gate.md");
+
+      // If old ADR has no frontmatter or was superseded by a DIFFERENT ADR, fail cleanly
+      writeFileSync(
+        oldAdrPath,
+        "---\nstatus: superseded\nsuperseded_by: 9999-other.md\n---\n\n# Merge Gate\n",
+        "utf8",
+      );
+      const conflictRecovery = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(conflictRecovery.ok, false);
+      if (!conflictRecovery.ok) {
+        assert.equal(conflictRecovery.code, "adr_not_accepted");
+      }
+
+      // If old ADR has no frontmatter at all -> fail cleanly
+      writeFileSync(oldAdrPath, "# No Frontmatter\n", "utf8");
+      const noFmRecovery = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(noFmRecovery.ok, false);
+      if (!noFmRecovery.ok) {
+        assert.equal(noFmRecovery.code, "adr_not_accepted");
+      }
+
+      // If old ADR file is missing -> adr_not_found
+      rmSync(oldAdrPath);
+      const missingRecovery = applyRatchetToRepo({ repoDir, ratchet });
+      assert.equal(missingRecovery.ok, false);
+      if (!missingRecovery.ok) {
+        assert.equal(missingRecovery.code, "adr_not_found");
+      }
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
   it("enforces future-runs-only isolation so active in-flight frozen snapshots are strictly unaffected", () => {
     const drafted = draftGovernanceRatchets({
       effectiveAfterIso: "2026-12-04T15:00:00.000Z",
@@ -945,9 +1156,45 @@ describe("CLI dispatcher (src/cli.ts)", () => {
     assert.equal(helpRes.exitCode, 0);
     assert.equal(helpRes.command, "help");
     assert.ok(helpCap.getStdout().includes("setup"));
+    assert.ok(helpCap.getStdout().includes("sync-hosts"));
     assert.ok(helpCap.getStdout().includes("preflight"));
+    assert.ok(helpCap.getStdout().includes("--trusted-parent"));
+    assert.ok(helpCap.getStdout().includes("merge-gate"));
     assert.ok(helpCap.getStdout().includes("audit-digest"));
     assert.ok(helpCap.getStdout().includes("retro"));
+
+    // Executable bin/linear-mode.ts entrypoint works via node
+    const binPath = resolve(process.cwd(), "bin", "linear-mode.ts");
+    const binHelp = execFileSync(process.execPath, [binPath, "help"], {
+      encoding: "utf8",
+    });
+    assert.ok(binHelp.includes("sync-hosts"));
+    assert.ok(binHelp.includes("merge-gate"));
+
+    // Default process IO on runCli(argv) works for stdout and stderr
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    let capturedDefaultOut = "";
+    let capturedDefaultErr = "";
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      capturedDefaultOut += String(chunk);
+      return true;
+    }) as typeof process.stdout.write;
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      capturedDefaultErr += String(chunk);
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const defHelp = await runCli(["help"]);
+      assert.equal(defHelp.exitCode, 0);
+      assert.ok(capturedDefaultOut.includes("linear-mode CLI"));
+      const defUnknown = await runCli(["unknown-default-io"]);
+      assert.equal(defUnknown.exitCode, 1);
+      assert.ok(capturedDefaultErr.includes("Unknown command"));
+    } finally {
+      process.stdout.write = origStdoutWrite;
+      process.stderr.write = origStderrWrite;
+    }
 
     const emptyCap = createCapturedIo();
     const emptyRes = await runCli([], emptyCap.io);
@@ -1177,6 +1424,295 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("executes sync-hosts and merge-gate subcommands, requires --trusted-parent for live preflight, and handles non-Error throws", async () => {
+    const tempDir = createTempDir("linear-cli-guardrails-");
+    try {
+      const configPath = join(tempDir, "config.json");
+      const repoRoot = join(tempDir, "host-repo");
+      mkdirSync(repoRoot, { recursive: true });
+      const config = buildDefaultConfigFromClis([
+        { cli: "codex", path: "/usr/bin/codex", vendor: "openai", defaultModel: "gpt-5.4" },
+        { cli: "claude", path: "/usr/bin/claude", vendor: "anthropic", defaultModel: "claude-opus-4-6" },
+      ]);
+      saveConfigIdempotent(configPath, config);
+
+      // sync-hosts text + json + idempotent repeat
+      const syncCap = createCapturedIo();
+      const syncRes = await runCli(
+        [
+          "sync-hosts",
+          "--config",
+          configPath,
+          "--repo-root",
+          repoRoot,
+          "--hosts",
+          "claude-code, cursor",
+        ],
+        syncCap.io,
+      );
+      assert.equal(syncRes.exitCode, 0);
+      assert.ok(syncCap.getStdout().includes("Synced 4 file(s)"));
+      assert.ok(syncCap.getStdout().includes("changed: true"));
+      assert.equal(existsSync(join(repoRoot, ".claude/linear-mode-rules.md")), true);
+
+      const syncRepeatCap = createCapturedIo();
+      const syncRepeatRes = await runCli(
+        [
+          "sync-hosts",
+          "--config",
+          configPath,
+          "--repo-root",
+          repoRoot,
+          "--hosts",
+          "claude-code,cursor",
+          "--json",
+        ],
+        syncRepeatCap.io,
+      );
+      assert.equal(syncRepeatRes.exitCode, 0);
+      const syncJson = JSON.parse(syncRepeatCap.getStdout()) as {
+        changed: boolean;
+        hosts: string[];
+      };
+      assert.equal(syncJson.changed, false);
+      assert.deepEqual(syncJson.hosts, ["claude-code", "cursor"]);
+
+      // sync-hosts missing flags, invalid config, invalid host
+      for (const badSyncArgs of [
+        ["sync-hosts"],
+        ["sync-hosts", "--config", configPath, "--hosts", "claude-code"],
+        ["sync-hosts", "--config", configPath, "--repo-root", repoRoot],
+      ]) {
+        const cap = createCapturedIo();
+        const res = await runCli(badSyncArgs, cap.io);
+        assert.equal(res.exitCode, 1);
+        assert.ok(cap.getStderr().includes("Missing required flags"));
+      }
+
+      const badHostCap = createCapturedIo();
+      const badHostRes = await runCli(
+        [
+          "sync-hosts",
+          "--config",
+          configPath,
+          "--repo-root",
+          repoRoot,
+          "--hosts",
+          "windsurf",
+        ],
+        badHostCap.io,
+      );
+      assert.equal(badHostRes.exitCode, 1);
+      assert.ok(badHostCap.getStderr().includes("Host sync failed"));
+
+      const badSyncCfgPath = join(tempDir, "bad-sync-cfg.json");
+      writeFileSync(badSyncCfgPath, "{invalid", "utf8");
+      const badSyncCfgCap = createCapturedIo();
+      const badSyncCfgRes = await runCli(
+        [
+          "sync-hosts",
+          "--config",
+          badSyncCfgPath,
+          "--repo-root",
+          repoRoot,
+          "--hosts",
+          "claude-code",
+        ],
+        badSyncCfgCap.io,
+      );
+      assert.equal(badSyncCfgRes.exitCode, 1);
+      assert.ok(badSyncCfgCap.getStderr().includes("Invalid config file"));
+
+      // merge-gate against seeded checkpoint & Run Ledger
+      const stateRoot = join(tempDir, "mg-state");
+      seedRunWithLedgerAndDigest({
+        stateRoot,
+        runId: "run-mg-1",
+        specId: "spec-mg",
+        generatedAt: "2026-12-04T15:00:00.000Z",
+        landedSha: SHA_2,
+        prNumber: 33,
+        withLedger: true,
+      });
+
+      const validMgPayload = {
+        expectedEpoch: 1,
+        candidate: {
+          runId: "run-mg-1",
+          ticketId: "T-1",
+          round: 1,
+          expectedHeadSha: SHA_2,
+          expectedBaseBranch: "main",
+          expectedBaseRefOid: SHA_1,
+        },
+        pr: {
+          prNumber: 33,
+          headBranch: "feat/t-1",
+          headSha: SHA_2,
+          baseBranch: "main",
+          baseRefOid: SHA_1,
+          state: "OPEN",
+          mergeable: true,
+          checks: [{ name: "ci/test", conclusion: "success", trustedSource: true }],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["ci/test"] },
+        redLine: {
+          policy: DEFAULT_RED_LINE_POLICY,
+          changeset: [{ path: "src/app.ts", status: "modified" }],
+        },
+      };
+      const mgInputPath = join(tempDir, "merge-gate-input.json");
+      writeFileSync(mgInputPath, JSON.stringify(validMgPayload), "utf8");
+
+      const mgOkCap = createCapturedIo();
+      const mgOkRes = await runCli(
+        ["merge-gate", "--input", mgInputPath, "--state-root", stateRoot],
+        mgOkCap.io,
+      );
+      assert.equal(mgOkRes.exitCode, 0);
+      assert.ok(mgOkCap.getStdout().includes("Merge Gate ALLOWED"));
+      assert.ok(mgOkCap.getStdout().includes("PR #33"));
+      assert.ok(mgOkCap.getStdout().includes(`head=${SHA_2.slice(0, 12)}`));
+
+      const mgJsonCap = createCapturedIo({ env: { LINEAR_MODE_STATE_DIR: stateRoot } });
+      const mgJsonRes = await runCli(
+        ["merge-gate", "--input", mgInputPath, "--json"],
+        mgJsonCap.io,
+      );
+      assert.equal(mgJsonRes.exitCode, 0);
+      const mgJson = JSON.parse(mgJsonCap.getStdout()) as { allowed: boolean; leaseEpoch: number };
+      assert.equal(mgJson.allowed, true);
+      assert.equal(mgJson.leaseEpoch, 1);
+
+      // Stale lease epoch -> rejected exit 1
+      const staleMgPath = join(tempDir, "merge-gate-stale.json");
+      writeFileSync(
+        staleMgPath,
+        JSON.stringify({ ...validMgPayload, expectedEpoch: 2 }),
+        "utf8",
+      );
+      const mgStaleCap = createCapturedIo();
+      const mgStaleRes = await runCli(
+        ["merge-gate", "--input", staleMgPath, "--state-root", stateRoot],
+        mgStaleCap.io,
+      );
+      assert.equal(mgStaleRes.exitCode, 1);
+      assert.ok(mgStaleCap.getStdout().includes("Merge Gate REJECTED (stale_lease_epoch)"));
+
+      // Active circuit breaker passed in input -> rejected exit 1
+      const breakerMgPath = join(tempDir, "merge-gate-breaker.json");
+      writeFileSync(
+        breakerMgPath,
+        JSON.stringify({
+          ...validMgPayload,
+          circuitBreakers: [{ active: true, scope: "run", reason: "halted" }],
+        }),
+        "utf8",
+      );
+      const mgBreakerCap = createCapturedIo();
+      const mgBreakerRes = await runCli(
+        ["merge-gate", "--input", breakerMgPath, "--state-root", stateRoot, "--json"],
+        mgBreakerCap.io,
+      );
+      assert.equal(mgBreakerRes.exitCode, 1);
+      assert.equal(
+        (JSON.parse(mgBreakerCap.getStdout()) as { code: string }).code,
+        "circuit_breaker_active",
+      );
+
+      // merge-gate missing flags, bad JSON, malformed input schema, and missing checkpoint
+      for (const badMgArgs of [
+        ["merge-gate"],
+        ["merge-gate", "--input", mgInputPath],
+      ]) {
+        const cap = createCapturedIo();
+        const res = await runCli(badMgArgs, cap.io);
+        assert.equal(res.exitCode, 1);
+        assert.ok(cap.getStderr().includes("merge-gate requires"));
+      }
+
+      const missingFileCap = createCapturedIo();
+      const missingFileRes = await runCli(
+        ["merge-gate", "--input", join(tempDir, "no.json"), "--state-root", stateRoot],
+        missingFileCap.io,
+      );
+      assert.equal(missingFileRes.exitCode, 1);
+      assert.ok(missingFileCap.getStderr().includes("Failed to read JSON file"));
+
+      for (const badPayload of [
+        null,
+        { ...validMgPayload, expectedEpoch: 0 },
+        { ...validMgPayload, candidate: null },
+        { ...validMgPayload, candidate: { ...validMgPayload.candidate, round: 0 } },
+        { ...validMgPayload, pr: { ...validMgPayload.pr, checks: "bad" } },
+        { ...validMgPayload, ci: { mode: "unknown" } },
+        { ...validMgPayload, redLine: { policy: null, changeset: [] } },
+        { ...validMgPayload, circuitBreakers: "not-an-array" },
+      ]) {
+        const badPath = join(tempDir, "bad-mg-payload.json");
+        writeFileSync(badPath, JSON.stringify(badPayload), "utf8");
+        const cap = createCapturedIo();
+        const res = await runCli(
+          ["merge-gate", "--input", badPath, "--state-root", stateRoot],
+          cap.io,
+        );
+        assert.equal(res.exitCode, 1);
+        assert.ok(cap.getStderr().includes("Invalid merge-gate input"));
+      }
+
+      const missingCkptCap = createCapturedIo();
+      const missingCkptRes = await runCli(
+        ["merge-gate", "--input", mgInputPath, "--state-root", join(tempDir, "empty-state")],
+        missingCkptCap.io,
+      );
+      assert.equal(missingCkptRes.exitCode, 1);
+      assert.ok(missingCkptCap.getStderr().includes("Merge Gate evaluation failed"));
+
+      // Live preflight WITHOUT --trusted-parent and WITHOUT injected worktreeParentProbe MUST fail with clear usage error
+      const noTrustedCap = createCapturedIo({
+        preflightDeps: {
+          cliTransport: {
+            spawnProbe: () => ({ ok: false, error: "unused" }),
+            sendProbePing: () => {},
+            waitForAck: () => ({ state: "unknown", timedOut: true }),
+            waitForReply: () => ({ state: "unknown", timedOut: true }),
+            cleanupProbe: () => {},
+          },
+        },
+      });
+      const noTrustedRes = await runCli(
+        [
+          "preflight",
+          "--repo-id",
+          "o/r",
+          "--config",
+          configPath,
+          "--worktree-parent",
+          tempDir,
+        ],
+        noTrustedCap.io,
+      );
+      assert.equal(noTrustedRes.exitCode, 1);
+      assert.ok(noTrustedCap.getStderr().includes("--trusted-parent"));
+
+      // Non-Error throw inside JSON file reading is safely formatted without casting
+      const nonErrorCap = createCapturedIo({
+        cliProbe: createFakeCliProbe({ codex: { path: "/usr/bin/codex" } }),
+        readTextFile: () => {
+          throw "storage offline";
+        },
+      });
+      const nonErrorRes = await runCli(
+        ["setup", "--override", "/fake-override.json"],
+        nonErrorCap.io,
+      );
+      assert.equal(nonErrorRes.exitCode, 1);
+      assert.ok(nonErrorCap.getStderr().includes("storage offline"));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.ts)", () => {
@@ -1268,9 +1804,173 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       assert.equal(retroOutputs.strictPathSeparation, true);
       assert.equal(retroOutputs.codeCorrectionTickets.length, 1);
       assert.equal(retroOutputs.governanceRatchets.length, 1);
+
+      const smokeMd = readFileSync(join(outputDir, "smoke-report.md"), "utf8");
+      assert.match(smokeMd, /Real Live Actions Executed/);
+      assert.match(smokeMd, /Controlled Local Executors/);
     } finally {
       rmSync(outputDir, { recursive: true, force: true });
     }
+  });
+
+  it("fails report.ok under requireLiveHerdr when herdr/patmat probes fail and passes with guaranteed tab close when mocked live Herdr succeeds", async () => {
+    // 1. Failing herdr probe with requireLiveHerdr: true -> report.ok === false
+    const failingHerdrReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: { HERDR_ENV: "1" },
+      runner: (command, args) => {
+        if (command === "patmat" && args[0] === "who") {
+          return { ok: true, exitCode: 0, stdout: "[]", stderr: "" };
+        }
+        return { ok: false, exitCode: 127, stdout: "", stderr: "herdr not found" };
+      },
+    });
+    assert.equal(failingHerdrReport.ok, false);
+    const failedHerdrStage = failingHerdrReport.stages.find(
+      (s) => s.stage === "herdr_patmat_live",
+    );
+    assert.ok(failedHerdrStage);
+    assert.equal(failedHerdrStage.ok, false);
+
+    // 2. Failing patmat probe with requireLiveHerdr: true -> report.ok === false
+    const failingPatmatReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: {},
+      liveNotify: false,
+      runner: (command, args) => {
+        if (command === "herdr" && (args[0] === "--version" || args[0] === "status")) {
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.0\n", stderr: "" };
+        }
+        return { ok: false, exitCode: 127, stdout: "", stderr: "patmat not found" };
+      },
+    });
+    assert.equal(failingPatmatReport.ok, false);
+    assert.equal(
+      failingPatmatReport.stages.find((s) => s.stage === "herdr_patmat_live")?.ok,
+      false,
+    );
+
+    // 3. Mocked live HERDR_ENV=1 tab create -> pane run -> pane read -> finally tab close + patmat who + notification show -> PASS
+    const outputDir = createTempDir("linear-smoke-live-out-");
+    const calls: { readonly command: string; readonly args: readonly string[] }[] = [];
+    let capturedCwd = "";
+    let computedSha = "";
+    const liveMockRunner: SmokeCommandRunner = (command, args) => {
+      calls.push({ command, args: [...args] });
+      if (command === "herdr" && args[0] === "--version") {
+        return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "status") {
+        return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "" };
+      }
+      if (command === "patmat" && args[0] === "who") {
+        return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
+        const cwdIdx = args.indexOf("--cwd");
+        capturedCwd = cwdIdx >= 0 ? (args[cwdIdx + 1] ?? "") : "";
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: "cli:tab:create",
+            result: {
+              tab: { tab_id: "w9:t42" },
+              root_pane: { pane_id: "w9:p42" },
+              type: "tab_created",
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
+        computedSha = execFileSync("git", ["rev-parse", "HEAD"], {
+          cwd: capturedCwd,
+          encoding: "utf8",
+        }).trim();
+        return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
+        return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
+        return { ok: true, exitCode: 0, stdout: `git rev-parse HEAD\n${computedSha}\n`, stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
+        return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "notification") {
+        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+      }
+      return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command} ${args.join(" ")}` };
+    };
+
+    try {
+      const liveReport = await runSmokeVerification({
+        outputDir,
+        requireLiveHerdr: true,
+        env: { HERDR_ENV: "1" },
+        liveNotify: true,
+        runner: liveMockRunner,
+      });
+      assert.equal(liveReport.ok, true);
+      assert.equal(
+        liveReport.stages.find((s) => s.stage === "herdr_patmat_live")?.ok,
+        true,
+      );
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.executed, true);
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.paneId, "w9:p42");
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.tabId, "w9:t42");
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.matchedHeadSha, true);
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.tabClosed, true);
+      assert.ok(
+        calls.some(
+          (c) => c.command === "herdr" && c.args[0] === "tab" && c.args[1] === "close" && c.args[2] === "w9:t42",
+        ),
+      );
+      const liveMd = readFileSync(join(outputDir, "smoke-report.md"), "utf8");
+      assert.match(liveMd, /herdr tab create/);
+      assert.match(liveMd, /herdr tab close/);
+      assert.match(liveMd, /zero LLM quota spend/i);
+    } finally {
+      rmSync(outputDir, { recursive: true, force: true });
+    }
+
+    // 4. Guaranteed tab close in finally block even if pane run fails
+    let closedAfterFailure = false;
+    const failedPaneRunReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: (command, args) => {
+        if (command === "herdr" && args[0] === "--version") {
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "status") {
+          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "" };
+        }
+        if (command === "patmat" && args[0] === "who") {
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify({ result: { tab: { tab_id: "w9:t77" }, root_pane: { pane_id: "w9:p77" } } }),
+            stderr: "",
+          };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
+          closedAfterFailure = args[2] === "w9:t77";
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: "pane run failed" };
+      },
+    });
+    assert.equal(closedAfterFailure, true);
+    assert.equal(failedPaneRunReport.ok, false);
+    assert.equal(failedPaneRunReport.herdrProbe.liveTabExercise?.tabClosed, true);
+    assert.equal(failedPaneRunReport.herdrProbe.liveTabExercise?.matchedHeadSha, false);
   });
 });
 
@@ -1659,6 +2359,8 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
           validCfgPath,
           "--worktree-parent",
           tempDir,
+          "--trusted-parent",
+          tempDir,
           "--ack-timeout-ms",
           "500",
           "--reply-timeout-ms",
@@ -1699,6 +2401,8 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
           "--config",
           validCfgPath,
           "--worktree-parent",
+          tempDir,
+          "--trusted-parent",
           tempDir,
           "--json",
         ],

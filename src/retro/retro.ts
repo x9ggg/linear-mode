@@ -53,6 +53,7 @@ const DIGEST_REQUIRED_STRINGS = [
   "specId",
   "specTitle",
   "generatedAt",
+  "integratedBaseSha",
 ] as const;
 const DIGEST_REQUIRED_ARRAYS = [
   "mergedPrs",
@@ -63,6 +64,22 @@ const DIGEST_REQUIRED_ARRAYS = [
   "circuitBreakers",
   "humanQueue",
 ] as const;
+const SPEC_STATUS_SET = new Set<string>([
+  "open_awaiting_human",
+  "open_halted",
+  "closed_accepted",
+]);
+const VERDICT_SET = new Set<string>(["PASS", "FAIL"]);
+const RISK_SEVERITY_SET = new Set<string>(["low", "medium", "high"]);
+const EVIDENCE_STATUS_SET = new Set<string>(["stale", "inaccessible"]);
+const BREAKER_SCOPE_SET = new Set<string>(["ticket", "cli_capability", "run"]);
+const HUMAN_QUEUE_CATEGORY_SET = new Set<string>([
+  "run_halted",
+  "circuit_breaker",
+  "cli_capability_blocked",
+  "inherent_human",
+  "acceptance_pending",
+]);
 const RATCHET_TARGET_SET = new Set<string>(RATCHET_TARGETS);
 const CODE_ACTION_SET = new Set<string>(["fix", "rollback"]);
 const MANDATORY_RATCHET_FIELDS = [
@@ -309,12 +326,91 @@ export function saveAuditDigest(
   return filePath;
 }
 
+function isOneOf(value: unknown, allowed: ReadonlySet<string>): boolean {
+  return typeof value === "string" && allowed.has(value);
+}
+
+function hasRequiredStrings(
+  value: unknown,
+  keys: readonly string[],
+): value is Record<string, unknown> {
+  return isPlainRecord(value) && keys.every((key) => isNonEmptyString(value[key]));
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isStringList(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) => isNonEmptyString(item));
+}
+
+function isMergedPrEntry(item: unknown): boolean {
+  return (
+    hasRequiredStrings(item, ["ticketId", "title", "landedSha"]) &&
+    isPositiveSafeInt(item.prNumber) &&
+    isOneOf(item.reviewVerdict, VERDICT_SET) &&
+    isOneOf(item.verificationVerdict, VERDICT_SET)
+  );
+}
+
+function isHumanQueueEntry(item: unknown): boolean {
+  return (
+    hasRequiredStrings(item, ["itemId", "title", "reason", "recoveryEntryPoint"]) &&
+    isOneOf(item.category, HUMAN_QUEUE_CATEGORY_SET) &&
+    isNonNegativeSafeInt(item.blockingImpact) &&
+    isStringList(item.blockedTicketIds)
+  );
+}
+
+function isDegradationSectionShape(value: unknown): boolean {
+  return (
+    hasRequiredStrings(value, [
+      "transportMode",
+      "host",
+      "effectiveLandingMode",
+      "markdown",
+    ]) &&
+    typeof value.degraded === "boolean" &&
+    Array.isArray(value.missingCapabilities)
+  );
+}
+
+const DIGEST_ARRAY_VALIDATORS: Readonly<
+  Record<(typeof DIGEST_REQUIRED_ARRAYS)[number], (item: unknown) => boolean>
+> = {
+  mergedPrs: isMergedPrEntry,
+  verdictSummaries: (item) =>
+    hasRequiredStrings(item, [
+      "ticketId",
+      "status",
+      "reviewSummary",
+      "verificationSummary",
+    ]),
+  tradeoffs: (item) =>
+    hasRequiredStrings(item, ["ticketId", "topic", "decision", "rationale"]),
+  residualRisks: (item) =>
+    hasRequiredStrings(item, ["summary"]) &&
+    isOneOf(item.severity, RISK_SEVERITY_SET),
+  evidenceIssues: (item) =>
+    hasRequiredStrings(item, ["evidenceRef", "reason"]) &&
+    isOneOf(item.status, EVIDENCE_STATUS_SET),
+  circuitBreakers: (item) =>
+    hasRequiredStrings(item, ["code", "reason"]) &&
+    isOneOf(item.scope, BREAKER_SCOPE_SET),
+  humanQueue: isHumanQueueEntry,
+};
+
 function isAuditDigestShape(raw: unknown): raw is AuditDigest {
   return (
-    isPlainRecord(raw) &&
+    hasRequiredStrings(raw, DIGEST_REQUIRED_STRINGS) &&
     raw.schemaVersion === 1 &&
-    DIGEST_REQUIRED_STRINGS.every((key) => isNonEmptyString(raw[key])) &&
-    DIGEST_REQUIRED_ARRAYS.every((key) => Array.isArray(raw[key]))
+    isOneOf(raw.specStatus, SPEC_STATUS_SET) &&
+    (raw.degradation === undefined || isDegradationSectionShape(raw.degradation)) &&
+    DIGEST_REQUIRED_ARRAYS.every((key) => {
+      const list = raw[key];
+      return Array.isArray(list) && list.every(DIGEST_ARRAY_VALIDATORS[key]);
+    })
   );
 }
 
@@ -378,7 +474,7 @@ function resolveDigestCandidateByRunId(
     return {
       ok: false,
       code: "invalid_query",
-      message: (error as Error).message,
+      message: error instanceof Error ? error.message : String(error),
     };
   }
   const digestPath = getAuditDigestPath(paths);
@@ -1345,6 +1441,66 @@ function writeNewAdrWithOptionalSupersede(
   };
 }
 
+function isAdrSupersededBy(content: string, newAdrFilename: string): boolean {
+  const match = FRONTMATTER_PATTERN.exec(content);
+  if (match === null) {
+    return false;
+  }
+  const lines = match[1]!.split(/\r?\n/).map((line) => line.trim());
+  return (
+    lines.some((line) => /^status:\s*superseded$/i.test(line)) &&
+    lines.includes(`superseded_by: ${newAdrFilename}`)
+  );
+}
+
+function reconcileExistingAdrRatchet(
+  adrDir: string,
+  ratchet: GovernanceRatchetDraft,
+  existingName: string,
+): ApplyRatchetResult {
+  const createdPath = join(adrDir, existingName);
+  if (ratchet.supersedesAdr === undefined) {
+    return {
+      ok: true,
+      changed: false,
+      target: "adr",
+      ratchetId: ratchet.ratchetId,
+      ratchetVersion: ratchet.ratchetVersion,
+      createdPath,
+      newAdrFilename: existingName,
+    };
+  }
+  const loadedOld = loadTargetAdrToSupersede(adrDir, ratchet.supersedesAdr);
+  if (!loadedOld.ok) {
+    return loadedOld;
+  }
+  const { oldAdr } = loadedOld;
+  let changed = false;
+  if (!isAdrSupersededBy(oldAdr.content, existingName)) {
+    const superseded = supersedeAdrFrontmatter(oldAdr.content, existingName);
+    if (!superseded.ok) {
+      return {
+        ok: false,
+        code: "adr_not_accepted",
+        message: superseded.reason,
+      };
+    }
+    writeFileSync(oldAdr.path, superseded.updated, "utf8");
+    changed = true;
+  }
+  return {
+    ok: true,
+    changed,
+    target: "adr",
+    ratchetId: ratchet.ratchetId,
+    ratchetVersion: ratchet.ratchetVersion,
+    createdPath,
+    updatedPath: oldAdr.path,
+    newAdrFilename: existingName,
+    supersededAdrFilename: oldAdr.filename,
+  };
+}
+
 function applyAdrRatchet(
   repoDir: string,
   ratchet: GovernanceRatchetDraft,
@@ -1352,25 +1508,7 @@ function applyAdrRatchet(
   const adrDir = resolve(repoDir, "docs", "adr");
   const existingName = findExistingAdrForRatchet(adrDir, ratchet.ratchetId);
   if (existingName !== undefined) {
-    const supersededName =
-      ratchet.supersedesAdr !== undefined
-        ? basename(ratchet.supersedesAdr)
-        : undefined;
-    return {
-      ok: true,
-      changed: false,
-      target: "adr",
-      ratchetId: ratchet.ratchetId,
-      ratchetVersion: ratchet.ratchetVersion,
-      createdPath: join(adrDir, existingName),
-      newAdrFilename: existingName,
-      ...(supersededName !== undefined
-        ? {
-            updatedPath: join(adrDir, supersededName),
-            supersededAdrFilename: supersededName,
-          }
-        : {}),
-    };
+    return reconcileExistingAdrRatchet(adrDir, ratchet, existingName);
   }
 
   if (ratchet.supersedesAdr !== undefined) {
