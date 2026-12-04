@@ -174,6 +174,7 @@ export interface ReconcilePendingIntentsOptions {
   readonly expectedEpoch: number;
   readonly reconciler: RemoteIntentReconciler;
   readonly holderId?: string;
+  readonly filter?: (intent: PendingIntentRecord) => boolean;
 }
 
 export interface ReconcilePendingIntentsResult {
@@ -421,6 +422,58 @@ function resolvePendingEntry(
   };
 }
 
+function selectPendingEntries(
+  intents: readonly PendingIntentRecord[],
+  filter?: (intent: PendingIntentRecord) => boolean,
+): PendingIntent[] {
+  return intents.filter(
+    (entry): entry is PendingIntent =>
+      entry.status === "pending" && (filter === undefined || filter(entry)),
+  );
+}
+
+function applyPendingResolutions(
+  current: IntentJournal,
+  resolutions: ReadonlyMap<string, RemoteReconcileProbeResult>,
+  expectedEpoch: number,
+  now: string,
+): {
+  readonly updatedIntents: PendingIntentRecord[];
+  readonly result: ReconcilePendingIntentsResult;
+} {
+  const reconciled: ReconciledIntent[] = [];
+  const aborted: AbortedIntent[] = [];
+  let unchangedCount = 0;
+
+  const updatedIntents = current.intents.map((entry): PendingIntentRecord => {
+    const probeResult =
+      entry.status === "pending"
+        ? resolutions.get(entry.idempotencyKey)
+        : undefined;
+    if (!probeResult) {
+      unchangedCount += 1;
+      return entry;
+    }
+    const resolved = resolvePendingEntry(
+      entry as PendingIntent,
+      probeResult,
+      expectedEpoch,
+      now,
+    );
+    if (resolved.status === "reconciled") {
+      reconciled.push(resolved);
+    } else {
+      aborted.push(resolved);
+    }
+    return resolved;
+  });
+
+  return {
+    updatedIntents,
+    result: { reconciled, aborted, unchangedCount },
+  };
+}
+
 export async function reconcilePendingIntents(
   options: ReconcilePendingIntentsOptions,
 ): Promise<ReconcilePendingIntentsResult> {
@@ -431,9 +484,7 @@ export async function reconcilePendingIntents(
     options.holderId,
   );
 
-  const pendingEntries = snapshot.intents.filter(
-    (entry): entry is PendingIntent => entry.status === "pending",
-  );
+  const pendingEntries = selectPendingEntries(snapshot.intents, options.filter);
   if (pendingEntries.length === 0) {
     return {
       reconciled: [],
@@ -460,40 +511,17 @@ export async function reconcilePendingIntents(
     options.expectedEpoch,
     () => {
       const current = loadIntentJournal(options.store);
-      const now = options.store.now();
-      const reconciled: ReconciledIntent[] = [];
-      const aborted: AbortedIntent[] = [];
-      let unchangedCount = 0;
-
-      const updatedIntents = current.intents.map((entry): PendingIntentRecord => {
-        const probeResult =
-          entry.status === "pending"
-            ? resolutions.get(entry.idempotencyKey)
-            : undefined;
-        if (!probeResult) {
-          unchangedCount += 1;
-          return entry;
-        }
-        const resolved = resolvePendingEntry(
-          entry as PendingIntent,
-          probeResult,
-          options.expectedEpoch,
-          now,
-        );
-        if (resolved.status === "reconciled") {
-          reconciled.push(resolved);
-        } else {
-          aborted.push(resolved);
-        }
-        return resolved;
-      });
-
+      const { updatedIntents, result } = applyPendingResolutions(
+        current,
+        resolutions,
+        options.expectedEpoch,
+        options.store.now(),
+      );
       writeJournal(options.store, {
         ...current,
         intents: updatedIntents,
       });
-
-      return { reconciled, aborted, unchangedCount };
+      return result;
     },
     options.holderId,
   );
