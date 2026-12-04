@@ -1,0 +1,184 @@
+export type SingleRoleName = "Coordinator" | "Researcher" | "Implementer";
+export type PanelRoleName = "Reviewer" | "Verifier";
+export type RoleName = SingleRoleName | PanelRoleName;
+
+export type KnownAgentCli =
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "cursor"
+  | "agy"
+  | "grok"
+  | "kimi"
+  | "opencode"
+  | "pi";
+
+export type ReasoningBudget =
+  | "none"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "auto"
+  | "inherit-parent";
+
+export type AfkArgs = "auto" | "inherit-parent" | readonly string[];
+
+export interface ModelTierConfig {
+  readonly cli: string;
+  readonly model: string;
+  readonly reasoningBudget: ReasoningBudget;
+  readonly afkArgs: AfkArgs;
+  readonly vendor?: string;
+  readonly quotaPool?: string;
+}
+
+export interface RoleTierPair {
+  readonly primary: ModelTierConfig;
+  readonly secondary: ModelTierConfig;
+}
+
+export interface PanelSeatConfig extends RoleTierPair {
+  readonly seatId: string;
+}
+
+export interface RolesConfig {
+  readonly Coordinator: RoleTierPair;
+  readonly Researcher: RoleTierPair;
+  readonly Implementer: RoleTierPair;
+  readonly Reviewer: readonly PanelSeatConfig[];
+  readonly Verifier: readonly PanelSeatConfig[];
+}
+
+export type RedLineCategory =
+  | "auth_permissions_secrets"
+  | "destructive_db_migration"
+  | "production_deploy_pipeline"
+  | "breaking_external_api"
+  | "new_paid_dependency";
+
+export type RedLineEnforcement = "allow" | "require_spec" | "always_human";
+
+export interface RedLinePolicy {
+  readonly categoryRules: Readonly<Record<RedLineCategory, RedLineEnforcement>>;
+  readonly absoluteProtectedPaths: readonly string[];
+  readonly customRules: Readonly<Record<string, RedLineEnforcement>>;
+  readonly blockWorkflowChanges: boolean;
+}
+
+export interface RedLinePolicyOverride {
+  readonly categoryRules?: Readonly<
+    Partial<Record<RedLineCategory, RedLineEnforcement>>
+  >;
+  readonly absoluteProtectedPaths?: readonly string[];
+  readonly additionalProtectedPaths?: readonly string[];
+  readonly customRules?: Readonly<Record<string, RedLineEnforcement>>;
+  readonly blockWorkflowChanges?: boolean;
+}
+
+export interface LinearModeConfig {
+  readonly schemaVersion: 1;
+  readonly roles: RolesConfig;
+  readonly redLine: RedLinePolicy;
+  readonly modelAliases: Readonly<Record<string, string>>;
+  readonly cliDefaultModels: Readonly<Record<string, string>>;
+}
+
+export interface RepoConfigOverride {
+  readonly roles?: Readonly<Partial<RolesConfig>>;
+  readonly redLine?: RedLinePolicyOverride;
+  readonly modelAliases?: Readonly<Record<string, string>>;
+  readonly cliDefaultModels?: Readonly<Record<string, string>>;
+}
+
+export interface DetectedCli {
+  readonly cli: string;
+  readonly path: string;
+  readonly version?: string;
+  readonly vendor?: string;
+  readonly defaultModel?: string;
+}
+
+export interface ParentSessionContext {
+  readonly cli: string;
+  readonly model: string;
+  readonly vendor?: string;
+  readonly quotaPool?: string;
+}
+
+export interface ValidationIssue {
+  readonly path: string;
+  readonly message: string;
+}
+
+export type ParseResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly errors: readonly ValidationIssue[] };
+
+export interface RedLineRelaxationViolation {
+  readonly rule: string;
+  readonly globalValue: string;
+  readonly attemptedValue: string;
+  readonly message: string;
+}
+
+export type SetupWarning =
+  | {
+      readonly code: "reviewer_fake_heterogeneity";
+      readonly tier: "primary" | "secondary";
+      readonly effectiveModel: string;
+      readonly seatIds: readonly string[];
+      readonly message: string;
+    }
+  | {
+      readonly code: "same_vendor_or_quota_pool";
+      readonly role: RoleName;
+      readonly seatId?: string;
+      readonly sharedVendor?: string;
+      readonly sharedQuotaPool?: string;
+      readonly message: string;
+    }
+  | {
+      readonly code: "cli_not_installed";
+      readonly role: RoleName;
+      readonly seatId?: string;
+      readonly tier: "primary" | "secondary";
+      readonly cli: string;
+      readonly message: string;
+    };
+
+export type MergeConfigResult =
+  | {
+      readonly ok: true;
+      readonly config: LinearModeConfig;
+      readonly warnings: readonly SetupWarning[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "red_line_relaxation_rejected";
+      readonly requiresStartupGateConfirmation: true;
+      readonly message: string;
+      readonly violations: readonly RedLineRelaxationViolation[];
+    };
+
+export interface IdempotentWriteResult {
+  readonly path: string;
+  readonly changed: boolean;
+  readonly content: string;
+}
+
+export type PlaybookKind =
+  | "feature"
+  | "bug-fix"
+  | "refactoring"
+  | "perf-issue"
+  | "investigation";
+
+export type CircuitBreakerScope = "ticket" | "cli_capability" | "run";
+
+export type AgentLifecycleState =
+  | "idle"
+  | "working"
+  | "blocked"
+  | "done"
+  | "unknown";
