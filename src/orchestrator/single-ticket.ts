@@ -10,7 +10,9 @@ import {
 import type {
   LinearModeConfig,
   ModelTierConfig,
+  ParentSessionContext,
   PlaybookKind,
+  ReasoningBudget,
   RedLineCategory,
   RoleName,
   RoleTierPair,
@@ -296,6 +298,7 @@ export interface RunSingleTicketLoopOptions {
   readonly circuitBreakers?: readonly CircuitBreakerSignal[];
   readonly activeTiers?: Readonly<Partial<Record<RoleName, ModelTierLevel>>>;
   readonly resolveActiveTier?: ActiveTierResolver;
+  readonly parentSession?: ParentSessionContext;
   readonly tierFallback?: SubagentTierFallbackHandler;
   readonly policyVersion?: string;
   readonly nowMs?: () => number;
@@ -883,6 +886,38 @@ function recordBudgetCounterIfEnabled(
   );
 }
 
+function resolveInheritedField(value: string, parentValue: string): string {
+  return value === "inherit-parent" ? parentValue : value;
+}
+
+function resolveTierWithParent(
+  tier: ModelTierConfig,
+  parentSession: ParentSessionContext | undefined,
+): ModelTierConfig {
+  if (parentSession === undefined) {
+    return tier;
+  }
+  return {
+    ...tier,
+    cli: resolveInheritedField(tier.cli, parentSession.cli),
+    model: resolveInheritedField(tier.model, parentSession.model),
+  };
+}
+
+function buildParentCliArgOverrides(
+  parent: ParentSessionContext | undefined,
+): {
+  readonly parentAfkArgs?: readonly string[];
+  readonly parentReasoningBudget?: ReasoningBudget;
+} {
+  return {
+    ...(parent?.afkArgs !== undefined ? { parentAfkArgs: parent.afkArgs } : {}),
+    ...(parent?.reasoningBudget !== undefined
+      ? { parentReasoningBudget: parent.reasoningBudget }
+      : {}),
+  };
+}
+
 function buildTierKey(role: RoleName, seatId: string): string {
   return `${role}:${seatId}`;
 }
@@ -932,13 +967,20 @@ async function attemptSubagentTierFallback(
   if (handler === undefined) {
     return { attempted: false };
   }
+  const resolvedSecondary = resolveTierWithParent(
+    params.pair.secondary,
+    ctx.options.parentSession,
+  );
   const trigger: SubagentTierFallbackTrigger = {
     role: params.role,
     seat: params.seat,
     attempt: params.attempt,
     cwd: params.cwd,
-    primaryTier: params.pair.primary,
-    secondaryTier: params.pair.secondary,
+    primaryTier: resolveTierWithParent(
+      params.pair.primary,
+      ctx.options.parentSession,
+    ),
+    secondaryTier: resolvedSecondary,
     failure: primaryFailure,
   };
   if (handler.shouldFallback !== undefined && !handler.shouldFallback(trigger)) {
@@ -953,7 +995,8 @@ async function attemptSubagentTierFallback(
     role: params.role,
     seat: params.seat,
     attempt: params.attempt,
-    secondaryTier: params.pair.secondary,
+    secondaryTier: resolvedSecondary,
+    ...buildParentCliArgOverrides(ctx.options.parentSession),
     workspaceDir: params.cwd,
     baseRef: ctx.options.snapshot.baseBranch,
     creatorPaneId: ctx.options.creatorPaneId,
@@ -995,13 +1038,17 @@ async function dispatchManagedRole(
     return { ok: false, code: "budget_exceeded", reason: budgetError };
   }
   const tierLevel = resolveRoleTierLevel(ctx, params.role, params.seat);
-  const tier = params.pair[tierLevel];
+  const tier = resolveTierWithParent(
+    params.pair[tierLevel],
+    ctx.options.parentSession,
+  );
   const spec = buildRoleSpawnSpec({
     role: params.role,
     cli: tier.cli,
     model: tier.model,
     afkArgs: tier.afkArgs,
     reasoningBudget: tier.reasoningBudget,
+    ...buildParentCliArgOverrides(ctx.options.parentSession),
     cwd: params.cwd,
     creatorPaneId: ctx.options.creatorPaneId,
     taskTag: {
@@ -1361,10 +1408,13 @@ async function createPrIdempotent(
 }
 
 function buildRequiredSeats(ctx: LoopContext): readonly RequiredSeatSpec[] {
-  const { config } = ctx.options;
+  const { config, parentSession } = ctx.options;
   return [
     ...config.roles.Reviewer.map((seat) => {
-      const active = seat[resolveRoleTierLevel(ctx, "Reviewer", seat.seatId)];
+      const active = resolveTierWithParent(
+        seat[resolveRoleTierLevel(ctx, "Reviewer", seat.seatId)],
+        parentSession,
+      );
       return {
         seatId: seat.seatId,
         role: "Reviewer" as const,
@@ -1373,7 +1423,10 @@ function buildRequiredSeats(ctx: LoopContext): readonly RequiredSeatSpec[] {
       };
     }),
     ...config.roles.Verifier.map((seat) => {
-      const active = seat[resolveRoleTierLevel(ctx, "Verifier", seat.seatId)];
+      const active = resolveTierWithParent(
+        seat[resolveRoleTierLevel(ctx, "Verifier", seat.seatId)],
+        parentSession,
+      );
       return {
         seatId: seat.seatId,
         role: "Verifier" as const,

@@ -1090,6 +1090,11 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         "secondary",
       );
       assert.equal(spawnedSpec?.cwd, wtDir);
+      assert.deepEqual(spawnedSpec?.args, [
+        "--non-interactive",
+        "--reasoning-budget",
+        "medium",
+      ]);
       assert.equal(spawnedSpec?.gitHubWriteTokensStripped, true);
       assert.equal(spawnedSpec?.env.GH_TOKEN, undefined);
       assert.ok(deliveredPrompt.includes("wip.ts"));
@@ -1269,6 +1274,43 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       });
       assert.equal(noBudgetResult.ok, true);
       assert.equal(noBudgetResult.codeFixRoundsPreserved, 0);
+
+      // 3e) Secondary tier with inherit-parent afkArgs and reasoningBudget forwards parentAfkArgs & parentReasoningBudget
+      let inheritedSpec: RoleSpawnSpec | undefined;
+      const inheritedResult = await executeSubagentTierFallback({
+        store: noBudgetStore,
+        expectedEpoch: 1,
+        runId: "run-no-budget",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 3,
+        secondaryTier: {
+          cli: "claude",
+          model: "claude-opus-4-6",
+          reasoningBudget: "inherit-parent",
+          afkArgs: "inherit-parent",
+        },
+        parentAfkArgs: ["--dangerously-skip-permissions"],
+        parentReasoningBudget: "xhigh",
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({
+          onSpawn: (spec) => {
+            inheritedSpec = spec;
+          },
+        }),
+        nowMs: 9_500,
+        mode: { track: "soft", handoff: softHandoff },
+      });
+      assert.equal(inheritedResult.ok, true);
+      assert.deepEqual(inheritedSpec?.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+      ]);
 
       // 4) Coordinator soft handoff bumps leaseEpoch and hands off checkpoint pointer
       let receivedEpoch = 0;

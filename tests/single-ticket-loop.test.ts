@@ -4404,4 +4404,295 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       rmSync(stateRoot, { recursive: true, force: true });
     }
   });
+
+  it("resolves inherit-parent cli, model, afkArgs, and reasoningBudget from parentSession across primary and secondary tier fallback dispatches", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-single-inherit-"));
+    try {
+      const baseSha = "1".repeat(40);
+      const headSha = "2".repeat(40);
+      const baseConfig = makeTestConfig();
+      const inheritTier = {
+        cli: "inherit-parent",
+        model: "inherit-parent",
+        reasoningBudget: "inherit-parent" as const,
+        afkArgs: "inherit-parent" as const,
+      };
+      const config: LinearModeConfig = {
+        ...baseConfig,
+        roles: {
+          ...baseConfig.roles,
+          Researcher: {
+            primary: inheritTier,
+            secondary: baseConfig.roles.Researcher.secondary,
+          },
+          Implementer: {
+            primary: {
+              ...baseConfig.roles.Implementer.primary,
+              cli: "codex",
+              model: "gpt-5.4",
+            },
+            secondary: inheritTier,
+          },
+          Reviewer: [
+            {
+              seatId: "rev-1",
+              primary: inheritTier,
+              secondary: baseConfig.roles.Reviewer[0]!.secondary,
+            },
+          ],
+          Verifier: [
+            {
+              seatId: "ver-1",
+              primary: inheritTier,
+              secondary: baseConfig.roles.Verifier[0]!.secondary,
+            },
+          ],
+        },
+      };
+
+      const paths = resolveRunStatePaths({ runId: "run-inherit-parent", stateRoot });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T16:30:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+
+      const gh = createFakeGh();
+      const { remote } = makeRemoteAdapter(gh, baseSha);
+      const evidencePath = join(paths.evidenceDir, "inherit-ver.log");
+      writeFileSync(evidencePath, "PASS\n", "utf8");
+
+      const spawnedSpecs: RoleSpawnSpec[] = [];
+      let implCalls = 0;
+
+      const res = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha, {
+          executionMode: "candidate_pr_only",
+        }),
+        config,
+        store,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        parentSession: {
+          cli: "claude",
+          model: "claude-opus-4-6",
+          afkArgs: ["--dangerously-skip-permissions"],
+          reasoningBudget: "xhigh",
+        },
+        ticket: {
+          ticketId: "t-inherit",
+          title: "Inherit parent config",
+          body: "Verify inherit-parent propagation",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        tierFallback: {
+          buildMode: ({ cwd }) => ({
+            track: "soft",
+            handoff: {
+              schemaVersion: 1,
+              mode: "soft",
+              pointerOnly: true,
+              runId: "run-inherit-parent",
+              role: "Implementer",
+              ticketId: "t-inherit",
+              fromTier: "primary",
+              toTier: "secondary",
+              reason: "primary exhausted",
+              progressSummary: "Hand off to secondary",
+              nextSteps: ["Finish implementation"],
+              artifactPointers: [],
+              resumeTarget: { kind: "workspace", workspaceRef: cwd },
+              createdAt: "2026-12-04T16:30:00.000Z",
+            },
+          }),
+        },
+        transport: {
+          spawn: (spec) => {
+            spawnedSpecs.push(spec);
+            return {
+              agentId: spec.fullName,
+              fullName: spec.fullName,
+              paneId: `w1:p-${spawnedSpecs.length}`,
+              creatorPaneId: spec.creatorPaneId,
+            };
+          },
+          sendTask: () => ({ askId: `ask-${spawnedSpecs.length}` }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/t-inherit.md",
+                  interfaceDesignSummary: "Clean interface",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              implCalls += 1;
+              if (implCalls === 1) {
+                return {
+                  completed: false,
+                  timedOut: false,
+                  state: "blocked",
+                  error: "primary quota hit",
+                };
+              }
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: "ticket/t-inherit",
+                  headSha,
+                  changeset: [{ path: "src/app.ts", status: "modified" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "implement", reason: "done" }],
+                }),
+              };
+            }
+            if (handle.fullName.includes(":rev-1:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId: "run-inherit-parent",
+                  ticketId: "t-inherit",
+                  round: 1,
+                  headSha,
+                  seatId: "rev-1",
+                  role: "Reviewer",
+                  verdict: "PASS",
+                  summary: "Looks good",
+                  defects: [],
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId: "run-inherit-parent",
+                ticketId: "t-inherit",
+                round: 1,
+                headSha,
+                seatId: "ver-1",
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "Tests pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: headSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidencePath] },
+                  ],
+                },
+              }),
+            };
+          },
+        },
+        remote,
+        workspace: {
+          repoDir: "/tmp/mock-inherit-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: "/tmp/wt-inherit",
+            branchName: "ticket/t-inherit",
+            registeredWorktree: { runId: "run-inherit-parent", worktreePath: "/tmp/wt-inherit" },
+          }),
+          prepareVerifierCheckout: ({ headSha: sha }) => ({
+            cwd: "/tmp/ver-inherit",
+            checkoutState: {
+              checkoutSha: sha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        },
+        toolProbe: { isInstalled: () => true },
+      });
+
+      assert.equal(res.status, "candidate_pr_ready");
+
+      // Researcher (primary inherit-parent)
+      const resSpec = spawnedSpecs.find((s) => s.role === "Researcher")!;
+      assert.equal(resSpec.cli, "claude");
+      assert.equal(resSpec.model, "claude-opus-4-6");
+      assert.deepEqual(resSpec.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+      ]);
+
+      // Implementer attempt 1 (explicit codex/gpt-5.4 must NOT be overwritten)
+      const implSpecs = spawnedSpecs.filter((s) => s.role === "Implementer");
+      assert.equal(implSpecs.length, 2);
+      assert.equal(implSpecs[0]!.cli, "codex");
+      assert.equal(implSpecs[0]!.model, "gpt-5.4");
+
+      // Implementer attempt 2 (secondary tier fallback inherit-parent)
+      assert.equal(implSpecs[1]!.cli, "claude");
+      assert.equal(implSpecs[1]!.model, "claude-opus-4-6");
+      assert.deepEqual(implSpecs[1]!.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+      ]);
+
+      // Reviewer (inherit-parent + read-only sandbox for resolved claude CLI)
+      const revSpec = spawnedSpecs.find((s) => s.role === "Reviewer")!;
+      assert.equal(revSpec.cli, "claude");
+      assert.equal(revSpec.model, "claude-opus-4-6");
+      assert.deepEqual(revSpec.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+        "--permission-mode",
+        "plan",
+      ]);
+
+      // Verifier (inherit-parent)
+      const verSpec = spawnedSpecs.find((s) => s.role === "Verifier")!;
+      assert.equal(verSpec.cli, "claude");
+      assert.equal(verSpec.model, "claude-opus-4-6");
+      assert.deepEqual(verSpec.args, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        "xhigh",
+      ]);
+
+      // Run Ledger requiredSeats recorded resolved cli & model (never literal "inherit-parent")
+      const ledger = loadRunLedger(store);
+      assert.deepEqual(
+        ledger.rounds[0]!.contract.requiredSeats.map((s) => ({
+          seatId: s.seatId,
+          cli: s.cli,
+          model: s.model,
+        })),
+        [
+          { seatId: "rev-1", cli: "claude", model: "claude-opus-4-6" },
+          { seatId: "ver-1", cli: "claude", model: "claude-opus-4-6" },
+        ],
+      );
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
 });
