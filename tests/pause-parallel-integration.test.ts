@@ -1315,6 +1315,70 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
     assert.equal(exhausted.tickets[0]?.status, "human_queue");
     assert.ok(exhausted.tickets[0]?.humanReason?.includes("Exceeded max"));
   });
+
+  it("marks cli_capability breaker tickets as circuit_breaker in parallel mode without infinite re-dispatch loops", async () => {
+    const dispatchCounts = new Map<string, number>();
+    const result = await runParallelFrontier({
+      runId: "run-parallel-cli-cap-no-loop",
+      tickets: [
+        makeParallelTicket("CAP-1", { touchedAreas: ["src/a"] }),
+        makeParallelTicket("CAP-2", { touchedAreas: ["src/b"] }),
+      ],
+      baseBranch: "main",
+      initialBaseSha: SHA_BASE_1,
+      maxParallelTickets: 2,
+      allocateWorktree: ({ ticketId }) => ({
+        worktreePath: `/tmp/wt-cap/${ticketId}`,
+        branchName: `ticket/${ticketId}`,
+      }),
+      executeWorktreeTask: async ({ ticket, worktree }) => {
+        const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
+        dispatchCounts.set(ticket.ticketId, count);
+        if (count > 2) {
+          throw new Error(`INFINITE_REDISPATCH_LOOP for ${ticket.ticketId}`);
+        }
+        if (ticket.ticketId === "CAP-1") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-cli-cap-1",
+              scope: "cli_capability",
+              code: "cli_binary_broken",
+              cli: "grok",
+              reason: "grok CLI capability unavailable",
+              triggeredAt: "2026-12-04T15:30:00Z",
+              ticketId: "CAP-1",
+            },
+            recoveryEntryPoint: "Fix grok CLI then resume CAP-1",
+            prNumber: 610,
+          };
+        }
+        return {
+          status: "ready_to_merge",
+          prNumber: 611,
+          headBranch: worktree.branchName,
+          headSha: SHA_HEAD_1,
+          reviewSummary: "PASS",
+          verificationSummary: "PASS",
+        };
+      },
+      landVerifiedPr: async ({ prNumber }) => ({
+        status: "merged",
+        prNumber,
+        landedSha: SHA_LANDED_1,
+      }),
+    });
+
+    assert.equal(result.status, "completed");
+    assert.equal(dispatchCounts.get("CAP-1"), 1);
+    assert.equal(dispatchCounts.get("CAP-2"), 1);
+    const cap1 = result.tickets.find((t) => t.ticketId === "CAP-1");
+    const cap2 = result.tickets.find((t) => t.ticketId === "CAP-2");
+    assert.equal(cap1?.status, "circuit_breaker");
+    assert.equal(cap1?.humanReason, "grok CLI capability unavailable");
+    assert.equal(cap1?.prNumber, 610);
+    assert.equal(cap2?.status, "completed");
+  });
 });
 
 function makeFrozenSnapshot(
@@ -2340,5 +2404,83 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     assert.equal(dequeued.mergeResult.status, "queued");
     assert.equal(dequeued.reconciliation?.status, "dequeued");
     assert.equal(loadIntentJournal(dqStore).intents[0]?.status, "aborted");
+  });
+
+  it("marks cli_capability breaker child tickets as circuit_breaker in integration-branch mode without infinite re-dispatch loops", async () => {
+    const { store } = createTempStore("run-int-branch-cli-cap");
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-cli-cap");
+    const dispatchCounts = new Map<string, number>();
+
+    const result = await runIntegrationBranchMode({
+      runId: "run-int-branch-cli-cap",
+      store,
+      expectedEpoch: 1,
+      snapshot,
+      landingStrategy: "spec_integration_branch",
+      acceptanceCriteria: [
+        { id: "ac-1", description: "Child 1" },
+        { id: "ac-2", description: "Child 2" },
+      ],
+      tickets: [
+        makeParallelTicket("IC-1", { acceptanceCriteriaIds: ["ac-1"] }),
+        makeParallelTicket("IC-2", { acceptanceCriteriaIds: ["ac-2"] }),
+      ],
+      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+        branchName: integrationBranch,
+        headSha: baseSha,
+      }),
+      executeChildTicket: ({ ticket, targetBranch }) => {
+        const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
+        dispatchCounts.set(ticket.ticketId, count);
+        if (count > 2) {
+          throw new Error(`INFINITE_REDISPATCH_LOOP for ${ticket.ticketId}`);
+        }
+        if (ticket.ticketId === "IC-1") {
+          return {
+            status: "circuit_breaker",
+            breaker: {
+              id: "cb-int-cli-cap",
+              scope: "cli_capability",
+              code: "cli_trust_blocked",
+              cli: "grok",
+              reason: "grok CLI trust prompt blocked",
+              triggeredAt: "2026-12-04T15:31:00Z",
+              ticketId: "IC-1",
+            },
+            prNumber: 790,
+          };
+        }
+        return {
+          status: "merged_to_integration",
+          prNumber: 791,
+          targetBranch,
+          headSha: SHA_HEAD_1,
+          landedSha: SHA_LANDED_1,
+        };
+      },
+      runIntegratedAcceptance: () => {
+        throw new Error("acceptance must not run while IC-1 is incomplete");
+      },
+      prepareFinalIntegrationPr: () => {
+        throw new Error("main PR must not open while IC-1 is incomplete");
+      },
+      remote: {
+        getPullRequest: () => undefined,
+        mergePullRequest: () => ({ ok: false, error: "never" }),
+        getMergeStatus: () => undefined,
+      },
+    });
+
+    assert.equal(result.status, "blocked_incomplete_children");
+    assert.equal(result.mainBranchMerged, false);
+    assert.equal(dispatchCounts.get("IC-1"), 1);
+    assert.equal(dispatchCounts.get("IC-2"), 1);
+    assert.deepEqual(result.incompleteTicketIds, ["IC-1"]);
+    const ic1 = result.tickets.find((t) => t.ticketId === "IC-1");
+    assert.equal(ic1?.status, "circuit_breaker");
+    assert.equal(ic1?.humanReason, "grok CLI trust prompt blocked");
+    assert.equal(ic1?.prNumber, 790);
   });
 });

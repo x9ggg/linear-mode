@@ -495,7 +495,7 @@ function applyNonMergeChildOutcome(
     roleRoutings,
   );
   state.breakerState = evaluated.nextState;
-  if (evaluated.scope === "ticket") {
+  if (evaluated.scope !== "run") {
     state.ticketMap.set(ticket.ticketId, {
       ...ticket,
       status: "circuit_breaker",
