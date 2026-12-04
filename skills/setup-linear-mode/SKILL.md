@@ -1,0 +1,59 @@
+---
+name: setup-linear-mode
+description: Initialize and validate Linear Mode configuration across 5 Roles with Primary and Secondary Model Tiers, global defaults, per-repo Red Line tightening overrides, and static self-checks for fake heterogeneity and shared vendor/quota pools.
+---
+
+# `/setup-linear-mode`
+
+Configure **Linear Mode** once globally and optionally refine per-repository overrides without weakening global **Red Line** protections.
+
+All domain terms follow `GLOSSARY.md` (`Role`, `Coordinator`, `Researcher`, `Implementer`, `Reviewer`, `Verifier`, `Model Tier`, `Red Line`, `Preflight`, `Human Queue`).
+
+## Step 1: Probe Installed Agent CLIs
+
+1. Probe the local machine for installed Agent CLIs (`claude`, `codex`, `gemini`, `agy`, `grok`, `cursor`, `kimi`, `opencode`, `pi`, plus any user-supplied CLI names) using `detectInstalledClis` (`src/adapters/cli-probe.ts`).
+2. Never invoke live model calls or consume API quota during setup probing; only verify executable availability and `--version`.
+3. If zero Agent CLIs are detected and no explicit configuration is supplied, stop and tell the user which CLI to install before continuing.
+
+## Step 2: Configure the 5 Roles & Dual Model Tiers
+
+Configure all 5 **Roles**, each with both a **Primary Tier** and a **Secondary Tier**:
+
+- `Coordinator`: global orchestration, ticket splitting, health monitoring, **Circuit Breaker** & **Audit Digest**
+- `Researcher`: read-only codebase/docs exploration and interface design notes
+- `Implementer`: isolated worktree TDD implementation and review/verification fix cycles
+- `Reviewer`: heterogeneous array of `PanelSeatConfig` (`seatId`, `primary`, `secondary`); array length controls the number of parallel blind **Review** seats
+- `Verifier`: array of 1+ `PanelSeatConfig` seats executing clean-environment runtime **Verification**
+
+Each **Model Tier** defines:
+- `cli`: concrete CLI identifier (e.g. `claude`, `codex`, `agy`, `grok`), `"auto"`, or `"inherit-parent"`
+- `model`: concrete model identifier, `"auto"`, or `"inherit-parent"`
+- `reasoningBudget`: `"none" | "low" | "medium" | "high" | "xhigh" | "auto" | "inherit-parent"`
+- `afkArgs`: `"auto"`, `"inherit-parent"`, or an explicit `string[]` of non-interactive AFK CLI flags
+- `vendor` (optional): explicit provider override for cross-vendor checks
+- `quotaPool` (optional): explicit shared billing/rate-limit pool identifier
+
+## Step 3: Global Defaults & Per-Repo Overrides (Red Line Guard)
+
+- Persist the global default configuration (e.g. `~/.config/linear-mode/config.json`) and optional per-repository override (e.g. `.linear-mode/config.json`).
+- Merge global + per-repo configuration through `mergeConfigs` (`src/config/setup.ts`):
+  - Per-repo overrides may replace individual **Roles**, add `modelAliases` / `cliDefaultModels`, and **tighten** the global **Red Line** (`allow -> require_spec -> always_human`, add `absoluteProtectedPaths` / `additionalProtectedPaths`, enable `blockWorkflowChanges`, or add/tighten `customRules`).
+  - Any per-repo attempt to **relax** a global **Red Line** rule (lowering category/custom enforcement, removing a globally protected path, or disabling `blockWorkflowChanges`) is **rejected by default** with a structured list of violated rules stating that explicit confirmation at the **Linear Mode** Startup Gate is required.
+
+## Step 4: Static Self-Checks
+
+Before writing configuration to disk, run `evaluateConfigWarnings`:
+
+1. **Reviewer Fake Heterogeneity (`reviewer_fake_heterogeneity`)**: resolve `inherit-parent`, `auto` CLI default models, and `modelAliases` (including cross-CLI identical models). Warn whenever 2+ `Reviewer` seats map to the same effective model on either `primary` or `secondary` tiers.
+2. **Same Vendor or Quota Pool (`same_vendor_or_quota_pool`)**: warn whenever a **Role** (or panel seat) configures its Primary and Secondary **Model Tiers** on the same vendor (explicit or inferred) or the same `quotaPool`.
+3. **Missing Installed CLI (`cli_not_installed`)**: warn whenever a concrete configured CLI was not detected locally during probing.
+
+Present all warnings clearly to the developer so they can adjust tiers before running `/linear-mode`.
+
+## Step 5: Idempotent Persistence
+
+Write validated configuration via `saveConfigIdempotent` (`src/config/setup.ts`):
+- Serialize canonically with sorted keys and a trailing newline.
+- If the existing file is already byte-identical, leave disk untouched (`changed: false`).
+- Otherwise write to a sibling temporary file and atomically rename (`changed: true`).
+- Re-running `/setup-linear-mode` with the same inputs must produce zero file diff.
