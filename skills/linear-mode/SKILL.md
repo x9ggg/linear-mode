@@ -1,6 +1,6 @@
 ---
 name: linear-mode
-description: Launch unattended Linear Mode delivery from a finalized Spec by running zero-side-effect Preflight probes, locking an immutable Startup Gate snapshot, running reviewless machine-validated Spec splitting, executing paginated Push-Right multi-Ticket scheduling (with optional conflict-free parallel frontier, serialized Verification lock, ADR-0002 Spec integration branch mode, and human-initiated pause/resume drift Reconcile), 3-tier Circuit Breakers, Herdr + patmat layered trust, ub-mode discipline, blind Review/Verification, SHA-bound Merge Gate landing, redacted Audit Digest + Herdr notification, and Spec-level cross-ticket acceptance closeout.
+description: Launch unattended Linear Mode delivery from a finalized Spec by running zero-side-effect Preflight probes, locking an immutable Startup Gate snapshot (including Capability Matrix enforcement), running reviewless machine-validated Spec splitting, executing paginated Push-Right multi-Ticket scheduling (with optional conflict-free parallel frontier, serialized Verification lock, ADR-0002 Spec integration branch mode, human-initiated pause/resume drift Reconcile, dual-tier Soft/Hard Handoff degradation + Run Watchdog Lease Epoch takeover, and non-Herdr host-native fallback), 3-tier Circuit Breakers, Herdr + patmat layered trust, ub-mode discipline, blind Review/Verification, SHA-bound Merge Gate landing, redacted Audit Digest + Herdr notification, and Spec-level cross-ticket acceptance closeout.
 ---
 
 # `/linear-mode`
@@ -153,3 +153,32 @@ Apply ADR-0002 Exception #1 through `src/orchestrator/integration-branch.ts`:
 - **Startup Gate Authorization Only (`createIntegrationBranchPlan`)**: Activate ONLY when the frozen Startup Gate snapshot explicitly authorizes `integrationBranchMode: "spec_integration_branch"` (all-or-nothing **Spec**). Reject activation under default `per_ticket_pr` runs and require an integration branch name distinct from the default branch.
 - **Child Landing Isolation (`runIntegrationBranchMode`)**: Land every child **Ticket** after independent **Review** and **Verification** via **Merge Gate** strictly into the single `integration/<spec>` branch—never directly into the default main branch.
 - **Final Default-Branch Merge Gate (`executeFinalIntegrationMerge`)**: Reject any attempt to merge into the default branch while any child **Ticket** or required human item remains unfinished or before integrated cross-**Ticket** acceptance passes with 100% criterion evidence on the exact integration branch `HEAD` SHA. Once all children land and integrated acceptance passes, execute the final deterministic SHA-bound **Merge Gate** (`--squash --match-head-commit`) into the default branch and reconcile remote `MERGED` status + landed SHA.
+
+## Step 13: Dual-Tier Degradation, Dual-Track Handoff & Run Watchdog Takeover
+
+Protect long unattended runs against quota, rate-limit, and context-window exhaustion across all **Role**s via `src/resilience/health.ts`, `src/resilience/handoff.ts`, and `src/resilience/watchdog.ts`:
+
+1. **CLI-Specific Health Detection (`classifyAgentHealth`, `detectSoftWarning`, `detectHardExhaustion`)**:
+   - Distinguish genuine CLI quota, rate-limit, context exhaustion, and stalled-turn timeouts from target application/test HTTP 429 or slow-test logs so normal test output never causes false degradation.
+2. **Track A — Active Soft Handoff (`createSoftHandoff`, `executeSubagentTierFallback`, `executeCoordinatorSoftHandoff`)**:
+   - When a Primary **Model Tier** emits a soft quota or context-window warning while still able to output, generate a bounded, redacted, pointer-only **Handoff** package (state summary + external artifact pointers—never raw transcript dumps) and transition cleanly to the Secondary **Model Tier** while preserving `codeFixRounds`.
+3. **Track B — External Hard Takeover Handoff (`inspectWorkspaceGitState`, `collectInFlightPendingIntents`, `synthesizeHardTakeoverHandoff`)**:
+   - When a Primary **Model Tier** hard-exhausts silently or mid-turn, isolate the old writer first (`patmat dismiss` -> recorded `pane_id` close -> fresh isolated worktree fallback), synthesize a pointer-only **Handoff** directly from workspace Git state, external **Run Checkpoint**, and `pending_intent` journal, and resume on the Secondary **Model Tier**.
+4. **Run-Scoped Run Watchdog & `lease_epoch` Takeover (`runCoordinatorWatchdog`, `reclaimOrphanedSubagent`)**:
+   - Run the lightweight **Run Watchdog** strictly for the duration of the single run (never as a permanent daemon). On Primary **Coordinator** hard exhaustion, atomically increment **Lease Epoch** (`lease_epoch`) in **Run Checkpoint** so any resurrected old Primary is deterministically fenced out of external writes and **Merge Gate**, reclaim orphaned subagents safely, and hand off to the Secondary **Coordinator**.
+   - If the Secondary **Coordinator** also exhausts or is unavailable, persist a recoverable `paused` **Run Checkpoint**, emit **exactly one** Herdr notification (`sound: "request"`), and exit with zero respawn loops.
+
+## Step 14: Multi-Host Config Sync & Non-Herdr Host-Native Fallback
+
+Keep **Linear Mode** portable outside Herdr without weakening safety boundaries via `src/adapters/host-sync.ts`, `src/dispatch/native-fallback.ts`, `src/preflight/gate.ts`, and `src/audit/digest.ts` (full protocol in `adapters/native-fallback.md`):
+
+1. **Multi-Host Adapter Sync (`syncHostAdapters`, wired via `runSetupLinearMode` & `linear-mode sync-hosts`)**:
+   - Deterministically and idempotently render host-native rule and 5-**Role** config artifacts for `claude-code`, `cursor`, and `agent-skills` from the validated effective configuration.
+2. **Automatic Transport Detection (`detectTransportMode`)**:
+   - Use Herdr + `patmat` (`herdr-patmat`, `degraded: false`) whenever `HERDR_ENV=1`. Automatically switch to `host-native-subagent` (`degraded: true`) outside Herdr, classifying `claude-code`, `cursor`, `agent-skills`, or fail-closed `generic`.
+3. **Startup Gate Capability Matrix Declaration (`buildCapabilityMatrix`, `buildStartupGatePrompt`, `freezeRunSnapshot`)**:
+   - Declare all 5 provable capabilities (`crossVendorBlindReview`, `readOnlySandbox`, `paneHardExhaustionTakeover`, `independentProcessCancel`, `worktreeIsolation`) at the Startup Gate and freeze `capabilityMatrix` onto `FrozenRunSnapshot`.
+4. **Hard `candidate_pr_only` -> Human Queue Enforcement (`evaluateAutoMergeEligibility`, `routeCandidatePrForFallback`, `freezeRunSnapshot`)**:
+   - Whenever any auto-merge prerequisite (`crossVendorBlindReview`, `paneHardExhaustionTakeover`, or `independentProcessCancel`) is missing, `freezeRunSnapshot` deterministically refuses `full_auto` even if requested (`capability_matrix_blocks_full_auto`), enforces `candidate_pr_only`, and routes every verified candidate PR into the **Human Queue**.
+5. **Redacted Audit Digest Degradation Reporting (`buildDegradedAuditSection`, `buildAuditDigest`, `formatAuditDigestMarkdown`)**:
+   - Persist redacted transport mode, host, missing capabilities, auto-merge refusal rationale, and routed candidate PRs directly on `AuditDigest.degradation` and render `## Transport Mode & Degradation Summary` in Markdown. See `adapters/native-fallback.md` for complete transport and redaction guarantees.

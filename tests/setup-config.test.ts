@@ -1313,6 +1313,80 @@ describe("End-to-end /setup-linear-mode flow & idempotent persistence", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("syncs multi-host adapter files idempotently when targetHosts and repoRoot are provided, and validates host sync inputs", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-setup-hosts-"));
+    try {
+      const probe = createFakeCliProbe({
+        claude: { path: "/usr/bin/claude", version: "1.0.0" },
+        codex: { path: "/usr/bin/codex", version: "0.9.0" },
+      });
+
+      const first = await runSetupLinearMode({
+        cliProbe: probe,
+        repoRoot: tempDir,
+        targetHosts: ["cursor", "claude-code"],
+        repoOverrideInput: {
+          redLine: { additionalProtectedPaths: ["deploy/**"] },
+        },
+      });
+      assert.equal(first.ok, true);
+      if (!first.ok) return;
+      assert.ok(first.hostSync);
+      assert.deepEqual(first.hostSync.hosts, ["claude-code", "cursor"]);
+      assert.equal(first.hostSync.changed, true);
+      assert.equal(first.hostSync.files.length, 4);
+      assert.equal(existsSync(join(tempDir, ".claude/linear-mode-rules.md")), true);
+      assert.equal(existsSync(join(tempDir, ".cursor/rules/linear-mode.mdc")), true);
+      assert.match(
+        readFileSync(join(tempDir, ".claude/linear-mode-rules.md"), "utf8"),
+        /deploy\/\*\*/,
+      );
+
+      // Repeat with identical effective config -> idempotent hostSync.changed === false
+      const repeat = await runSetupLinearMode({
+        cliProbe: probe,
+        repoRoot: tempDir,
+        targetHosts: ["claude-code", "cursor"],
+        repoOverrideInput: {
+          redLine: { additionalProtectedPaths: ["deploy/**"] },
+        },
+      });
+      assert.equal(repeat.ok, true);
+      if (!repeat.ok) return;
+      assert.equal(repeat.hostSync?.changed, false);
+
+      // Omitting repoRoot (or passing blank) when targetHosts is specified -> validation_failed
+      for (const badRoot of [undefined, "   "]) {
+        const missingRoot = await runSetupLinearMode({
+          cliProbe: probe,
+          targetHosts: ["claude-code"],
+          ...(badRoot !== undefined ? { repoRoot: badRoot } : {}),
+        });
+        assert.equal(missingRoot.ok, false);
+        if (!missingRoot.ok) {
+          assert.equal(missingRoot.reason, "validation_failed");
+          assert.ok(missingRoot.errors.some((e) => e.path === "repoRoot"));
+        }
+      }
+
+      // Unsupported or empty targetHosts -> validation_failed cleanly
+      for (const badHosts of [[], ["unknown-host"]]) {
+        const invalidHost = await runSetupLinearMode({
+          cliProbe: probe,
+          repoRoot: tempDir,
+          targetHosts: badHosts,
+        });
+        assert.equal(invalidHost.ok, false);
+        if (!invalidHost.ok) {
+          assert.equal(invalidHost.reason, "validation_failed");
+          assert.ok(invalidHost.errors.some((e) => e.path === "targetHosts"));
+        }
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 

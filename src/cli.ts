@@ -1,10 +1,20 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type CliProbe, createLocalCliProbe } from "./adapters/cli-probe.ts";
+import { syncHostAdapters } from "./adapters/host-sync.ts";
 import { formatAuditDigestMarkdown } from "./audit/digest.ts";
 import { loadConfigFile, runSetupLinearMode } from "./config/setup.ts";
 import type { LinearModeConfig } from "./domain/types.ts";
-import { isNonEmptyString } from "./ledger/ledger.ts";
+import {
+  type CiGateConfig,
+  type CircuitBreakerSignal,
+  evaluateMergeGate,
+  type EvaluateMergeGateResult,
+  type MergeGateCandidate,
+  type MergeGateRedLineInput,
+  type PullRequestSnapshot,
+} from "./gate/merge-gate.ts";
+import { isNonEmptyString, isPositiveSafeInt } from "./ledger/ledger.ts";
 import {
   type CliProbeTransport,
   createEnvCredentialProbe,
@@ -23,6 +33,7 @@ import {
   loadAuditDigestFile,
   loadRetroContext,
 } from "./retro/retro.ts";
+import { createCheckpointStore, isPlainRecord } from "./state/checkpoint.ts";
 import { resolveRunStatePaths } from "./state/paths.ts";
 
 export interface CliPreflightDeps {
@@ -41,6 +52,7 @@ export interface CliIo {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly cliProbe?: CliProbe;
   readonly preflightDeps?: CliPreflightDeps;
+  readonly readTextFile?: (filePath: string) => string;
 }
 
 export interface CliResult {
@@ -74,8 +86,12 @@ export function formatCliHelp(): string {
     "Commands:",
     "  setup          Detect CLIs and generate/validate 5-Role configuration",
     "                 [--global-config <path>] [--repo-config <path>] [--override <json>] [--json]",
+    "  sync-hosts     Sync deterministic host-native rules and 5-Role configs",
+    "                 --config <json> --repo-root <dir> --hosts <csv> [--json]",
     "  preflight      Run zero-side-effect Preflight checks",
-    "                 --repo-id <id> --config <json> --worktree-parent <dir> [--repo-dir <dir>] [--base-branch <branch>] [--ack-timeout-ms <ms>] [--reply-timeout-ms <ms>] [--json]",
+    "                 --repo-id <id> --config <json> --worktree-parent <dir> --trusted-parent <dir> [--repo-dir <dir>] [--base-branch <branch>] [--ack-timeout-ms <ms>] [--reply-timeout-ms <ms>] [--json]",
+    "  merge-gate     Evaluate deterministic SHA-bound Merge Gate against local checkpoint & Run Ledger",
+    "                 --input <json> [--state-root <dir>] [--json]",
     "  audit-digest   Render redacted Audit Digest Markdown or JSON",
     "                 (--input <json> | --state-root <dir> --run-id <id>) [--json]",
     "  retro          Load /linear-retro inspection context & redacted evidence",
@@ -109,15 +125,26 @@ function parseFlags(args: readonly string[]): ParseFlagsResult {
   return { ok: true, parsed: { values, booleans } };
 }
 
+function formatUnknownError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function defaultReadTextFile(filePath: string): string {
+  return readFileSync(filePath, "utf8");
+}
+
 function readJsonArgFile(
   filePath: string,
+  io: CliIo,
 ):
   | { readonly ok: true; readonly data: unknown }
   | { readonly ok: false; readonly error: string } {
+  const reader =
+    io.readTextFile !== undefined ? io.readTextFile : defaultReadTextFile;
   try {
-    return { ok: true, data: JSON.parse(readFileSync(filePath, "utf8")) as unknown };
+    return { ok: true, data: JSON.parse(reader(filePath)) as unknown };
   } catch (error) {
-    const detail = (error as Error).message;
+    const detail = formatUnknownError(error);
     return {
       ok: false,
       error: `Failed to read JSON file "${filePath}": ${detail}`,
@@ -127,17 +154,18 @@ function readJsonArgFile(
 
 function loadOptionalOverride(
   overridePath: string | undefined,
+  io: CliIo,
 ):
   | { readonly ok: true; readonly data?: unknown }
   | { readonly ok: false; readonly error: string } {
   if (overridePath === undefined) {
     return { ok: true };
   }
-  return readJsonArgFile(overridePath);
+  return readJsonArgFile(overridePath, io);
 }
 
 async function handleSetup(flags: ParsedFlags, io: CliIo): Promise<CliResult> {
-  const override = loadOptionalOverride(flags.values.get("--override"));
+  const override = loadOptionalOverride(flags.values.get("--override"), io);
   if (!override.ok) {
     io.stderr(`${override.error}\n`);
     return { exitCode: 1, command: "setup" };
@@ -170,12 +198,42 @@ interface PreflightParsedArgs {
   readonly repoId: string;
   readonly config: LinearModeConfig;
   readonly worktreeParentDir: string;
+  readonly worktreeParentProbe: PreflightWorktreeParentProbe;
   readonly repoDir: string;
   readonly baseBranch: string;
   readonly ackTimeoutMs: number;
   readonly replyTimeoutMs: number;
   readonly deps: CliPreflightDeps;
   readonly cliTransport: CliProbeTransport;
+}
+
+function parseCsvList(raw: string): readonly string[] {
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== "");
+}
+
+function resolveWorktreeParentProbe(
+  flags: ParsedFlags,
+  deps: CliPreflightDeps,
+):
+  | { readonly ok: true; readonly probe: PreflightWorktreeParentProbe }
+  | { readonly ok: false; readonly error: string } {
+  if (deps.worktreeParentProbe !== undefined) {
+    return { ok: true, probe: deps.worktreeParentProbe };
+  }
+  const trustedRaw = flags.values.get("--trusted-parent");
+  const trustedParents =
+    trustedRaw !== undefined ? parseCsvList(trustedRaw) : [];
+  if (trustedParents.length === 0) {
+    return {
+      ok: false,
+      error:
+        "Missing required flag --trusted-parent <dir> for live worktree parent verification (or inject preflightDeps.worktreeParentProbe)",
+    };
+  }
+  return { ok: true, probe: createFsWorktreeParentProbe(trustedParents) };
 }
 
 function parseNumberFlag(
@@ -238,6 +296,10 @@ function parsePreflightArgs(
       error: "Preflight requires an active CLI probe transport (Herdr + patmat)",
     };
   }
+  const worktreeProbe = resolveWorktreeParentProbe(flags, deps);
+  if (!worktreeProbe.ok) {
+    return worktreeProbe;
+  }
   const repoDirFlag = flags.values.get("--repo-dir");
   const fallbackCwd = io.cwd !== undefined ? io.cwd : process.cwd();
   const baseBranchFlag = flags.values.get("--base-branch");
@@ -247,6 +309,7 @@ function parsePreflightArgs(
       repoId: req.repoId,
       config: parsedConfig.value,
       worktreeParentDir: req.worktreeParentDir,
+      worktreeParentProbe: worktreeProbe.probe,
       repoDir: repoDirFlag !== undefined ? repoDirFlag : fallbackCwd,
       baseBranch: baseBranchFlag !== undefined ? baseBranchFlag : "main",
       ackTimeoutMs: parseNumberFlag(flags, "--ack-timeout-ms", 5000),
@@ -280,6 +343,7 @@ function buildLocalProbes(
   cwd: string,
   env: Readonly<Record<string, string | undefined>>,
   deps: CliPreflightDeps,
+  worktreeParentProbe: PreflightWorktreeParentProbe,
 ): {
   readonly credentialProbe: PreflightCredentialProbe;
   readonly skillProbe: PreflightSkillProbe;
@@ -294,10 +358,7 @@ function buildLocalProbes(
       deps.skillProbe !== undefined
         ? deps.skillProbe
         : createFsSkillProbe([join(cwd, "skills")]),
-    worktreeParentProbe:
-      deps.worktreeParentProbe !== undefined
-        ? deps.worktreeParentProbe
-        : createFsWorktreeParentProbe([]),
+    worktreeParentProbe,
   };
 }
 
@@ -313,7 +374,12 @@ async function handlePreflight(
   const cwd = io.cwd !== undefined ? io.cwd : process.cwd();
   const env = io.env !== undefined ? io.env : process.env;
   const remoteProbes = buildRemoteProbes(parsed.args.repoDir, parsed.args.deps);
-  const localProbes = buildLocalProbes(cwd, env, parsed.args.deps);
+  const localProbes = buildLocalProbes(
+    cwd,
+    env,
+    parsed.args.deps,
+    parsed.args.worktreeParentProbe,
+  );
   const report = await runPreflight({
     repoId: parsed.args.repoId,
     baseBranch: parsed.args.baseBranch,
@@ -405,16 +471,176 @@ function handleRetro(flags: ParsedFlags, io: CliIo): CliResult {
   return { exitCode: 0, command: "retro" };
 }
 
+function handleSyncHosts(flags: ParsedFlags, io: CliIo): CliResult {
+  const configPath = flags.values.get("--config");
+  const repoRoot = flags.values.get("--repo-root");
+  const hostsRaw = flags.values.get("--hosts");
+  if (
+    !isNonEmptyString(configPath) ||
+    !isNonEmptyString(repoRoot) ||
+    !isNonEmptyString(hostsRaw)
+  ) {
+    io.stderr(
+      "Missing required flags for sync-hosts: --config, --repo-root, and --hosts are required\n",
+    );
+    return { exitCode: 1, command: "sync-hosts" };
+  }
+  const parsedConfig = loadConfigFile(configPath);
+  if (!parsedConfig.ok) {
+    io.stderr(
+      `Invalid config file "${configPath}": ${JSON.stringify(parsedConfig.errors)}\n`,
+    );
+    return { exitCode: 1, command: "sync-hosts" };
+  }
+  try {
+    const result = syncHostAdapters({
+      repoRoot,
+      config: parsedConfig.value,
+      hosts: parseCsvList(hostsRaw),
+    });
+    const output = flags.booleans.has("--json")
+      ? JSON.stringify(result, null, 2)
+      : `Synced ${result.files.length} file(s) for hosts [${result.hosts.join(", ")}] (changed: ${result.changed})`;
+    io.stdout(`${output}\n`);
+    return { exitCode: 0, command: "sync-hosts" };
+  } catch (error) {
+    io.stderr(`Host sync failed: ${formatUnknownError(error)}\n`);
+    return { exitCode: 1, command: "sync-hosts" };
+  }
+}
+
+interface MergeGateCliPayload {
+  readonly expectedEpoch: number;
+  readonly candidate: MergeGateCandidate;
+  readonly pr: PullRequestSnapshot;
+  readonly ci: CiGateConfig;
+  readonly redLine: MergeGateRedLineInput;
+  readonly circuitBreakers?: readonly CircuitBreakerSignal[];
+}
+
+function isMergeGateCandidateShape(value: unknown): value is MergeGateCandidate {
+  return (
+    isPlainRecord(value) &&
+    isNonEmptyString(value.runId) &&
+    isNonEmptyString(value.ticketId) &&
+    isPositiveSafeInt(value.round) &&
+    isNonEmptyString(value.expectedHeadSha) &&
+    isNonEmptyString(value.expectedBaseBranch) &&
+    isNonEmptyString(value.expectedBaseRefOid)
+  );
+}
+
+function isPullRequestSnapshotShape(value: unknown): value is PullRequestSnapshot {
+  return (
+    isPlainRecord(value) &&
+    isPositiveSafeInt(value.prNumber) &&
+    isNonEmptyString(value.headSha) &&
+    isNonEmptyString(value.baseBranch) &&
+    isNonEmptyString(value.baseRefOid) &&
+    Array.isArray(value.checks)
+  );
+}
+
+function isCiAndRedLineShape(raw: Record<string, unknown>): boolean {
+  return (
+    isPlainRecord(raw.ci) &&
+    (raw.ci.mode === "required_checks" || raw.ci.mode === "none") &&
+    isPlainRecord(raw.redLine) &&
+    isPlainRecord(raw.redLine.policy) &&
+    Array.isArray(raw.redLine.changeset)
+  );
+}
+
+function isMergeGatePayload(raw: unknown): raw is MergeGateCliPayload {
+  return (
+    isPlainRecord(raw) &&
+    isPositiveSafeInt(raw.expectedEpoch) &&
+    isMergeGateCandidateShape(raw.candidate) &&
+    isPullRequestSnapshotShape(raw.pr) &&
+    isCiAndRedLineShape(raw) &&
+    (raw.circuitBreakers === undefined || Array.isArray(raw.circuitBreakers))
+  );
+}
+
+function formatMergeGateOutput(
+  decision: EvaluateMergeGateResult,
+  asJson: boolean,
+): string {
+  if (asJson) {
+    return JSON.stringify(decision, null, 2);
+  }
+  return decision.allowed
+    ? `Merge Gate ALLOWED: PR #${decision.prNumber} (${decision.ticketId}, head=${decision.headSha.slice(0, 12)}, epoch=${decision.leaseEpoch})`
+    : `Merge Gate REJECTED (${decision.code}): ${decision.reason}`;
+}
+
+function handleMergeGate(flags: ParsedFlags, io: CliIo): CliResult {
+  const inputPath = flags.values.get("--input");
+  const stateRoot = resolveStateRootFlag(flags, io);
+  if (!isNonEmptyString(inputPath) || !isNonEmptyString(stateRoot)) {
+    io.stderr(
+      "merge-gate requires --input <json> and --state-root <dir> (or LINEAR_MODE_STATE_DIR)\n",
+    );
+    return { exitCode: 1, command: "merge-gate" };
+  }
+  const loaded = readJsonArgFile(inputPath, io);
+  if (!loaded.ok) {
+    io.stderr(`${loaded.error}\n`);
+    return { exitCode: 1, command: "merge-gate" };
+  }
+  if (!isMergeGatePayload(loaded.data)) {
+    io.stderr(
+      `Invalid merge-gate input payload in "${inputPath}": expected expectedEpoch, candidate, pr, ci, and redLine\n`,
+    );
+    return { exitCode: 1, command: "merge-gate" };
+  }
+  const payload = loaded.data;
+  try {
+    const paths = resolveRunStatePaths({
+      runId: payload.candidate.runId,
+      stateRoot,
+    });
+    const store = createCheckpointStore({ paths });
+    const decision = evaluateMergeGate({
+      store,
+      expectedEpoch: payload.expectedEpoch,
+      candidate: payload.candidate,
+      pr: payload.pr,
+      ci: payload.ci,
+      redLine: payload.redLine,
+      ...(payload.circuitBreakers !== undefined
+        ? { circuitBreakers: payload.circuitBreakers }
+        : {}),
+    });
+    io.stdout(`${formatMergeGateOutput(decision, flags.booleans.has("--json"))}\n`);
+    return { exitCode: decision.allowed ? 0 : 1, command: "merge-gate" };
+  } catch (error) {
+    io.stderr(`Merge Gate evaluation failed: ${formatUnknownError(error)}\n`);
+    return { exitCode: 1, command: "merge-gate" };
+  }
+}
+
+const DEFAULT_CLI_IO: CliIo = {
+  stdout: (text) => {
+    process.stdout.write(text);
+  },
+  stderr: (text) => {
+    process.stderr.write(text);
+  },
+};
+
 const COMMAND_HANDLERS: Readonly<Record<string, CommandHandler>> = {
   setup: handleSetup,
+  "sync-hosts": handleSyncHosts,
   preflight: handlePreflight,
+  "merge-gate": handleMergeGate,
   "audit-digest": handleAuditDigest,
   retro: handleRetro,
 };
 
 export async function runCli(
   argv: readonly string[],
-  io: CliIo,
+  io: CliIo = DEFAULT_CLI_IO,
 ): Promise<CliResult> {
   const rawCommand = argv[0];
   if (rawCommand === undefined || HELP_TOKENS.has(rawCommand)) {

@@ -1,3 +1,4 @@
+import type { DegradedAuditSection } from "../dispatch/native-fallback.ts";
 import type { CircuitBreakerScope } from "../domain/types.ts";
 import {
   redactSensitiveText,
@@ -103,6 +104,7 @@ export interface BuildAuditDigestInput {
   readonly circuitBreakers: readonly CircuitBreakerSummary[];
   readonly humanQueue: readonly HumanQueueItem[];
   readonly specAcceptance?: SpecAcceptanceDigestSummary;
+  readonly degradation?: DegradedAuditSection;
 }
 
 export interface AuditDigest {
@@ -124,6 +126,7 @@ export interface AuditDigest {
   readonly circuitBreakers: readonly CircuitBreakerSummary[];
   readonly humanQueue: readonly HumanQueueItem[];
   readonly specAcceptance?: SpecAcceptanceDigestSummary;
+  readonly degradation?: DegradedAuditSection;
 }
 
 export interface HerdrNotificationPayload {
@@ -195,6 +198,9 @@ export function buildAuditDigest(input: BuildAuditDigestInput): AuditDigest {
     humanQueue: sortedQueue,
     ...(input.specAcceptance !== undefined
       ? { specAcceptance: input.specAcceptance }
+      : {}),
+    ...(input.degradation !== undefined
+      ? { degradation: input.degradation }
       : {}),
   };
   return redactStructuredObject(rawDigest);
@@ -310,6 +316,10 @@ export function formatAuditDigestMarkdown(digest: AuditDigest): string {
         "Not run.",
       ),
     );
+  }
+
+  if (digest.degradation !== undefined) {
+    sections.push(digest.degradation.markdown);
   }
 
   return redactSensitiveText(sections.join("\n\n"));
