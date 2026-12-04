@@ -81,7 +81,9 @@ export type SmokeCommandRunner = (
 export interface RunSmokeOptions {
   readonly outputDir?: string;
   readonly runner?: SmokeCommandRunner;
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly liveNotify?: boolean;
+  readonly requireLiveHerdr?: boolean;
   readonly keepTempDir?: boolean;
 }
 
@@ -91,15 +93,26 @@ export interface SmokeStageCheck {
   readonly detail: string;
 }
 
+export interface HerdrLiveTabExercise {
+  readonly executed: boolean;
+  readonly tabId?: string;
+  readonly paneId?: string;
+  readonly matchedHeadSha: boolean;
+  readonly tabClosed: boolean;
+  readonly detail: string;
+}
+
 export interface SmokeVerificationReport {
   readonly ok: boolean;
   readonly runId: string;
   readonly specId: string;
+  readonly requireLiveHerdr: boolean;
   readonly herdrProbe: {
     readonly available: boolean;
     readonly version?: string;
     readonly statusSummary: string;
     readonly notificationSent: boolean;
+    readonly liveTabExercise?: HerdrLiveTabExercise;
   };
   readonly patmatProbe: {
     readonly available: boolean;
@@ -197,6 +210,114 @@ function createControlledSmokeRepo(baseTempDir: string): {
   return { originDir, workDir, baseSha };
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function pickNonEmptyString(...candidates: readonly unknown[]): string | undefined {
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim() !== "") {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+function parseHerdrTabCreateIds(stdout: string): {
+  readonly tabId?: string;
+  readonly paneId?: string;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout) as unknown;
+  } catch {
+    return {};
+  }
+  const root = asRecord(parsed);
+  const result = asRecord(root?.result);
+  const tab = asRecord(result?.tab) ?? asRecord(root?.tab);
+  const rootPane = asRecord(result?.root_pane);
+  const pane = asRecord(result?.pane) ?? asRecord(root?.pane);
+  const tabId = pickNonEmptyString(
+    tab?.tab_id,
+    result?.tab_id,
+    root?.tab_id,
+  );
+  const paneId = pickNonEmptyString(
+    rootPane?.pane_id,
+    pane?.pane_id,
+    result?.pane_id,
+    root?.pane_id,
+  );
+  return {
+    ...(tabId !== undefined ? { tabId } : {}),
+    ...(paneId !== undefined ? { paneId } : {}),
+  };
+}
+
+function runLiveHerdrTabExercise(
+  runner: SmokeCommandRunner,
+  workDir: string,
+  expectedSha: string,
+): HerdrLiveTabExercise {
+  const created = runner("herdr", [
+    "tab",
+    "create",
+    "--cwd",
+    workDir,
+    "--label",
+    "linear-mode-smoke",
+    "--no-focus",
+  ]);
+  const { tabId, paneId } = parseHerdrTabCreateIds(created.stdout);
+  let matchedHeadSha = false;
+  let tabClosed = false;
+  let detail = "";
+
+  try {
+    if (!created.ok || tabId === undefined || paneId === undefined) {
+      detail = `herdr tab create failed or missing tab/pane id: ${redactSensitiveText(created.stderr || created.stdout).trim() || "unknown error"}`;
+    } else {
+      const runRes = runner("herdr", ["pane", "run", paneId, "git rev-parse HEAD"]);
+      if (!runRes.ok) {
+        detail = `herdr pane run failed on ${paneId}: ${redactSensitiveText(runRes.stderr).trim() || "error"}`;
+      } else {
+        // Bounded wait hint so live shell output finishes before reading
+        runner("herdr", [
+          "pane",
+          "wait-output",
+          paneId,
+          "--match",
+          expectedSha,
+          "--timeout",
+          "5000",
+        ]);
+        const readRes = runner("herdr", ["pane", "read", paneId, "--lines", "20"]);
+        matchedHeadSha = readRes.ok && readRes.stdout.includes(expectedSha);
+        detail = matchedHeadSha
+          ? `tab=${tabId}, pane=${paneId}, matchedHeadSha=${expectedSha.slice(0, 12)}`
+          : `herdr pane read on ${paneId} did not include expected HEAD SHA ${expectedSha.slice(0, 12)}`;
+      }
+    }
+  } finally {
+    if (tabId !== undefined) {
+      const closeRes = runner("herdr", ["tab", "close", tabId]);
+      tabClosed = closeRes.ok;
+    }
+  }
+
+  return {
+    executed: true,
+    ...(tabId !== undefined ? { tabId } : {}),
+    ...(paneId !== undefined ? { paneId } : {}),
+    matchedHeadSha,
+    tabClosed,
+    detail: `${detail}, tabClosed=${String(tabClosed)}`,
+  };
+}
+
 function probeHerdrAndPatmat(runner: SmokeCommandRunner): {
   readonly herdrAvailable: boolean;
   readonly herdrVersion?: string;
@@ -282,11 +403,15 @@ function formatSmokeReportMarkdown(report: SmokeVerificationReport): string {
   const stageLines = report.stages.map(
     (s) => `- [${s.ok ? "PASS" : "FAIL"}] \`${s.stage}\`: ${s.detail}`,
   );
+  const liveTabSummary = report.herdrProbe.liveTabExercise
+    ? `herdr tab create -> herdr pane run (${report.herdrProbe.liveTabExercise.paneId ?? "n/a"}) "git rev-parse HEAD" -> herdr pane read (matchedHeadSha=${String(report.herdrProbe.liveTabExercise.matchedHeadSha)}) -> herdr tab close (${report.herdrProbe.liveTabExercise.tabId ?? "n/a"}, closed=${String(report.herdrProbe.liveTabExercise.tabClosed)})`
+    : "Live Herdr tab/pane exercise skipped (requireLiveHerdr=false or HERDR_ENV !== 1)";
   return redactSensitiveText(
     [
       `# Linear Mode E2E Smoke Report (${report.runId})`,
       "",
       `- Overall Status: **${report.ok ? "PASS" : "FAIL"}**`,
+      `- Require Live Herdr: ${report.requireLiveHerdr ? "yes" : "no"}`,
       `- Spec ID: \`${report.specId}\``,
       `- Base SHA: \`${report.baseSha}\``,
       `- Candidate HEAD SHA: \`${report.candidateHeadSha}\``,
@@ -299,6 +424,19 @@ function formatSmokeReportMarkdown(report: SmokeVerificationReport): string {
       "",
       ...stageLines,
       "",
+      "## Real Live Actions Executed",
+      "",
+      "- Real Git repository operations: bare origin init, clone, feature worktree branch/commit/push, detached clean-checkout verification, squash merge to `main`, remote branch deletion, and post-merge worktree cleanup.",
+      `- Real Herdr & \`patmat\` CLI probes: \`herdr --version\`, \`herdr status\`, \`patmat who --json\` (herdrAvailable=${String(report.herdrProbe.available)}, patmatAvailable=${String(report.patmatProbe.available)}).`,
+      `- Live Herdr tab/pane round-trip: ${liveTabSummary}.`,
+      `- Real Herdr notification: \`herdr notification show\` (sent=${String(report.herdrProbe.notificationSent)}).`,
+      "",
+      "## Controlled Local Executors (Zero LLM Quota Spend / Zero Remote GitHub Writes)",
+      "",
+      "- Preflight CLI connectivity probe (`cliTransport`) and branch protection probe ran via local deterministic stubs (zero LLM quota spend).",
+      "- Blind Review and clean-checkout Verification seat verdicts were produced locally against the real detached Git checkout SHA (zero LLM quota spend).",
+      "- PR snapshot and squash-merge remote adapter (`createGitBackedMergeRemote`) executed against the local bare `origin.git` repository (zero remote GitHub writes).",
+      "",
     ].join("\n"),
   );
 }
@@ -307,7 +445,10 @@ export async function runSmokeVerification(
   options: RunSmokeOptions = {},
 ): Promise<SmokeVerificationReport> {
   const runner = options.runner ?? createExecSmokeRunner();
+  const env = options.env ?? process.env;
   const liveNotify = options.liveNotify !== false;
+  const requireLiveHerdr = options.requireLiveHerdr ?? options.runner === undefined;
+  const inHerdrEnv = env.HERDR_ENV === "1";
   const runId = "smoke-run-1";
   const specId = "spec-1-smoke";
   const baseTempDir = mkdtempSync(join(tmpdir(), "linear-mode-smoke-"));
@@ -317,6 +458,10 @@ export async function runSmokeVerification(
   try {
     const cliProbes = probeHerdrAndPatmat(runner);
     const { workDir, baseSha } = createControlledSmokeRepo(baseTempDir);
+    const liveTabExercise =
+      requireLiveHerdr && inHerdrEnv && cliProbes.herdrAvailable
+        ? runLiveHerdrTabExercise(runner, workDir, baseSha)
+        : undefined;
     const worktreeParentDir = join(baseTempDir, "trusted-worktrees");
     const stateRoot = join(baseTempDir, "external-state");
     mkdirSync(worktreeParentDir, { recursive: true });
@@ -701,6 +846,31 @@ export async function runSmokeVerification(
       detail: `specClosed=${String(digest.specClosed)}, herdrNotificationSent=${String(notificationSent)}`,
     });
 
+    if (requireLiveHerdr) {
+      const tabOk =
+        !inHerdrEnv ||
+        (liveTabExercise !== undefined &&
+          liveTabExercise.matchedHeadSha &&
+          liveTabExercise.tabClosed);
+      const notifyOk = !liveNotify || notificationSent;
+      const liveOk =
+        cliProbes.herdrAvailable &&
+        cliProbes.patmatAvailable &&
+        tabOk &&
+        notifyOk;
+      stages.push({
+        stage: "herdr_patmat_live",
+        ok: liveOk,
+        detail: `herdrAvailable=${String(cliProbes.herdrAvailable)}, patmatAvailable=${String(cliProbes.patmatAvailable)}, herdrEnv=${String(inHerdrEnv)}, tabExercise=${liveTabExercise !== undefined ? liveTabExercise.detail : "skipped"}, notificationSent=${String(notificationSent)}`,
+      });
+    } else {
+      stages.push({
+        stage: "herdr_patmat_live",
+        ok: true,
+        detail: `offline/mock mode (requireLiveHerdr=false); herdrAvailable=${String(cliProbes.herdrAvailable)}, patmatAvailable=${String(cliProbes.patmatAvailable)}`,
+      });
+    }
+
     // 7. /linear-retro Closed Loop: Load Context -> Dual-Path Outputs -> ADR Supersede -> Future-Runs-Only Isolation
     const retroLoaded = loadRetroContext({ stateRoot, specId });
     if (!retroLoaded.ok) {
@@ -776,6 +946,7 @@ export async function runSmokeVerification(
       ok: overallOk,
       runId,
       specId,
+      requireLiveHerdr,
       herdrProbe: {
         available: cliProbes.herdrAvailable,
         ...(cliProbes.herdrVersion !== undefined
@@ -783,6 +954,7 @@ export async function runSmokeVerification(
           : {}),
         statusSummary: cliProbes.herdrStatus,
         notificationSent,
+        ...(liveTabExercise !== undefined ? { liveTabExercise } : {}),
       },
       patmatProbe: {
         available: cliProbes.patmatAvailable,
@@ -838,6 +1010,7 @@ export async function runSmokeVerification(
 function parseSmokeArgs(argv: readonly string[]): RunSmokeOptions {
   let outputDir: string | undefined;
   let liveNotify = true;
+  let requireLiveHerdr = true;
   let keepTempDir = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -845,6 +1018,10 @@ function parseSmokeArgs(argv: readonly string[]): RunSmokeOptions {
       outputDir = argv[++i]!;
     } else if (arg === "--no-live-notify") {
       liveNotify = false;
+    } else if (arg === "--require-live-herdr") {
+      requireLiveHerdr = true;
+    } else if (arg === "--allow-offline") {
+      requireLiveHerdr = false;
     } else if (arg === "--keep-temp") {
       keepTempDir = true;
     }
@@ -852,6 +1029,7 @@ function parseSmokeArgs(argv: readonly string[]): RunSmokeOptions {
   return {
     ...(outputDir !== undefined ? { outputDir } : {}),
     liveNotify,
+    requireLiveHerdr,
     keepTempDir,
   };
 }

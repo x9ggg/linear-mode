@@ -1804,9 +1804,173 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       assert.equal(retroOutputs.strictPathSeparation, true);
       assert.equal(retroOutputs.codeCorrectionTickets.length, 1);
       assert.equal(retroOutputs.governanceRatchets.length, 1);
+
+      const smokeMd = readFileSync(join(outputDir, "smoke-report.md"), "utf8");
+      assert.match(smokeMd, /Real Live Actions Executed/);
+      assert.match(smokeMd, /Controlled Local Executors/);
     } finally {
       rmSync(outputDir, { recursive: true, force: true });
     }
+  });
+
+  it("fails report.ok under requireLiveHerdr when herdr/patmat probes fail and passes with guaranteed tab close when mocked live Herdr succeeds", async () => {
+    // 1. Failing herdr probe with requireLiveHerdr: true -> report.ok === false
+    const failingHerdrReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: { HERDR_ENV: "1" },
+      runner: (command, args) => {
+        if (command === "patmat" && args[0] === "who") {
+          return { ok: true, exitCode: 0, stdout: "[]", stderr: "" };
+        }
+        return { ok: false, exitCode: 127, stdout: "", stderr: "herdr not found" };
+      },
+    });
+    assert.equal(failingHerdrReport.ok, false);
+    const failedHerdrStage = failingHerdrReport.stages.find(
+      (s) => s.stage === "herdr_patmat_live",
+    );
+    assert.ok(failedHerdrStage);
+    assert.equal(failedHerdrStage.ok, false);
+
+    // 2. Failing patmat probe with requireLiveHerdr: true -> report.ok === false
+    const failingPatmatReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: {},
+      liveNotify: false,
+      runner: (command, args) => {
+        if (command === "herdr" && (args[0] === "--version" || args[0] === "status")) {
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.0\n", stderr: "" };
+        }
+        return { ok: false, exitCode: 127, stdout: "", stderr: "patmat not found" };
+      },
+    });
+    assert.equal(failingPatmatReport.ok, false);
+    assert.equal(
+      failingPatmatReport.stages.find((s) => s.stage === "herdr_patmat_live")?.ok,
+      false,
+    );
+
+    // 3. Mocked live HERDR_ENV=1 tab create -> pane run -> pane read -> finally tab close + patmat who + notification show -> PASS
+    const outputDir = createTempDir("linear-smoke-live-out-");
+    const calls: { readonly command: string; readonly args: readonly string[] }[] = [];
+    let capturedCwd = "";
+    let computedSha = "";
+    const liveMockRunner: SmokeCommandRunner = (command, args) => {
+      calls.push({ command, args: [...args] });
+      if (command === "herdr" && args[0] === "--version") {
+        return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "status") {
+        return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "" };
+      }
+      if (command === "patmat" && args[0] === "who") {
+        return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
+        const cwdIdx = args.indexOf("--cwd");
+        capturedCwd = cwdIdx >= 0 ? (args[cwdIdx + 1] ?? "") : "";
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: "cli:tab:create",
+            result: {
+              tab: { tab_id: "w9:t42" },
+              root_pane: { pane_id: "w9:p42" },
+              type: "tab_created",
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
+        computedSha = execFileSync("git", ["rev-parse", "HEAD"], {
+          cwd: capturedCwd,
+          encoding: "utf8",
+        }).trim();
+        return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
+        return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
+        return { ok: true, exitCode: 0, stdout: `git rev-parse HEAD\n${computedSha}\n`, stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
+        return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "notification") {
+        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+      }
+      return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command} ${args.join(" ")}` };
+    };
+
+    try {
+      const liveReport = await runSmokeVerification({
+        outputDir,
+        requireLiveHerdr: true,
+        env: { HERDR_ENV: "1" },
+        liveNotify: true,
+        runner: liveMockRunner,
+      });
+      assert.equal(liveReport.ok, true);
+      assert.equal(
+        liveReport.stages.find((s) => s.stage === "herdr_patmat_live")?.ok,
+        true,
+      );
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.executed, true);
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.paneId, "w9:p42");
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.tabId, "w9:t42");
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.matchedHeadSha, true);
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.tabClosed, true);
+      assert.ok(
+        calls.some(
+          (c) => c.command === "herdr" && c.args[0] === "tab" && c.args[1] === "close" && c.args[2] === "w9:t42",
+        ),
+      );
+      const liveMd = readFileSync(join(outputDir, "smoke-report.md"), "utf8");
+      assert.match(liveMd, /herdr tab create/);
+      assert.match(liveMd, /herdr tab close/);
+      assert.match(liveMd, /zero LLM quota spend/i);
+    } finally {
+      rmSync(outputDir, { recursive: true, force: true });
+    }
+
+    // 4. Guaranteed tab close in finally block even if pane run fails
+    let closedAfterFailure = false;
+    const failedPaneRunReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: (command, args) => {
+        if (command === "herdr" && args[0] === "--version") {
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "status") {
+          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "" };
+        }
+        if (command === "patmat" && args[0] === "who") {
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify({ result: { tab: { tab_id: "w9:t77" }, root_pane: { pane_id: "w9:p77" } } }),
+            stderr: "",
+          };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
+          closedAfterFailure = args[2] === "w9:t77";
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: "pane run failed" };
+      },
+    });
+    assert.equal(closedAfterFailure, true);
+    assert.equal(failedPaneRunReport.ok, false);
+    assert.equal(failedPaneRunReport.herdrProbe.liveTabExercise?.tabClosed, true);
+    assert.equal(failedPaneRunReport.herdrProbe.liveTabExercise?.matchedHeadSha, false);
   });
 });
 
