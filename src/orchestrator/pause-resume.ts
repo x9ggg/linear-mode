@@ -1,8 +1,12 @@
-import { isNonEmptyString } from "../ledger/ledger.ts";
 import { computeSpecSnapshotHash } from "../preflight/gate.ts";
 import {
   type CheckpointStore,
+  hasNonEmptyStrings,
+  isEnumString,
+  isNonEmptyString,
+  isNonNegativeInteger,
   isPlainRecord,
+  isPositiveInteger,
   loadCheckpoint,
   type RunCheckpoint,
   withLeaseLock,
@@ -10,6 +14,7 @@ import {
 } from "../state/checkpoint.ts";
 import {
   type ExternalWriteKind,
+  isValidRemoteArtifactRef,
   loadIntentJournal,
   type PendingIntent,
   type PendingIntentRecord,
@@ -17,8 +22,21 @@ import {
 } from "../state/intents.ts";
 
 const PAUSE_LOCK_HOLDER = "pause-resume-controller";
-let pauseSequence = 0;
-let reconcileSequence = 0;
+
+const VALID_ISSUE_STATES = new Set<string>(["OPEN", "CLOSED"]);
+const VALID_IN_FLIGHT_CATEGORIES = new Set<string>([
+  "pending_intent",
+  "active_subagent",
+]);
+const VALID_IN_FLIGHT_STATUSES = new Set<string>(["aborted", "in_flight"]);
+const VALID_DRIFT_KINDS = new Set<string>([
+  "spec_modified",
+  "base_branch_moved",
+  "ticket_state_changed",
+  "ticket_removed",
+  "ticket_added",
+]);
+const VALID_LANDED_STATUSES = new Set<string>(["committed", "reconciled"]);
 
 export type PauseInitiator = "human" | "agent" | "routine_confirmation";
 
@@ -109,6 +127,8 @@ export interface PauseReconcileReport {
 
 export interface PersistedHumanPauseState {
   readonly pauseId: string;
+  readonly pauseSeq: number;
+  readonly reconcileSeq: number;
   readonly initiator: "human";
   readonly message: string;
   readonly pausedAt: string;
@@ -270,14 +290,132 @@ function normalizeBaseline(
   };
 }
 
+function isStringList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isValidRecordedTicketState(raw: unknown): raw is RecordedTicketState {
+  if (!isPlainRecord(raw) || !hasNonEmptyStrings(raw, ["ticketId", "status"])) {
+    return false;
+  }
+  const validIssueState =
+    raw.issueState === undefined ||
+    isEnumString(raw.issueState, VALID_ISSUE_STATES);
+  const validLabels = raw.labels === undefined || isStringList(raw.labels);
+  const validLandedSha =
+    raw.landedSha === undefined || typeof raw.landedSha === "string";
+  return validIssueState && validLabels && validLandedSha;
+}
+
+function isValidBaselineRecord(raw: unknown): raw is PauseBaselineSnapshot {
+  if (!isPlainRecord(raw)) {
+    return false;
+  }
+  return (
+    hasNonEmptyStrings(raw, [
+      "specId",
+      "specSnapshotHash",
+      "baseBranch",
+      "baseSha",
+    ]) &&
+    Array.isArray(raw.tickets) &&
+    raw.tickets.every((entry) => isValidRecordedTicketState(entry))
+  );
+}
+
+function isValidInFlightOperation(raw: unknown): raw is InFlightOperationReport {
+  return (
+    isPlainRecord(raw) &&
+    hasNonEmptyStrings(raw, ["operationId", "description"]) &&
+    isEnumString(raw.category, VALID_IN_FLIGHT_CATEGORIES) &&
+    typeof raw.abortAuthorized === "boolean" &&
+    isEnumString(raw.status, VALID_IN_FLIGHT_STATUSES) &&
+    typeof raw.detail === "string"
+  );
+}
+
+function isValidDriftItem(raw: unknown): raw is PauseDriftItem {
+  if (!isPlainRecord(raw)) {
+    return false;
+  }
+  const hasDescriptions = ["expected", "actual", "summary"].every(
+    (key) => typeof raw[key] === "string",
+  );
+  return (
+    hasNonEmptyStrings(raw, ["driftId", "subjectId"]) &&
+    isEnumString(raw.kind, VALID_DRIFT_KINDS) &&
+    hasDescriptions
+  );
+}
+
+function isValidReconcileReport(raw: unknown): raw is PauseReconcileReport {
+  if (!isPlainRecord(raw)) {
+    return false;
+  }
+  return (
+    hasNonEmptyStrings(raw, ["reconcileId", "reconciledAt"]) &&
+    typeof raw.hasDrift === "boolean" &&
+    typeof raw.requiresHumanConfirmation === "boolean" &&
+    Array.isArray(raw.drifts) &&
+    raw.drifts.every((entry) => isValidDriftItem(entry)) &&
+    isValidBaselineRecord(raw.liveBaseline) &&
+    isStringList(raw.unreconciledPendingIntentKeys)
+  );
+}
+
+function isValidLandedOperation(raw: unknown): raw is LandedOperationSummary {
+  return (
+    isPlainRecord(raw) &&
+    hasNonEmptyStrings(raw, ["idempotencyKey", "settledAt"]) &&
+    isEnumString(raw.status, VALID_LANDED_STATUSES) &&
+    isValidRemoteArtifactRef(raw.remoteRef) &&
+    raw.kind === raw.remoteRef.kind
+  );
+}
+
+function hasValidPauseHeader(raw: Record<string, unknown>): boolean {
+  return (
+    hasNonEmptyStrings(raw, ["pauseId", "message", "pausedAt"]) &&
+    isPositiveInteger(raw.pauseSeq) &&
+    isNonNegativeInteger(raw.reconcileSeq) &&
+    raw.initiator === "human" &&
+    isPositiveInteger(raw.pausedAtEpoch)
+  );
+}
+
+function hasValidOptionalPauseFields(raw: Record<string, unknown>): boolean {
+  const validLanded =
+    raw.lastLandedOperation === undefined ||
+    isValidLandedOperation(raw.lastLandedOperation);
+  const validReconcile =
+    raw.lastReconcile === undefined ||
+    isValidReconcileReport(raw.lastReconcile);
+  const validResumedAt =
+    raw.resumedAt === undefined || isNonEmptyString(raw.resumedAt);
+  const validConfirmed =
+    raw.confirmedDriftIds === undefined || isStringList(raw.confirmedDriftIds);
+  return validLanded && validReconcile && validResumedAt && validConfirmed;
+}
+
+function isPersistedHumanPauseState(
+  raw: unknown,
+): raw is PersistedHumanPauseState {
+  if (!isPlainRecord(raw) || !hasValidPauseHeader(raw)) {
+    return false;
+  }
+  return (
+    isValidBaselineRecord(raw.baseline) &&
+    Array.isArray(raw.inFlightOperations) &&
+    raw.inFlightOperations.every((entry) => isValidInFlightOperation(entry)) &&
+    hasValidOptionalPauseFields(raw)
+  );
+}
+
 function readPersistedHumanPause(
   checkpoint: RunCheckpoint,
 ): PersistedHumanPauseState | undefined {
   const raw = checkpoint.metadata.humanPause;
-  if (!isPlainRecord(raw) || !isNonEmptyString(raw.pauseId)) {
-    return undefined;
-  }
-  return raw as unknown as PersistedHumanPauseState;
+  return isPersistedHumanPauseState(raw) ? raw : undefined;
 }
 
 function collectLandedOperations(
@@ -389,10 +527,13 @@ function buildPausedCheckpointDraft(
 function resolveInitialPauseState(
   input: RequestHumanPauseInput,
   existingPause: PersistedHumanPauseState | undefined,
+  previousPause: PersistedHumanPauseState | undefined,
 ): PersistedHumanPauseState {
   if (existingPause !== undefined) {
     return {
       pauseId: existingPause.pauseId,
+      pauseSeq: existingPause.pauseSeq,
+      reconcileSeq: existingPause.reconcileSeq,
       initiator: "human",
       message: input.message.trim(),
       pausedAt: existingPause.pausedAt,
@@ -401,8 +542,13 @@ function resolveInitialPauseState(
       inFlightOperations: [],
     };
   }
+  const pauseSeq = (previousPause !== undefined ? previousPause.pauseSeq : 0) + 1;
+  const reconcileSeq =
+    previousPause !== undefined ? previousPause.reconcileSeq : 0;
   return {
-    pauseId: `pause-${input.expectedEpoch}-${++pauseSequence}`,
+    pauseId: `pause-${input.expectedEpoch}-${pauseSeq}`,
+    pauseSeq,
+    reconcileSeq,
     initiator: "human",
     message: input.message.trim(),
     pausedAt: input.store.now(),
@@ -470,7 +616,11 @@ export async function requestHumanPause(
   const existingPause =
     initialCheck.status === "paused" ? initialCheck.existingPause : undefined;
   const alreadyPaused = existingPause !== undefined;
-  const initialPauseState = resolveInitialPauseState(input, existingPause);
+  const initialPauseState = resolveInitialPauseState(
+    input,
+    existingPause,
+    initialCheck.existingPause,
+  );
 
   // Persist paused status BEFORE inspecting/aborting external ops so dispatches & merges block immediately.
   withLeaseWrite(
@@ -643,8 +793,9 @@ export function reconcileBeforeResume(
     .intents.filter((entry) => entry.status === "pending")
     .map((entry) => entry.idempotencyKey);
 
+  const nextReconcileSeq = pausedState.reconcileSeq + 1;
   const report: PauseReconcileReport = {
-    reconcileId: `reconcile-${input.expectedEpoch}-${++reconcileSequence}`,
+    reconcileId: `reconcile-${input.expectedEpoch}-${nextReconcileSeq}`,
     reconciledAt: input.store.now(),
     hasDrift: drifts.length > 0,
     requiresHumanConfirmation: drifts.length > 0,
@@ -662,6 +813,7 @@ export function reconcileBeforeResume(
         ...current.metadata,
         humanPause: {
           ...pausedState,
+          reconcileSeq: nextReconcileSeq,
           lastReconcile: report,
         },
       },

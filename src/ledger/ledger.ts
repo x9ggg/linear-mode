@@ -3,7 +3,10 @@ import type { PanelRoleName } from "../domain/types.ts";
 import {
   type CheckpointStore,
   CheckpointValidationError,
+  hasNonEmptyStrings,
+  isNonEmptyString,
   isPlainRecord,
+  isPositiveInteger as isPositiveSafeInt,
   withLeaseLock,
   writeJsonAtomic,
 } from "../state/checkpoint.ts";
@@ -219,23 +222,10 @@ export class LedgerValidationError extends CheckpointValidationError {
   }
 }
 
-export function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim() !== "";
-}
-
-export function isPositiveSafeInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
-}
+export { isNonEmptyString, isPositiveSafeInt };
 
 export function isValidGitSha(value: unknown): value is string {
   return typeof value === "string" && GIT_SHA_PATTERN.test(value);
-}
-
-function hasAllNonEmptyStrings(
-  record: Record<string, unknown>,
-  keys: readonly string[],
-): boolean {
-  return keys.every((key) => isNonEmptyString(record[key]));
 }
 
 function validateSeatEntry(seat: RequiredSeatSpec): RequiredSeatSpec | undefined {
@@ -509,7 +499,7 @@ function parseReviewDefect(raw: unknown): ReviewDefect | undefined {
     return undefined;
   }
   const hasCoreFields =
-    hasAllNonEmptyStrings(raw, REQUIRED_DEFECT_STRINGS) &&
+    hasNonEmptyStrings(raw, REQUIRED_DEFECT_STRINGS) &&
     typeof raw.severity === "string" &&
     VALID_DEFECT_SEVERITIES.has(raw.severity);
   if (!hasCoreFields || !hasValidOptionalDefectFields(raw)) {
@@ -648,7 +638,7 @@ interface ParsedVerdictEnvelope {
 
 function hasValidEnvelopeShape(raw: Record<string, unknown>): boolean {
   return (
-    hasAllNonEmptyStrings(raw, REQUIRED_ENVELOPE_STRINGS) &&
+    hasNonEmptyStrings(raw, REQUIRED_ENVELOPE_STRINGS) &&
     isPositiveSafeInt(raw.round) &&
     isValidGitSha(raw.headSha) &&
     typeof raw.role === "string" &&

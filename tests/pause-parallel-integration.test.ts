@@ -715,6 +715,189 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(terminalPause.accepted, false);
     assert.equal(terminalPause.code, "run_already_terminal");
   });
+
+  it("derives monotonic restart-safe pauseId and reconcileId from persisted state and rejects corrupt nested humanPause metadata", async () => {
+    const { stateRoot, store } = createTempStore("run-pause-restart-safe");
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const specText = "# Spec #1\nRestart-safe pause IDs.\n";
+    const baseline: PauseBaselineSnapshot = {
+      specId: "spec-1",
+      specSnapshotHash: computeSpecSnapshotHash(specText),
+      baseBranch: "main",
+      baseSha: SHA_BASE_1,
+      tickets: [
+        {
+          ticketId: "T-1",
+          status: "pending",
+          issueState: "OPEN",
+          labels: ["ready-for-agent"],
+          landedSha: SHA_BASE_1,
+        },
+      ],
+    };
+
+    // Pause #1 -> reconcile #1 -> reconcile #2 -> resume
+    const pause1 = await requestHumanPause({
+      store,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "First pause",
+      baseline,
+    });
+    assert.equal(pause1.accepted, true);
+    assert.equal(pause1.pauseId, "pause-1-1");
+
+    const rec1 = reconcileBeforeResume({
+      store,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec1.ok, true);
+    assert.equal(rec1.report.reconcileId, "reconcile-1-1");
+
+    const rec2 = reconcileBeforeResume({
+      store,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec2.ok, true);
+    assert.equal(rec2.report.reconcileId, "reconcile-1-2");
+
+    const resumed1 = resumeAfterReconcile({
+      store,
+      expectedEpoch: 1,
+      reconcileId: rec2.report.reconcileId,
+    });
+    assert.equal(resumed1.resumed, true);
+
+    // Reload from disk via a fresh CheckpointStore (simulating process restart) -> Pause #2 & Reconcile #3 keep monotonic IDs
+    const reloadedStore = createCheckpointStore({
+      paths: resolveRunStatePaths({ runId: "run-pause-restart-safe", stateRoot }),
+      now: () => "2026-12-04T15:55:00Z",
+    });
+    const pause2 = await requestHumanPause({
+      store: reloadedStore,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "Second pause after restart",
+      baseline,
+    });
+    assert.equal(pause2.accepted, true);
+    assert.equal(pause2.pauseId, "pause-1-2");
+
+    const rec3 = reconcileBeforeResume({
+      store: reloadedStore,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec3.ok, true);
+    assert.equal(rec3.report.reconcileId, "reconcile-1-3");
+
+    // Pre-persisted checkpoint from another process with pauseSeq=7, reconcileSeq=4 continues monotonically at 8 & 5
+    const { store: seededStore } = createTempStore("run-pause-seeded");
+    initCheckpoint(seededStore, { holderId: "coord-primary", tier: "primary" });
+    withLeaseWrite(seededStore, 1, (current) => ({
+      ...current,
+      status: "running",
+      metadata: {
+        humanPause: {
+          pauseId: "pause-1-7",
+          pauseSeq: 7,
+          reconcileSeq: 4,
+          initiator: "human",
+          message: "Prior process pause",
+          pausedAt: "2026-12-04T14:00:00Z",
+          pausedAtEpoch: 1,
+          baseline,
+          inFlightOperations: [],
+          resumedAt: "2026-12-04T14:05:00Z",
+          confirmedDriftIds: [],
+        },
+      },
+    }));
+    const pause8 = await requestHumanPause({
+      store: seededStore,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "Pause after cold restart",
+      baseline,
+    });
+    assert.equal(pause8.accepted, true);
+    assert.equal(pause8.pauseId, "pause-1-8");
+
+    const rec5 = reconcileBeforeResume({
+      store: seededStore,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec5.ok, true);
+    assert.equal(rec5.report.reconcileId, "reconcile-1-5");
+
+    // Corrupt nested persisted arrays/fields in metadata.humanPause are rejected safely (never trusted via blind cast)
+    const validHumanPause = loadCheckpoint(seededStore).metadata.humanPause as Record<
+      string,
+      unknown
+    >;
+    const validReconcile = validHumanPause.lastReconcile as Record<string, unknown>;
+    const corruptHumanPauseVariants: readonly Record<string, unknown>[] = [
+      { ...validHumanPause, initiator: "agent" },
+      { ...validHumanPause, message: "" },
+      { ...validHumanPause, pausedAt: "" },
+      { ...validHumanPause, pausedAtEpoch: 0 },
+      { ...validHumanPause, pauseSeq: 0 },
+      { ...validHumanPause, reconcileSeq: -1 },
+      { ...validHumanPause, baseline: null },
+      { ...validHumanPause, baseline: { ...baseline, baseSha: "" } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: "not-array" } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [null] } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "", status: "pending" }] } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", issueState: "BOGUS" }] } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", labels: [123] }] } },
+      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", landedSha: 42 }] } },
+      { ...validHumanPause, inFlightOperations: "not-array" },
+      { ...validHumanPause, inFlightOperations: [null] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "", category: "pending_intent", description: "d", abortAuthorized: false, status: "in_flight", detail: "x" }] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "bad", description: "d", abortAuthorized: false, status: "in_flight", detail: "x" }] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: "no", status: "in_flight", detail: "x" }] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: false, status: "bad", detail: "x" }] },
+      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: false, status: "in_flight", detail: 42 }] },
+      { ...validHumanPause, lastReconcile: "bad" },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, reconcileId: "" } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, hasDrift: "yes" } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [null] } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [{ driftId: "d", kind: "bogus", subjectId: "s", expected: "e", actual: "a", summary: "x" }] } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [{ driftId: "d", kind: "spec_modified", subjectId: "s", expected: 1, actual: "a", summary: "x" }] } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, liveBaseline: null } },
+      { ...validHumanPause, lastReconcile: { ...validReconcile, unreconciledPendingIntentKeys: [42] } },
+      { ...validHumanPause, resumedAt: "" },
+      { ...validHumanPause, confirmedDriftIds: [42] },
+      { ...validHumanPause, lastLandedOperation: "bad" },
+      { ...validHumanPause, lastLandedOperation: { idempotencyKey: "k", kind: "bad", status: "committed", settledAt: "t", remoteRef: {} } },
+    ];
+
+    for (const [idx, corrupt] of corruptHumanPauseVariants.entries()) {
+      withLeaseWrite(seededStore, 1, (current) => ({
+        ...current,
+        status: "paused",
+        metadata: { humanPause: corrupt },
+      }));
+      const badResume = resumeAfterReconcile({
+        store: seededStore,
+        expectedEpoch: 1,
+      });
+      assert.equal(badResume.resumed, false, `Expected corrupt variant #${idx} rejected`);
+      assert.equal(badResume.code, "run_not_paused", `Expected run_not_paused for #${idx}`);
+    }
+  });
 });
 
 function makeParallelTicket(

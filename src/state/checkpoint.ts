@@ -155,12 +155,30 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isPositiveInteger(value: unknown): value is number {
+export function isPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
-function isNonEmptyString(value: unknown): value is string {
+export function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
+}
+
+export function hasNonEmptyStrings(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): boolean {
+  return keys.every((key) => isNonEmptyString(record[key]));
+}
+
+export function isEnumString(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+): value is string {
+  return typeof value === "string" && allowed.has(value);
 }
 
 function assertPositiveIntegerEpoch(epoch: number, path: string): void {
