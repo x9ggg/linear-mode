@@ -1,6 +1,7 @@
 import { computeSpecSnapshotHash } from "../preflight/gate.ts";
 import {
   type CheckpointStore,
+  CheckpointValidationError,
   hasNonEmptyStrings,
   isEnumString,
   isNonEmptyString,
@@ -193,7 +194,10 @@ export type PauseReconcileResult =
     }
   | {
       readonly ok: false;
-      readonly code: "invalid_reconcile_input" | "run_not_paused";
+      readonly code:
+        | "invalid_reconcile_input"
+        | "run_not_paused"
+        | "reconcile_conflict";
       readonly reason: string;
     };
 
@@ -413,9 +417,39 @@ function isPersistedHumanPauseState(
 
 function readPersistedHumanPause(
   checkpoint: RunCheckpoint,
+  checkpointPath: string,
 ): PersistedHumanPauseState | undefined {
   const raw = checkpoint.metadata.humanPause;
-  return isPersistedHumanPauseState(raw) ? raw : undefined;
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!isPersistedHumanPauseState(raw)) {
+    throw new CheckpointValidationError(
+      checkpointPath,
+      "metadata.humanPause is malformed or corrupt",
+      "humanPause metadata",
+    );
+  }
+  return raw;
+}
+
+type PauseWriteAbortCode =
+  | "run_not_paused"
+  | "reconcile_conflict"
+  | "reconcile_required";
+
+interface PauseWriteAbortDetail {
+  readonly code: PauseWriteAbortCode;
+  readonly reason: string;
+}
+
+class PauseWriteAbortError extends Error {
+  readonly detail: PauseWriteAbortDetail;
+
+  constructor(detail: PauseWriteAbortDetail) {
+    super(detail.reason);
+    this.detail = detail;
+  }
 }
 
 function collectLandedOperations(
@@ -599,10 +633,18 @@ export async function requestHumanPause(
   const initialCheck = withLeaseLock(
     input.store,
     input.expectedEpoch,
-    (current) => ({
-      status: current.status,
-      existingPause: readPersistedHumanPause(current),
-    }),
+    (current) => {
+      if (current.status === "completed" || current.status === "failed") {
+        return { status: current.status, existingPause: undefined };
+      }
+      return {
+        status: current.status,
+        existingPause: readPersistedHumanPause(
+          current,
+          input.store.paths.checkpointFile,
+        ),
+      };
+    },
     holderId,
   );
   if (initialCheck.status === "completed" || initialCheck.status === "failed") {
@@ -751,6 +793,60 @@ function detectPauseDrifts(
   return [...drifts, ...detectTicketDrifts(baseline.tickets, liveBaseline.tickets)];
 }
 
+function readPausedHumanState(
+  current: RunCheckpoint,
+  checkpointPath: string,
+): PersistedHumanPauseState | undefined {
+  return current.status === "paused"
+    ? readPersistedHumanPause(current, checkpointPath)
+    : undefined;
+}
+
+function isMatchingPauseRevision(
+  currentPause: PersistedHumanPauseState,
+  expectedPause: PersistedHumanPauseState,
+): boolean {
+  return (
+    currentPause.pauseId === expectedPause.pauseId &&
+    currentPause.pauseSeq === expectedPause.pauseSeq &&
+    currentPause.reconcileSeq === expectedPause.reconcileSeq
+  );
+}
+
+function buildReconciledCheckpointDraft(
+  current: RunCheckpoint,
+  checkpointPath: string,
+  expectedPause: PersistedHumanPauseState,
+  nextReconcileSeq: number,
+  report: PauseReconcileReport,
+): RunCheckpoint {
+  const currentPause = readPausedHumanState(current, checkpointPath);
+  if (currentPause === undefined) {
+    throw new PauseWriteAbortError({
+      code: "run_not_paused",
+      reason:
+        "Cannot commit reconcile because run is no longer in human-paused state",
+    });
+  }
+  if (!isMatchingPauseRevision(currentPause, expectedPause)) {
+    throw new PauseWriteAbortError({
+      code: "reconcile_conflict",
+      reason: `Concurrent pause/reconcile update detected (expected pauseId=${expectedPause.pauseId}, reconcileSeq=${expectedPause.reconcileSeq}; actual pauseId=${currentPause.pauseId}, reconcileSeq=${currentPause.reconcileSeq})`,
+    });
+  }
+  return {
+    ...current,
+    metadata: {
+      ...current.metadata,
+      humanPause: {
+        ...currentPause,
+        reconcileSeq: nextReconcileSeq,
+        lastReconcile: report,
+      },
+    },
+  };
+}
+
 export function reconcileBeforeResume(
   input: ReconcileBeforeResumeInput,
 ): PauseReconcileResult {
@@ -766,11 +862,11 @@ export function reconcileBeforeResume(
   }
 
   const { holderId = PAUSE_LOCK_HOLDER } = input;
+  const checkpointPath = input.store.paths.checkpointFile;
   const pausedState = withLeaseLock(
     input.store,
     input.expectedEpoch,
-    (current) =>
-      current.status === "paused" ? readPersistedHumanPause(current) : undefined,
+    (current) => readPausedHumanState(current, checkpointPath),
     holderId,
   );
   if (pausedState === undefined) {
@@ -804,24 +900,31 @@ export function reconcileBeforeResume(
     unreconciledPendingIntentKeys,
   };
 
-  const checkpoint = withLeaseWrite(
-    input.store,
-    input.expectedEpoch,
-    (current) => ({
-      ...current,
-      metadata: {
-        ...current.metadata,
-        humanPause: {
-          ...pausedState,
-          reconcileSeq: nextReconcileSeq,
-          lastReconcile: report,
-        },
-      },
-    }),
-    holderId,
-  );
-
-  return { ok: true, report, checkpoint };
+  try {
+    const checkpoint = withLeaseWrite(
+      input.store,
+      input.expectedEpoch,
+      (current) =>
+        buildReconciledCheckpointDraft(
+          current,
+          checkpointPath,
+          pausedState,
+          nextReconcileSeq,
+          report,
+        ),
+      holderId,
+    );
+    return { ok: true, report, checkpoint };
+  } catch (error) {
+    if (error instanceof PauseWriteAbortError) {
+      const code =
+        error.detail.code === "reconcile_conflict"
+          ? "reconcile_conflict"
+          : "run_not_paused";
+      return { ok: false, code, reason: error.detail.reason };
+    }
+    throw error;
+  }
 }
 
 function findUnconfirmedDrifts(
@@ -837,14 +940,33 @@ function findUnconfirmedDrifts(
 
 function buildResumedCheckpointDraft(
   current: RunCheckpoint,
-  pausedState: PersistedHumanPauseState,
+  checkpointPath: string,
+  expectedPause: PersistedHumanPauseState,
   reconcile: PauseReconcileReport,
   confirmedDriftIds: readonly string[],
   resumedAt: string,
 ): RunCheckpoint {
+  const currentPause = readPausedHumanState(current, checkpointPath);
+  if (currentPause === undefined) {
+    throw new PauseWriteAbortError({
+      code: "run_not_paused",
+      reason:
+        "Cannot commit resume because run is no longer in human-paused state",
+    });
+  }
+  if (
+    !isMatchingPauseRevision(currentPause, expectedPause) ||
+    currentPause.lastReconcile?.reconcileId !== reconcile.reconcileId
+  ) {
+    throw new PauseWriteAbortError({
+      code: "reconcile_required",
+      reason:
+        "Concurrent pause/reconcile update invalidated previous reconcile; re-run reconcile before resuming",
+    });
+  }
   const { pauseReason: _clearedPauseReason, ...withoutPauseReason } = current;
   const { lastReconcile: _clearedReconcile, ...pauseWithoutReconcile } =
-    pausedState;
+    currentPause;
   const nextHumanPause: PersistedHumanPauseState = {
     ...pauseWithoutReconcile,
     baseline: reconcile.liveBaseline,
@@ -865,11 +987,11 @@ export function resumeAfterReconcile(
   input: ResumeAfterReconcileInput,
 ): ResumeAfterReconcileResult {
   const { holderId = PAUSE_LOCK_HOLDER } = input;
+  const checkpointPath = input.store.paths.checkpointFile;
   const pausedState = withLeaseLock(
     input.store,
     input.expectedEpoch,
-    (current) =>
-      current.status === "paused" ? readPersistedHumanPause(current) : undefined,
+    (current) => readPausedHumanState(current, checkpointPath),
     holderId,
   );
   if (pausedState === undefined) {
@@ -911,24 +1033,40 @@ export function resumeAfterReconcile(
   }
 
   const confirmedDriftIds = lastReconcile.drifts.map((drift) => drift.driftId);
-  const checkpoint = withLeaseWrite(
-    input.store,
-    input.expectedEpoch,
-    (current) =>
-      buildResumedCheckpointDraft(
-        current,
-        pausedState,
-        lastReconcile,
-        confirmedDriftIds,
-        input.store.now(),
-      ),
-    holderId,
-  );
-
-  return {
-    resumed: true,
-    checkpoint,
-    acknowledgedDrifts: lastReconcile.drifts,
-    updatedBaseline: lastReconcile.liveBaseline,
-  };
+  try {
+    const checkpoint = withLeaseWrite(
+      input.store,
+      input.expectedEpoch,
+      (current) =>
+        buildResumedCheckpointDraft(
+          current,
+          checkpointPath,
+          pausedState,
+          lastReconcile,
+          confirmedDriftIds,
+          input.store.now(),
+        ),
+      holderId,
+    );
+    return {
+      resumed: true,
+      checkpoint,
+      acknowledgedDrifts: lastReconcile.drifts,
+      updatedBaseline: lastReconcile.liveBaseline,
+    };
+  } catch (error) {
+    if (error instanceof PauseWriteAbortError) {
+      const code =
+        error.detail.code === "reconcile_required"
+          ? "reconcile_required"
+          : "run_not_paused";
+      return {
+        resumed: false,
+        code,
+        reason: error.detail.reason,
+        unconfirmedDrifts: [],
+      };
+    }
+    throw error;
+  }
 }

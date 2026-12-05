@@ -3,6 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
+import {
+  buildCapabilityMatrix,
+  detectTransportMode,
+} from "../src/dispatch/native-fallback.ts";
 import { evaluateMergeGate } from "../src/gate/merge-gate.ts";
 import {
   openReviewRound,
@@ -37,8 +41,10 @@ import {
 import {
   bumpLeaseEpoch,
   type CheckpointStore,
+  CheckpointValidationError,
   createCheckpointStore,
   initCheckpoint,
+  isPlainRecord,
   loadCheckpoint,
   StaleLeaseEpochError,
   withLeaseWrite,
@@ -55,9 +61,33 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
+
+function assertCondition(
+  condition: boolean,
+  message = "Expected condition to be true",
+): asserts condition {
+  assert.equal(condition, true, message);
+}
+
+function assertDefined<T>(
+  value: T | undefined,
+  message = "Expected value to be defined",
+): asserts value is T {
+  assert.notEqual(value, undefined, message);
+}
+
+function assertPlainRecord(
+  value: unknown,
+  message = "Expected plain record",
+): asserts value is Record<string, unknown> {
+  assert.equal(isPlainRecord(value), true, message);
+}
 
 function createTempStore(runId: string): {
   readonly stateRoot: string;
@@ -163,7 +193,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "Should I continue to T-2?",
       baseline,
     });
-    assert.equal(routineAttempt.accepted, false);
+    assertCondition(!routineAttempt.accepted);
     assert.equal(routineAttempt.code, "non_human_pause_forbidden");
     assert.equal(isRunPaused(store), false);
     assert.equal(loadCheckpoint(store).status, "running");
@@ -176,7 +206,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "   ",
       baseline,
     });
-    assert.equal(emptyAttempt.accepted, false);
+    assertCondition(!emptyAttempt.accepted);
     assert.equal(emptyAttempt.code, "empty_pause_message");
     assert.equal(isRunPaused(store), false);
 
@@ -216,7 +246,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       controller,
     });
 
-    assert.equal(paused.accepted, true);
+    assertCondition(paused.accepted);
     assert.equal(paused.alreadyPaused, false);
     assert.equal(paused.blockNewDispatches, true);
     assert.equal(paused.blockNewMerges, true);
@@ -245,10 +275,10 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       (op) => op.category === "pending_intent" && op.description.includes("create_pr"),
     );
     assert.equal(inFlightIntent?.abortAuthorized, false);
-    const persistedPause = paused.checkpoint.metadata.humanPause as {
-      readonly lastLandedOperation?: { readonly kind: string };
-    };
-    assert.equal(persistedPause.lastLandedOperation?.kind, "merge_pr");
+    const persistedPause = paused.checkpoint.metadata.humanPause;
+    assertPlainRecord(persistedPause);
+    assertPlainRecord(persistedPause.lastLandedOperation);
+    assert.equal(persistedPause.lastLandedOperation.kind, "merge_pr");
 
     // Repeating human pause is idempotent and preserves original pause baseline
     const repeated = await requestHumanPause({
@@ -258,21 +288,25 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "Second pause ping",
       baseline: { ...baseline, baseSha: SHA_BASE_2 },
     });
-    assert.equal(repeated.accepted, true);
+    assertCondition(repeated.accepted);
     assert.equal(repeated.alreadyPaused, true);
 
-    // Merge Gate immediately refuses merges while checkpoint is paused
-    openReviewRound({
+    // Merge Gate immediately refuses merges while checkpoint is paused (even with a valid PASS review round)
+    const openedRound = openReviewRound({
       store,
       expectedEpoch: 1,
       runId: "run-pause-1",
       ticketId: "T-2",
       round: 1,
       headSha: SHA_HEAD_1,
-      requiredSeats: [{ seatId: "rev-1", role: "Reviewer" }],
+      requiredSeats: [
+        { seatId: "rev-1", role: "Reviewer" },
+        { seatId: "ver-1", role: "Verifier" },
+      ],
       policyVersion: "v1",
     });
-    recordSeatVerdict({
+    assert.equal(openedRound.opened, true);
+    const revRecorded = recordSeatVerdict({
       store,
       expectedEpoch: 1,
       verdict: {
@@ -287,6 +321,34 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         defects: [],
       },
     });
+    assert.equal(revRecorded.accepted, true);
+    const verRecorded = recordSeatVerdict({
+      store,
+      expectedEpoch: 1,
+      verdict: {
+        runId: "run-pause-1",
+        ticketId: "T-2",
+        round: 1,
+        headSha: SHA_HEAD_1,
+        seatId: "ver-1",
+        role: "Verifier",
+        verdict: "PASS",
+        summary: "Clean checkout verification passed",
+        defects: [],
+        evidence: {
+          checkoutSha: SHA_HEAD_1,
+          cleanCheckout: true,
+          commands: [
+            {
+              command: "node --test tests/*.test.ts",
+              exitCode: 0,
+              artifactRefs: ["evidence/t2-pause.log"],
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(verRecorded.accepted, true);
     const mergeGate = evaluateMergeGate({
       store,
       expectedEpoch: 1,
@@ -311,7 +373,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       ci: { mode: "required_checks", requiredChecks: ["ci"] },
       redLine: { policy: defaultRedLinePolicy(), changeset: [] },
     });
-    assert.equal(mergeGate.allowed, false);
+    assertCondition(!mergeGate.allowed);
     assert.equal(mergeGate.code, "checkpoint_not_running");
   });
 
@@ -356,14 +418,14 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "Pausing to edit Spec and push hotfix on main",
       baseline,
     });
-    assert.equal(pauseRes.accepted, true);
+    assertCondition(pauseRes.accepted);
 
     // Blind resume without running Reconcile MUST be rejected
     const blindResume = resumeAfterReconcile({
       store,
       expectedEpoch: 1,
     });
-    assert.equal(blindResume.resumed, false);
+    assertCondition(!blindResume.resumed);
     assert.equal(blindResume.code, "reconcile_required");
     assert.equal(isRunPaused(store), true);
 
@@ -400,7 +462,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       ],
     });
 
-    assert.equal(reconcile.ok, true);
+    assertCondition(reconcile.ok);
     assert.equal(reconcile.report.hasDrift, true);
     assert.equal(reconcile.report.requiresHumanConfirmation, true);
     const driftKinds = new Set(reconcile.report.drifts.map((d) => d.kind));
@@ -417,22 +479,24 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       expectedEpoch: 1,
       reconcileId: reconcile.report.reconcileId,
     });
-    assert.equal(unconfirmedResume.resumed, false);
+    assertCondition(!unconfirmedResume.resumed);
     assert.equal(unconfirmedResume.code, "drift_confirmation_required");
     assert.equal(unconfirmedResume.unconfirmedDrifts.length, 5);
     assert.equal(isRunPaused(store), true);
 
     // Attempt resume with only partial drift confirmation -> still rejected
+    const firstDrift = reconcile.report.drifts[0];
+    assertDefined(firstDrift);
     const partialResume = resumeAfterReconcile({
       store,
       expectedEpoch: 1,
       reconcileId: reconcile.report.reconcileId,
       humanConfirmation: {
         confirmed: true,
-        confirmedDriftIds: [reconcile.report.drifts[0]!.driftId],
+        confirmedDriftIds: [firstDrift.driftId],
       },
     });
-    assert.equal(partialResume.resumed, false);
+    assertCondition(!partialResume.resumed);
     assert.equal(partialResume.code, "drift_confirmation_required");
     assert.equal(partialResume.unconfirmedDrifts.length, 4);
     assert.equal(isRunPaused(store), true);
@@ -449,7 +513,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         note: "Reviewed Spec edits, main hotfix, and ticket updates",
       },
     });
-    assert.equal(confirmedResume.resumed, true);
+    assertCondition(confirmedResume.resumed);
     assert.equal(confirmedResume.acknowledgedDrifts.length, 5);
     assert.equal(confirmedResume.updatedBaseline.baseSha, SHA_BASE_2);
     assert.equal(
@@ -505,7 +569,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         },
       ],
     });
-    assert.equal(reconcile.ok, true);
+    assertCondition(reconcile.ok);
     assert.equal(reconcile.report.hasDrift, false);
     assert.equal(reconcile.report.requiresHumanConfirmation, false);
     assert.equal(reconcile.report.drifts.length, 0);
@@ -515,7 +579,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       expectedEpoch: 1,
       reconcileId: reconcile.report.reconcileId,
     });
-    assert.equal(resumed.resumed, true);
+    assertCondition(resumed.resumed);
     assert.equal(resumed.acknowledgedDrifts.length, 0);
     assert.equal(isRunPaused(store), false);
   });
@@ -541,7 +605,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "Pause",
       baseline: { ...baseline, baseSha: "  " },
     });
-    assert.equal(badBaseline.accepted, false);
+    assertCondition(!badBaseline.accepted);
     assert.equal(badBaseline.code, "invalid_baseline");
 
     // Reconcile & resume rejected while run is still running
@@ -552,14 +616,14 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       liveBaseSha: SHA_BASE_1,
       liveTickets: [],
     });
-    assert.equal(recNotPaused.ok, false);
+    assertCondition(!recNotPaused.ok);
     assert.equal(recNotPaused.code, "run_not_paused");
 
     const resNotPaused = resumeAfterReconcile({
       store,
       expectedEpoch: 1,
     });
-    assert.equal(resNotPaused.resumed, false);
+    assertCondition(!resNotPaused.resumed);
     assert.equal(resNotPaused.code, "run_not_paused");
 
     // Pending intent abort handler (both aborted=true and aborted=false) + subagent abort=false
@@ -617,7 +681,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
             : { aborted: false, detail: "Already sent to remote" },
       },
     });
-    assert.equal(pauseRes.accepted, true);
+    assertCondition(pauseRes.accepted);
     assert.equal(pauseRes.abortedOperations.length, 1);
     assert.equal(pauseRes.abortedOperations[0]?.category, "pending_intent");
     assert.equal(pauseRes.abortedOperations[0]?.abortAuthorized, true);
@@ -633,7 +697,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       liveBaseSha: SHA_BASE_1,
       liveTickets: [],
     });
-    assert.equal(badRec.ok, false);
+    assertCondition(!badRec.ok);
     assert.equal(badRec.code, "invalid_reconcile_input");
 
     // Reconcile with single drift verifies hasDrift & requiresHumanConfirmation at boundary (=1)
@@ -644,7 +708,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       liveBaseSha: SHA_BASE_2,
       liveTickets: [{ ticketId: "T-1", status: "pending" }],
     });
-    assert.equal(rec.ok, true);
+    assertCondition(rec.ok);
     assert.equal(rec.report.drifts.length, 1);
     assert.equal(rec.report.hasDrift, true);
     assert.equal(rec.report.requiresHumanConfirmation, true);
@@ -659,7 +723,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         confirmedDriftIds: rec.report.drifts.map((d) => d.driftId),
       },
     });
-    assert.equal(wrongId.resumed, false);
+    assertCondition(!wrongId.resumed);
     assert.equal(wrongId.code, "reconcile_required");
 
     const declined = resumeAfterReconcile({
@@ -671,7 +735,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         confirmedDriftIds: rec.report.drifts.map((d) => d.driftId),
       },
     });
-    assert.equal(declined.resumed, false);
+    assertCondition(!declined.resumed);
     assert.equal(declined.code, "drift_confirmation_required");
 
     // Lease Epoch bump fences old coordinator epoch
@@ -687,11 +751,11 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       StaleLeaseEpochError,
     );
 
-    // Checkpoint paused externally without humanPause metadata cannot run human reconcile
+    // Checkpoint paused externally without humanPause metadata cannot run human reconcile (returns run_not_paused)
     withLeaseWrite(store, 2, (current) => ({
       ...current,
       status: "paused",
-      metadata: { humanPause: {} },
+      metadata: {},
     }));
     const recNoHumanPause = reconcileBeforeResume({
       store,
@@ -700,8 +764,36 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       liveBaseSha: SHA_BASE_1,
       liveTickets: [],
     });
-    assert.equal(recNoHumanPause.ok, false);
+    assertCondition(!recNoHumanPause.ok);
     assert.equal(recNoHumanPause.code, "run_not_paused");
+
+    // Malformed humanPause metadata throws explicit CheckpointValidationError (never silently masked as run_not_paused)
+    withLeaseWrite(store, 2, (current) => ({
+      ...current,
+      status: "paused",
+      metadata: { humanPause: {} },
+    }));
+    assert.throws(
+      () =>
+        reconcileBeforeResume({
+          store,
+          expectedEpoch: 2,
+          liveSpecContent: specText,
+          liveBaseSha: SHA_BASE_1,
+          liveTickets: [],
+        }),
+      CheckpointValidationError,
+    );
+    await assert.rejects(
+      requestHumanPause({
+        store,
+        expectedEpoch: 2,
+        initiator: "human",
+        message: "Pause over corrupt humanPause",
+        baseline,
+      }),
+      CheckpointValidationError,
+    );
 
     // Terminal run cannot be paused
     withLeaseWrite(store, 2, (current) => ({ ...current, status: "completed" }));
@@ -712,7 +804,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "Too late",
       baseline,
     });
-    assert.equal(terminalPause.accepted, false);
+    assertCondition(!terminalPause.accepted);
     assert.equal(terminalPause.code, "run_already_terminal");
   });
 
@@ -745,7 +837,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "First pause",
       baseline,
     });
-    assert.equal(pause1.accepted, true);
+    assertCondition(pause1.accepted);
     assert.equal(pause1.pauseId, "pause-1-1");
 
     const rec1 = reconcileBeforeResume({
@@ -755,7 +847,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       liveBaseSha: SHA_BASE_1,
       liveTickets: baseline.tickets,
     });
-    assert.equal(rec1.ok, true);
+    assertCondition(rec1.ok);
     assert.equal(rec1.report.reconcileId, "reconcile-1-1");
 
     const rec2 = reconcileBeforeResume({
@@ -765,7 +857,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       liveBaseSha: SHA_BASE_1,
       liveTickets: baseline.tickets,
     });
-    assert.equal(rec2.ok, true);
+    assertCondition(rec2.ok);
     assert.equal(rec2.report.reconcileId, "reconcile-1-2");
 
     const resumed1 = resumeAfterReconcile({
@@ -773,7 +865,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       expectedEpoch: 1,
       reconcileId: rec2.report.reconcileId,
     });
-    assert.equal(resumed1.resumed, true);
+    assertCondition(resumed1.resumed);
 
     // Reload from disk via a fresh CheckpointStore (simulating process restart) -> Pause #2 & Reconcile #3 keep monotonic IDs
     const reloadedStore = createCheckpointStore({
@@ -787,7 +879,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "Second pause after restart",
       baseline,
     });
-    assert.equal(pause2.accepted, true);
+    assertCondition(pause2.accepted);
     assert.equal(pause2.pauseId, "pause-1-2");
 
     const rec3 = reconcileBeforeResume({
@@ -797,7 +889,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       liveBaseSha: SHA_BASE_1,
       liveTickets: baseline.tickets,
     });
-    assert.equal(rec3.ok, true);
+    assertCondition(rec3.ok);
     assert.equal(rec3.report.reconcileId, "reconcile-1-3");
 
     // Pre-persisted checkpoint from another process with pauseSeq=7, reconcileSeq=4 continues monotonically at 8 & 5
@@ -829,7 +921,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       message: "Pause after cold restart",
       baseline,
     });
-    assert.equal(pause8.accepted, true);
+    assertCondition(pause8.accepted);
     assert.equal(pause8.pauseId, "pause-1-8");
 
     const rec5 = reconcileBeforeResume({
@@ -839,49 +931,48 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       liveBaseSha: SHA_BASE_1,
       liveTickets: baseline.tickets,
     });
-    assert.equal(rec5.ok, true);
+    assertCondition(rec5.ok);
     assert.equal(rec5.report.reconcileId, "reconcile-1-5");
 
-    // Corrupt nested persisted arrays/fields in metadata.humanPause are rejected safely (never trusted via blind cast)
-    const validHumanPause = loadCheckpoint(seededStore).metadata.humanPause as Record<
-      string,
-      unknown
-    >;
-    const validReconcile = validHumanPause.lastReconcile as Record<string, unknown>;
+    // Corrupt nested persisted arrays/fields in metadata.humanPause throw explicit CheckpointValidationError (never masked as run_not_paused)
+    const rawHumanPause = loadCheckpoint(seededStore).metadata.humanPause;
+    assertPlainRecord(rawHumanPause);
+    const rawReconcile = rawHumanPause.lastReconcile;
+    assertPlainRecord(rawReconcile);
     const corruptHumanPauseVariants: readonly Record<string, unknown>[] = [
-      { ...validHumanPause, initiator: "agent" },
-      { ...validHumanPause, message: "" },
-      { ...validHumanPause, pausedAt: "" },
-      { ...validHumanPause, pausedAtEpoch: 0 },
-      { ...validHumanPause, pauseSeq: 0 },
-      { ...validHumanPause, reconcileSeq: -1 },
-      { ...validHumanPause, baseline: null },
-      { ...validHumanPause, baseline: { ...baseline, baseSha: "" } },
-      { ...validHumanPause, baseline: { ...baseline, tickets: "not-array" } },
-      { ...validHumanPause, baseline: { ...baseline, tickets: [null] } },
-      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "", status: "pending" }] } },
-      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", issueState: "BOGUS" }] } },
-      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", labels: [123] }] } },
-      { ...validHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", landedSha: 42 }] } },
-      { ...validHumanPause, inFlightOperations: "not-array" },
-      { ...validHumanPause, inFlightOperations: [null] },
-      { ...validHumanPause, inFlightOperations: [{ operationId: "", category: "pending_intent", description: "d", abortAuthorized: false, status: "in_flight", detail: "x" }] },
-      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "bad", description: "d", abortAuthorized: false, status: "in_flight", detail: "x" }] },
-      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: "no", status: "in_flight", detail: "x" }] },
-      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: false, status: "bad", detail: "x" }] },
-      { ...validHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: false, status: "in_flight", detail: 42 }] },
-      { ...validHumanPause, lastReconcile: "bad" },
-      { ...validHumanPause, lastReconcile: { ...validReconcile, reconcileId: "" } },
-      { ...validHumanPause, lastReconcile: { ...validReconcile, hasDrift: "yes" } },
-      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [null] } },
-      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [{ driftId: "d", kind: "bogus", subjectId: "s", expected: "e", actual: "a", summary: "x" }] } },
-      { ...validHumanPause, lastReconcile: { ...validReconcile, drifts: [{ driftId: "d", kind: "spec_modified", subjectId: "s", expected: 1, actual: "a", summary: "x" }] } },
-      { ...validHumanPause, lastReconcile: { ...validReconcile, liveBaseline: null } },
-      { ...validHumanPause, lastReconcile: { ...validReconcile, unreconciledPendingIntentKeys: [42] } },
-      { ...validHumanPause, resumedAt: "" },
-      { ...validHumanPause, confirmedDriftIds: [42] },
-      { ...validHumanPause, lastLandedOperation: "bad" },
-      { ...validHumanPause, lastLandedOperation: { idempotencyKey: "k", kind: "bad", status: "committed", settledAt: "t", remoteRef: {} } },
+      { ...rawHumanPause, initiator: "agent" },
+      { ...rawHumanPause, message: "" },
+      { ...rawHumanPause, pausedAt: "" },
+      { ...rawHumanPause, pausedAtEpoch: 0 },
+      { ...rawHumanPause, pauseSeq: 0 },
+      { ...rawHumanPause, reconcileSeq: -1 },
+      { ...rawHumanPause, baseline: null },
+      { ...rawHumanPause, baseline: { ...baseline, baseSha: "" } },
+      { ...rawHumanPause, baseline: { ...baseline, tickets: "not-array" } },
+      { ...rawHumanPause, baseline: { ...baseline, tickets: [null] } },
+      { ...rawHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "", status: "pending" }] } },
+      { ...rawHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", issueState: "BOGUS" }] } },
+      { ...rawHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", labels: [123] }] } },
+      { ...rawHumanPause, baseline: { ...baseline, tickets: [{ ticketId: "T-1", status: "pending", landedSha: 42 }] } },
+      { ...rawHumanPause, inFlightOperations: "not-array" },
+      { ...rawHumanPause, inFlightOperations: [null] },
+      { ...rawHumanPause, inFlightOperations: [{ operationId: "", category: "pending_intent", description: "d", abortAuthorized: false, status: "in_flight", detail: "x" }] },
+      { ...rawHumanPause, inFlightOperations: [{ operationId: "op1", category: "bad", description: "d", abortAuthorized: false, status: "in_flight", detail: "x" }] },
+      { ...rawHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: "no", status: "in_flight", detail: "x" }] },
+      { ...rawHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: false, status: "bad", detail: "x" }] },
+      { ...rawHumanPause, inFlightOperations: [{ operationId: "op1", category: "pending_intent", description: "d", abortAuthorized: false, status: "in_flight", detail: 42 }] },
+      { ...rawHumanPause, lastReconcile: "bad" },
+      { ...rawHumanPause, lastReconcile: { ...rawReconcile, reconcileId: "" } },
+      { ...rawHumanPause, lastReconcile: { ...rawReconcile, hasDrift: "yes" } },
+      { ...rawHumanPause, lastReconcile: { ...rawReconcile, drifts: [null] } },
+      { ...rawHumanPause, lastReconcile: { ...rawReconcile, drifts: [{ driftId: "d", kind: "bogus", subjectId: "s", expected: "e", actual: "a", summary: "x" }] } },
+      { ...rawHumanPause, lastReconcile: { ...rawReconcile, drifts: [{ driftId: "d", kind: "spec_modified", subjectId: "s", expected: 1, actual: "a", summary: "x" }] } },
+      { ...rawHumanPause, lastReconcile: { ...rawReconcile, liveBaseline: null } },
+      { ...rawHumanPause, lastReconcile: { ...rawReconcile, unreconciledPendingIntentKeys: [42] } },
+      { ...rawHumanPause, resumedAt: "" },
+      { ...rawHumanPause, confirmedDriftIds: [42] },
+      { ...rawHumanPause, lastLandedOperation: "bad" },
+      { ...rawHumanPause, lastLandedOperation: { idempotencyKey: "k", kind: "bad", status: "committed", settledAt: "t", remoteRef: {} } },
     ];
 
     for (const [idx, corrupt] of corruptHumanPauseVariants.entries()) {
@@ -890,13 +981,260 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         status: "paused",
         metadata: { humanPause: corrupt },
       }));
-      const badResume = resumeAfterReconcile({
-        store: seededStore,
-        expectedEpoch: 1,
-      });
-      assert.equal(badResume.resumed, false, `Expected corrupt variant #${idx} rejected`);
-      assert.equal(badResume.code, "run_not_paused", `Expected run_not_paused for #${idx}`);
+      assert.throws(
+        () =>
+          resumeAfterReconcile({
+            store: seededStore,
+            expectedEpoch: 1,
+          }),
+        CheckpointValidationError,
+        `Expected CheckpointValidationError for corrupt variant #${idx}`,
+      );
     }
+  });
+
+  it("detects concurrent reconcileSeq changes and concurrent resume inside reconcileBeforeResume and resumeAfterReconcile final write locks without clobbering state", async () => {
+    const { stateRoot, store: baseStore } = createTempStore("run-pause-race");
+    initCheckpoint(baseStore, { holderId: "coord-primary", tier: "primary" });
+
+    const specText = "# Spec #1\nConcurrent reconcile guard.\n";
+    const baseline: PauseBaselineSnapshot = {
+      specId: "spec-1",
+      specSnapshotHash: computeSpecSnapshotHash(specText),
+      baseBranch: "main",
+      baseSha: SHA_BASE_1,
+      tickets: [{ ticketId: "T-1", status: "pending" }],
+    };
+
+    const paused = await requestHumanPause({
+      store: baseStore,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "Pause for race check",
+      baseline,
+    });
+    assert.equal(paused.accepted, true);
+
+    // 1. Concurrent reconcile runs between first read lock and final write lock -> first caller fails with reconcile_conflict and preserves winner
+    let raceNowCalls = 0;
+    const racingReconcileStore = createCheckpointStore({
+      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
+      now: () => {
+        raceNowCalls += 1;
+        // Call #1 is lockMeta of withLeaseLock; Call #2 is report.reconciledAt right before withLeaseWrite
+        if (raceNowCalls === 2) {
+          const winner = reconcileBeforeResume({
+            store: baseStore,
+            expectedEpoch: 1,
+            liveSpecContent: specText,
+            liveBaseSha: SHA_BASE_2,
+            liveTickets: baseline.tickets,
+          });
+          assert.equal(winner.ok, true);
+        }
+        return `2026-12-04T16:00:0${raceNowCalls}Z`;
+      },
+    });
+
+    const staleReconcile = reconcileBeforeResume({
+      store: racingReconcileStore,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(staleReconcile.ok, false);
+    if (!staleReconcile.ok) {
+      assert.equal(staleReconcile.code, "reconcile_conflict");
+    }
+
+    // Persisted checkpoint still holds the concurrent winner's reconcileSeq=1 and SHA_BASE_2 drift
+    const afterConflict = loadCheckpoint(baseStore).metadata.humanPause;
+    assertPlainRecord(afterConflict);
+    assert.equal(afterConflict.reconcileSeq, 1);
+    assertPlainRecord(afterConflict.lastReconcile);
+    assert.equal(afterConflict.lastReconcile.hasDrift, true);
+
+    // 2. Concurrent resume happens between reconcileBeforeResume's read lock and final write lock -> fails with run_not_paused and keeps run running
+    let resumeRaceNowCalls = 0;
+    const racingAgainstResumeStore = createCheckpointStore({
+      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
+      now: () => {
+        resumeRaceNowCalls += 1;
+        if (resumeRaceNowCalls === 2) {
+          const confirmed = resumeAfterReconcile({
+            store: baseStore,
+            expectedEpoch: 1,
+            humanConfirmation: {
+              confirmed: true,
+              confirmedDriftIds: ["base_branch:main"],
+            },
+          });
+          assert.equal(confirmed.resumed, true);
+        }
+        return `2026-12-04T16:10:0${resumeRaceNowCalls}Z`;
+      },
+    });
+
+    const racedWithResume = reconcileBeforeResume({
+      store: racingAgainstResumeStore,
+      expectedEpoch: 1,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(racedWithResume.ok, false);
+    if (!racedWithResume.ok) {
+      assert.equal(racedWithResume.code, "run_not_paused");
+    }
+    assert.equal(loadCheckpoint(baseStore).status, "running");
+
+    // 3. Concurrent epoch bump between reconcileBeforeResume read and write rethrows StaleLeaseEpochError
+    const pausedAgain = await requestHumanPause({
+      store: baseStore,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "Re-pause for resume race checks",
+      baseline,
+    });
+    assert.equal(pausedAgain.accepted, true);
+
+    let epochRaceCalls = 0;
+    const epochBumpStore = createCheckpointStore({
+      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
+      now: () => {
+        epochRaceCalls += 1;
+        if (epochRaceCalls === 2) {
+          bumpLeaseEpoch(baseStore, {
+            nextHolderId: "coord-secondary",
+            tier: "secondary",
+          });
+        }
+        return `2026-12-04T16:15:0${epochRaceCalls}Z`;
+      },
+    });
+    assert.throws(
+      () =>
+        reconcileBeforeResume({
+          store: epochBumpStore,
+          expectedEpoch: 1,
+          liveSpecContent: specText,
+          liveBaseSha: SHA_BASE_1,
+          liveTickets: baseline.tickets,
+        }),
+      StaleLeaseEpochError,
+    );
+
+    // 4. Concurrent reconcile/resume/epoch-bump inside resumeAfterReconcile's final write lock
+    const recEpoch2 = reconcileBeforeResume({
+      store: baseStore,
+      expectedEpoch: 2,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(recEpoch2.ok, true);
+
+    let resumeConflictCalls = 0;
+    const resumeConflictStore = createCheckpointStore({
+      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
+      now: () => {
+        resumeConflictCalls += 1;
+        // Call #1 is lockMeta of withLeaseLock; Call #2 is lockMeta of withLeaseWrite right before lock acquisition
+        if (resumeConflictCalls === 2) {
+          const newer = reconcileBeforeResume({
+            store: baseStore,
+            expectedEpoch: 2,
+            liveSpecContent: specText,
+            liveBaseSha: SHA_BASE_2,
+            liveTickets: baseline.tickets,
+          });
+          assert.equal(newer.ok, true);
+        }
+        return `2026-12-04T16:20:0${resumeConflictCalls}Z`;
+      },
+    });
+    const staleResume = resumeAfterReconcile({
+      store: resumeConflictStore,
+      expectedEpoch: 2,
+    });
+    assert.equal(staleResume.resumed, false);
+    if (!staleResume.resumed) {
+      assert.equal(staleResume.code, "reconcile_required");
+    }
+    assert.equal(loadCheckpoint(baseStore).status, "paused");
+
+    let alreadyResumedCalls = 0;
+    const alreadyResumedStore = createCheckpointStore({
+      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
+      now: () => {
+        alreadyResumedCalls += 1;
+        if (alreadyResumedCalls === 2) {
+          const firstWinner = resumeAfterReconcile({
+            store: baseStore,
+            expectedEpoch: 2,
+            humanConfirmation: {
+              confirmed: true,
+              confirmedDriftIds: ["base_branch:main"],
+            },
+          });
+          assert.equal(firstWinner.resumed, true);
+        }
+        return `2026-12-04T16:25:0${alreadyResumedCalls}Z`;
+      },
+    });
+    const secondResume = resumeAfterReconcile({
+      store: alreadyResumedStore,
+      expectedEpoch: 2,
+      humanConfirmation: {
+        confirmed: true,
+        confirmedDriftIds: ["base_branch:main"],
+      },
+    });
+    assert.equal(secondResume.resumed, false);
+    if (!secondResume.resumed) {
+      assert.equal(secondResume.code, "run_not_paused");
+    }
+
+    // Re-pause + reconcile at epoch 2, then bump epoch to 3 right before resume write lock -> StaleLeaseEpochError
+    const paused3 = await requestHumanPause({
+      store: baseStore,
+      expectedEpoch: 2,
+      initiator: "human",
+      message: "Pause 3",
+      baseline,
+    });
+    assert.equal(paused3.accepted, true);
+    const rec3 = reconcileBeforeResume({
+      store: baseStore,
+      expectedEpoch: 2,
+      liveSpecContent: specText,
+      liveBaseSha: SHA_BASE_1,
+      liveTickets: baseline.tickets,
+    });
+    assert.equal(rec3.ok, true);
+    let resumeEpochCalls = 0;
+    const resumeEpochStore = createCheckpointStore({
+      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
+      now: () => {
+        resumeEpochCalls += 1;
+        if (resumeEpochCalls === 2) {
+          bumpLeaseEpoch(baseStore, {
+            nextHolderId: "coord-tertiary",
+            tier: "secondary",
+          });
+        }
+        return `2026-12-04T16:30:0${resumeEpochCalls}Z`;
+      },
+    });
+    assert.throws(
+      () =>
+        resumeAfterReconcile({
+          store: resumeEpochStore,
+          expectedEpoch: 2,
+        }),
+      StaleLeaseEpochError,
+    );
   });
 });
 
@@ -1309,8 +1647,9 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
     const p4 = result.tickets.find((t) => t.ticketId === "P-4");
     assert.equal(p1?.status, "pending");
     assert.equal(p2?.status, "completed");
-    assert.equal(p3?.status, "completed");
-    assert.equal(isUpstreamDependencySatisfied(p3!), true);
+    assertDefined(p3);
+    assert.equal(p3.status, "completed");
+    assert.equal(isUpstreamDependencySatisfied(p3), true);
     // P-4 was ready_to_merge in the same batch but MUST NOT merge after P-2 triggered pause
     assert.equal(p4?.status, "pending");
 
@@ -1693,6 +2032,125 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
       "circuit_breaker",
     );
   });
+
+  it("reads default maxParallelTickets and serializeVerification from optional FrozenRunSnapshot while honoring explicit overrides and validation", async () => {
+    const snapshotWithExecution: FrozenRunSnapshot = {
+      ...makeFrozenSnapshot("per_ticket_pr", "spec-parallel-snap"),
+      maxParallelTickets: 2,
+      serializeVerification: true,
+    };
+
+    const fromSnapshot = await runParallelFrontier({
+      runId: "run-parallel-from-snapshot",
+      snapshot: snapshotWithExecution,
+      tickets: [
+        makeParallelTicket("S-1", { touchedAreas: ["src/s1"] }),
+        makeParallelTicket("S-2", { touchedAreas: ["src/s2"] }),
+      ],
+      baseBranch: "main",
+      initialBaseSha: SHA_BASE_1,
+      allocateWorktree: ({ ticketId }) => ({
+        worktreePath: `/tmp/wt-snap/${ticketId}`,
+        branchName: `ticket/${ticketId}`,
+      }),
+      executeWorktreeTask: async ({ ticket, worktree, verificationLock }) => {
+        await verificationLock.runExclusive(ticket.ticketId, async () => {
+          await delay(5);
+        });
+        return {
+          status: "ready_to_merge",
+          prNumber: ticket.ticketId === "S-1" ? 701 : 702,
+          headBranch: worktree.branchName,
+          headSha: SHA_HEAD_1,
+          reviewSummary: "PASS",
+          verificationSummary: "PASS",
+        };
+      },
+      landVerifiedPr: async ({ prNumber }) => ({
+        status: "merged",
+        prNumber,
+        landedSha: prNumber === 701 ? SHA_LANDED_1 : SHA_BASE_2,
+      }),
+    });
+
+    assert.equal(fromSnapshot.status, "completed");
+    assert.equal(fromSnapshot.maxParallelTickets, 2);
+    assert.equal(fromSnapshot.serializeVerification, true);
+    assert.equal(fromSnapshot.batches.length, 1);
+    assert.deepEqual(fromSnapshot.batches[0]?.ticketIds, ["S-1", "S-2"]);
+    assert.equal(fromSnapshot.verificationMetrics.maxObservedConcurrency, 1);
+
+    // Explicit options take precedence over snapshot defaults
+    const overridden = await runParallelFrontier({
+      runId: "run-parallel-override-snapshot",
+      snapshot: snapshotWithExecution,
+      maxParallelTickets: 1,
+      serializeVerification: false,
+      tickets: [
+        makeParallelTicket("O-1", { touchedAreas: ["src/o1"] }),
+        makeParallelTicket("O-2", { touchedAreas: ["src/o2"] }),
+      ],
+      baseBranch: "main",
+      initialBaseSha: SHA_BASE_1,
+      allocateWorktree: ({ ticketId }) => ({
+        worktreePath: `/tmp/wt-ovr/${ticketId}`,
+        branchName: `ticket/${ticketId}`,
+      }),
+      executeWorktreeTask: async ({ ticket, worktree }) => ({
+        status: "ready_to_merge",
+        prNumber: ticket.ticketId === "O-1" ? 703 : 704,
+        headBranch: worktree.branchName,
+        headSha: SHA_HEAD_1,
+        reviewSummary: "PASS",
+        verificationSummary: "PASS",
+      }),
+      landVerifiedPr: async ({ prNumber }) => ({
+        status: "merged",
+        prNumber,
+        landedSha: prNumber === 703 ? SHA_LANDED_1 : SHA_BASE_2,
+      }),
+    });
+    assert.equal(overridden.maxParallelTickets, 1);
+    assert.equal(overridden.serializeVerification, false);
+    assert.equal(overridden.batches.length, 2);
+
+    // Snapshot without optional execution fields falls back to defaults (1, false)
+    const fallbackDefaults = await runParallelFrontier({
+      runId: "run-parallel-snap-defaults",
+      snapshot: makeFrozenSnapshot("per_ticket_pr", "spec-parallel-default"),
+      tickets: [],
+      baseBranch: "main",
+      initialBaseSha: SHA_BASE_1,
+      allocateWorktree: () => ({ worktreePath: "/tmp/wt-def", branchName: "b" }),
+      executeWorktreeTask: async () => ({
+        status: "routed_human",
+        reason: "unused",
+        recoveryEntryPoint: "unused",
+      }),
+      landVerifiedPr: async () => ({ status: "rejected", reason: "unused" }),
+    });
+    assert.equal(fallbackDefaults.maxParallelTickets, 1);
+    assert.equal(fallbackDefaults.serializeVerification, false);
+
+    // Invalid maxParallelTickets coming from snapshot is still rejected
+    await assert.rejects(
+      runParallelFrontier({
+        runId: "run-parallel-snap-bad",
+        snapshot: { ...snapshotWithExecution, maxParallelTickets: 0 },
+        tickets: [],
+        baseBranch: "main",
+        initialBaseSha: SHA_BASE_1,
+        allocateWorktree: () => ({ worktreePath: "/tmp/wt-bad", branchName: "b" }),
+        executeWorktreeTask: async () => ({
+          status: "routed_human",
+          reason: "unused",
+          recoveryEntryPoint: "unused",
+        }),
+        landVerifiedPr: async () => ({ status: "rejected", reason: "unused" }),
+      }),
+      ParallelSchedulerValidationError,
+    );
+  });
 });
 
 function makeFrozenSnapshot(
@@ -1733,7 +2191,7 @@ function recordPassingFinalRound(
   ticketId: string,
   headSha: string,
 ): void {
-  openReviewRound({
+  const opened = openReviewRound({
     store,
     expectedEpoch: 1,
     runId,
@@ -1746,7 +2204,8 @@ function recordPassingFinalRound(
     ],
     policyVersion: "v1",
   });
-  recordSeatVerdict({
+  assertCondition(opened.opened);
+  const rev = recordSeatVerdict({
     store,
     expectedEpoch: 1,
     verdict: {
@@ -1761,7 +2220,8 @@ function recordPassingFinalRound(
       defects: [],
     },
   });
-  recordSeatVerdict({
+  assertCondition(rev.accepted);
+  const ver = recordSeatVerdict({
     store,
     expectedEpoch: 1,
     verdict: {
@@ -1787,6 +2247,7 @@ function recordPassingFinalRound(
       },
     },
   });
+  assertCondition(ver.accepted);
 }
 
 describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
@@ -1795,7 +2256,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     const rejectedDefault = createIntegrationBranchPlan({
       snapshot: perTicketSnapshot,
     });
-    assert.equal(rejectedDefault.ok, false);
+    assertCondition(!rejectedDefault.ok);
     assert.equal(rejectedDefault.code, "integration_branch_mode_not_authorized");
 
     const integrationSnapshot = makeFrozenSnapshot("spec_integration_branch", "Spec #42");
@@ -1803,28 +2264,28 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       snapshot: integrationSnapshot,
       landingStrategy: "per_ticket_pr",
     });
-    assert.equal(mismatchedStrategy.ok, false);
+    assertCondition(!mismatchedStrategy.ok);
     assert.equal(mismatchedStrategy.code, "integration_branch_mode_not_authorized");
 
     const sameAsMain = createIntegrationBranchPlan({
       snapshot: integrationSnapshot,
       integrationBranchName: "main",
     });
-    assert.equal(sameAsMain.ok, false);
+    assertCondition(!sameAsMain.ok);
     assert.equal(sameAsMain.code, "invalid_integration_branch_name");
 
     const blankName = createIntegrationBranchPlan({
       snapshot: integrationSnapshot,
       integrationBranchName: "   ",
     });
-    assert.equal(blankName.ok, false);
+    assertCondition(!blankName.ok);
     assert.equal(blankName.code, "invalid_integration_branch_name");
 
     const validDefault = createIntegrationBranchPlan({
       snapshot: integrationSnapshot,
       landingStrategy: "spec_integration_branch",
     });
-    assert.equal(validDefault.ok, true);
+    assertCondition(validDefault.ok);
     assert.equal(validDefault.plan.landingStrategy, "spec_integration_branch");
     assert.equal(validDefault.plan.defaultBranch, "main");
     assert.equal(validDefault.plan.integrationBranch, "integration/spec-42");
@@ -1834,7 +2295,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       snapshot: integrationSnapshot,
       integrationBranchName: "integration/custom-all-or-nothing",
     });
-    assert.equal(validCustom.ok, true);
+    assertCondition(validCustom.ok);
     assert.equal(
       validCustom.plan.integrationBranch,
       "integration/custom-all-or-nothing",
@@ -1843,7 +2304,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     const symbolOnlySpec = createIntegrationBranchPlan({
       snapshot: makeFrozenSnapshot("spec_integration_branch", "###"),
     });
-    assert.equal(symbolOnlySpec.ok, true);
+    assertCondition(symbolOnlySpec.ok);
     assert.equal(symbolOnlySpec.plan.integrationBranch, "integration/spec");
   });
 
@@ -1978,7 +2439,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
     });
 
-    assert.equal(result.status, "merged_to_default");
+    assertCondition(result.status === "merged_to_default");
     assert.equal(result.mainBranchMerged, true);
     assert.equal(result.finalPrNumber, 900);
     assert.equal(result.integrationHeadSha, shaAfterT2);
@@ -2054,7 +2515,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     assert.equal(strategyConflict.status, "not_authorized");
 
     const planRes = createIntegrationBranchPlan({ snapshot });
-    assert.equal(planRes.ok, true);
+    assertCondition(planRes.ok);
 
     // 1. Direct child landing on main is forbidden
     const rogueChild = await runIntegrationBranchMode({
@@ -2087,7 +2548,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         getMergeStatus: () => undefined,
       },
     });
-    assert.equal(rogueChild.status, "direct_default_merge_forbidden");
+    assertCondition(rogueChild.status === "direct_default_merge_forbidden");
     assert.equal(rogueChild.mainBranchMerged, false);
     assert.equal(rogueChild.offendingTicketId, "R-1");
 
@@ -2135,7 +2596,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         getMergeStatus: () => undefined,
       },
     });
-    assert.equal(incomplete.status, "blocked_incomplete_children");
+    assertCondition(incomplete.status === "blocked_incomplete_children");
     assert.equal(incomplete.mainBranchMerged, false);
     assert.deepEqual(incomplete.incompleteTicketIds, ["I-2"]);
     assert.equal(
@@ -2207,7 +2668,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         getMergeStatus: () => undefined,
       },
     });
-    assert.equal(failedAcceptance.status, "blocked_acceptance_failed");
+    assertCondition(failedAcceptance.status === "blocked_acceptance_failed");
     assert.equal(failedAcceptance.mainBranchMerged, false);
     assert.equal(
       failedAcceptance.closeout.reason,
@@ -2283,15 +2744,10 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         getMergeStatus: () => undefined,
       },
     });
-    assert.equal(finalGateBlocked.status, "final_merge_blocked");
+    assertCondition(finalGateBlocked.status === "final_merge_blocked");
     assert.equal(finalGateBlocked.mainBranchMerged, false);
-    assert.equal(finalGateBlocked.mergeResult?.status, "rejected");
-    assert.equal(
-      finalGateBlocked.mergeResult?.status === "rejected"
-        ? finalGateBlocked.mergeResult.code
-        : undefined,
-      "circuit_breaker_active",
-    );
+    assertCondition(finalGateBlocked.mergeResult.status === "rejected");
+    assert.equal(finalGateBlocked.mergeResult.code, "circuit_breaker_active");
 
     // 4b. Final Merge Gate submitted but remote stays QUEUED (not MERGED) -> final_merge_blocked
     const queuedSnapshot = makeFrozenSnapshot(
@@ -2371,7 +2827,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         }),
       },
     });
-    assert.equal(finalReconcileQueued.status, "final_merge_blocked");
+    assertCondition(finalReconcileQueued.status === "final_merge_blocked");
     assert.equal(finalReconcileQueued.mainBranchMerged, false);
     assert.equal(
       finalReconcileQueued.plan.integrationBranch,
@@ -2420,7 +2876,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         getMergeStatus: () => undefined,
       },
     });
-    assert.equal(blockedByHumanItem.status, "blocked_incomplete_children");
+    assertCondition(blockedByHumanItem.status === "blocked_incomplete_children");
     assert.deepEqual(blockedByHumanItem.incompleteHumanItemIds, ["hq-1"]);
 
     // 5. Circuit breaker (ticket & run) and human pause halt integration mode cleanly
@@ -2459,7 +2915,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         getMergeStatus: () => undefined,
       },
     });
-    assert.equal(runHalted.status, "halted");
+    assertCondition(runHalted.status === "halted");
     assert.equal(runHalted.mainBranchMerged, false);
     const h1 = runHalted.tickets.find((t) => t.ticketId === "H-1");
     const h2 = runHalted.tickets.find((t) => t.ticketId === "H-2");
@@ -2507,7 +2963,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         getMergeStatus: () => undefined,
       },
     });
-    assert.equal(pausedInt.status, "paused");
+    assertCondition(pausedInt.status === "paused");
     assert.equal(pausedInt.mainBranchMerged, false);
 
     // Direct executeFinalIntegrationMerge also refuses to merge while paused
@@ -2623,7 +3079,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
     });
 
-    assert.equal(mergedViaQueue.status, "merged_to_default");
+    assertCondition(mergedViaQueue.status === "merged_to_default");
     assert.equal(mergedViaQueue.mainBranchMerged, true);
     assert.equal(mergedViaQueue.mergeResult.status, "queued");
     assert.equal(mergedViaQueue.reconciliation.status, "merged");
@@ -2636,7 +3092,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     initCheckpoint(dqStore, { holderId: "coord-primary", tier: "primary" });
     const dqSnapshot = makeFrozenSnapshot("spec_integration_branch", "spec-mq-dq");
     const dqPlan = createIntegrationBranchPlan({ snapshot: dqSnapshot });
-    assert.equal(dqPlan.ok, true);
+    assertCondition(dqPlan.ok);
 
     const dequeued = await executeFinalIntegrationMerge({
       runId: "run-int-branch-mq-dq",
@@ -2713,7 +3169,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
     });
 
-    assert.equal(dequeued.status, "final_merge_blocked");
+    assertCondition(dequeued.status === "final_merge_blocked");
     assert.equal(dequeued.mainBranchMerged, false);
     assert.equal(dequeued.mergeResult.status, "queued");
     assert.equal(dequeued.reconciliation?.status, "dequeued");
@@ -2787,7 +3243,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
     });
 
-    assert.equal(result.status, "blocked_incomplete_children");
+    assertCondition(result.status === "blocked_incomplete_children");
     assert.equal(result.mainBranchMerged, false);
     assert.equal(dispatchCounts.get("IC-1"), 1);
     assert.equal(dispatchCounts.get("IC-2"), 1);
@@ -2917,7 +3373,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
     });
 
-    assert.equal(result.status, "blocked_incomplete_children");
+    assertCondition(result.status === "blocked_incomplete_children");
     assert.equal(dispatchCounts.get("IFB-1"), 2);
     assert.equal(dispatchCounts.get("IFB-2"), 2);
     assert.equal(dispatchCounts.get("IFB-3"), 1);
@@ -2940,5 +3396,354 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       result.tickets.find((t) => t.ticketId === "IFB-3")?.status,
       "circuit_breaker",
     );
+  });
+
+  it("never auto-merges in integration-branch mode or executeFinalIntegrationMerge under candidate_pr_only or missing merge_pr authorization", async () => {
+    const { store } = createTempStore("run-int-branch-lockout");
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const candidateOnlySnapshot: FrozenRunSnapshot = {
+      ...makeFrozenSnapshot("spec_integration_branch", "spec-cand-only"),
+      executionMode: "candidate_pr_only",
+      authorizedWrites: ["push_branch", "create_pr"],
+    };
+    const noMergeAuthSnapshot: FrozenRunSnapshot = {
+      ...makeFrozenSnapshot("spec_integration_branch", "spec-no-merge"),
+      executionMode: "full_auto",
+      authorizedWrites: ["push_branch", "create_pr"],
+    };
+
+    const candPlan = createIntegrationBranchPlan({ snapshot: candidateOnlySnapshot });
+    assert.equal(candPlan.ok, true);
+    if (!candPlan.ok) {
+      assert.fail("Expected valid integration branch plan");
+    }
+    assert.equal(candPlan.plan.executionMode, "candidate_pr_only");
+    assert.deepEqual(candPlan.plan.authorizedWrites, ["push_branch", "create_pr"]);
+    assert.equal(candPlan.plan.allowAutoMerge, false);
+
+    const noMergePlan = createIntegrationBranchPlan({ snapshot: noMergeAuthSnapshot });
+    assert.equal(noMergePlan.ok, true);
+    if (!noMergePlan.ok) {
+      assert.fail("Expected valid integration branch plan");
+    }
+    assert.equal(noMergePlan.plan.allowAutoMerge, false);
+
+    // 1. Child landing attempt under candidate_pr_only is refused and routed to Human Queue
+    let childMergeCalled = false;
+    const childCandidateStop = await runIntegrationBranchMode({
+      runId: "run-int-branch-lockout",
+      store,
+      expectedEpoch: 1,
+      snapshot: candidateOnlySnapshot,
+      acceptanceCriteria: [{ id: "ac-1", description: "No auto-merge" }],
+      tickets: [makeParallelTicket("CL-1", { acceptanceCriteriaIds: ["ac-1"] })],
+      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+        branchName: integrationBranch,
+        headSha: baseSha,
+      }),
+      executeChildTicket: ({ targetBranch, allowAutoMerge, executionMode }) => {
+        assert.equal(allowAutoMerge, false);
+        assert.equal(executionMode, "candidate_pr_only");
+        return {
+          status: "merged_to_integration",
+          prNumber: 810,
+          targetBranch,
+          headSha: SHA_HEAD_1,
+          landedSha: SHA_LANDED_1,
+        };
+      },
+      runIntegratedAcceptance: () => {
+        throw new Error("Must not advance past unauthorized child merge");
+      },
+      prepareFinalIntegrationPr: () => {
+        throw new Error("Must not open final PR after unauthorized child merge");
+      },
+      remote: {
+        getPullRequest: () => undefined,
+        mergePullRequest: () => {
+          childMergeCalled = true;
+          return { ok: false, error: "must never merge" };
+        },
+        getMergeStatus: () => undefined,
+      },
+    });
+    assert.equal(childCandidateStop.status, "candidate_pr_only");
+    assert.equal(childCandidateStop.mainBranchMerged, false);
+    assert.equal(childMergeCalled, false);
+    if (
+      childCandidateStop.status === "candidate_pr_only" &&
+      childCandidateStop.stage === "child_landing"
+    ) {
+      assert.equal(childCandidateStop.routeToHumanQueue, true);
+      assert.equal(childCandidateStop.candidatePrNumber, 810);
+      assert.equal(childCandidateStop.offendingTicketId, "CL-1");
+      assert.equal(childCandidateStop.landedChildren.length, 0);
+      assert.equal(childCandidateStop.integrationHeadSha, SHA_BASE_1);
+      assert.equal(childCandidateStop.tickets[0]?.status, "human_queue");
+      assert.equal(childCandidateStop.tickets[0]?.prNumber, 810);
+    } else {
+      assert.fail(`Expected child_landing candidate_pr_only, got ${childCandidateStop.status}`);
+    }
+
+    // 2. Child landing attempt without merge_pr authorization returns merge_not_authorized
+    const childNoMergeStop = await runIntegrationBranchMode({
+      runId: "run-int-branch-lockout",
+      store,
+      expectedEpoch: 1,
+      snapshot: noMergeAuthSnapshot,
+      acceptanceCriteria: [{ id: "ac-1", description: "No merge_pr" }],
+      tickets: [makeParallelTicket("CL-2", { acceptanceCriteriaIds: ["ac-1"] })],
+      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+        branchName: integrationBranch,
+        headSha: baseSha,
+      }),
+      executeChildTicket: ({ targetBranch, allowAutoMerge }) => {
+        assert.equal(allowAutoMerge, false);
+        return {
+          status: "merged_to_integration",
+          prNumber: 811,
+          targetBranch,
+          headSha: SHA_HEAD_1,
+          landedSha: SHA_LANDED_1,
+        };
+      },
+      runIntegratedAcceptance: () => {
+        throw new Error("Must not advance past unauthorized child merge");
+      },
+      prepareFinalIntegrationPr: () => {
+        throw new Error("Must not open final PR");
+      },
+      remote: {
+        getPullRequest: () => undefined,
+        mergePullRequest: () => ({ ok: false, error: "must never merge" }),
+        getMergeStatus: () => undefined,
+      },
+    });
+    assert.equal(childNoMergeStop.status, "merge_not_authorized");
+    assert.equal(childNoMergeStop.mainBranchMerged, false);
+
+    // 3. runIntegrationBranchMode reaching final merge under candidate_pr_only stops at verified candidate PR #960 without calling mergePullRequest
+    let finalMergeCalled = false;
+    const finalCandOnly = await runIntegrationBranchMode({
+      runId: "run-int-branch-lockout",
+      store,
+      expectedEpoch: 1,
+      snapshot: candidateOnlySnapshot,
+      acceptanceCriteria: [{ id: "ac-1", description: "Investigation verified" }],
+      tickets: [makeParallelTicket("INV-1", { acceptanceCriteriaIds: ["ac-1"] })],
+      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+        branchName: integrationBranch,
+        headSha: baseSha,
+      }),
+      executeChildTicket: () => ({
+        status: "closed_investigation",
+        verifiedArtifactIds: ["art-1"],
+        verifierApproved: true,
+      }),
+      runIntegratedAcceptance: ({ integrationHeadSha }) => ({
+        integratedBaseSha: integrationHeadSha,
+        passed: true,
+        criteriaEvidence: [
+          {
+            criterionId: "ac-1",
+            passed: true,
+            evidenceRef: "evidence/inv-1.log",
+            summary: "Verified",
+          },
+        ],
+        verifiedAt: "2026-12-04T16:40:00Z",
+      }),
+      prepareFinalIntegrationPr: () => ({
+        prNumber: 960,
+        round: 1,
+        expectedDefaultBranchSha: SHA_BASE_1,
+        ci: { mode: "required_checks", requiredChecks: ["ci"] },
+        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+      }),
+      remote: {
+        getPullRequest: () => {
+          throw new Error("Merge Gate must not inspect/merge PR under candidate_pr_only");
+        },
+        mergePullRequest: () => {
+          finalMergeCalled = true;
+          return { ok: false, error: "must never merge" };
+        },
+        getMergeStatus: () => undefined,
+      },
+    });
+    assert.equal(finalCandOnly.status, "candidate_pr_only");
+    assert.equal(finalCandOnly.mainBranchMerged, false);
+    assert.equal(finalMergeCalled, false);
+    if (
+      finalCandOnly.status === "candidate_pr_only" &&
+      finalCandOnly.stage === "final_merge"
+    ) {
+      assert.equal(finalCandOnly.routeToHumanQueue, true);
+      assert.equal(finalCandOnly.finalPrNumber, 960);
+      assert.equal(finalCandOnly.closeout.canCloseSpec, true);
+    } else {
+      assert.fail(`Expected final_merge candidate_pr_only, got ${finalCandOnly.status}`);
+    }
+
+    // 4. Direct executeFinalIntegrationMerge locks out via plan without merge_pr, via explicit overrides, via degraded capabilityMatrix, and fails closed without auth
+    const completedTickets = [
+      makeParallelTicket("DONE-1", {
+        status: "completed",
+        deliveryProof: {
+          kind: "merged_pr",
+          prNumber: 812,
+          remoteState: "MERGED",
+          landedSha: SHA_LANDED_1,
+        },
+      }),
+    ];
+    const passingReport = {
+      integratedBaseSha: SHA_LANDED_1,
+      passed: true,
+      criteriaEvidence: [
+        {
+          criterionId: "ac-1",
+          passed: true,
+          evidenceRef: "evidence/done.log",
+          summary: "Verified",
+        },
+      ],
+      verifiedAt: "2026-12-04T16:41:00Z",
+    };
+    const emptyBreaker = {
+      runHalted: false,
+      haltedTicketIds: [],
+      disabledCapabilities: [],
+      events: [],
+    };
+    const forbiddenRemote = {
+      getPullRequest: () => {
+        throw new Error("Must never enter Merge Gate when auto-merge is locked out");
+      },
+      mergePullRequest: () => {
+        throw new Error("Must never auto-merge when locked out");
+      },
+      getMergeStatus: () => undefined,
+    };
+
+    const directNoMerge = await executeFinalIntegrationMerge({
+      runId: "run-int-branch-lockout",
+      store,
+      expectedEpoch: 1,
+      plan: noMergePlan.plan,
+      tickets: completedTickets,
+      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
+      integrationHeadSha: SHA_LANDED_1,
+      breakerState: emptyBreaker,
+      acceptanceReport: passingReport,
+      prepareFinalIntegrationPr: () => ({
+        prNumber: 961,
+        round: 1,
+        expectedDefaultBranchSha: SHA_BASE_1,
+        ci: { mode: "required_checks", requiredChecks: ["ci"] },
+        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+      }),
+      remote: forbiddenRemote,
+    });
+    assert.equal(directNoMerge.status, "merge_not_authorized");
+    assert.equal(directNoMerge.mainBranchMerged, false);
+    if (directNoMerge.status === "merge_not_authorized") {
+      assert.equal(directNoMerge.finalPrNumber, 961);
+      assert.equal(directNoMerge.routeToHumanQueue, true);
+    }
+
+    // Explicit authorizedWrites without create_pr skips prepareFinalIntegrationPr and omits finalPrNumber
+    let prepareCalledWithoutCreatePr = false;
+    const directNoCreateOrMerge = await executeFinalIntegrationMerge({
+      runId: "run-int-branch-lockout",
+      store,
+      expectedEpoch: 1,
+      plan: noMergePlan.plan,
+      authorizedWrites: ["push_branch"],
+      tickets: completedTickets,
+      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
+      integrationHeadSha: SHA_LANDED_1,
+      breakerState: emptyBreaker,
+      acceptanceReport: passingReport,
+      prepareFinalIntegrationPr: () => {
+        prepareCalledWithoutCreatePr = true;
+        throw new Error("Must not create PR when create_pr is not authorized");
+      },
+      remote: forbiddenRemote,
+    });
+    assert.equal(directNoCreateOrMerge.status, "merge_not_authorized");
+    assert.equal(directNoCreateOrMerge.mainBranchMerged, false);
+    assert.equal(prepareCalledWithoutCreatePr, false);
+    if (directNoCreateOrMerge.status === "merge_not_authorized") {
+      assert.equal(directNoCreateOrMerge.finalPrNumber, undefined);
+    }
+
+    // Degraded capabilityMatrix on snapshot locks out auto-merge even if executionMode was full_auto
+    const nativeMatrix = buildCapabilityMatrix({
+      transport: detectTransportMode({ env: { CLAUDECODE: "1" } }),
+    });
+    const degradedSnapshot: FrozenRunSnapshot = {
+      ...makeFrozenSnapshot("spec_integration_branch", "spec-degraded-int"),
+      capabilityMatrix: nativeMatrix,
+    };
+    const degradedPlan = createIntegrationBranchPlan({ snapshot: degradedSnapshot });
+    assert.equal(degradedPlan.ok, true);
+    if (!degradedPlan.ok) {
+      assert.fail("Expected valid degraded plan");
+    }
+    assert.equal(degradedPlan.plan.allowAutoMerge, false);
+
+    const directDegraded = await executeFinalIntegrationMerge({
+      runId: "run-int-branch-lockout",
+      store,
+      expectedEpoch: 1,
+      plan: degradedPlan.plan,
+      snapshot: degradedSnapshot,
+      tickets: completedTickets,
+      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
+      integrationHeadSha: SHA_LANDED_1,
+      breakerState: emptyBreaker,
+      acceptanceReport: passingReport,
+      prepareFinalIntegrationPr: () => ({
+        prNumber: 962,
+        round: 1,
+        expectedDefaultBranchSha: SHA_BASE_1,
+        ci: { mode: "required_checks", requiredChecks: ["ci"] },
+        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+      }),
+      remote: forbiddenRemote,
+    });
+    assert.equal(directDegraded.status, "candidate_pr_only");
+    assert.equal(directDegraded.mainBranchMerged, false);
+    if (directDegraded.status === "candidate_pr_only") {
+      assert.equal(directDegraded.finalPrNumber, 962);
+    }
+
+    // Raw manually constructed plan without authorizedWrites fails closed (merge_not_authorized)
+    const rawUnauthResult = await executeFinalIntegrationMerge({
+      runId: "run-int-branch-lockout",
+      store,
+      expectedEpoch: 1,
+      plan: {
+        landingStrategy: "spec_integration_branch",
+        specId: "spec-raw",
+        defaultBranch: "main",
+        defaultBaseSha: SHA_BASE_1,
+        integrationBranch: "integration/spec-raw",
+        allowDirectChildLandingToDefaultBranch: false,
+      },
+      tickets: completedTickets,
+      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
+      integrationHeadSha: SHA_LANDED_1,
+      breakerState: emptyBreaker,
+      acceptanceReport: passingReport,
+      prepareFinalIntegrationPr: () => {
+        throw new Error("Should not create PR without authorizedWrites");
+      },
+      remote: forbiddenRemote,
+    });
+    assert.equal(rawUnauthResult.status, "merge_not_authorized");
+    assert.equal(rawUnauthResult.mainBranchMerged, false);
   });
 });

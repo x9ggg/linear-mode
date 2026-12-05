@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -40,12 +40,27 @@ import {
   validateSplitPlan,
   WONTFIX_LABEL,
 } from "../src/planner/splitter.ts";
+import { loadAuditDigestFile } from "../src/retro/retro.ts";
 import { createCheckpointStore, initCheckpoint } from "../src/state/checkpoint.ts";
 import { resolveRunStatePaths } from "../src/state/paths.ts";
 import { createFakeGh, createFakeHerdr } from "./helpers/fakes.ts";
 
 function makeTempStateRoot(): string {
   return mkdtempSync(join(tmpdir(), "linear-mode-ticket9-"));
+}
+
+function assertCondition(
+  condition: boolean,
+  message = "Expected condition to be true",
+): asserts condition {
+  assert.equal(condition, true, message);
+}
+
+function assertDefined<T>(
+  value: T | undefined,
+  message = "Expected value to be defined",
+): asserts value is T {
+  assert.notEqual(value, undefined, message);
 }
 
 function makeBaseSplitPlan(
@@ -189,7 +204,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
 
   it("validates a prefix-safe Push-Right split plan, enforces 100% AC coverage, computes topological order, and normalizes Ticket markers", () => {
     const result = validateSplitPlan(makeBaseSplitPlan());
-    assert.equal(result.ok, true);
+    assertCondition(result.ok);
     assert.equal(result.manifest.validated, true);
     assert.deepEqual(result.manifest.topologicalOrder, ["T1", "T2", "T3"]);
     assert.deepEqual(result.manifest.coverageMap, {
@@ -199,14 +214,16 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
     });
     assert.deepEqual(result.manifest.adr0002Exceptions, []);
 
-    const t1 = result.manifest.tickets.find((t) => t.ticketKey === "T1")!;
+    const t1 = result.manifest.tickets.find((t) => t.ticketKey === "T1");
+    assertDefined(t1);
     assert.equal(t1.labels.includes(TICKET_TYPE_LABEL), true);
     assert.equal(t1.labels.includes(AGENT_READY_LABEL), true);
     assert.equal(t1.labels.includes(HUMAN_QUEUE_LABEL), false);
     assert.equal(t1.humanReason, undefined);
     assert.match(t1.body, /<!-- linear-mode:type=ticket spec=spec-1 key=T1 -->/);
 
-    const t3 = result.manifest.tickets.find((t) => t.ticketKey === "T3")!;
+    const t3 = result.manifest.tickets.find((t) => t.ticketKey === "T3");
+    assertDefined(t3);
     assert.equal(t3.labels.includes(TICKET_TYPE_LABEL), true);
     assert.equal(t3.labels.includes(HUMAN_QUEUE_LABEL), true);
     assert.equal(t3.labels.includes(AGENT_READY_LABEL), false);
@@ -253,19 +270,20 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         },
       ],
     });
-    assert.equal(orderedAndNormalized.ok, true);
+    assertCondition(orderedAndNormalized.ok);
     assert.deepEqual(orderedAndNormalized.manifest.topologicalOrder, [
       "A1",
       "H1",
       "H2",
     ]);
     assert.deepEqual(orderedAndNormalized.manifest.adr0002Exceptions, []);
-    const a1 = orderedAndNormalized.manifest.tickets[0]!;
+    const [a1, h1] = orderedAndNormalized.manifest.tickets;
+    assertDefined(a1);
     assert.equal(a1.labels.includes("area:core"), true);
     assert.equal(a1.labels.includes(AGENT_READY_LABEL), true);
     assert.equal(a1.labels.includes(HUMAN_QUEUE_LABEL), false);
     assert.equal(a1.labels.includes(""), false);
-    const h1 = orderedAndNormalized.manifest.tickets[1]!;
+    assertDefined(h1);
     assert.equal(h1.labels.includes("area:ops"), true);
     assert.equal(h1.labels.includes(HUMAN_QUEUE_LABEL), true);
     assert.equal(h1.labels.includes(AGENT_READY_LABEL), false);
@@ -273,7 +291,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
 
   it("rejects invalid plan headers, empty or duplicate criteria, and invalid or duplicate ticket drafts", () => {
     const blankSpecId = validateSplitPlan(makeBaseSplitPlan({ specId: "  " }));
-    assert.equal(blankSpecId.ok, false);
+    assertCondition(!blankSpecId.ok);
     assert.equal(
       blankSpecId.errors.some((e) => e.code === "invalid_plan_input"),
       true,
@@ -282,7 +300,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
     const blankSpecTitle = validateSplitPlan(
       makeBaseSplitPlan({ specTitle: "" }),
     );
-    assert.equal(blankSpecTitle.ok, false);
+    assertCondition(!blankSpecTitle.ok);
     assert.equal(
       blankSpecTitle.errors.some((e) => e.code === "invalid_plan_input"),
       true,
@@ -291,7 +309,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
     const emptyCriteria = validateSplitPlan(
       makeBaseSplitPlan({ acceptanceCriteria: [] }),
     );
-    assert.equal(emptyCriteria.ok, false);
+    assertCondition(!emptyCriteria.ok);
     assert.equal(
       emptyCriteria.errors.some((e) => e.code === "invalid_plan_input"),
       true,
@@ -307,7 +325,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(invalidCriteria.ok, false);
+    assertCondition(!invalidCriteria.ok);
     assert.equal(
       invalidCriteria.errors.filter((e) => e.code === "invalid_plan_input")
         .length >= 3,
@@ -366,7 +384,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         },
       ],
     });
-    assert.equal(invalidDrafts.ok, false);
+    assertCondition(!invalidDrafts.ok);
     assert.equal(
       invalidDrafts.errors.some((e) => e.code === "duplicate_ticket_key"),
       true,
@@ -417,9 +435,9 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(cyclic.ok, false);
+    assertCondition(!cyclic.ok);
     const cyclicErr = cyclic.errors.find((e) => e.code === "cyclic_dependency");
-    assert.ok(cyclicErr);
+    assertDefined(cyclicErr);
     assert.match(cyclicErr.message, /\bA\b/);
     assert.match(cyclicErr.message, /\bB\b/);
     assert.equal(cyclicErr.message.includes("ROOT"), false);
@@ -440,7 +458,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(selfDep.ok, false);
+    assertCondition(!selfDep.ok);
     assert.equal(
       selfDep.errors.some((e) => e.code === "self_dependency"),
       true,
@@ -462,7 +480,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(missingBlocker.ok, false);
+    assertCondition(!missingBlocker.ok);
     assert.equal(
       missingBlocker.errors.some((e) => e.code === "missing_blocker"),
       true,
@@ -489,11 +507,11 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(unmapped.ok, false);
+    assertCondition(!unmapped.ok);
     const unmappedErr = unmapped.errors.find(
       (e) => e.code === "unmapped_acceptance_criteria",
     );
-    assert.ok(unmappedErr);
+    assertDefined(unmappedErr);
     assert.match(unmappedErr.message, /AC-2/);
 
     const unknownAc = validateSplitPlan(
@@ -512,7 +530,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(unknownAc.ok, false);
+    assertCondition(!unknownAc.ok);
     assert.equal(
       unknownAc.errors.some((e) => e.code === "unknown_acceptance_criterion"),
       true,
@@ -545,7 +563,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         },
       ],
     });
-    assert.equal(coveredByHumanQueue.ok, true);
+    assertCondition(coveredByHumanQueue.ok);
     assert.deepEqual(coveredByHumanQueue.manifest.coverageMap["AC-2"], ["HQ-1"]);
   });
 
@@ -565,7 +583,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(unsafeAgentMigration.ok, false);
+    assertCondition(!unsafeAgentMigration.ok);
     assert.equal(
       unsafeAgentMigration.errors.some(
         (e) => e.code === "prefix_unsafe_side_effect",
@@ -589,7 +607,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(adr0002Allowed.ok, true);
+    assertCondition(adr0002Allowed.ok);
     assert.deepEqual(adr0002Allowed.manifest.adr0002Exceptions, ["T1"]);
 
     const unsafePublishEvenOnIntegrationBranch = validateSplitPlan(
@@ -608,7 +626,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(unsafePublishEvenOnIntegrationBranch.ok, false);
+    assertCondition(!unsafePublishEvenOnIntegrationBranch.ok);
     assert.equal(
       unsafePublishEvenOnIntegrationBranch.errors.some(
         (e) => e.code === "prefix_unsafe_side_effect",
@@ -644,7 +662,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(pushRightViolation.ok, false);
+    assertCondition(!pushRightViolation.ok);
     assert.equal(
       pushRightViolation.errors.some((e) => e.code === "push_right_violation"),
       true,
@@ -666,7 +684,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(inherentHumanAsAgent.ok, false);
+    assertCondition(!inherentHumanAsAgent.ok);
     assert.equal(
       inherentHumanAsAgent.errors.some(
         (e) => e.code === "inherent_human_task_must_be_human",
@@ -691,7 +709,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         ],
       }),
     );
-    assert.equal(specMarkerOnChild.ok, false);
+    assertCondition(!specMarkerOnChild.ok);
     assert.equal(
       specMarkerOnChild.errors.some(
         (e) => e.code === "invalid_ticket_type_marker",
@@ -715,7 +733,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         tickets: [...makeBaseSplitPlan().tickets].reverse(),
       });
       const validated = validateSplitPlan(plan);
-      assert.equal(validated.ok, true);
+      assertCondition(validated.ok);
 
       const gh = createFakeGh();
       const createdCalls: string[] = [];
@@ -751,13 +769,13 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
       });
       assert.deepEqual(createdCalls, ["T1", "T2", "T3"]);
       assert.equal(first.tickets.length, 3);
-      assert.equal(first.tickets[0]!.outcome, "executed");
-      assert.equal(first.tickets[0]!.issueNumber, 1);
-      assert.equal(first.tickets[0]!.url, "https://example.test/issues/1");
-      assert.equal(first.tickets[1]!.issueNumber, 2);
-      assert.equal(first.tickets[1]!.url, undefined);
+      assert.equal(first.tickets[0]?.outcome, "executed");
+      assert.equal(first.tickets[0]?.issueNumber, 1);
+      assert.equal(first.tickets[0]?.url, "https://example.test/issues/1");
+      assert.equal(first.tickets[1]?.issueNumber, 2);
+      assert.equal(first.tickets[1]?.url, undefined);
       assert.deepEqual(gh.viewIssue(2)?.blockedBy, [1]);
-      assert.equal(first.tickets[2]!.issueNumber, 3);
+      assert.equal(first.tickets[2]?.issueNumber, 3);
       assert.deepEqual(gh.viewIssue(3)?.blockedBy, [2]);
       assert.equal(gh.viewIssue(3)?.labels.includes(HUMAN_QUEUE_LABEL), true);
       assert.equal(gh.viewIssue(1)?.labels.includes(TICKET_TYPE_LABEL), true);
@@ -775,7 +793,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
         second.tickets.every((t) => t.outcome === "reused"),
         true,
       );
-      assert.equal(second.tickets[2]!.issueNumber, 3);
+      assert.equal(second.tickets[2]?.issueNumber, 3);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
@@ -937,9 +955,9 @@ describe("Redacted Audit Digest, impact-sorted Human Queue & Herdr notification"
       digest.humanQueue.map((item) => item.itemId),
       ["B", "HQ-mid", "CB-zero", "HQ-low-a", "HQ-low-z"],
     );
-    assert.equal(digest.humanQueue[0]!.blockingImpact, 3);
-    assert.deepEqual(digest.humanQueue[0]!.blockedTicketIds, ["C", "E", "F"]);
-    assert.match(digest.humanQueue[0]!.recoveryEntryPoint, /resume \/linear-mode/);
+    assert.equal(digest.humanQueue[0]?.blockingImpact, 3);
+    assert.deepEqual(digest.humanQueue[0]?.blockedTicketIds, ["C", "E", "F"]);
+    assert.match(digest.humanQueue[0]?.recoveryEntryPoint ?? "", /resume \/linear-mode/);
 
     // Verify full redaction across digest & Markdown
     const serialized = JSON.stringify(digest);
@@ -1172,7 +1190,7 @@ describe("Paginated issue fetching & strict dependency unlock semantics", () => 
       executable.issues.some((issue) => issue.number === 1),
       false,
     );
-    assert.equal(executable.issues[41]!.title, "Executable Ticket 42");
+    assert.equal(executable.issues[41]?.title, "Executable Ticket 42");
 
     const allChildTickets = await fetchAllPaginatedIssues(gh, {
       state: "open",
@@ -1199,7 +1217,7 @@ describe("Paginated issue fetching & strict dependency unlock semantics", () => 
       filter: "tickets",
     });
     assert.equal(humanOnly.issues.length, 1);
-    assert.equal(humanOnly.issues[0]!.title, "Human Ticket");
+    assert.equal(humanOnly.issues[0]?.title, "Human Ticket");
 
     // Pagination loop guard: stops when a buggy source repeats a full page with 0 new items,
     // and keeps going when a page yields 1 new item alongside 1 duplicate
@@ -1472,7 +1490,7 @@ describe("Paginated issue fetching & strict dependency unlock semantics", () => 
         `Downstream C must NOT unlock for "${upstreamB.title}"`,
       );
       assert.equal(frontier.blockedByUpstream.length, 1);
-      assert.equal(frontier.blockedByUpstream[0]!.ticketId, "C");
+      assert.equal(frontier.blockedByUpstream[0]?.ticketId, "C");
     }
 
     const unlockingUpstreamCases: readonly SchedulerTicketNode[] = [
@@ -1672,16 +1690,16 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       ["A", "D"],
     );
     assert.equal(pass1.auditDigest.humanQueue.length, 1);
-    assert.equal(pass1.auditDigest.humanQueue[0]!.itemId, "B");
-    assert.equal(pass1.auditDigest.humanQueue[0]!.blockingImpact, 1);
-    assert.deepEqual(pass1.auditDigest.humanQueue[0]!.blockedTicketIds, ["C"]);
+    assert.equal(pass1.auditDigest.humanQueue[0]?.itemId, "B");
+    assert.equal(pass1.auditDigest.humanQueue[0]?.blockingImpact, 1);
+    assert.deepEqual(pass1.auditDigest.humanQueue[0]?.blockedTicketIds, ["C"]);
     assert.equal(
-      pass1.tickets.find((t) => t.ticketId === "B")!.prNumber,
+      pass1.tickets.find((t) => t.ticketId === "B")?.prNumber,
       102,
     );
     assert.equal(
-      pass1.auditDigest.verdictSummaries.find((v) => v.ticketId === "B")!
-        .prNumber,
+      pass1.auditDigest.verdictSummaries.find((v) => v.ticketId === "B")
+        ?.prNumber,
       102,
     );
     assert.equal(
@@ -1691,7 +1709,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(pass1.auditDigestMarkdown.includes("/Users/dev"), false);
     assert.equal(pass1.notificationSent, true);
     assert.equal(herdr.notifications.list().length, 1);
-    assert.equal(herdr.notifications.list()[0]!.sound, "request");
+    assert.equal(herdr.notifications.list()[0]?.sound, "request");
 
     // Pass 2: Human resolves and lands B with verified MERGED + landedSha; now C unlocks, merges, cross-ticket acceptance passes on integrated SHA, and Spec closes!
     const resumedTickets: readonly SchedulerTicketNode[] = pass1.tickets.map(
@@ -1773,7 +1791,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(pass2.auditDigest.specAcceptance?.integratedBaseSha, "cccc3333333");
     assert.equal(pass2.auditDigest.specAcceptance?.verifiedCriteriaCount, 4);
     assert.equal(herdr.notifications.list().length, 2);
-    assert.equal(herdr.notifications.list()[1]!.sound, "done");
+    assert.equal(herdr.notifications.list()[1]?.sound, "done");
   });
 
   it("enforces all 3 Circuit Breaker scopes: ticket isolates subgraph, cli_capability falls back or limits impact, and run halts all external side effects immediately", async () => {
@@ -1827,7 +1845,8 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         },
       ],
       executeTicket: (ticket, ctx) => {
-        const primaryRole = ticket.requiredRoles![0]!;
+        const primaryRole = ticket.requiredRoles?.[0];
+        assertDefined(primaryRole);
         fallbackAttempts.push(
           `${ticket.ticketId}:${primaryRole}=${ctx.activeTiers[primaryRole] ?? "none"}`,
         );
@@ -1959,13 +1978,13 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(runBreakerResult.specStatus, "open_halted");
     assert.equal(runBreakerResult.specClosed, false);
     assert.equal(specClosedOnRunBreaker, false);
-    assert.equal(runBreakerResult.auditDigest.humanQueue[0]!.category, "run_halted");
-    assert.deepEqual(runBreakerResult.auditDigest.humanQueue[0]!.blockedTicketIds, [
+    assert.equal(runBreakerResult.auditDigest.humanQueue[0]?.category, "run_halted");
+    assert.deepEqual(runBreakerResult.auditDigest.humanQueue[0]?.blockedTicketIds, [
       "R1",
       "R2",
     ]);
     assert.equal(
-      runBreakerResult.auditDigest.humanQueue[0]!.recoveryEntryPoint,
+      runBreakerResult.auditDigest.humanQueue[0]?.recoveryEntryPoint,
       "Rotate GitHub token and re-run preflight",
     );
 
@@ -1979,6 +1998,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       reason: "3 fix rounds exhausted",
       triggeredAt: "2026-12-04T17:20:00.000Z",
     });
+    assertCondition(ticketEval.scope === "ticket");
     assert.equal(ticketEval.action, "halt_ticket_and_dependents");
     assert.equal(ticketEval.haltAllSideEffects, false);
     assert.equal(ticketEval.routeToHumanQueue, true);
@@ -2002,6 +2022,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       reason: "no ticket id",
       triggeredAt: "2026-12-04T17:20:02.000Z",
     });
+    assertCondition(noIdTicketEval.scope === "ticket");
     assert.equal(noIdTicketEval.haltedTicketId, undefined);
     assert.deepEqual(noIdTicketEval.nextState.haltedTicketIds, ["X1"]);
 
@@ -2019,12 +2040,13 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       },
       roleRoutings,
     );
+    assertCondition(capFallback.scope === "cli_capability");
     assert.equal(capFallback.action, "disable_capability_and_fallback");
     assert.equal(capFallback.routeToHumanQueue, false);
     assert.equal(capFallback.disabledCli, "codex");
     assert.deepEqual(capFallback.fallbackRoles, ["Implementer"]);
     assert.deepEqual(capFallback.blockedRoles, []);
-    assert.equal(capFallback.nextState.disabledCapabilities[0]!.tier, "primary");
+    assert.equal(capFallback.nextState.disabledCapabilities[0]?.tier, "primary");
 
     const capDup = evaluateCircuitBreaker(
       capFallback.nextState,
@@ -2067,6 +2089,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       },
       roleRoutings,
     );
+    assertCondition(capNoCli.scope === "cli_capability");
     assert.equal(capNoCli.disabledCli, undefined);
     assert.equal(capNoCli.nextState.disabledCapabilities.length, 1);
 
@@ -2083,10 +2106,11 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       },
       [{ role: "Verifier", primaryCli: "grok", secondaryCli: "grok" }],
     );
+    assertCondition(capWholeCli.scope === "cli_capability");
     assert.equal(capWholeCli.action, "block_dependent_paths");
     assert.equal(capWholeCli.routeToHumanQueue, true);
     assert.deepEqual(capWholeCli.blockedRoles, ["Verifier"]);
-    assert.equal(capWholeCli.nextState.disabledCapabilities[0]!.tier, undefined);
+    assert.equal(capWholeCli.nextState.disabledCapabilities[0]?.tier, undefined);
 
     const runEval = evaluateCircuitBreaker(ticketEval.nextState, {
       id: "e2",
@@ -2172,7 +2196,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       ["HUMAN-BY-LABEL", "HUMAN-BY-STATUS"],
     );
     assert.equal(frontierCheck.blockedByCapability.length, 1);
-    assert.equal(frontierCheck.blockedByCapability[0]!.ticketId, "CAP-BLOCKED");
+    assert.equal(frontierCheck.blockedByCapability[0]?.ticketId, "CAP-BLOCKED");
     assert.deepEqual(frontierCheck.runnable, []);
   });
 
@@ -2357,29 +2381,32 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(mixed.auditDigest.evidenceIssues.length, 1);
     const route1Summary = mixed.auditDigest.verdictSummaries.find(
       (v) => v.ticketId === "ROUTE-1",
-    )!;
+    );
+    assertDefined(route1Summary);
     assert.equal(route1Summary.prNumber, undefined);
     assert.equal(route1Summary.reviewSummary, "Routed to Human Queue");
     const route2Summary = mixed.auditDigest.verdictSummaries.find(
       (v) => v.ticketId === "ROUTE-2",
-    )!;
+    );
+    assertDefined(route2Summary);
     assert.equal(route2Summary.prNumber, 302);
     assert.equal(route2Summary.reviewSummary, "All seats PASS");
     assert.equal(
-      mixed.tickets.find((t) => t.ticketId === "ROUTE-1")!.prNumber,
+      mixed.tickets.find((t) => t.ticketId === "ROUTE-1")?.prNumber,
       undefined,
     );
     assert.equal(
-      mixed.tickets.find((t) => t.ticketId === "ROUTE-2")!.prNumber,
+      mixed.tickets.find((t) => t.ticketId === "ROUTE-2")?.prNumber,
       302,
     );
     assert.equal(
-      mixed.tickets.find((t) => t.ticketId === "BREAKER-NO-ROLES")!.prNumber,
+      mixed.tickets.find((t) => t.ticketId === "BREAKER-NO-ROLES")?.prNumber,
       undefined,
     );
     const breakerSummary = mixed.auditDigest.verdictSummaries.find(
       (v) => v.ticketId === "BREAKER-NO-ROLES" && v.status === "circuit_breaker:ticket",
-    )!;
+    );
+    assertDefined(breakerSummary);
     assert.equal(breakerSummary.prNumber, undefined);
     assert.equal(breakerSummary.reviewSummary, "Ambiguous edge case");
     assert.equal(breakerSummary.verificationSummary, "Tripped spec_ambiguity");
@@ -2395,22 +2422,26 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     );
     const preCapItem = mixed.auditDigest.humanQueue.find(
       (h) => h.itemId === "PRE-CAP-BLOCKED",
-    )!;
+    );
+    assertDefined(preCapItem);
     assert.equal(preCapItem.category, "cli_capability_blocked");
     assert.match(preCapItem.reason, /Verifier/);
     assert.match(preCapItem.recoveryEntryPoint, /resume \/linear-mode run-mixed/);
     const preHumanItem = mixed.auditDigest.humanQueue.find(
       (h) => h.itemId === "PRE-HUMAN",
-    )!;
+    );
+    assertDefined(preHumanItem);
     assert.equal(preHumanItem.category, "inherent_human");
     assert.equal(preHumanItem.reason, "Requires human intervention");
     const hqPending = mixed.auditDigest.humanQueue.find(
       (h) => h.itemId === "HQ-PENDING",
-    )!;
+    );
+    assertDefined(hqPending);
     assert.equal(hqPending.blockingImpact, 1);
     const hqLeaf = mixed.auditDigest.humanQueue.find(
       (h) => h.itemId === "HQ-PENDING-NO-DEPS",
-    )!;
+    );
+    assertDefined(hqLeaf);
     assert.equal(hqLeaf.blockingImpact, 0);
 
     // Scenario B: pre-halted run with default reason/recovery and mix of spec, completed, and incomplete tickets
@@ -2464,16 +2495,16 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       },
     });
     assert.equal(preHalted.dispatchedTicketIds.length, 0);
-    assert.equal(preHalted.auditDigest.humanQueue[0]!.category, "run_halted");
-    assert.deepEqual(preHalted.auditDigest.humanQueue[0]!.blockedTicketIds, [
+    assert.equal(preHalted.auditDigest.humanQueue[0]?.category, "run_halted");
+    assert.deepEqual(preHalted.auditDigest.humanQueue[0]?.blockedTicketIds, [
       "PENDING",
     ]);
     assert.equal(
-      preHalted.auditDigest.humanQueue[0]!.reason,
+      preHalted.auditDigest.humanQueue[0]?.reason,
       "Run-level Circuit Breaker active",
     );
     assert.match(
-      preHalted.auditDigest.humanQueue[0]!.recoveryEntryPoint,
+      preHalted.auditDigest.humanQueue[0]?.recoveryEntryPoint ?? "",
       /run-prehalted/,
     );
 
@@ -2964,8 +2995,16 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(counts.get("OMIT-REPEAT"), 2);
     assert.equal(counts.get("OMIT-BLOCKED"), 1);
     assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-OK")?.status, "completed");
-    assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-REPEAT")?.status, "human_queue");
-    assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-BLOCKED")?.status, "human_queue");
+    assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-REPEAT")?.status, "circuit_breaker");
+    assert.equal(res.tickets.find((t) => t.ticketId === "OMIT-BLOCKED")?.status, "circuit_breaker");
+    assert.equal(
+      res.auditDigest.humanQueue.find((item) => item.itemId === "OMIT-REPEAT")?.category,
+      "cli_capability_blocked",
+    );
+    assert.equal(
+      res.auditDigest.humanQueue.find((item) => item.itemId === "OMIT-BLOCKED")?.category,
+      "cli_capability_blocked",
+    );
   });
 
   it("propagates optional degradation section from runMultiTicketScheduler into Audit Digest and Markdown", async () => {
@@ -3010,12 +3049,207 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       }),
     });
 
-    assert.ok(result.auditDigest.degradation);
+    assertDefined(result.auditDigest.degradation);
     assert.equal(result.auditDigest.degradation.degraded, true);
     assert.equal(result.auditDigest.degradation.transportMode, "host-native-subagent");
     assert.equal(result.auditDigest.degradation.host, "claude-code");
     assert.equal(result.auditDigest.degradation.effectiveLandingMode, "candidate_pr_only");
     assert.match(result.auditDigestMarkdown, /## Transport Mode & Degradation Summary/);
     assert.match(result.auditDigestMarkdown, /PR #55/);
+  });
+
+  it("includes ready-for-human pending tickets, wontfix tickets (and downstream blocked impact), and closed_unverified tickets in Audit Digest humanQueue without dispatching them", async () => {
+    const dispatched: string[] = [];
+    const result = await runMultiTicketScheduler({
+      runId: "run-hq-completeness",
+      specId: "spec-hq",
+      specTitle: "Human Queue Completeness",
+      acceptanceCriteria: [
+        { id: "AC-1", description: "Automatable slice" },
+        { id: "AC-2", description: "Human labeled pending task" },
+        { id: "AC-3", description: "Wontfix upstream blocking downstream" },
+        { id: "AC-4", description: "Pending wontfix labeled ticket" },
+        { id: "AC-5", description: "Closed unverified ticket" },
+      ],
+      baseBranch: "main",
+      initialBaseSha: "a".repeat(40),
+      tickets: [
+        {
+          ticketId: "AUTO-1",
+          title: "Automatable slice",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-1"],
+          status: "pending",
+        },
+        {
+          ticketId: "HUMAN-PENDING",
+          title: "Manual vault cutover",
+          labels: [TICKET_TYPE_LABEL, HUMAN_QUEUE_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-2"],
+          status: "pending",
+        },
+        {
+          ticketId: "WONTFIX-UP",
+          title: "Retired legacy migration",
+          labels: [TICKET_TYPE_LABEL, WONTFIX_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-3"],
+          status: "wontfix",
+        },
+        {
+          ticketId: "BLOCKED-BY-WONTFIX",
+          title: "Downstream stuck behind wontfix",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: ["WONTFIX-UP"],
+          acceptanceCriteriaIds: ["AC-3"],
+          status: "pending",
+        },
+        {
+          ticketId: "WONTFIX-LABELED-PENDING",
+          title: "Pending ticket carrying wontfix label",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL, WONTFIX_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-4"],
+          status: "pending",
+        },
+        {
+          ticketId: "CLOSED-UNVERIFIED",
+          title: "Closed without verified landedSha",
+          labels: [TICKET_TYPE_LABEL],
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-5"],
+          status: "closed_unverified",
+        },
+        {
+          ticketId: "DANGLING-UPSTREAM",
+          title: "Blocked by missing external ticket",
+          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          blockedBy: ["EXT-MISSING-99"],
+          acceptanceCriteriaIds: ["AC-5"],
+          status: "pending",
+        },
+      ],
+      executeTicket: (ticket) => {
+        dispatched.push(ticket.ticketId);
+        return {
+          status: "merged",
+          prNumber: 501,
+          headSha: "1".repeat(40),
+          landedSha: "2".repeat(40),
+          reviewSummary: "PASS",
+          verificationSummary: "PASS",
+        };
+      },
+    });
+
+    assert.deepEqual(dispatched, ["AUTO-1"]);
+    assert.equal(result.specClosed, false);
+    assert.equal(result.specStatus, "open_awaiting_human");
+
+    const queue = result.auditDigest.humanQueue;
+    const wontfixUp = queue.find((item) => item.itemId === "WONTFIX-UP");
+    assertDefined(wontfixUp, "Expected wontfix upstream ticket in humanQueue");
+    assert.equal(wontfixUp.blockingImpact, 1);
+    assert.deepEqual(wontfixUp.blockedTicketIds, ["BLOCKED-BY-WONTFIX"]);
+    assert.match(wontfixUp.reason, /wontfix/i);
+    assert.match(wontfixUp.reason, /BLOCKED-BY-WONTFIX/);
+    assert.match(wontfixUp.recoveryEntryPoint, /waiver|dependencies/i);
+
+    // Impact-sorted: WONTFIX-UP (blocks 1 downstream) ranks before zero-impact items
+    assert.equal(queue[0]?.itemId, "WONTFIX-UP");
+
+    const humanPending = queue.find((item) => item.itemId === "HUMAN-PENDING");
+    assertDefined(humanPending, "Expected ready-for-human pending ticket in humanQueue");
+    assert.equal(humanPending.category, "inherent_human");
+    assert.equal(humanPending.blockingImpact, 0);
+
+    const wontfixLabeled = queue.find((item) => item.itemId === "WONTFIX-LABELED-PENDING");
+    assertDefined(wontfixLabeled, "Expected wontfix-labeled pending ticket in humanQueue");
+    assert.match(wontfixLabeled.reason, /wontfix/i);
+
+    const closedUnverified = queue.find((item) => item.itemId === "CLOSED-UNVERIFIED");
+    assertDefined(closedUnverified, "Expected closed_unverified ticket in humanQueue");
+    assert.match(closedUnverified.reason, /unverified|proof/i);
+
+    const dangling = queue.find((item) => item.itemId === "DANGLING-UPSTREAM");
+    assertDefined(dangling, "Expected ticket with missing upstream in humanQueue");
+    assert.match(dangling.reason, /EXT-MISSING-99/);
+  });
+
+  it("atomically persists redacted audit-digest.json when checkpointStore is provided and preserves prNumber on cli_capability breakers", async () => {
+    const stateRoot = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({ runId: "run-persist-digest", stateRoot });
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T19:00:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+      const result = await runMultiTicketScheduler({
+        runId: "run-persist-digest",
+        specId: "spec-persist",
+        specTitle: "Persist Audit Digest",
+        acceptanceCriteria: [{ id: "AC-1", description: "Verify capability breaker PR & persistence" }],
+        baseBranch: "main",
+        initialBaseSha: "a".repeat(40),
+        checkpointStore: store,
+        roleRoutings: [{ role: "Verifier", primaryCli: "grok" }],
+        now: () => "2026-12-04T19:05:00.000Z",
+        tickets: [
+          {
+            ticketId: "CAP-PR",
+            title: "Hits unfallbackable Verifier breaker with candidate PR",
+            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-1"],
+            requiredRoles: ["Verifier"],
+            status: "pending",
+          },
+        ],
+        executeTicket: () => ({
+          status: "circuit_breaker",
+          breaker: {
+            id: "cb-grok-pr",
+            scope: "cli_capability",
+            code: "cli_binary_broken",
+            cli: "grok",
+            tier: "primary",
+            role: "Verifier",
+            reason: "grok failed with token ghp_secret1234567890 at /Users/alice/repo",
+            triggeredAt: "2026-12-04T19:04:00.000Z",
+          },
+          recoveryEntryPoint: "Inspect PR #777 and restore grok",
+          prNumber: 777,
+        }),
+      });
+
+      const capTicket = result.tickets.find((t) => t.ticketId === "CAP-PR");
+      assert.equal(capTicket?.status, "circuit_breaker");
+      assert.equal(capTicket?.prNumber, 777);
+      const capHq = result.auditDigest.humanQueue.find((h) => h.itemId === "CAP-PR");
+      assert.equal(capHq?.category, "cli_capability_blocked");
+
+      const expectedDigestFile = join(paths.runDir, "audit-digest.json");
+      assert.equal(result.auditDigestPath, expectedDigestFile);
+      assert.equal(existsSync(expectedDigestFile), true);
+
+      const rawText = readFileSync(expectedDigestFile, "utf8");
+      assert.equal(rawText.includes("ghp_secret1234567890"), false);
+      assert.equal(rawText.includes("/Users/alice"), false);
+
+      const loaded = loadAuditDigestFile(expectedDigestFile);
+      assert.equal(loaded.ok, true);
+      if (loaded.ok) {
+        assert.equal(loaded.digest.runId, "run-persist-digest");
+        assert.equal(loaded.digest.specId, "spec-persist");
+        assert.equal(loaded.digest.humanQueue[0]?.itemId, "CAP-PR");
+        assert.equal(loaded.digest.humanQueue[0]?.category, "cli_capability_blocked");
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
   });
 });

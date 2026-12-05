@@ -1,13 +1,13 @@
 import type { RoleName } from "../domain/types.ts";
 import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
+import type { FrozenRunSnapshot } from "../preflight/gate.ts";
 import type { CheckpointStore, ModelTierLevel } from "../state/checkpoint.ts";
 import { isRunPaused } from "./pause-resume.ts";
 import {
-  canRetryTicketAfterCapabilityBreaker,
   type CircuitBreakerEvent,
   type CircuitBreakerState,
   createInitialCircuitBreakerState,
-  evaluateCircuitBreaker,
+  resolveCircuitBreakerTicketTransition,
   resolveRoleAvailability,
   type RoleCapabilityRouting,
   type SchedulerTicketNode,
@@ -142,6 +142,7 @@ export interface RunParallelFrontierOptions {
   readonly tickets: readonly ParallelTicketNode[];
   readonly baseBranch: string;
   readonly initialBaseSha: string;
+  readonly snapshot?: FrozenRunSnapshot;
   readonly maxParallelTickets?: number;
   readonly serializeVerification?: boolean;
   readonly maxRequeuePerTicket?: number;
@@ -404,33 +405,26 @@ function recordBreakerInParallelState(
   roleRoutings: readonly RoleCapabilityRouting[],
   prNumber?: number,
 ): void {
-  const evaluated = evaluateCircuitBreaker(
-    state.breakerState,
+  const transition = resolveCircuitBreakerTicketTransition({
+    state: state.breakerState,
+    ticket,
     breaker,
     roleRoutings,
-  );
-  state.breakerState = evaluated.nextState;
-  if (evaluated.scope === "run") {
-    return;
-  }
-  if (
-    evaluated.scope === "cli_capability" &&
-    canRetryTicketAfterCapabilityBreaker(
-      ticket,
-      evaluated,
-      state.capabilityFallbackRetried,
-    )
-  ) {
-    state.capabilityFallbackRetried.add(ticket.ticketId);
-    return;
-  }
-  state.ticketMap.set(ticket.ticketId, {
-    ...ticket,
-    status: "circuit_breaker",
-    humanReason: breaker.reason,
+    retriedTicketIds: state.capabilityFallbackRetried,
     recoveryEntryPoint,
     ...(prNumber !== undefined ? { prNumber } : {}),
   });
+  state.breakerState = transition.nextBreakerState;
+  if (transition.action === "retry_fallback") {
+    state.capabilityFallbackRetried.add(ticket.ticketId);
+    return;
+  }
+  if (transition.action === "halt_ticket") {
+    state.ticketMap.set(ticket.ticketId, {
+      ...ticket,
+      ...transition.ticketPatch,
+    });
+  }
 }
 
 function applyNonMergeWorktreeResult(
@@ -590,16 +584,20 @@ function resolveFinalParallelStatus(
   return "completed";
 }
 
-export async function runParallelFrontier(
+function resolveParallelExecutionSettings(
   options: RunParallelFrontierOptions,
-): Promise<ParallelFrontierRunResult> {
-  const {
-    maxParallelTickets = 1,
-    serializeVerification = false,
-    maxRequeuePerTicket = 3,
-    roleRoutings = [],
-    initialBreakerState = createInitialCircuitBreakerState(),
-  } = options;
+): {
+  readonly maxParallelTickets: number;
+  readonly serializeVerification: boolean;
+  readonly maxRequeuePerTicket: number;
+} {
+  const maxParallelTickets =
+    options.maxParallelTickets ?? options.snapshot?.maxParallelTickets ?? 1;
+  const serializeVerification =
+    options.serializeVerification ??
+    options.snapshot?.serializeVerification ??
+    false;
+  const { maxRequeuePerTicket = 3 } = options;
 
   if (!isPositiveSafeInt(maxParallelTickets)) {
     throw new ParallelSchedulerValidationError(
@@ -611,6 +609,18 @@ export async function runParallelFrontier(
       `maxRequeuePerTicket must be a positive safe integer, received ${String(maxRequeuePerTicket)}`,
     );
   }
+  return { maxParallelTickets, serializeVerification, maxRequeuePerTicket };
+}
+
+export async function runParallelFrontier(
+  options: RunParallelFrontierOptions,
+): Promise<ParallelFrontierRunResult> {
+  const { maxParallelTickets, serializeVerification, maxRequeuePerTicket } =
+    resolveParallelExecutionSettings(options);
+  const {
+    roleRoutings = [],
+    initialBreakerState = createInitialCircuitBreakerState(),
+  } = options;
 
   const verificationLock = createSerializedVerificationLock({
     enabled: serializeVerification,
@@ -646,7 +656,7 @@ export async function runParallelFrontier(
     }
 
     const batch = selectConflictFreeBatch(
-      frontier.runnable as readonly ParallelTicketNode[],
+      frontier.runnable,
       maxParallelTickets,
     );
     const assignments = await allocateIsolatedBatchWorktrees(
