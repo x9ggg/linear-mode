@@ -1,4 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
 import type { PanelRoleName } from "../domain/types.ts";
 import {
   type CheckpointStore,
@@ -8,6 +7,7 @@ import {
   isNonEmptyString,
   isPlainRecord,
   isPositiveInteger as isPositiveSafeInt,
+  readOptionalJsonFile,
   withLeaseLock,
   writeJsonAtomic,
 } from "../state/checkpoint.ts";
@@ -15,16 +15,7 @@ import { redactSensitiveText, redactStructuredObject } from "./redaction.ts";
 
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
 const VALID_SEAT_ROLES = new Set<string>(["Reviewer", "Verifier"]);
-const VALID_VERDICT_VALUES = new Set<string>(["PASS", "FAIL"]);
-const VALID_DEFECT_SEVERITIES = new Set<string>(["blocking", "non_blocking"]);
 const VALID_ROUND_STATUSES = new Set<string>(["open", "passed", "failed"]);
-const REQUIRED_DEFECT_STRINGS = ["id", "gate", "premise", "summary"] as const;
-const REQUIRED_ENVELOPE_STRINGS = [
-  "runId",
-  "ticketId",
-  "seatId",
-  "summary",
-] as const;
 
 export type SeatRole = PanelRoleName;
 export type SeatVerdictValue = "PASS" | "FAIL";
@@ -367,9 +358,9 @@ function isValidStoredVerifierEvidence(raw: unknown): boolean {
 function isValidStoredVerdict(raw: unknown, seatKey: string): boolean {
   if (
     !isPlainRecord(raw) ||
-    !hasValidEnvelopeShape(raw) ||
+    parseEnvelopeHeader(raw) === undefined ||
     raw.seatId !== seatKey ||
-    !isEnumString(raw.verdict, VALID_VERDICT_VALUES) ||
+    parseVerdictValue(raw.verdict) === undefined ||
     !isNonEmptyString(raw.recordedAt) ||
     !isPositiveSafeInt(raw.recordedAtEpoch) ||
     parseDefectsList(raw.defects) === undefined
@@ -413,22 +404,20 @@ function isLedgerDocument(
 
 export function loadRunLedger(store: CheckpointStore): RunLedger {
   const filePath = store.paths.ledgerFile;
-  if (!existsSync(filePath)) {
+  const loaded = readOptionalJsonFile(
+    filePath,
+    () => new LedgerValidationError(filePath, "ledger file contains invalid JSON"),
+  );
+  if (!loaded.found) {
     return { schemaVersion: 1, runId: store.paths.runId, rounds: [] };
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-  } catch {
-    throw new LedgerValidationError(filePath, "ledger file contains invalid JSON");
-  }
-  if (!isLedgerDocument(parsed, store.paths.runId)) {
+  if (!isLedgerDocument(loaded.value, store.paths.runId)) {
     throw new LedgerValidationError(
       filePath,
       `ledger schemaVersion must be 1, runId must match "${store.paths.runId}", and rounds must be an array`,
     );
   }
-  return parsed;
+  return loaded.value;
 }
 
 function saveRunLedger(store: CheckpointStore, ledger: RunLedger): void {
@@ -564,23 +553,43 @@ function pickOptionalDefectFields(raw: Record<string, unknown>): {
   return fields;
 }
 
-function parseReviewDefect(raw: unknown): ReviewDefect | undefined {
-  if (!isPlainRecord(raw)) {
+function parseDefectSeverity(value: unknown): DefectSeverity | undefined {
+  return value === "blocking" || value === "non_blocking" ? value : undefined;
+}
+
+function parseDefectCore(raw: Record<string, unknown>):
+  | {
+      readonly id: string;
+      readonly gate: string;
+      readonly premise: string;
+      readonly severity: DefectSeverity;
+      readonly summary: string;
+    }
+  | undefined {
+  const { id, gate, premise, summary } = raw;
+  const severity = parseDefectSeverity(raw.severity);
+  if (
+    !isNonEmptyString(id) ||
+    !isNonEmptyString(gate) ||
+    !isNonEmptyString(premise) ||
+    !isNonEmptyString(summary) ||
+    severity === undefined
+  ) {
     return undefined;
   }
-  const hasCoreFields =
-    hasNonEmptyStrings(raw, REQUIRED_DEFECT_STRINGS) &&
-    typeof raw.severity === "string" &&
-    VALID_DEFECT_SEVERITIES.has(raw.severity);
-  if (!hasCoreFields || !hasValidOptionalDefectFields(raw)) {
+  return { id, gate, premise, severity, summary };
+}
+
+function parseReviewDefect(raw: unknown): ReviewDefect | undefined {
+  if (!isPlainRecord(raw) || !hasValidOptionalDefectFields(raw)) {
+    return undefined;
+  }
+  const core = parseDefectCore(raw);
+  if (core === undefined) {
     return undefined;
   }
   return {
-    id: raw.id as string,
-    gate: raw.gate as string,
-    premise: raw.premise as string,
-    severity: raw.severity as DefectSeverity,
-    summary: raw.summary as string,
+    ...core,
     ...pickOptionalDefectFields(raw),
   };
 }
@@ -600,6 +609,23 @@ function parseDefectsList(raw: unknown): readonly ReviewDefect[] | undefined {
   return parsed;
 }
 
+function parseArtifactRefs(
+  raw: unknown,
+  allowEmpty: boolean,
+): readonly string[] | undefined {
+  if (!Array.isArray(raw) || (!allowEmpty && raw.length === 0)) {
+    return undefined;
+  }
+  const refs: string[] = [];
+  for (const entry of raw) {
+    if (!isNonEmptyString(entry)) {
+      return undefined;
+    }
+    refs.push(entry);
+  }
+  return refs;
+}
+
 function parseCommandEvidence(
   raw: unknown,
   allowEmptyArtifactRefs: boolean,
@@ -607,19 +633,23 @@ function parseCommandEvidence(
   if (!isPlainRecord(raw)) {
     return undefined;
   }
-  const validExitCode =
-    typeof raw.exitCode === "number" && Number.isSafeInteger(raw.exitCode);
-  const validRefs =
-    Array.isArray(raw.artifactRefs) &&
-    (allowEmptyArtifactRefs || raw.artifactRefs.length > 0) &&
-    raw.artifactRefs.every((entry) => isNonEmptyString(entry));
-  if (!isNonEmptyString(raw.command) || !validExitCode || !validRefs) {
+  const { command, exitCode } = raw;
+  const artifactRefs = parseArtifactRefs(
+    raw.artifactRefs,
+    allowEmptyArtifactRefs,
+  );
+  if (
+    !isNonEmptyString(command) ||
+    typeof exitCode !== "number" ||
+    !Number.isSafeInteger(exitCode) ||
+    artifactRefs === undefined
+  ) {
     return undefined;
   }
   return {
-    command: raw.command,
-    exitCode: raw.exitCode as number,
-    artifactRefs: [...raw.artifactRefs],
+    command,
+    exitCode,
+    artifactRefs,
   };
 }
 
@@ -687,27 +717,78 @@ function parseVerifierEvidence(
   };
 }
 
-interface ParsedVerdictEnvelope {
+interface ParsedEnvelopeHeader {
   readonly runId: string;
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
   readonly seatId: string;
   readonly role: SeatRole;
-  readonly verdict: SeatVerdictValue;
   readonly summary: string;
+}
+
+interface ParsedVerdictEnvelope extends ParsedEnvelopeHeader {
+  readonly verdict: SeatVerdictValue;
   readonly defects: readonly ReviewDefect[];
   readonly rawEvidence: unknown;
 }
 
-function hasValidEnvelopeShape(raw: Record<string, unknown>): boolean {
-  return (
-    hasNonEmptyStrings(raw, REQUIRED_ENVELOPE_STRINGS) &&
-    isPositiveSafeInt(raw.round) &&
-    isValidGitSha(raw.headSha) &&
-    typeof raw.role === "string" &&
-    VALID_SEAT_ROLES.has(raw.role)
-  );
+type ValidatedVerdictPayload =
+  | { readonly ok: true; readonly role: "Reviewer" }
+  | {
+      readonly ok: true;
+      readonly role: "Verifier";
+      readonly evidence: VerificationEvidence;
+    }
+  | {
+      readonly ok: false;
+      readonly code: LedgerRejectionCode;
+      readonly reason: string;
+    };
+
+function parseSeatRole(value: unknown): SeatRole | undefined {
+  return value === "Reviewer" || value === "Verifier" ? value : undefined;
+}
+
+function parseVerdictValue(value: unknown): SeatVerdictValue | undefined {
+  return value === "PASS" || value === "FAIL" ? value : undefined;
+}
+
+function parseEnvelopeIdentity(raw: Record<string, unknown>):
+  | {
+      readonly runId: string;
+      readonly ticketId: string;
+      readonly seatId: string;
+      readonly summary: string;
+    }
+  | undefined {
+  const { runId, ticketId, seatId, summary } = raw;
+  if (
+    !isNonEmptyString(runId) ||
+    !isNonEmptyString(ticketId) ||
+    !isNonEmptyString(seatId) ||
+    !isNonEmptyString(summary)
+  ) {
+    return undefined;
+  }
+  return { runId, ticketId, seatId, summary };
+}
+
+function parseEnvelopeHeader(
+  raw: Record<string, unknown>,
+): ParsedEnvelopeHeader | undefined {
+  const identity = parseEnvelopeIdentity(raw);
+  const { round, headSha } = raw;
+  const role = parseSeatRole(raw.role);
+  if (
+    identity === undefined ||
+    !isPositiveSafeInt(round) ||
+    !isValidGitSha(headSha) ||
+    role === undefined
+  ) {
+    return undefined;
+  }
+  return { ...identity, round, headSha, role };
 }
 
 function parseVerdictEnvelope(
@@ -723,39 +804,35 @@ function parseVerdictEnvelope(
       reason: "Verdict payload must be an object",
     };
   }
-  if (typeof raw.verdict !== "string" || !VALID_VERDICT_VALUES.has(raw.verdict)) {
+  const verdict = parseVerdictValue(raw.verdict);
+  if (verdict === undefined) {
     return {
       ok: false,
       code: "invalid_verdict",
       reason: `Verdict must be "PASS" or "FAIL", received "${String(raw.verdict)}"`,
     };
   }
+  const header = parseEnvelopeHeader(raw);
   const defects = parseDefectsList(raw.defects);
-  if (!hasValidEnvelopeShape(raw) || defects === undefined) {
+  if (header === undefined || defects === undefined) {
     return {
       ok: false,
       code: "invalid_schema",
       reason: "Verdict payload is missing or has malformed required fields",
     };
   }
-  if (raw.runId !== expectedRunId) {
+  if (header.runId !== expectedRunId) {
     return {
       ok: false,
       code: "run_id_mismatch",
-      reason: `Verdict runId "${String(raw.runId)}" does not match ledger runId "${expectedRunId}"`,
+      reason: `Verdict runId "${header.runId}" does not match ledger runId "${expectedRunId}"`,
     };
   }
   return {
     ok: true,
     envelope: {
-      runId: raw.runId as string,
-      ticketId: raw.ticketId as string,
-      round: raw.round as number,
-      headSha: raw.headSha as string,
-      seatId: raw.seatId as string,
-      role: raw.role as SeatRole,
-      verdict: raw.verdict as SeatVerdictValue,
-      summary: raw.summary as string,
+      ...header,
+      verdict,
       defects,
       rawEvidence: raw.evidence,
     },
@@ -765,16 +842,7 @@ function parseVerdictEnvelope(
 function validateVerdictSemantics(
   envelope: ParsedVerdictEnvelope,
   roundRecord: ReviewRoundRecord,
-):
-  | { readonly ok: true; readonly evidence?: VerificationEvidence }
-  | { readonly ok: false; readonly code: LedgerRejectionCode; readonly reason: string } {
-  if (roundRecord.status !== "open") {
-    return {
-      ok: false,
-      code: "round_finalized",
-      reason: `Round ${roundRecord.contract.round} is finalized (${roundRecord.status}) and rejects late writes`,
-    };
-  }
+): ValidatedVerdictPayload {
   if (envelope.headSha !== roundRecord.contract.headSha) {
     return {
       ok: false,
@@ -805,9 +873,7 @@ function validateVerdictSemantics(
 function validateVerdictConsistency(
   envelope: ParsedVerdictEnvelope,
   expectedSha: string,
-):
-  | { readonly ok: true; readonly evidence?: VerificationEvidence }
-  | { readonly ok: false; readonly code: LedgerRejectionCode; readonly reason: string } {
+): ValidatedVerdictPayload {
   const hasBlocking = envelope.defects.some(
     (defect) => defect.severity === "blocking",
   );
@@ -843,9 +909,9 @@ function validateVerdictConsistency(
         reason: "Verifier PASS verdict cannot have non-zero command exit codes",
       };
     }
-    return { ok: true, evidence: parsedEvidence.evidence };
+    return { ok: true, role: "Verifier", evidence: parsedEvidence.evidence };
   }
-  return { ok: true };
+  return { ok: true, role: "Reviewer" };
 }
 
 function verdictContentSignature(verdict: RecordedSeatVerdict): string {
@@ -865,7 +931,7 @@ function verdictContentSignature(verdict: RecordedSeatVerdict): string {
 
 function buildRecordedVerdict(
   envelope: ParsedVerdictEnvelope,
-  evidence: VerificationEvidence | undefined,
+  validated: Extract<ValidatedVerdictPayload, { readonly ok: true }>,
   recordedAt: string,
   recordedAtEpoch: number,
 ): RecordedSeatVerdict {
@@ -881,10 +947,40 @@ function buildRecordedVerdict(
     recordedAt,
     recordedAtEpoch,
   };
-  if (envelope.role === "Verifier") {
-    return { ...base, role: "Verifier", evidence: evidence! };
+  if (validated.role === "Verifier") {
+    return { ...base, role: "Verifier", evidence: validated.evidence };
   }
   return { ...base, role: "Reviewer" };
+}
+
+function tryMatchFinalizedReplay(
+  envelope: ParsedVerdictEnvelope,
+  roundRecord: ReviewRoundRecord,
+): RecordedSeatVerdict | undefined {
+  const existing = roundRecord.verdicts[envelope.seatId];
+  if (
+    existing === undefined ||
+    envelope.headSha !== roundRecord.contract.headSha ||
+    envelope.role !== existing.role
+  ) {
+    return undefined;
+  }
+  const consistency = validateVerdictConsistency(
+    envelope,
+    roundRecord.contract.headSha,
+  );
+  if (!consistency.ok) {
+    return undefined;
+  }
+  const candidate = buildRecordedVerdict(
+    envelope,
+    consistency,
+    existing.recordedAt,
+    existing.recordedAtEpoch,
+  );
+  return verdictContentSignature(existing) === verdictContentSignature(candidate)
+    ? existing
+    : undefined;
 }
 
 function computeUpdatedRound(
@@ -943,6 +1039,23 @@ export function recordSeatVerdict(
       }
 
       const roundRecord = ledger.rounds[roundIndex]!;
+      if (roundRecord.status !== "open") {
+        const replayed = tryMatchFinalizedReplay(parsed.envelope, roundRecord);
+        if (replayed !== undefined) {
+          return {
+            accepted: true,
+            deduplicated: true,
+            round: roundRecord,
+            verdict: replayed,
+          };
+        }
+        return {
+          accepted: false,
+          code: "round_finalized",
+          reason: `Round ${roundRecord.contract.round} is finalized (${roundRecord.status}) and rejects late writes`,
+        };
+      }
+
       const semanticCheck = validateVerdictSemantics(parsed.envelope, roundRecord);
       if (!semanticCheck.ok) {
         return {
@@ -955,7 +1068,7 @@ export function recordSeatVerdict(
       const now = options.store.now();
       const candidate = buildRecordedVerdict(
         parsed.envelope,
-        semanticCheck.evidence,
+        semanticCheck,
         now,
         options.expectedEpoch,
       );

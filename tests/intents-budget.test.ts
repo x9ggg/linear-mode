@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -18,6 +18,7 @@ import {
   bumpLeaseEpoch,
   createCheckpointStore,
   initCheckpoint,
+  isPlainRecord,
   loadCheckpoint,
   StaleLeaseEpochError,
   withLeaseWrite,
@@ -30,14 +31,16 @@ import {
   loadIntentJournal,
   PendingIntentUnreconciledError,
   reconcilePendingIntents,
+  RunPausedError,
   type CreateIssuePrecondition,
   type CreatePrPrecondition,
   type MergePrPrecondition,
   type PendingIntentRecord,
+  type RemoteArtifactRef,
   type RemoteIntentReconciler,
 } from "../src/state/intents.ts";
 import { resolveRunStatePaths } from "../src/state/paths.ts";
-import { createFakeGh, createFakeHerdr, type FakeGh } from "./helpers/fakes.ts";
+import { createFakeGh, type FakeGh } from "./helpers/fakes.ts";
 
 function makeTempStateRoot(): { readonly dir: string; cleanup(): void } {
   const dir = mkdtempSync(join(tmpdir(), "linear-mode-intents-"));
@@ -293,6 +296,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         expectedBaseSha: "sha-main-base",
       };
       let mergeCalls = 0;
+      let expectedMergeCommitSha = "";
       await assert.rejects(
         () =>
           executeIdempotentWrite({
@@ -307,7 +311,10 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
               });
               assert.equal(merged.ok, true);
               const pr = gh.viewPr(mergePre.prNumber);
-              assert.ok(pr?.mergeCommitSha);
+              if (!pr || !pr.mergeCommitSha) {
+                throw new Error("expected merged PR with mergeCommitSha");
+              }
+              expectedMergeCommitSha = pr.mergeCommitSha;
               return {
                 kind: "merge_pr" as const,
                 prNumber: mergePre.prNumber,
@@ -382,7 +389,8 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       });
       assert.equal(mergeReused.outcome, "reused");
       assert.equal(mergeReused.remoteRef.state, "MERGED");
-      assert.equal(mergeReused.remoteRef.mergeCommitSha, "merged-2-sha-t10-head");
+      assert.ok(expectedMergeCommitSha.length > 0);
+      assert.equal(mergeReused.remoteRef.mergeCommitSha, expectedMergeCommitSha);
 
       assert.equal(createIssueCalls, 1);
       assert.equal(createPrCalls, 1);
@@ -627,7 +635,6 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
   it("enforces Lease Epoch fencing across Coordinator failover, mid-flight takeover, and Secondary exhaustion (Spec #1 Testing Decision #2)", async () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
-    const herdr = createFakeHerdr();
     try {
       const paths = resolveRunStatePaths({
         runId: "run-failover-e2e",
@@ -739,7 +746,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       assert.equal(reused.outcome, "reused");
       assert.equal(reused.remoteRef.issueNumber, 1);
 
-      // Secondary also exhausts -> Watchdog bumps epoch to 3, persists paused state, notifies once
+      // Secondary also exhausts -> Watchdog bumps epoch to 3, persists paused state, and blocks new writes
       const paused = bumpLeaseEpoch(store, {
         nextHolderId: "watchdog",
         tier: "secondary",
@@ -751,15 +758,401 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
           pausedAt: "2026-12-04T13:35:00Z",
         },
       });
-      herdr.notifications.show({
-        title: "Linear Mode Paused",
-        body: paused.pauseReason?.message ?? "",
-        sound: "request",
+      const persistedPaused = loadCheckpoint(store);
+      assert.equal(persistedPaused.status, "paused");
+      assert.equal(persistedPaused.leaseEpoch, 3);
+      assert.deepEqual(persistedPaused.pauseReason, paused.pauseReason);
+
+      // Stale epoch 2 is rejected even while paused
+      let postPauseRemoteCalls = 0;
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 2,
+            holderId: "coord-secondary",
+            precondition: prPre,
+            executeRemote() {
+              postPauseRemoteCalls += 1;
+              return { kind: "create_pr" as const, prNumber: 100, headSha: "sha-100" };
+            },
+          }),
+        (err: unknown) => err instanceof StaleLeaseEpochError,
+      );
+
+      // Even with current epoch 3, new pending intents are rejected while checkpoint is paused
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 3,
+            holderId: "watchdog",
+            precondition: prPre,
+            executeRemote() {
+              postPauseRemoteCalls += 1;
+              return { kind: "create_pr" as const, prNumber: 101, headSha: "sha-101" };
+            },
+          }),
+        (err: unknown) =>
+          err instanceof RunPausedError &&
+          err.runId === "run-failover-e2e" &&
+          err.kind === "create_pr" &&
+          err.pauseReason === "Secondary Coordinator exhausted",
+      );
+      assert.equal(postPauseRemoteCalls, 0);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("rejects new pending intents while paused while allowing reconciliation of existing pending intents and reuse of settled receipts", async () => {
+    const temp = makeTempStateRoot();
+    const gh = createFakeGh();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-paused-intents",
+        stateRoot: temp.dir,
+      });
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T13:36:00Z",
+      });
+      initCheckpoint(store, { holderId: "coord-primary" });
+
+      const settledPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-settled",
+        title: "Already settled before pause",
+      };
+      const pendingPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-inflight",
+        title: "In-flight before pause",
+      };
+      const blockedNewPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-new-while-paused",
+        title: "Must not start while paused",
+      };
+
+      await executeIdempotentWrite({
+        store,
+        expectedEpoch: 1,
+        precondition: settledPre,
+        executeRemote(intent) {
+          const created = gh.createIssue({
+            title: settledPre.title,
+            body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
+          });
+          return { kind: "create_issue" as const, issueNumber: created.number };
+        },
       });
 
-      assert.equal(loadCheckpoint(store).status, "paused");
-      assert.equal(loadCheckpoint(store).leaseEpoch, 3);
-      assert.equal(herdr.notifications.list().length, 1);
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: pendingPre,
+            executeRemote(intent) {
+              const created = gh.createIssue({
+                title: pendingPre.title,
+                body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
+              });
+              return { kind: "create_issue" as const, issueNumber: created.number };
+            },
+            onBeforeCommit() {
+              throw new Error("CRASH_BEFORE_PAUSE");
+            },
+          }),
+        /CRASH_BEFORE_PAUSE/,
+      );
+
+      // Pause the run via lease epoch bump
+      bumpLeaseEpoch(store, {
+        nextHolderId: "human-pause",
+        tier: "primary",
+        expectedCurrentEpoch: 1,
+        status: "paused",
+        pauseReason: {
+          code: "human_intervention",
+          message: "Paused for human inspection",
+          pausedAt: "2026-12-04T13:37:00Z",
+        },
+      });
+
+      // 1. New pending intent MUST be rejected while paused with zero journal mutation & zero remote calls
+      let remoteCallsWhilePaused = 0;
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 2,
+            precondition: blockedNewPre,
+            executeRemote() {
+              remoteCallsWhilePaused += 1;
+              return { kind: "create_issue" as const, issueNumber: 999 };
+            },
+          }),
+        (err: unknown) =>
+          err instanceof RunPausedError &&
+          err.pauseReason === "Paused for human inspection",
+      );
+      assert.equal(remoteCallsWhilePaused, 0);
+      assert.equal(loadIntentJournal(store).intents.length, 2);
+
+      // 2. Settled intent can still be reused read-only without executing remote writes
+      const reusedWhilePaused = await executeIdempotentWrite({
+        store,
+        expectedEpoch: 2,
+        precondition: settledPre,
+        executeRemote() {
+          throw new Error("must reuse settled receipt");
+        },
+      });
+      assert.equal(reusedWhilePaused.outcome, "reused");
+      assert.equal(reusedWhilePaused.remoteRef.issueNumber, 1);
+
+      // 3. Reconciling existing pending intents MUST STILL WORK while paused
+      const reconciledWhilePaused = await reconcilePendingIntents({
+        store,
+        expectedEpoch: 2,
+        reconciler: createFakeGhReconciler(gh),
+      });
+      assert.equal(reconciledWhilePaused.reconciled.length, 1);
+      assert.equal(reconciledWhilePaused.aborted.length, 0);
+      assert.equal(reconciledWhilePaused.indeterminate.length, 0);
+
+      // 4. Paused checkpoint without pauseReason also rejects new intents cleanly
+      withLeaseWrite(store, 2, (cp) => {
+        const { pauseReason: _removed, ...rest } = cp;
+        return { ...rest, status: "paused" };
+      });
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 2,
+            precondition: blockedNewPre,
+            executeRemote() {
+              remoteCallsWhilePaused += 1;
+              return { kind: "create_issue" as const, issueNumber: 1000 };
+            },
+          }),
+        (err: unknown) =>
+          err instanceof RunPausedError && err.pauseReason === undefined,
+      );
+      assert.equal(remoteCallsWhilePaused, 0);
+
+      // 5. Resuming to running allows the previously blocked new intent to execute cleanly
+      bumpLeaseEpoch(store, {
+        nextHolderId: "coord-resumed",
+        tier: "primary",
+        expectedCurrentEpoch: 2,
+        status: "running",
+      });
+      const executedAfterResume = await executeIdempotentWrite({
+        store,
+        expectedEpoch: 3,
+        precondition: blockedNewPre,
+        executeRemote(intent) {
+          const created = gh.createIssue({
+            title: blockedNewPre.title,
+            body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
+          });
+          return { kind: "create_issue" as const, issueNumber: created.number };
+        },
+      });
+      assert.equal(executedAfterResume.outcome, "executed");
+      assert.equal(executedAfterResume.remoteRef.issueNumber, 3);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("keeps pending intents strictly pending on indeterminate reconcile probes so blind replay remains blocked (Spec #1)", async () => {
+    const temp = makeTempStateRoot();
+    const gh = createFakeGh();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-indeterminate-reconcile",
+        stateRoot: temp.dir,
+      });
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T13:38:00Z",
+      });
+      initCheckpoint(store, { holderId: "coord-primary" });
+
+      const unknownOutcomePre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-uncertain",
+        title: "Uncertain remote outcome",
+      };
+      const confirmedMissingPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-absent",
+        title: "Confirmed not executed",
+      };
+      const confirmedFoundPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-present",
+        title: "Confirmed already executed",
+      };
+
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: unknownOutcomePre,
+            executeRemote() {
+              throw new Error("TIMEOUT_AMBIGUOUS");
+            },
+          }),
+        /TIMEOUT_AMBIGUOUS/,
+      );
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: confirmedMissingPre,
+            executeRemote() {
+              throw new Error("LOCAL_PRE_SEND_FAIL");
+            },
+          }),
+        /LOCAL_PRE_SEND_FAIL/,
+      );
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: confirmedFoundPre,
+            executeRemote(intent) {
+              const created = gh.createIssue({
+                title: confirmedFoundPre.title,
+                body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
+              });
+              return { kind: "create_issue" as const, issueNumber: created.number };
+            },
+            onBeforeCommit() {
+              throw new Error("CRASH_AFTER_FOUND");
+            },
+          }),
+        /CRASH_AFTER_FOUND/,
+      );
+
+      const unknownKey = buildIdempotencyKey("run-indeterminate-reconcile", unknownOutcomePre);
+      const absentKey = buildIdempotencyKey("run-indeterminate-reconcile", confirmedMissingPre);
+
+      // Reconcile where T-uncertain probe is indeterminate -> MUST remain pending (NOT aborted!)
+      const firstPass = await reconcilePendingIntents({
+        store,
+        expectedEpoch: 1,
+        reconciler: {
+          probe(intent) {
+            if (intent.idempotencyKey === unknownKey) {
+              return {
+                found: false,
+                indeterminate: true,
+                reason: "GitHub API 503 during reconciliation probe",
+              };
+            }
+            if (intent.idempotencyKey === absentKey) {
+              return {
+                found: false,
+                indeterminate: false,
+                reason: "Confirmed absent on remote",
+              };
+            }
+            return createFakeGhReconciler(gh).probe(intent);
+          },
+        },
+      });
+
+      assert.equal(firstPass.reconciled.length, 1);
+      assert.equal(firstPass.aborted.length, 1);
+      assert.equal(firstPass.indeterminate.length, 1);
+      assert.equal(firstPass.unchangedCount, 1);
+      assert.equal(firstPass.indeterminate[0]?.intent.idempotencyKey, unknownKey);
+      assert.equal(
+        firstPass.indeterminate[0]?.reason,
+        "GitHub API 503 during reconciliation probe",
+      );
+
+      const afterFirstJournal = loadIntentJournal(store);
+      const uncertainEntry = afterFirstJournal.intents.find(
+        (entry) => entry.idempotencyKey === unknownKey,
+      );
+      assert.equal(uncertainEntry?.status, "pending");
+
+      // Blind replay of the indeterminate intent MUST still be refused!
+      let blindReplayCalls = 0;
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: unknownOutcomePre,
+            executeRemote() {
+              blindReplayCalls += 1;
+              return { kind: "create_issue" as const, issueNumber: 777 };
+            },
+          }),
+        (err: unknown) => err instanceof PendingIntentUnreconciledError,
+      );
+      assert.equal(blindReplayCalls, 0);
+
+      // Indeterminate-only reconcile pass leaves the pending intent unchanged without aborting
+      const indeterminateOnly = await reconcilePendingIntents({
+        store,
+        expectedEpoch: 1,
+        reconciler: {
+          probe() {
+            return {
+              found: false,
+              indeterminate: true,
+              reason: "Still rate-limited",
+            };
+          },
+        },
+      });
+      assert.equal(indeterminateOnly.reconciled.length, 0);
+      assert.equal(indeterminateOnly.aborted.length, 0);
+      assert.equal(indeterminateOnly.indeterminate.length, 1);
+      assert.equal(indeterminateOnly.unchangedCount, 3);
+
+      // Once remote probe definitively confirms non-execution, intent transitions to aborted and allows clean retry
+      const definitivePass = await reconcilePendingIntents({
+        store,
+        expectedEpoch: 1,
+        reconciler: createFakeGhReconciler(gh),
+      });
+      assert.equal(definitivePass.aborted.length, 1);
+      assert.equal(definitivePass.indeterminate.length, 0);
+
+      const cleanRetry = await executeIdempotentWrite({
+        store,
+        expectedEpoch: 1,
+        precondition: unknownOutcomePre,
+        executeRemote(intent) {
+          const created = gh.createIssue({
+            title: unknownOutcomePre.title,
+            body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
+          });
+          return { kind: "create_issue" as const, issueNumber: created.number };
+        },
+      });
+      assert.equal(cleanRetry.outcome, "executed");
+      assert.equal(cleanRetry.remoteRef.issueNumber, 2);
     } finally {
       temp.cleanup();
     }
@@ -783,6 +1176,32 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         () => loadIntentJournal(store),
         (err: unknown) => err instanceof IntentValidationError,
       );
+
+      // OS I/O errors (EISDIR, EACCES) must NOT be masked as invalid JSON IntentValidationError
+      rmSync(paths.intentsFile);
+      mkdirSync(paths.intentsFile, { recursive: true });
+      assert.throws(
+        () => loadIntentJournal(store),
+        (err: unknown) =>
+          !(err instanceof IntentValidationError) &&
+          isPlainRecord(err) &&
+          err.code === "EISDIR",
+      );
+      rmSync(paths.intentsFile, { recursive: true, force: true });
+
+      writeFileSync(paths.intentsFile, "{}", "utf8");
+      chmodSync(paths.intentsFile, 0o000);
+      try {
+        assert.throws(
+          () => loadIntentJournal(store),
+          (err: unknown) =>
+            !(err instanceof IntentValidationError) &&
+            isPlainRecord(err) &&
+            err.code === "EACCES",
+        );
+      } finally {
+        chmodSync(paths.intentsFile, 0o600);
+      }
 
       for (const badDoc of [
         null,
@@ -1071,7 +1490,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       };
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
+          executeIdempotentWrite<RemoteArtifactRef>({
             store,
             expectedEpoch: 1,
             precondition: issuePre,
@@ -1080,9 +1499,6 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
                 kind: "create_pr",
                 prNumber: 7,
                 headSha: "sha-7",
-              } as unknown as {
-                readonly kind: "create_issue";
-                readonly issueNumber: number;
               };
             },
           }),
@@ -1300,7 +1716,9 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     });
 
     const t4 = state.tickets["T-4"];
-    assert.ok(t4);
+    if (!t4) {
+      throw new Error("expected ticket budget state for T-4");
+    }
     assert.equal(t4.codeFixRounds, 2);
     assert.equal(t4.techRetries, 3);
     assert.equal(t4.activeTiers.Implementer, "secondary");
@@ -1437,6 +1855,98 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
           }),
         (err: unknown) => err instanceof BudgetValidationError,
       );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("refuses dispatching new subagents inside the lock when checkpoint.status is paused even if budget.runStatus is still running", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-budget-paused-checkpoint",
+        stateRoot: temp.dir,
+      });
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-04T14:25:00Z",
+      });
+      const initialBudget = createRunBudgetState({
+        limits: {
+          maxRunWallClockMs: 60_000,
+          maxRunSubagentSpawns: 5,
+          maxTicketWallClockMs: 30_000,
+          maxTicketSubagentSpawns: 3,
+        },
+        startedAtMs: 1_000,
+      });
+
+      initCheckpoint(store, {
+        holderId: "coord-primary",
+        budget: initialBudget,
+      });
+
+      // External pause (e.g., human intervention / watchdog) sets checkpoint.status = "paused" while budget.runStatus remains "running"
+      bumpLeaseEpoch(store, {
+        nextHolderId: "human-operator",
+        tier: "primary",
+        expectedCurrentEpoch: 1,
+        status: "paused",
+        pauseReason: {
+          code: "human_intervention",
+          message: "Paused by operator for review",
+          pausedAt: "2026-12-04T14:25:00Z",
+        },
+      });
+
+      const blockedWithReason = dispatchSubagentWithBudget({
+        store,
+        expectedEpoch: 2,
+        ticketId: "T-1",
+        nowMs: 2_000,
+        holderId: "coord-primary",
+      });
+      assert.equal(blockedWithReason.allowed, false);
+      if (!blockedWithReason.allowed) {
+        assert.equal(blockedWithReason.code, "run_paused");
+        assert.equal(blockedWithReason.message, "Paused by operator for review");
+      }
+      assert.equal(loadCheckpoint(store).budget?.totalSubagentSpawns, 0);
+      assert.equal(loadCheckpoint(store).status, "paused");
+
+      // Paused checkpoint without pauseReason also refuses dispatch with a fallback message
+      withLeaseWrite(store, 2, (cp) => {
+        const { pauseReason: _removed, ...rest } = cp;
+        return { ...rest, status: "paused" };
+      });
+      const blockedWithoutReason = dispatchSubagentWithBudget({
+        store,
+        expectedEpoch: 2,
+        ticketId: "T-1",
+        nowMs: 2_500,
+      });
+      assert.equal(blockedWithoutReason.allowed, false);
+      if (!blockedWithoutReason.allowed) {
+        assert.equal(blockedWithoutReason.code, "run_paused");
+        assert.match(blockedWithoutReason.message, /paused/i);
+      }
+      assert.equal(loadCheckpoint(store).budget?.totalSubagentSpawns, 0);
+
+      // Resuming checkpoint back to running allows subagent dispatch again
+      bumpLeaseEpoch(store, {
+        nextHolderId: "coord-resumed",
+        tier: "primary",
+        expectedCurrentEpoch: 2,
+        status: "running",
+      });
+      const resumed = dispatchSubagentWithBudget({
+        store,
+        expectedEpoch: 3,
+        ticketId: "T-1",
+        nowMs: 3_000,
+      });
+      assert.equal(resumed.allowed, true);
+      assert.equal(loadCheckpoint(store).budget?.totalSubagentSpawns, 1);
     } finally {
       temp.cleanup();
     }

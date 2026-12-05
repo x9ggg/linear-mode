@@ -9,6 +9,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { dirname } from "node:path";
 import type { RunBudgetState } from "./budget.ts";
 import type { RunStatePaths } from "./paths.ts";
@@ -65,7 +66,17 @@ export interface LockMetadata {
   readonly holderId: string;
   readonly expectedEpoch: number | null;
   readonly pid: number;
+  readonly hostname?: string;
+  readonly stale?: boolean;
   readonly acquiredAt: string;
+}
+
+export interface FileLockOptions {
+  readonly writeLockContent?: (
+    fd: number,
+    serialized: string,
+    lockFile: string,
+  ) => void;
 }
 
 export interface AtomicWriteOptions {
@@ -216,8 +227,22 @@ function isValidCoordinator(value: unknown): value is CoordinatorLeaseHolder {
   );
 }
 
+function getErrorCode(error: unknown): string | undefined {
+  return isPlainRecord(error) && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function hasValidOptionalLockFields(value: Record<string, unknown>): boolean {
+  const validHost =
+    value.hostname === undefined || isNonEmptyString(value.hostname);
+  const validStale =
+    value.stale === undefined || typeof value.stale === "boolean";
+  return validHost && validStale;
+}
+
 function isLockMetadata(value: unknown): value is LockMetadata {
-  if (!isPlainRecord(value)) {
+  if (!isPlainRecord(value) || !hasValidOptionalLockFields(value)) {
     return false;
   }
   const validEpoch =
@@ -232,10 +257,33 @@ function isLockMetadata(value: unknown): value is LockMetadata {
 
 function readLockMetadataSafe(lockFile: string): LockMetadata | undefined {
   try {
-    const parsed = JSON.parse(readFileSync(lockFile, "utf8")) as unknown;
+    const parsed: unknown = JSON.parse(readFileSync(lockFile, "utf8"));
     return isLockMetadata(parsed) ? parsed : undefined;
   } catch {
     return undefined;
+  }
+}
+
+export function readOptionalJsonFile(
+  filePath: string,
+  onInvalidJson: () => Error,
+):
+  | { readonly found: true; readonly value: unknown }
+  | { readonly found: false } {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch (error) {
+    if (getErrorCode(error) === "ENOENT") {
+      return { found: false };
+    }
+    throw error;
+  }
+  try {
+    const value: unknown = JSON.parse(raw);
+    return { found: true, value };
+  } catch {
+    throw onInvalidJson();
   }
 }
 
@@ -268,36 +316,118 @@ export function writeJsonAtomic(
   }
 }
 
-function acquireExclusiveLock(lockFile: string, metadata: LockMetadata): void {
-  mkdirSync(dirname(lockFile), { recursive: true });
-  let fd: number;
+function unlinkIfPresent(filePath: string): void {
   try {
-    fd = openSync(lockFile, "wx", 0o600);
+    unlinkSync(filePath);
   } catch (error) {
-    const code = isPlainRecord(error) ? error.code : undefined;
-    if (code === "EEXIST") {
+    if (getErrorCode(error) !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
+function isPidDead(pid: number): boolean {
+  if (!isPositiveInteger(pid)) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return getErrorCode(error) === "ESRCH";
+  }
+}
+
+function isStaleLockHolder(
+  existing: LockMetadata | undefined,
+  localHost: string,
+): boolean {
+  if (existing === undefined) {
+    return false;
+  }
+  if (existing.stale === true) {
+    return true;
+  }
+  return existing.hostname === localHost && isPidDead(existing.pid);
+}
+
+function openExclusiveOrThrow(lockFile: string): number {
+  try {
+    return openSync(lockFile, "wx", 0o600);
+  } catch (error) {
+    if (getErrorCode(error) === "EEXIST") {
       throw new CheckpointLockError(lockFile, readLockMetadataSafe(lockFile));
     }
     throw error;
   }
+}
+
+function openLockFileWithRecovery(lockFile: string, localHost: string): number {
   try {
-    writeSync(fd, `${JSON.stringify(metadata)}\n`, undefined, "utf8");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    return openExclusiveOrThrow(lockFile);
+  } catch (error) {
+    if (
+      !(error instanceof CheckpointLockError) ||
+      !isStaleLockHolder(error.existingHolder, localHost)
+    ) {
+      throw error;
+    }
+    unlinkIfPresent(lockFile);
+    return openExclusiveOrThrow(lockFile);
   }
+}
+
+function writeLockMetadata(
+  fd: number,
+  lockFile: string,
+  metadata: LockMetadata,
+  localHost: string,
+  options: FileLockOptions,
+): void {
+  const payload: LockMetadata = {
+    ...metadata,
+    hostname: metadata.hostname ?? localHost,
+  };
+  const serialized = `${JSON.stringify(payload)}\n`;
+  try {
+    try {
+      if (options.writeLockContent !== undefined) {
+        options.writeLockContent(fd, serialized, lockFile);
+      } else {
+        writeSync(fd, serialized, undefined, "utf8");
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    unlinkIfPresent(lockFile);
+    throw error;
+  }
+}
+
+function acquireExclusiveLock(
+  lockFile: string,
+  metadata: LockMetadata,
+  options: FileLockOptions = {},
+): void {
+  mkdirSync(dirname(lockFile), { recursive: true });
+  const localHost = hostname();
+  const fd = openLockFileWithRecovery(lockFile, localHost);
+  writeLockMetadata(fd, lockFile, metadata, localHost, options);
 }
 
 export function withFileLock<T>(
   lockFile: string,
   metadata: LockMetadata,
   action: () => T,
+  options: FileLockOptions = {},
 ): T {
-  acquireExclusiveLock(lockFile, metadata);
+  acquireExclusiveLock(lockFile, metadata, options);
   try {
     return action();
   } finally {
-    unlinkSync(lockFile);
+    unlinkIfPresent(lockFile);
   }
 }
 
@@ -443,16 +573,18 @@ function parseCheckpointDocument(
 
 export function loadCheckpoint(store: CheckpointStore): RunCheckpoint {
   const filePath = store.paths.checkpointFile;
-  if (!existsSync(filePath)) {
+  const loaded = readOptionalJsonFile(
+    filePath,
+    () =>
+      new CheckpointValidationError(
+        filePath,
+        "checkpoint file contains invalid JSON",
+      ),
+  );
+  if (!loaded.found) {
     throw new CheckpointValidationError(filePath, "checkpoint file does not exist");
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-  } catch {
-    throw new CheckpointValidationError(filePath, "checkpoint file contains invalid JSON");
-  }
-  return parseCheckpointDocument(parsed, store.paths.runId, filePath);
+  return parseCheckpointDocument(loaded.value, store.paths.runId, filePath);
 }
 
 function buildLockMetadata(
@@ -464,6 +596,7 @@ function buildLockMetadata(
     holderId,
     expectedEpoch,
     pid: process.pid,
+    hostname: hostname(),
     acquiredAt,
   };
 }
@@ -516,6 +649,17 @@ export function initCheckpoint(
   });
 }
 
+function resolveNextPauseReason(
+  currentPauseReason: PauseRecord | undefined,
+  nextStatus: RunStatus,
+  explicitPauseReason: PauseRecord | undefined,
+): PauseRecord | undefined {
+  if (explicitPauseReason !== undefined) {
+    return explicitPauseReason;
+  }
+  return nextStatus === "paused" ? currentPauseReason : undefined;
+}
+
 export function bumpLeaseEpoch(
   store: CheckpointStore,
   options: BumpLeaseEpochOptions,
@@ -545,9 +689,18 @@ export function bumpLeaseEpoch(
       });
     }
 
+    const { pauseReason: currentPauseReason, ...currentWithoutPause } = current;
+    const nextStatus =
+      options.status !== undefined ? options.status : current.status;
+    const nextPauseReason = resolveNextPauseReason(
+      currentPauseReason,
+      nextStatus,
+      options.pauseReason,
+    );
+
     const updated: RunCheckpoint = {
-      ...current,
-      status: options.status !== undefined ? options.status : current.status,
+      ...currentWithoutPause,
+      status: nextStatus,
       leaseEpoch: current.leaseEpoch + 1,
       coordinator: {
         holderId: options.nextHolderId,
@@ -555,9 +708,7 @@ export function bumpLeaseEpoch(
         ...(options.paneId !== undefined ? { paneId: options.paneId } : {}),
         acquiredAt: timestamp,
       },
-      ...(options.pauseReason !== undefined
-        ? { pauseReason: options.pauseReason }
-        : {}),
+      ...(nextPauseReason !== undefined ? { pauseReason: nextPauseReason } : {}),
       updatedAt: timestamp,
     };
 
