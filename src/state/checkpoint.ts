@@ -259,31 +259,104 @@ function isLockMetadata(value: unknown): value is LockMetadata {
   );
 }
 
-interface LockSnapshot {
+interface InodeIdentity {
   readonly dev: number;
   readonly ino: number;
-  readonly metadata: LockMetadata;
 }
 
-function readLockSnapshotSafe(lockFile: string): LockSnapshot | undefined {
-  let fd: number;
+interface FileIdentity extends InodeIdentity {
+  readonly isFile: boolean;
+}
+
+interface StagedTempFile extends InodeIdentity {
+  readonly tempPath: string;
+}
+
+interface OwnedLockHandle extends InodeIdentity {
+  readonly lockFile: string;
+}
+
+interface ReclaimGuardHandle extends InodeIdentity {
+  readonly reclaimFile: string;
+}
+
+type ReclaimTarget =
+  | (InodeIdentity & {
+      readonly kind: "stale";
+      readonly metadata: LockMetadata;
+    })
+  | (InodeIdentity & { readonly kind: "corrupt" });
+
+type LockInspection =
+  | { readonly kind: "missing" }
+  | { readonly kind: "non_regular" }
+  | { readonly kind: "unreadable" }
+  | (InodeIdentity & { readonly kind: "corrupt" })
+  | (InodeIdentity & {
+      readonly kind: "valid";
+      readonly metadata: LockMetadata;
+    });
+
+function hasSameInode(left: InodeIdentity, right: InodeIdentity): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function parseLockMetadataSafe(raw: string): LockMetadata | undefined {
   try {
-    fd = openSync(lockFile, "r");
+    const parsed: unknown = JSON.parse(raw);
+    return isLockMetadata(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
+}
+
+function readOpenLockFd(fd: number): LockInspection {
   try {
     const stats = fstatSync(fd);
-    const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
-    if (!isLockMetadata(parsed)) {
-      return undefined;
+    if (!stats.isFile()) {
+      return { kind: "non_regular" };
     }
-    return { dev: stats.dev, ino: stats.ino, metadata: parsed };
+    const metadata = parseLockMetadataSafe(readFileSync(fd, "utf8"));
+    if (metadata === undefined) {
+      return { kind: "corrupt", dev: stats.dev, ino: stats.ino };
+    }
+    return { kind: "valid", dev: stats.dev, ino: stats.ino, metadata };
   } catch {
-    return undefined;
+    return { kind: "unreadable" };
+  }
+}
+
+function inspectLockFile(filePath: string): LockInspection {
+  const identity = readFileIdentitySafe(filePath);
+  if (identity === undefined) {
+    return { kind: "missing" };
+  }
+  if (!identity.isFile) {
+    return { kind: "non_regular" };
+  }
+  let fd: number;
+  try {
+    fd = openSync(filePath, "r");
+  } catch (error) {
+    return getErrorCode(error) === "ENOENT"
+      ? { kind: "missing" }
+      : { kind: "unreadable" };
+  }
+  try {
+    return readOpenLockFd(fd);
   } finally {
     closeSync(fd);
   }
+}
+
+function extractInspectionHolder(
+  inspected: LockInspection,
+): LockMetadata | undefined {
+  return inspected.kind === "valid" ? inspected.metadata : undefined;
+}
+
+function readLockHolderSafe(filePath: string): LockMetadata | undefined {
+  return extractInspectionHolder(inspectLockFile(filePath));
 }
 
 export function readOptionalJsonFile(
@@ -313,6 +386,31 @@ function makeUniqueTempPath(basePath: string): string {
   return `${basePath}.tmp-${process.pid}-${++tempFileSequence}-${randomUUID()}`;
 }
 
+function writeAndFsyncTempFile(
+  tempPath: string,
+  serialized: string,
+  writeContent?: (fd: number, serialized: string, filePath: string) => void,
+): InodeIdentity {
+  const fd = openSync(tempPath, "wx", 0o600);
+  try {
+    try {
+      if (writeContent !== undefined) {
+        writeContent(fd, serialized, tempPath);
+      } else {
+        writeSync(fd, serialized, undefined, "utf8");
+      }
+      fsyncSync(fd);
+      const stats = fstatSync(fd);
+      return { dev: stats.dev, ino: stats.ino };
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    unlinkIfPresent(tempPath);
+    throw error;
+  }
+}
+
 export function writeJsonAtomic(
   targetPath: string,
   value: unknown,
@@ -321,23 +419,12 @@ export function writeJsonAtomic(
   mkdirSync(dirname(targetPath), { recursive: true });
   const tempPath = makeUniqueTempPath(targetPath);
   const serialized = `${JSON.stringify(value, null, 2)}\n`;
-  const fd = openSync(tempPath, "wx", 0o600);
-
+  writeAndFsyncTempFile(tempPath, serialized, options.writeTempContent);
   try {
-    try {
-      if (options.writeTempContent) {
-        options.writeTempContent(fd, serialized, tempPath);
-      } else {
-        writeSync(fd, serialized, undefined, "utf8");
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
     options.beforeRename?.(tempPath, targetPath);
     renameSync(tempPath, targetPath);
   } catch (error) {
-    unlinkSync(tempPath);
+    unlinkIfPresent(tempPath);
     throw error;
   }
 }
@@ -387,64 +474,65 @@ function isSameLockHolder(left: LockMetadata, right: LockMetadata): boolean {
   return LOCK_HOLDER_IDENTITY_KEYS.every((key) => left[key] === right[key]);
 }
 
-function matchesStaleSnapshot(
-  current: LockSnapshot | undefined,
-  expected: LockSnapshot,
+function classifyReclaimTarget(
+  inspected: LockInspection,
+  localHost: string,
+): ReclaimTarget | undefined {
+  if (inspected.kind === "corrupt") {
+    return { kind: "corrupt", dev: inspected.dev, ino: inspected.ino };
+  }
+  if (
+    inspected.kind === "valid" &&
+    isStaleLockHolder(inspected.metadata, localHost)
+  ) {
+    return {
+      kind: "stale",
+      dev: inspected.dev,
+      ino: inspected.ino,
+      metadata: inspected.metadata,
+    };
+  }
+  return undefined;
+}
+
+function matchesStaleTarget(
+  current: LockInspection,
+  expected: Extract<ReclaimTarget, { readonly kind: "stale" }>,
   localHost: string,
 ): boolean {
   return (
-    current !== undefined &&
-    current.dev === expected.dev &&
-    current.ino === expected.ino &&
+    current.kind === "valid" &&
+    hasSameInode(current, expected) &&
     isSameLockHolder(current.metadata, expected.metadata) &&
     isStaleLockHolder(current.metadata, localHost)
   );
 }
 
-type OpenExclusiveResult =
-  | { readonly acquired: true; readonly fd: number }
-  | { readonly acquired: false; readonly snapshot: LockSnapshot | undefined };
-
-function tryOpenExclusiveLock(lockFile: string): OpenExclusiveResult {
-  try {
-    return { acquired: true, fd: openSync(lockFile, "wx", 0o600) };
-  } catch (error) {
-    if (getErrorCode(error) === "EEXIST") {
-      return { acquired: false, snapshot: readLockSnapshotSafe(lockFile) };
-    }
-    throw error;
+function matchesReclaimTarget(
+  current: LockInspection,
+  expected: ReclaimTarget,
+  localHost: string,
+): boolean {
+  if (expected.kind === "corrupt") {
+    return current.kind === "corrupt" && hasSameInode(current, expected);
   }
+  return matchesStaleTarget(current, expected, localHost);
 }
 
-interface ReclaimGuardHandle {
-  readonly reclaimFile: string;
-  readonly dev: number;
-  readonly ino: number;
-}
-
-function createTempMetadataFile(
+function stageTempMetadataFile(
   targetPath: string,
   metadata: LockMetadata,
   localHost: string,
-): { readonly tempPath: string; readonly dev: number; readonly ino: number } {
+  writeContent?: FileLockOptions["writeLockContent"],
+): StagedTempFile {
   const tempPath = makeUniqueTempPath(targetPath);
   const payload: LockMetadata = {
     ...metadata,
     hostname: metadata.hostname ?? localHost,
   };
   const serialized = `${JSON.stringify(payload)}\n`;
-  const fd = openSync(tempPath, "wx", 0o600);
-  try {
-    writeSync(fd, serialized, undefined, "utf8");
-    fsyncSync(fd);
-    const stats = fstatSync(fd);
-    return { tempPath, dev: stats.dev, ino: stats.ino };
-  } catch (error) {
-    unlinkIfPresent(tempPath);
-    throw error;
-  } finally {
-    closeSync(fd);
-  }
+  const inode = writeAndFsyncTempFile(tempPath, serialized, writeContent);
+  return { tempPath, dev: inode.dev, ino: inode.ino };
 }
 
 function tryLinkExclusive(tempPath: string, targetPath: string): boolean {
@@ -459,11 +547,7 @@ function tryLinkExclusive(tempPath: string, targetPath: string): boolean {
   }
 }
 
-function readFileIdentitySafe(
-  filePath: string,
-):
-  | { readonly dev: number; readonly ino: number; readonly isFile: boolean }
-  | undefined {
+function readFileIdentitySafe(filePath: string): FileIdentity | undefined {
   try {
     const stats = lstatSync(filePath);
     return { dev: stats.dev, ino: stats.ino, isFile: stats.isFile() };
@@ -478,7 +562,7 @@ function unlinkIfMatchingInode(
   ino: number,
 ): void {
   const current = readFileIdentitySafe(filePath);
-  if (current !== undefined && current.dev === dev && current.ino === ino) {
+  if (current !== undefined && hasSameInode(current, { dev, ino })) {
     unlinkIfPresent(filePath);
   }
 }
@@ -487,32 +571,26 @@ function clearStaleReclaimFile(
   reclaimFile: string,
   localHost: string,
 ): boolean {
-  const identity = readFileIdentitySafe(reclaimFile);
-  if (identity === undefined) {
+  const inspected = inspectLockFile(reclaimFile);
+  if (inspected.kind === "missing") {
     return true;
   }
-  if (!identity.isFile) {
+  const target = classifyReclaimTarget(inspected, localHost);
+  if (target === undefined) {
     return false;
   }
-  const snapshot = readLockSnapshotSafe(reclaimFile);
-  if (
-    snapshot !== undefined &&
-    !isStaleLockHolder(snapshot.metadata, localHost)
-  ) {
-    return false;
-  }
-  unlinkIfMatchingInode(reclaimFile, identity.dev, identity.ino);
+  unlinkIfMatchingInode(reclaimFile, target.dev, target.ino);
   return true;
 }
 
 function acquireReclaimGuard(
   lockFile: string,
   metadata: LockMetadata,
-  fallbackHolder: LockMetadata,
+  fallbackHolder: LockMetadata | undefined,
   localHost: string,
 ): ReclaimGuardHandle {
   const reclaimFile = `${lockFile}.reclaim`;
-  const staged = createTempMetadataFile(reclaimFile, metadata, localHost);
+  const staged = stageTempMetadataFile(reclaimFile, metadata, localHost);
   try {
     if (tryLinkExclusive(staged.tempPath, reclaimFile)) {
       return { reclaimFile, dev: staged.dev, ino: staged.ino };
@@ -523,7 +601,7 @@ function acquireReclaimGuard(
     ) {
       return { reclaimFile, dev: staged.dev, ino: staged.ino };
     }
-    const current = readLockSnapshotSafe(lockFile)?.metadata ?? fallbackHolder;
+    const current = readLockHolderSafe(lockFile) ?? fallbackHolder;
     throw new CheckpointLockError(lockFile, current);
   } finally {
     unlinkIfPresent(staged.tempPath);
@@ -532,82 +610,84 @@ function acquireReclaimGuard(
 
 function reclaimStaleLock(
   lockFile: string,
-  staleSnapshot: LockSnapshot,
+  target: ReclaimTarget,
+  staged: StagedTempFile,
   metadata: LockMetadata,
   localHost: string,
-  options: FileLockOptions,
-): void {
+): OwnedLockHandle {
+  const fallbackHolder = target.kind === "stale" ? target.metadata : undefined;
   const guard = acquireReclaimGuard(
     lockFile,
     metadata,
-    staleSnapshot.metadata,
+    fallbackHolder,
     localHost,
   );
   try {
-    const verified = readLockSnapshotSafe(lockFile);
-    if (!matchesStaleSnapshot(verified, staleSnapshot, localHost)) {
-      throw new CheckpointLockError(lockFile, verified?.metadata);
+    const verified = inspectLockFile(lockFile);
+    if (!matchesReclaimTarget(verified, target, localHost)) {
+      throw new CheckpointLockError(lockFile, extractInspectionHolder(verified));
     }
-    const stagedLock = makeUniqueTempPath(lockFile);
-    const fd = openSync(stagedLock, "wx", 0o600);
-    writeLockMetadata(fd, stagedLock, metadata, localHost, options);
-    try {
-      renameSync(stagedLock, lockFile);
-    } catch (error) {
-      unlinkIfPresent(stagedLock);
-      throw error;
+    unlinkIfMatchingInode(lockFile, target.dev, target.ino);
+    if (!tryLinkExclusive(staged.tempPath, lockFile)) {
+      throw new CheckpointLockError(lockFile, readLockHolderSafe(lockFile));
     }
+    return { lockFile, dev: staged.dev, ino: staged.ino };
   } finally {
     unlinkIfMatchingInode(guard.reclaimFile, guard.dev, guard.ino);
   }
 }
 
-function writeLockMetadata(
-  fd: number,
+function inspectOrRetryExclusiveLink(
   lockFile: string,
-  metadata: LockMetadata,
-  localHost: string,
-  options: FileLockOptions,
-): void {
-  const payload: LockMetadata = {
-    ...metadata,
-    hostname: metadata.hostname ?? localHost,
-  };
-  const serialized = `${JSON.stringify(payload)}\n`;
-  try {
-    try {
-      if (options.writeLockContent !== undefined) {
-        options.writeLockContent(fd, serialized, lockFile);
-      } else {
-        writeSync(fd, serialized, undefined, "utf8");
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (error) {
-    unlinkIfPresent(lockFile);
-    throw error;
+  staged: StagedTempFile,
+):
+  | { readonly acquired: true; readonly handle: OwnedLockHandle }
+  | { readonly acquired: false; readonly inspected: LockInspection } {
+  const first = inspectLockFile(lockFile);
+  if (first.kind !== "missing") {
+    return { acquired: false, inspected: first };
   }
+  if (tryLinkExclusive(staged.tempPath, lockFile)) {
+    return {
+      acquired: true,
+      handle: { lockFile, dev: staged.dev, ino: staged.ino },
+    };
+  }
+  return { acquired: false, inspected: inspectLockFile(lockFile) };
 }
 
 function acquireExclusiveLock(
   lockFile: string,
   metadata: LockMetadata,
   options: FileLockOptions = {},
-): void {
+): OwnedLockHandle {
   mkdirSync(dirname(lockFile), { recursive: true });
   const localHost = hostname();
-  const attempt = tryOpenExclusiveLock(lockFile);
-  if (attempt.acquired) {
-    writeLockMetadata(attempt.fd, lockFile, metadata, localHost, options);
-    return;
+  const staged = stageTempMetadataFile(
+    lockFile,
+    metadata,
+    localHost,
+    options.writeLockContent,
+  );
+  try {
+    if (tryLinkExclusive(staged.tempPath, lockFile)) {
+      return { lockFile, dev: staged.dev, ino: staged.ino };
+    }
+    const followUp = inspectOrRetryExclusiveLink(lockFile, staged);
+    if (followUp.acquired) {
+      return followUp.handle;
+    }
+    const target = classifyReclaimTarget(followUp.inspected, localHost);
+    if (target === undefined) {
+      throw new CheckpointLockError(
+        lockFile,
+        extractInspectionHolder(followUp.inspected),
+      );
+    }
+    return reclaimStaleLock(lockFile, target, staged, metadata, localHost);
+  } finally {
+    unlinkIfPresent(staged.tempPath);
   }
-  const existing = attempt.snapshot;
-  if (existing === undefined || !isStaleLockHolder(existing.metadata, localHost)) {
-    throw new CheckpointLockError(lockFile, existing?.metadata);
-  }
-  reclaimStaleLock(lockFile, existing, metadata, localHost, options);
 }
 
 export function withFileLock<T>(
@@ -616,11 +696,11 @@ export function withFileLock<T>(
   action: () => T,
   options: FileLockOptions = {},
 ): T {
-  acquireExclusiveLock(lockFile, metadata, options);
+  const handle = acquireExclusiveLock(lockFile, metadata, options);
   try {
     return action();
   } finally {
-    unlinkIfPresent(lockFile);
+    unlinkIfMatchingInode(handle.lockFile, handle.dev, handle.ino);
   }
 }
 

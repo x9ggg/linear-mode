@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -597,24 +598,53 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
           err.existingHolder?.expectedEpoch === null,
       );
 
-      // Corrupt, empty, or schema-invalid lockfiles still block acquisition safely
+      // Corrupt, empty, or schema-invalid regular lockfiles are recovered via .reclaim instead of deadlocking
       const invalidLockPayloads = [
         "",
+        "{truncated",
         "null",
-        JSON.stringify({ holderId: 123, expectedEpoch: 1, pid: 1, acquiredAt: "2026-12-04T00:00:00Z" }),
-        JSON.stringify({ holderId: "c1", expectedEpoch: 0, pid: 1, acquiredAt: "2026-12-04T00:00:00Z" }),
-        JSON.stringify({ holderId: "c1", expectedEpoch: 1, pid: "bad", acquiredAt: "2026-12-04T00:00:00Z" }),
-        JSON.stringify({ holderId: "c1", expectedEpoch: 1, pid: 1, acquiredAt: "" }),
+        JSON.stringify({ holderId: 123, expectedEpoch: 1, pid: process.pid, hostname: hostname(), acquiredAt: "2026-12-04T00:00:00Z" }),
+        JSON.stringify({ holderId: "c1", expectedEpoch: 0, pid: process.pid, hostname: hostname(), acquiredAt: "2026-12-04T00:00:00Z" }),
+        JSON.stringify({ holderId: "c1", expectedEpoch: 1, pid: "bad", hostname: hostname(), acquiredAt: "2026-12-04T00:00:00Z" }),
+        JSON.stringify({ holderId: "c1", expectedEpoch: 1, pid: process.pid, hostname: hostname(), acquiredAt: "" }),
       ];
       for (const payload of invalidLockPayloads) {
         writeFileSync(paths.lockFile, payload, "utf8");
+        const corruptIno = statSync(paths.lockFile).ino;
+        const recovered = withFileLock(paths.lockFile, lockMeta, () => {
+          assert.notEqual(statSync(paths.lockFile).ino, corruptIno);
+          const raw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
+          assert.equal(isPlainRecord(raw) && raw.holderId, "coord-primary");
+          return "recovered-corrupt";
+        });
+        assert.equal(recovered, "recovered-corrupt");
+        assert.equal(existsSync(paths.lockFile), false);
+        assert.equal(existsSync(`${paths.lockFile}.reclaim`), false);
+      }
+
+      // Non-regular lockFile path (directory) and unreadable lockFile fail closed without unlinking
+      mkdirSync(paths.lockFile);
+      assert.throws(
+        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+        (err: unknown) =>
+          err instanceof CheckpointLockError && err.existingHolder === undefined,
+      );
+      assert.equal(statSync(paths.lockFile).isDirectory(), true);
+      rmSync(paths.lockFile, { recursive: true, force: true });
+
+      writeFileSync(paths.lockFile, "", "utf8");
+      chmodSync(paths.lockFile, 0o000);
+      try {
         assert.throws(
           () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
           (err: unknown) =>
             err instanceof CheckpointLockError && err.existingHolder === undefined,
         );
+        assert.equal(existsSync(paths.lockFile), true);
+      } finally {
+        chmodSync(paths.lockFile, 0o600);
+        rmSync(paths.lockFile);
       }
-      rmSync(paths.lockFile);
 
       // Non-EEXIST filesystem error (e.g. EACCES on read-only dir) propagates cleanly
       const readOnlyDir = join(temp.dir, "ro-lock-dir");
@@ -633,7 +663,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
     }
   });
 
-  it("unlinks lockfile when write/fsync fails after O_EXCL creation and safely reclaims only provably stale locks", () => {
+  it("stages lock metadata atomically so write/fsync failures never create lockFile and safely reclaims only provably stale locks", () => {
     const temp = makeTempStateRoot();
     try {
       const paths = resolveRunStatePaths({
@@ -649,7 +679,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         acquiredAt: "2026-12-04T12:22:00Z",
       };
 
-      // Failure during write/fsync after O_EXCL creation must unlink the lockfile so it cannot leak
+      // Failure during staged temp write/fsync never creates lockFile and cleans up the temp file
       assert.throws(
         () =>
           withFileLock(
@@ -657,8 +687,9 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
             lockMeta,
             () => "should-not-run",
             {
-              writeLockContent() {
-                assert.equal(existsSync(paths.lockFile), true);
+              writeLockContent(_fd, _serialized, tempPath) {
+                assert.equal(existsSync(paths.lockFile), false);
+                assert.equal(existsSync(tempPath), true);
                 throw new Error("SIMULATED_LOCK_WRITE_FAILURE");
               },
             },
@@ -666,6 +697,10 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         /SIMULATED_LOCK_WRITE_FAILURE/,
       );
       assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(
+        readdirSync(paths.runDir).some((entry) => entry.includes(".tmp-")),
+        false,
+      );
 
       // Spawn and wait for a real short-lived process to obtain a provably dead local PID
       const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
@@ -761,30 +796,28 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         );
       }
 
-      // 5. Invalid optional lock metadata fields (empty hostname, non-boolean stale) still block safely
+      // 5. Invalid optional lock metadata fields (empty hostname, non-boolean stale) are treated as corrupt and recovered
       for (const badPayload of [
         JSON.stringify({
           holderId: "bad-host",
           expectedEpoch: 1,
-          pid: deadPid,
+          pid: process.pid,
           hostname: "",
           acquiredAt: "2026-12-04T12:21:00Z",
         }),
         JSON.stringify({
           holderId: "bad-stale",
           expectedEpoch: 1,
-          pid: deadPid,
+          pid: process.pid,
           hostname: localHost,
           stale: "true",
           acquiredAt: "2026-12-04T12:21:00Z",
         }),
       ]) {
         writeFileSync(paths.lockFile, badPayload, "utf8");
-        assert.throws(
-          () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
-          (err: unknown) =>
-            err instanceof CheckpointLockError && err.existingHolder === undefined,
-        );
+        const recovered = withFileLock(paths.lockFile, lockMeta, () => "recovered-bad-opt");
+        assert.equal(recovered, "recovered-bad-opt");
+        assert.equal(existsSync(paths.lockFile), false);
       }
 
       // 6. Foreign-host lock explicitly marked stale: true IS reclaimed safely
@@ -933,6 +966,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       }
       assert.equal(existsSync(paths.lockFile), false);
       assert.equal(existsSync(`${paths.lockFile}.reclaim`), false);
+      assert.deepEqual(readdirSync(paths.runDir), []);
     } finally {
       temp.cleanup();
     }
@@ -1033,31 +1067,48 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       rmSync(reclaimFile, { recursive: true, force: true });
       rmSync(paths.lockFile);
 
-      // 5. Corrupt/empty lockFile fails closed without unlinking
+      // 5. Pre-existing 0-byte/corrupt lockFile recovers through .reclaim, and respects live .reclaim guard
       writeFileSync(paths.lockFile, "", "utf8");
+      writeFileSync(reclaimFile, JSON.stringify(liveReclaimerMeta), "utf8");
       assert.throws(
         () => withFileLock(paths.lockFile, writerB, () => "nope"),
         (err: unknown) =>
           err instanceof CheckpointLockError && err.existingHolder === undefined,
       );
       assert.equal(existsSync(paths.lockFile), true);
-      rmSync(paths.lockFile);
+      assert.equal(existsSync(reclaimFile), true);
+      rmSync(reclaimFile);
 
-      // 6. Write failure during stale-lock reclaim cleans up staged temp and .reclaim without leaving a partial live lock
+      const recoveredFromEmptyLock = withFileLock(
+        paths.lockFile,
+        writerB,
+        () => {
+          assert.equal(existsSync(reclaimFile), false);
+          const raw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
+          assert.equal(isPlainRecord(raw) && raw.holderId, "writer-B");
+          return "recovered-from-empty-lock";
+        },
+      );
+      assert.equal(recoveredFromEmptyLock, "recovered-from-empty-lock");
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(existsSync(reclaimFile), false);
+
+      // 6. Write failure during pre-staging on stale lock cleans up temp without touching stale lock or creating .reclaim
       writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      const staleInoBeforeFail = statSync(paths.lockFile).ino;
       assert.throws(
         () =>
           withFileLock(paths.lockFile, writerB, () => "nope", {
-            writeLockContent() {
+            writeLockContent(_fd, _serialized, tempPath) {
               assert.equal(existsSync(paths.lockFile), true);
-              assert.equal(existsSync(reclaimFile), true);
-              const reclaimRaw: unknown = JSON.parse(readFileSync(reclaimFile, "utf8"));
-              assert.equal(isPlainRecord(reclaimRaw) && reclaimRaw.holderId, "writer-B");
+              assert.equal(existsSync(tempPath), true);
+              assert.equal(existsSync(reclaimFile), false);
               throw new Error("SIMULATED_RECLAIM_WRITE_FAILURE");
             },
           }),
         /SIMULATED_RECLAIM_WRITE_FAILURE/,
       );
+      assert.equal(statSync(paths.lockFile).ino, staleInoBeforeFail);
       assert.equal(existsSync(reclaimFile), false);
       assert.equal(
         readdirSync(paths.runDir).some((entry) => entry.includes(".tmp-")),
@@ -1080,6 +1131,223 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         chmodSync(roReclaimDir, 0o700);
       }
       assert.equal(existsSync(roLockFile), true);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("verifies lockfile inode on release so externally replaced lockfiles are never unlinked", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-lock-inode-release",
+        stateRoot: temp.dir,
+      });
+      const localHost = hostname();
+      const holderA = {
+        holderId: "holder-A",
+        expectedEpoch: 1,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:27:00Z",
+      };
+      const replacementMeta = {
+        holderId: "replacement-live-holder",
+        expectedEpoch: 2,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:27:01Z",
+      };
+
+      let replacementIno = -1;
+      const outcome = withFileLock(paths.lockFile, holderA, () => {
+        const originalIno = statSync(paths.lockFile).ino;
+        const swapTemp = join(paths.runDir, "replacement-lock-swap");
+        writeFileSync(swapTemp, `${JSON.stringify(replacementMeta)}\n`, "utf8");
+        replacementIno = statSync(swapTemp).ino;
+        assert.notEqual(replacementIno, originalIno);
+        renameSync(swapTemp, paths.lockFile);
+        return "finished-after-swap";
+      });
+
+      assert.equal(outcome, "finished-after-swap");
+      assert.equal(existsSync(paths.lockFile), true);
+      assert.equal(statSync(paths.lockFile).ino, replacementIno);
+      const afterReturn: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
+      assert.equal(isPlainRecord(afterReturn) && afterReturn.holderId, "replacement-live-holder");
+      rmSync(paths.lockFile);
+
+      // Even when the locked action throws, an externally replaced lockfile inode must stay untouched
+      let throwReplacementIno = -1;
+      assert.throws(
+        () =>
+          withFileLock(paths.lockFile, holderA, () => {
+            const originalIno = statSync(paths.lockFile).ino;
+            const swapTemp = join(paths.runDir, "replacement-lock-swap-err");
+            writeFileSync(swapTemp, `${JSON.stringify(replacementMeta)}\n`, "utf8");
+            throwReplacementIno = statSync(swapTemp).ino;
+            assert.notEqual(throwReplacementIno, originalIno);
+            renameSync(swapTemp, paths.lockFile);
+            throw new Error("ACTION_FAILED_AFTER_SWAP");
+          }),
+        /ACTION_FAILED_AFTER_SWAP/,
+      );
+      assert.equal(existsSync(paths.lockFile), true);
+      assert.equal(statSync(paths.lockFile).ino, throwReplacementIno);
+      rmSync(paths.lockFile);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("never clobbers a live lock across concurrent stale/corrupt reclaim and fresh acquisition workers", async () => {
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-lock-non-clobber-stress",
+        stateRoot: temp.dir,
+      });
+      mkdirSync(paths.runDir, { recursive: true });
+      const localHost = hostname();
+      const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = exitedChild.pid;
+      assert.ok(deadPid !== undefined && deadPid > 0);
+
+      const workerCount = 6;
+      const rounds = 12;
+      // 0: gate, 1: ready, 2: done, 3: active, 4: overlapViolations, 5: clobberViolations, 6: unexpectedErrors, 7: acqInRound
+      const sharedBuffer = new SharedArrayBuffer(32);
+      const signal = new Int32Array(sharedBuffer);
+      const checkpointModuleUrl = new URL("../src/state/checkpoint.ts", import.meta.url).href;
+
+      const workerCode = [
+        'import { existsSync, readFileSync, statSync } from "node:fs";',
+        'import { parentPort, workerData } from "node:worker_threads";',
+        "const signal = new Int32Array(workerData.sharedBuffer);",
+        "const mod = await import(workerData.checkpointModuleUrl);",
+        "for (let round = 1; round <= workerData.rounds; round += 1) {",
+        "  Atomics.add(signal, 1, 1);",
+        "  Atomics.notify(signal, 1);",
+        "  while (Atomics.load(signal, 0) < round) {",
+        "    Atomics.wait(signal, 0, Atomics.load(signal, 0), 50);",
+        "  }",
+        "  const holderId = `${workerData.workerId}-r${round}`;",
+        "  const metadata = { ...workerData.baseMetadata, holderId };",
+        "  for (let attempt = 0; attempt < workerData.attemptsPerRound; attempt += 1) {",
+        "    try {",
+        "      mod.withFileLock(workerData.lockFile, metadata, () => {",
+        "        const prevActive = Atomics.add(signal, 3, 1);",
+        "        if (prevActive !== 0) Atomics.add(signal, 4, 1);",
+        "        Atomics.add(signal, 7, 1);",
+        "        const enterExists = existsSync(workerData.lockFile);",
+        "        const enterIno = enterExists ? statSync(workerData.lockFile).ino : -1;",
+        "        const enterHolder = enterExists ? JSON.parse(readFileSync(workerData.lockFile, 'utf8')).holderId : undefined;",
+        "        const holdUntil = performance.now() + 1.5;",
+        "        while (performance.now() < holdUntil) {}",
+        "        const exitExists = existsSync(workerData.lockFile);",
+        "        const exitIno = exitExists ? statSync(workerData.lockFile).ino : -1;",
+        "        const exitHolder = exitExists ? JSON.parse(readFileSync(workerData.lockFile, 'utf8')).holderId : undefined;",
+        "        if (!enterExists || !exitExists || enterIno !== exitIno || enterHolder !== holderId || exitHolder !== holderId) {",
+        "          Atomics.add(signal, 5, 1);",
+        "        }",
+        "        Atomics.sub(signal, 3, 1);",
+        "      });",
+        "    } catch (error) {",
+        "      if (!(error instanceof mod.CheckpointLockError)) {",
+        "        Atomics.add(signal, 6, 1);",
+        "      }",
+        "    }",
+        "  }",
+        "  Atomics.add(signal, 2, 1);",
+        "  Atomics.notify(signal, 2);",
+        "}",
+        'parentPort?.postMessage({ ok: true });',
+      ].join("\n");
+
+      const workers: Worker[] = [];
+      const workerDonePromises: Promise<unknown>[] = [];
+      for (let i = 0; i < workerCount; i += 1) {
+        const worker = new Worker(workerCode, {
+          eval: true,
+          workerData: {
+            sharedBuffer,
+            checkpointModuleUrl,
+            lockFile: paths.lockFile,
+            workerId: `stress-worker-${i}`,
+            rounds,
+            attemptsPerRound: i < 3 ? 5 : 8,
+            baseMetadata: {
+              expectedEpoch: 3,
+              pid: process.pid,
+              hostname: localHost,
+              acquiredAt: "2026-12-04T12:28:00Z",
+            },
+          },
+        });
+        workers.push(worker);
+        workerDonePromises.push(
+          new Promise((resolvePromise, rejectPromise) => {
+            worker.once("message", resolvePromise);
+            worker.once("error", rejectPromise);
+          }),
+        );
+      }
+
+      try {
+        for (let round = 1; round <= rounds; round += 1) {
+          const readyTarget = round * workerCount;
+          const readyDeadline = Date.now() + 5000;
+          while (Atomics.load(signal, 1) < readyTarget && Date.now() < readyDeadline) {
+            Atomics.wait(signal, 1, Atomics.load(signal, 1), 20);
+          }
+          assert.equal(Atomics.load(signal, 1), readyTarget);
+
+          if (round % 3 === 1) {
+            writeFileSync(
+              paths.lockFile,
+              JSON.stringify({
+                holderId: `stale-round-${round}`,
+                expectedEpoch: 2,
+                pid: deadPid,
+                hostname: localHost,
+                acquiredAt: "2026-12-04T12:20:00Z",
+              }),
+              "utf8",
+            );
+          } else if (round % 3 === 2) {
+            writeFileSync(paths.lockFile, "", "utf8");
+          } else {
+            writeFileSync(paths.lockFile, '{"holderId":"truncated', "utf8");
+          }
+
+          Atomics.store(signal, 7, 0);
+          Atomics.store(signal, 0, round);
+          Atomics.notify(signal, 0);
+
+          const doneTarget = round * workerCount;
+          const doneDeadline = Date.now() + 10_000;
+          while (Atomics.load(signal, 2) < doneTarget && Date.now() < doneDeadline) {
+            Atomics.wait(signal, 2, Atomics.load(signal, 2), 20);
+          }
+          assert.equal(Atomics.load(signal, 2), doneTarget);
+          assert.ok(
+            Atomics.load(signal, 7) >= 1,
+            `round ${round} must acquire lock at least once`,
+          );
+          assert.equal(existsSync(paths.lockFile), false);
+          assert.equal(existsSync(`${paths.lockFile}.reclaim`), false);
+          assert.deepEqual(readdirSync(paths.runDir), []);
+        }
+
+        await Promise.all(workerDonePromises);
+      } finally {
+        await Promise.all(workers.map((worker) => worker.terminate()));
+      }
+
+      assert.equal(Atomics.load(signal, 4), 0, "must never allow overlapping lock holders");
+      assert.equal(Atomics.load(signal, 5), 0, "must never clobber a live lock inode or holder");
+      assert.equal(Atomics.load(signal, 6), 0, "must never throw non-CheckpointLockError");
+      assert.deepEqual(readdirSync(paths.runDir), []);
     } finally {
       temp.cleanup();
     }
