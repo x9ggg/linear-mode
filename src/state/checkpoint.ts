@@ -15,8 +15,11 @@ import {
 } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
+import { isNonEmptyString, isPlainRecord } from "../domain/guards.ts";
 import type { RunBudgetState } from "./budget.ts";
 import type { RunStatePaths } from "./paths.ts";
+
+export { isNonEmptyString, isPlainRecord };
 
 const VALID_RUN_STATUSES = new Set<string>([
   "running",
@@ -173,20 +176,12 @@ export class CheckpointValidationError extends Error {
   }
 }
 
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function isPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
 export function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-export function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim() !== "";
 }
 
 export function hasNonEmptyStrings(

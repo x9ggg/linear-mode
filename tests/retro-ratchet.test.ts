@@ -3469,7 +3469,17 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       writeFileSync(badCfgPath, "{invalid", "utf8");
       const badCfgCap = createCapturedIo();
       const badCfgRes = await runCli(
-        ["preflight", "--repo-id", "o/r", "--config", badCfgPath, "--worktree-parent", tempDir],
+        [
+          "preflight",
+          "--repo-id",
+          "o/r",
+          "--config",
+          badCfgPath,
+          "--worktree-parent",
+          tempDir,
+          "--trusted-parent",
+          tempDir,
+        ],
         badCfgCap.io,
       );
       assert.equal(badCfgRes.exitCode, 1);
