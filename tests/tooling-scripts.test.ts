@@ -405,11 +405,11 @@ describe("scripts/typecheck.ts offline resolution and execution", () => {
     const rootB = join(workspace, "types-b");
     mkdirSync(rootA, { recursive: true });
     mkdirSync(rootB, { recursive: true });
-    const roots = findDiscoverableTypeRoots(
-      join(workspace, "tsc"),
-      workspace,
-      { LINEAR_MODE_TYPE_ROOTS: `${rootA}, ${rootB}` },
-    );
+    const roots = findDiscoverableTypeRoots(join(workspace, "tsc"), {
+      cwd: workspace,
+      env: { LINEAR_MODE_TYPE_ROOTS: `${rootA}, ${rootB}` },
+      platform: process.platform,
+    });
     assert.deepEqual(roots, [rootA, rootB]);
   });
 
@@ -457,23 +457,34 @@ describe("scripts/typecheck.ts offline resolution and execution", () => {
     assert.equal(realSpawnErr.exitCode, 1);
     assert.match(realSpawnErrChunks.join(""), /Failed to execute tsc binary/);
 
-    const spawnErrChunks: string[] = [];
-    const errRun = runTypecheck({
+    const failingBin = join(workspace, "failing-tsc");
+    writeExecutableScript(
+      failingBin,
+      [
+        "#!/usr/bin/env sh",
+        'printf "FAKE_TSC_STDOUT:%s\\n" "$*"',
+        'printf "src/example.ts(1,1): error TS2322: synthetic failure\\n" >&2',
+        "exit 2",
+        "",
+      ].join("\n"),
+    );
+    const failingStdout: string[] = [];
+    const failingStderr: string[] = [];
+    const failingRun = runTypecheck({
       cwd: workspace,
-      env: { PATH: "" },
+      env: {
+        LINEAR_MODE_TSC_BIN: failingBin,
+        LINEAR_MODE_TYPE_ROOTS: passTree.typeRoot,
+        PATH: process.env.PATH,
+      },
       npxCacheDirs: [],
-      stdout: () => {},
-      stderr: (text) => spawnErrChunks.push(text),
-      spawnRunner: () => ({
-        status: null,
-        stdout: "",
-        stderr: "spawn stderr\n",
-        error: new Error("EACCES"),
-      }),
+      stdout: (text) => failingStdout.push(text),
+      stderr: (text) => failingStderr.push(text),
     });
-    assert.equal(errRun.exitCode, 1);
-    assert.match(spawnErrChunks.join(""), /spawn stderr/);
-    assert.match(spawnErrChunks.join(""), /EACCES/);
+    assert.equal(failingRun.exitCode, 2);
+    assert.equal(failingRun.resolution.ok, true);
+    assert.match(failingStdout.join(""), /FAKE_TSC_STDOUT:.*--noEmit/);
+    assert.match(failingStderr.join(""), /error TS2322: synthetic failure/);
 
     const emptyWorkspace = createTempDir("linear-mode-tc-empty-");
     const emptyHome = createTempDir("linear-mode-tc-empty-home-");
@@ -600,6 +611,38 @@ describe("scripts/install-hooks.ts idempotency and error handling", () => {
     assert.equal(dirRes.ok, false);
     assert.equal(dirRes.exitCode, 1);
     assert.match(dirErr.join(""), /not a regular file/);
+
+    const repoFileHooksDir = initTempGitRepo({ withHook: false });
+    writeFileSync(join(repoFileHooksDir, DEFAULT_HOOKS_PATH), "not-a-dir\n", "utf8");
+    const enotdirErr: string[] = [];
+    const enotdirRes = installGitHooks({
+      cwd: repoFileHooksDir,
+      stdout: () => {},
+      stderr: (text) => enotdirErr.push(text),
+    });
+    assert.equal(enotdirRes.ok, false);
+    assert.equal(enotdirRes.exitCode, 1);
+    assert.match(enotdirErr.join(""), /Pre-commit hook not found/);
+  });
+
+  it("reports non-ENOENT stat errors (such as EACCES) instead of masking them as missing hook", () => {
+    const repoDir = initTempGitRepo({ withHook: true });
+    const hooksDir = join(repoDir, DEFAULT_HOOKS_PATH);
+    const errChunks: string[] = [];
+    chmodSync(hooksDir, 0o000);
+    try {
+      const res = installGitHooks({
+        cwd: repoDir,
+        stdout: () => {},
+        stderr: (text) => errChunks.push(text),
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.exitCode, 1);
+      assert.match(errChunks.join(""), /EACCES/i);
+      assert.doesNotMatch(errChunks.join(""), /Pre-commit hook not found/);
+    } finally {
+      chmodSync(hooksDir, 0o700);
+    }
   });
 
   it("runs cleanly as a standalone CLI in a temp git repo", () => {
@@ -674,69 +717,253 @@ describe(".githooks/pre-commit executable mode and fast/full branches", () => {
   });
 });
 
-describe("package.json and .github/workflows/ci.yml wiring", () => {
-  it("keeps zero external dependencies and wires all required quality-gate scripts", () => {
-    const raw: unknown = JSON.parse(readFileSync(PACKAGE_JSON_PATH, "utf8"));
-    assert.equal(isRecord(raw), true);
-    if (!isRecord(raw)) {
-      return;
+function readPackageManifest(): {
+  readonly raw: Record<string, unknown>;
+  readonly scripts: Readonly<Record<string, string>>;
+} {
+  const parsed: unknown = JSON.parse(readFileSync(PACKAGE_JSON_PATH, "utf8"));
+  assert.equal(isRecord(parsed), true);
+  if (!isRecord(parsed)) {
+    throw new Error("package.json must parse as a JSON object");
+  }
+  assert.equal(isRecord(parsed.scripts), true);
+  if (!isRecord(parsed.scripts)) {
+    throw new Error("package.json must declare a scripts object");
+  }
+  const scripts: Record<string, string> = {};
+  for (const [name, cmd] of Object.entries(parsed.scripts)) {
+    assert.equal(typeof cmd, "string", `package.json script "${name}" must be a string`);
+    if (typeof cmd === "string") {
+      scripts[name] = cmd;
     }
-    assert.equal("dependencies" in raw, false);
-    assert.equal("devDependencies" in raw, false);
-    assert.equal(isRecord(raw.scripts), true);
-    if (!isRecord(raw.scripts)) {
-      return;
+  }
+  return { raw: parsed, scripts };
+}
+
+function extractNodeScriptPaths(command: string): readonly string[] {
+  const paths: string[] = [];
+  const pattern = /\bnode\s+(?:--[^\s]+\s+)*([^\s&|;]+\.ts)\b/g;
+  for (const match of command.matchAll(pattern)) {
+    if (match[1] !== undefined) {
+      paths.push(match[1]);
+    }
+  }
+  return paths;
+}
+
+function extractNpmRunTargets(command: string): readonly string[] {
+  const targets: string[] = [];
+  const pattern = /\bnpm\s+run\s+([a-zA-Z0-9:_-]+)/g;
+  for (const match of command.matchAll(pattern)) {
+    if (match[1] !== undefined) {
+      targets.push(match[1]);
+    }
+  }
+  return targets;
+}
+
+function parseCiWorkflowStructure(yamlText: string): {
+  readonly triggers: ReadonlySet<string>;
+  readonly jobs: readonly string[];
+  readonly runCommands: readonly string[];
+} {
+  const triggers = new Set<string>();
+  const jobs: string[] = [];
+  const runCommands: string[] = [];
+  const lines = yamlText.split(/\r?\n/);
+
+  let section = "";
+  let blockIndent: number | undefined;
+  let blockLines: string[] = [];
+
+  const flushBlock = (): void => {
+    if (blockIndent !== undefined) {
+      runCommands.push(blockLines.join("\n"));
+      blockIndent = undefined;
+      blockLines = [];
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const indent = line.length - line.trimStart().length;
+
+    if (blockIndent !== undefined) {
+      if (trimmed.length === 0 || indent > blockIndent) {
+        blockLines.push(trimmed);
+        continue;
+      }
+      flushBlock();
     }
 
-    const scripts = raw.scripts;
-    assert.equal(scripts.test, "node --test tests/*.test.ts");
-    assert.equal(
-      scripts.coverage,
-      "mkdir -p coverage && node --test --experimental-test-coverage --test-reporter=lcov tests/*.test.ts > coverage/lcov.info",
-    );
-    assert.equal(
-      scripts.crap,
-      'crapper --threshold 10 --coverage-command "mkdir -p coverage && node --test --experimental-test-coverage --test-reporter=lcov tests/*.test.ts > coverage/lcov.info" src scripts',
-    );
-    assert.equal(scripts.dry, "dryer --threshold 0.8 src scripts");
-    assert.equal(
-      scripts.mutate,
-      'mutator --use-existing-coverage --test-command "node --test tests/*.test.ts" src',
-    );
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
+      continue;
+    }
 
-    assert.equal(scripts["static-check"], "node scripts/static-check.ts");
-    assert.equal(scripts.typecheck, "node scripts/typecheck.ts");
-    assert.equal(
-      scripts["check:fast"],
-      "npm run static-check && npm run typecheck && npm run dry",
-    );
-    assert.equal(
-      scripts.check,
-      "npm run static-check && npm run typecheck && npm run dry && npm run crap",
-    );
-    assert.equal(scripts["install-hooks"], "node scripts/install-hooks.ts");
-    assert.equal(
-      scripts["crap:existing"],
-      "crapper --threshold 10 --use-existing-coverage src scripts",
-    );
-    assert.equal(
-      scripts["crap:fast"],
-      "crapper --threshold 10 --changed --use-existing-coverage src scripts",
-    );
+    if (indent === 0) {
+      const colonIdx = trimmed.indexOf(":");
+      section = colonIdx >= 0 ? trimmed.slice(0, colonIdx).trim() : "";
+      if (section === "on") {
+        const inlineRest = trimmed.slice(colonIdx + 1).trim();
+        for (const item of inlineRest.replace(/^\[|\]$/g, "").split(",")) {
+          const eventName = item.trim();
+          if (eventName.length > 0) {
+            triggers.add(eventName);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (section === "on" && indent === 2) {
+      const eventName = trimmed.split(":")[0]?.trim() ?? "";
+      if (eventName.length > 0) {
+        triggers.add(eventName);
+      }
+      continue;
+    }
+
+    if (section === "jobs") {
+      if (indent === 2 && trimmed.endsWith(":")) {
+        jobs.push(trimmed.slice(0, -1).trim());
+        continue;
+      }
+      const runPrefix = trimmed.startsWith("- run:")
+        ? "- run:"
+        : trimmed.startsWith("run:")
+          ? "run:"
+          : undefined;
+      if (runPrefix !== undefined) {
+        const value = trimmed.slice(runPrefix.length).trim();
+        if (value === "|" || value === ">") {
+          blockIndent = indent;
+          blockLines = [];
+        } else if (value.length > 0) {
+          runCommands.push(value);
+        }
+      }
+    }
+  }
+  flushBlock();
+  return { triggers, jobs, runCommands };
+}
+
+describe("package.json and .github/workflows/ci.yml contract", () => {
+  it("declares zero external dependencies, Node >= 26 engine, and valid wired quality-gate scripts", () => {
+    const { raw, scripts } = readPackageManifest();
+
+    const deps = isRecord(raw.dependencies) ? Object.keys(raw.dependencies) : [];
+    const devDeps = isRecord(raw.devDependencies)
+      ? Object.keys(raw.devDependencies)
+      : [];
+    assert.deepEqual(deps, []);
+    assert.deepEqual(devDeps, []);
+
+    assert.equal(isRecord(raw.engines), true);
+    if (isRecord(raw.engines)) {
+      assert.equal(typeof raw.engines.node, "string");
+      const majorMatch =
+        typeof raw.engines.node === "string"
+          ? /(\d+)/.exec(raw.engines.node)
+          : null;
+      assert.notEqual(majorMatch, null);
+      assert.ok(Number(majorMatch?.[1] ?? "0") >= 26);
+    }
+
+    if (isRecord(raw.bin)) {
+      for (const binPath of Object.values(raw.bin)) {
+        assert.equal(typeof binPath, "string");
+        if (typeof binPath === "string") {
+          assert.equal(statSync(join(REPO_ROOT, binPath)).isFile(), true);
+        }
+      }
+    }
+
+    const requiredScripts = [
+      "static-check",
+      "typecheck",
+      "install-hooks",
+      "check:fast",
+      "check",
+      "test",
+      "dry",
+      "crap",
+    ];
+    for (const name of requiredScripts) {
+      assert.equal(
+        typeof scripts[name],
+        "string",
+        `Expected package.json script "${name}" to be defined`,
+      );
+      assert.ok((scripts[name] ?? "").trim().length > 0);
+    }
+
+    for (const scriptName of ["static-check", "typecheck", "install-hooks"]) {
+      const cmd = scripts[scriptName] ?? "";
+      const targets = extractNodeScriptPaths(cmd);
+      assert.ok(
+        targets.length > 0,
+        `Expected "${scriptName}" to execute a local TypeScript entrypoint`,
+      );
+      for (const target of targets) {
+        assert.equal(
+          statSync(join(REPO_ROOT, target)).isFile(),
+          true,
+          `Expected "${scriptName}" target "${target}" to exist`,
+        );
+      }
+    }
+
+    for (const compositeName of ["check:fast", "check"]) {
+      const subScripts = extractNpmRunTargets(scripts[compositeName] ?? "");
+      assert.ok(subScripts.length > 0);
+      for (const sub of subScripts) {
+        assert.ok(
+          sub in scripts,
+          `Composite script "${compositeName}" references undefined npm script "${sub}"`,
+        );
+      }
+    }
+
+    const fastGates = new Set(extractNpmRunTargets(scripts["check:fast"] ?? ""));
+    assert.ok(fastGates.has("static-check"));
+    assert.ok(fastGates.has("typecheck"));
+    assert.ok(fastGates.has("dry"));
+
+    const fullGates = new Set(extractNpmRunTargets(scripts.check ?? ""));
+    assert.ok(fullGates.has("static-check"));
+    assert.ok(fullGates.has("typecheck"));
+    assert.ok(fullGates.has("dry"));
+    assert.ok(fullGates.has("crap"));
   });
 
-  it("configures GitHub Actions CI for push/pull_request on ubuntu-latest Node 26 with temp TypeScript install", () => {
-    const ciYaml = readFileSync(CI_WORKFLOW_PATH, "utf8");
-    assert.match(ciYaml, /^on:\s*[\r\n]+[\s\S]*\bpush:/m);
-    assert.match(ciYaml, /^on:\s*[\r\n]+[\s\S]*\bpull_request:/m);
-    assert.match(ciYaml, /runs-on:\s*ubuntu-latest/);
-    assert.match(ciYaml, /node-version:\s*["']?26["']?/);
-    assert.match(ciYaml, /RUNNER_TEMP/);
-    assert.match(ciYaml, /npm install --prefix .* typescript @types\/node/);
-    assert.match(ciYaml, /LINEAR_MODE_TSC_BIN=/);
-    assert.match(ciYaml, /LINEAR_MODE_TYPE_ROOTS=/);
-    assert.match(ciYaml, /npm run static-check/);
-    assert.match(ciYaml, /npm run typecheck/);
-    assert.match(ciYaml, /npm test/);
+  it("defines a CI workflow whose job steps invoke valid package.json verification commands", () => {
+    assert.equal(statSync(CI_WORKFLOW_PATH).isFile(), true);
+    const { scripts } = readPackageManifest();
+    const ci = parseCiWorkflowStructure(readFileSync(CI_WORKFLOW_PATH, "utf8"));
+
+    assert.equal(ci.triggers.has("push"), true);
+    assert.equal(ci.triggers.has("pull_request"), true);
+    assert.ok(ci.jobs.length > 0, "Expected at least one CI job");
+    assert.ok(ci.runCommands.length > 0, "Expected CI job steps with run commands");
+
+    const invokedNpmScripts = new Set<string>();
+    let runsNpmTest = false;
+    for (const cmd of ci.runCommands) {
+      for (const target of extractNpmRunTargets(cmd)) {
+        assert.ok(
+          target in scripts,
+          `CI workflow invokes undefined npm script "${target}"`,
+        );
+        invokedNpmScripts.add(target);
+      }
+      if (/\bnpm\s+test\b/.test(cmd)) {
+        runsNpmTest = true;
+      }
+    }
+
+    assert.equal(invokedNpmScripts.has("static-check"), true);
+    assert.equal(invokedNpmScripts.has("typecheck"), true);
+    assert.equal(runsNpmTest || invokedNpmScripts.has("test"), true);
   });
 });

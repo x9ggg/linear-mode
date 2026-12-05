@@ -471,6 +471,52 @@ describe("static-check: CLI entrypoint, aggregation, and real repository", () =>
         assert.match(cli.stderr, /src\/x\.ts:1 \[unsafe-ts-escape\]/);
       },
     );
+
+    withFixtureRepo(
+      {
+        "src/domain/types.ts": 'import { alpha } from "../alpha.ts";\nexport type DomainRef = typeof alpha;\n',
+        "src/alpha.ts": 'import { beta } from "./beta.ts";\nexport const alpha = beta + 1;\nexport const unusedExport = 99;\n',
+        "src/beta.ts": 'import { alpha } from "./alpha.ts";\nexport const beta = (alpha + 1) as number;\n',
+        "tests/coupled.test.ts": [
+          'import { readFileSync } from "node:fs";',
+          'const raw = readFileSync("src/alpha.ts", "utf8");',
+          "console.log(raw);",
+        ].join("\n"),
+      },
+      (rootDir) => {
+        const agg = runStaticChecks(rootDir);
+        assert.equal(agg.ok, false);
+        const rulesFound = new Set(agg.diagnostics.map((d) => d.rule));
+        assert.deepEqual(
+          [...rulesFound].sort(),
+          [
+            "dead-export",
+            "domain-root-import",
+            "esm-value-cycle",
+            "test-reads-src",
+            "unsafe-ts-escape",
+          ],
+        );
+
+        const standalone = [
+          ...checkValueImportCycles(rootDir),
+          ...checkDomainRootImports(rootDir),
+          ...checkUnsafeTsEscapes(rootDir),
+          ...checkDeadExports(rootDir),
+          ...checkTestSourceReads(rootDir),
+        ].sort((a, b) => {
+          const fileCmp = a.file.localeCompare(b.file);
+          if (fileCmp !== 0) {
+            return fileCmp;
+          }
+          if (a.line !== b.line) {
+            return a.line - b.line;
+          }
+          return a.rule.localeCompare(b.rule);
+        });
+        assert.deepEqual(agg.diagnostics, standalone);
+      },
+    );
   });
 
   it("passes with zero violations on the real linear-mode working tree", () => {
