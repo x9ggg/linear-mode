@@ -1,5 +1,5 @@
+import { isNonEmptyString, isPlainRecord } from "../../domain/guards.ts";
 import type { AgentLifecycleState } from "../../domain/types.ts";
-import { isNonEmptyString } from "../../ledger/ledger.ts";
 import type {
   CliProbeHandle,
   CliProbeSpawnRequest,
@@ -7,7 +7,6 @@ import type {
   CliProbeTransport,
   CliProbeWaitResult,
 } from "../../preflight/probe.ts";
-import { isPlainRecord } from "../../state/checkpoint.ts";
 import {
   firstStringField,
   parseJsonSafe,
@@ -44,6 +43,8 @@ const REPLY_WAIT_STATES: readonly AgentLifecycleState[] = [
   "idle",
   "blocked",
 ];
+
+const OMITTED_MODEL_FLAGS = new Set<string>(["auto", "inherit-parent"]);
 
 const AGENT_STATE_MAP: ReadonlyMap<string, AgentLifecycleState> = new Map([
   ["idle", "idle"],
@@ -103,22 +104,24 @@ function recordMatchesHandleKeys(
   return false;
 }
 
-function entryMatchesHandleName(
+function entryMatchesTokenHandle(
   entry: Record<string, unknown>,
   candidates: ReadonlySet<string>,
 ): boolean {
-  if (
-    recordMatchesHandleKeys(
-      entry,
-      ["full_name", "fullName", "name", "agent_id", "agentId"],
-      candidates,
-    )
-  ) {
-    return true;
-  }
   return (
     isPlainRecord(entry.tokens) &&
     recordMatchesHandleKeys(entry.tokens, ["short", "name"], candidates)
+  );
+}
+
+function entryMatchesTopLevelHandle(
+  entry: Record<string, unknown>,
+  candidates: ReadonlySet<string>,
+): boolean {
+  return recordMatchesHandleKeys(
+    entry,
+    ["full_name", "fullName", "name", "agent_id", "agentId"],
+    candidates,
   );
 }
 
@@ -126,12 +129,11 @@ function findRosterEntry(
   rosterValue: unknown,
   candidates: ReadonlySet<string>,
 ): Record<string, unknown> | undefined {
-  for (const entry of extractRosterEntries(rosterValue)) {
-    if (isPlainRecord(entry) && entryMatchesHandleName(entry, candidates)) {
-      return entry;
-    }
-  }
-  return undefined;
+  const entries = extractRosterEntries(rosterValue).filter(isPlainRecord);
+  return (
+    entries.find((entry) => entryMatchesTokenHandle(entry, candidates)) ??
+    entries.find((entry) => entryMatchesTopLevelHandle(entry, candidates))
+  );
 }
 
 function extractSpawnRecordLayers(
@@ -158,6 +160,16 @@ function lookupPostSpawnRosterEntry(
   return parsed.ok ? findRosterEntry(parsed.value, candidates) : undefined;
 }
 
+function resolveRosterFullName(
+  rosterEntry: Record<string, unknown> | undefined,
+): string | undefined {
+  const rosterTokens = walkRecordPath(rosterEntry, ["tokens"]);
+  return (
+    firstStringField([rosterTokens], ["short", "name"]) ??
+    firstStringField([rosterEntry], ["full_name", "fullName", "name"])
+  );
+}
+
 function parseSpawnedProbeHandle(
   request: CliProbeSpawnRequest,
   spawnStdout: string,
@@ -182,9 +194,7 @@ function parseSpawnedProbeHandle(
         )
       : undefined;
   const fullName =
-    parsedFullName ??
-    firstStringField([rosterEntry], ["full_name", "fullName", "name"]) ??
-    request.probeId;
+    parsedFullName ?? resolveRosterFullName(rosterEntry) ?? request.probeId;
   const agentId =
     parsedAgentId ??
     firstStringField([rosterEntry], ["agent_id", "agentId"]) ??
@@ -385,6 +395,28 @@ function resolveReplyContent(
   return extractGenuinePaneReply(paneOutput, expectedToken, probeId);
 }
 
+function buildSpawnProbeArgs(request: CliProbeSpawnRequest): readonly string[] {
+  const trimmedModel = request.model.trim();
+  const modelArgs =
+    trimmedModel !== "" && !OMITTED_MODEL_FLAGS.has(trimmedModel.toLowerCase())
+      ? ["--model", trimmedModel]
+      : [];
+  const trailingArgs = [...modelArgs, ...request.afkArgs];
+  const baseArgs = [
+    "spawn",
+    request.cli,
+    "--name",
+    request.probeId,
+    "--role",
+    "preflight-probe",
+    "--cwd",
+    request.cwd,
+  ];
+  return trailingArgs.length > 0
+    ? [...baseArgs, "--", ...trailingArgs]
+    : baseArgs;
+}
+
 function spawnHerdrPatmatProbe(
   request: CliProbeSpawnRequest,
   runner: LiveCommandRunner,
@@ -394,21 +426,7 @@ function spawnHerdrPatmatProbe(
   if (!readiness.ok) {
     return readiness;
   }
-  const spawnArgs = [
-    "spawn",
-    request.cli,
-    "--name",
-    request.probeId,
-    "--role",
-    "preflight-probe",
-    "--cwd",
-    request.cwd,
-    "--",
-    "--model",
-    request.model,
-    ...request.afkArgs,
-  ];
-  const spawnRes = runner("patmat", spawnArgs, {
+  const spawnRes = runner("patmat", buildSpawnProbeArgs(request), {
     ...baseOpts,
     cwd: request.cwd,
   });

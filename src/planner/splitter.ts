@@ -1,4 +1,4 @@
-import { isNonEmptyString } from "../ledger/ledger.ts";
+import { isNonEmptyString } from "../domain/guards.ts";
 import type { IntegrationBranchMode } from "../preflight/gate.ts";
 import type { CheckpointStore } from "../state/checkpoint.ts";
 import {
@@ -576,6 +576,18 @@ function normalizeTicketDraft(
   };
 }
 
+function requireMapEntry<T>(
+  entries: ReadonlyMap<string, T>,
+  key: string,
+  errorMessage: string,
+): T {
+  const value = entries.get(key);
+  if (value === undefined) {
+    throw new Error(errorMessage);
+  }
+  return value;
+}
+
 export function validateSplitPlan(
   plan: SplitPlanInput,
 ): ValidateSplitPlanResult {
@@ -599,10 +611,16 @@ export function validateSplitPlan(
     return { ok: false, errors };
   }
 
-  const normalizedTickets = topologicalOrder.flatMap((key) => {
-    const draft = byKey.get(key);
-    return draft !== undefined ? [normalizeTicketDraft(plan.specId, draft)] : [];
-  });
+  const normalizedTickets = topologicalOrder.map((key) =>
+    normalizeTicketDraft(
+      plan.specId,
+      requireMapEntry(
+        byKey,
+        key,
+        `Split plan invariant violated for spec "${plan.specId}": topologicalOrder references missing ticket key "${key}"`,
+      ),
+    ),
+  );
   return {
     ok: true,
     manifest: {
@@ -628,18 +646,25 @@ export async function materializeSplitPlan(
     options.manifest.tickets.map((ticket) => [ticket.ticketKey, ticket]),
   );
   const issueNumbersByKey: Record<string, number> = {};
+  const issueNumberMap = new Map<string, number>();
   const materialized: MaterializedTicketRecord[] = [];
 
-  const orderedTickets = options.manifest.topologicalOrder.flatMap((key) => {
-    const ticket = ticketMap.get(key);
-    return ticket !== undefined ? [ticket] : [];
-  });
+  const orderedTickets = options.manifest.topologicalOrder.map((key) =>
+    requireMapEntry(
+      ticketMap,
+      key,
+      `Corrupt split manifest for spec "${options.manifest.specId}": topologicalOrder references missing ticket key "${key}"`,
+    ),
+  );
 
   for (const ticket of orderedTickets) {
-    const blockedByIssueNumbers = ticket.blockedBy.flatMap((blockerKey) => {
-      const issueNumber = issueNumbersByKey[blockerKey];
-      return issueNumber !== undefined ? [issueNumber] : [];
-    });
+    const blockedByIssueNumbers = ticket.blockedBy.map((blockerKey) =>
+      requireMapEntry(
+        issueNumberMap,
+        blockerKey,
+        `Corrupt split manifest for spec "${options.manifest.specId}": ticket "${ticket.ticketKey}" references unmaterialized blocker "${blockerKey}"`,
+      ),
+    );
 
     const writeResult = await executeIdempotentWrite<CreateIssueRemoteRef>({
       store: options.store,
@@ -670,6 +695,7 @@ export async function materializeSplitPlan(
     });
 
     issueNumbersByKey[ticket.ticketKey] = writeResult.remoteRef.issueNumber;
+    issueNumberMap.set(ticket.ticketKey, writeResult.remoteRef.issueNumber);
     materialized.push({
       ticketKey: ticket.ticketKey,
       issueNumber: writeResult.remoteRef.issueNumber,

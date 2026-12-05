@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   type AuditDigest,
@@ -9,9 +12,13 @@ import {
 } from "../src/audit/digest.ts";
 import {
   HUMAN_QUEUE_LABEL,
+  materializeSplitPlan,
   type SplitPlanInput,
+  type ValidatedSplitManifest,
   validateSplitPlan,
 } from "../src/planner/splitter.ts";
+import { createCheckpointStore, initCheckpoint } from "../src/state/checkpoint.ts";
+import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 
 function makeInherentHumanPlan(
   overrides: Partial<SplitPlanInput> = {},
@@ -129,6 +136,163 @@ describe("Planner prefix-safety fix (inherent_human_task with isolatable: true)"
     if (result.ok) {
       assert.deepEqual(result.manifest.adr0002Exceptions, []);
       assert.deepEqual(result.manifest.topologicalOrder, ["PUB-1", "MIG-1"]);
+    }
+  });
+});
+
+describe("Splitter fail-loud invariants (materializeSplitPlan corrupt manifest guards)", () => {
+  function makeValidTwoTicketManifest(): ValidatedSplitManifest {
+    const validated = validateSplitPlan({
+      specId: "spec-corrupt-guard",
+      specTitle: "Fail-loud manifest invariants",
+      acceptanceCriteria: [
+        { id: "AC-1", description: "Base ticket" },
+        { id: "AC-2", description: "Dependent ticket" },
+      ],
+      tickets: [
+        {
+          ticketKey: "T-1",
+          title: "Base ticket",
+          body: "Implements base layer",
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-1"],
+          prefixSafety: "prefix_safe",
+          executionClass: "agent",
+        },
+        {
+          ticketKey: "T-2",
+          title: "Dependent ticket",
+          body: "Builds on T-1",
+          blockedBy: ["T-1"],
+          acceptanceCriteriaIds: ["AC-2"],
+          prefixSafety: "prefix_safe",
+          executionClass: "agent",
+        },
+      ],
+    });
+    assert.equal(validated.ok, true);
+    if (!validated.ok) {
+      throw new Error("Expected valid two-ticket manifest");
+    }
+    return validated.manifest;
+  }
+
+  function createTempCheckpointStore(runId: string) {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-splitter-inv-"));
+    const paths = resolveRunStatePaths({ runId, stateRoot });
+    ensureRunStateDirs(paths);
+    const store = createCheckpointStore({
+      paths,
+      now: () => "2026-12-05T12:00:00.000Z",
+    });
+    initCheckpoint(store, { holderId: "coord-1", tier: "primary" });
+    return {
+      store,
+      cleanup: () => rmSync(stateRoot, { recursive: true, force: true }),
+    };
+  }
+
+  it("throws loudly when topologicalOrder references a missing ticket key instead of silently dropping it", async () => {
+    const baseManifest = makeValidTwoTicketManifest();
+    const corruptManifest: ValidatedSplitManifest = {
+      ...baseManifest,
+      topologicalOrder: ["T-1", "T-MISSING", "T-2"],
+    };
+    const { store, cleanup } = createTempCheckpointStore("run-missing-key");
+    const createdKeys: string[] = [];
+    try {
+      await assert.rejects(
+        () =>
+          materializeSplitPlan({
+            manifest: corruptManifest,
+            store,
+            expectedEpoch: 1,
+            remote: {
+              createIssue(input) {
+                createdKeys.push(input.ticketKey);
+                return { issueNumber: createdKeys.length };
+              },
+            },
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message.includes("T-MISSING") &&
+          /topologicalOrder|missing ticket key/i.test(err.message),
+      );
+      assert.deepEqual(
+        createdKeys,
+        [],
+        "Must fail before materializing any issues when topologicalOrder is corrupt",
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("throws loudly when ticket.blockedBy references an unmaterialized blocker instead of silently dropping the dependency", async () => {
+    const baseManifest = makeValidTwoTicketManifest();
+    const t1 = baseManifest.tickets.find((ticket) => ticket.ticketKey === "T-1");
+    const t2 = baseManifest.tickets.find((ticket) => ticket.ticketKey === "T-2");
+    assert.ok(t1 !== undefined && t2 !== undefined);
+
+    // Case 1: topologicalOrder inverted so T-2 runs before its blocker T-1 is materialized
+    const invertedOrderManifest: ValidatedSplitManifest = {
+      ...baseManifest,
+      topologicalOrder: ["T-2", "T-1"],
+    };
+    // Case 2: ticket references a blocker key that never existed (including prototype property name)
+    const unknownBlockerManifest: ValidatedSplitManifest = {
+      ...baseManifest,
+      tickets: [
+        { ...t1, blockedBy: ["T-UNKNOWN"] },
+        t2,
+      ],
+    };
+    const protoBlockerManifest: ValidatedSplitManifest = {
+      ...baseManifest,
+      tickets: [
+        { ...t1, blockedBy: ["toString"] },
+        t2,
+      ],
+    };
+
+    for (const [label, corruptManifest, expectedBlocker] of [
+      ["inverted order", invertedOrderManifest, "T-1"],
+      ["unknown blocker", unknownBlockerManifest, "T-UNKNOWN"],
+      ["prototype key blocker", protoBlockerManifest, "toString"],
+    ] as const) {
+      const { store, cleanup } = createTempCheckpointStore(
+        `run-unmat-${label.replaceAll(" ", "-")}`,
+      );
+      const createdKeys: string[] = [];
+      try {
+        await assert.rejects(
+          () =>
+            materializeSplitPlan({
+              manifest: corruptManifest,
+              store,
+              expectedEpoch: 1,
+              remote: {
+                createIssue(input) {
+                  createdKeys.push(input.ticketKey);
+                  return { issueNumber: createdKeys.length };
+                },
+              },
+            }),
+          (err: unknown) =>
+            err instanceof Error &&
+            err.message.includes(expectedBlocker) &&
+            /unmaterialized blocker/i.test(err.message),
+          `Expected fail-loud rejection for ${label}`,
+        );
+        assert.deepEqual(
+          createdKeys,
+          [],
+          `Must not create remote issue with dropped dependency for ${label}`,
+        );
+      } finally {
+        cleanup();
+      }
     }
   });
 });

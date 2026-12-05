@@ -1256,6 +1256,210 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       ["--yolo", "--thinking-budget", "medium"],
     );
   });
+
+  it("isolates single-CLI throws, rejections, and hangs across spawnProbe, sendProbePing, waitForAck, waitForReply, and cleanupProbe so sibling CLIs still complete", async () => {
+    const basePreflightInputs = {
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      config: makeValidConfig(),
+      worktreeParentDir: "/trusted/worktrees",
+      timeouts: { ackTimeoutMs: 30, replyTimeoutMs: 60 },
+      repoProbe: {
+        inspectRemote: () => ({
+          ok: true as const,
+          isEmpty: false as const,
+          branches: ["main"],
+          baseBranchSha: "a".repeat(40),
+        }),
+      },
+      branchProtectionProbe: { getBranchProtection: () => undefined },
+      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
+      skillProbe: makeAllSkillsPresentProbe(),
+      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
+    };
+
+    function makeFaultyClaudeTransport(
+      fault:
+        | "spawn_throw"
+        | "spawn_reject"
+        | "ping_hang"
+        | "ping_reject_non_error"
+        | "ack_reject"
+        | "reply_reject"
+        | "cleanup_throw"
+        | "cleanup_reject",
+      cleanedUpClis: string[],
+    ): CliProbeTransport {
+      const base = makeReadyCliTransport();
+      return {
+        spawnProbe(req) {
+          if (req.cli === "claude" && fault === "spawn_throw") {
+            throw new Error("claude binary crashed during spawn");
+          }
+          if (req.cli === "claude" && fault === "spawn_reject") {
+            return Promise.reject(new Error("claude async spawn failure"));
+          }
+          return base.spawnProbe(req);
+        },
+        sendProbePing(handle, expectedReplyToken) {
+          if (handle.fullName.includes("-claude-") && fault === "ping_hang") {
+            return new Promise<void>(() => {});
+          }
+          if (
+            handle.fullName.includes("-claude-") &&
+            fault === "ping_reject_non_error"
+          ) {
+            return Promise.reject("raw string ping rejection");
+          }
+          return base.sendProbePing(handle, expectedReplyToken);
+        },
+        waitForAck(handle, timeoutMs) {
+          if (handle.fullName.includes("-claude-") && fault === "ack_reject") {
+            return Promise.reject(new Error("herdr socket closed during ACK"));
+          }
+          return base.waitForAck(handle, timeoutMs);
+        },
+        waitForReply(handle, timeoutMs) {
+          if (handle.fullName.includes("-claude-") && fault === "reply_reject") {
+            return Promise.reject(new Error("herdr socket closed during reply"));
+          }
+          return base.waitForReply(handle, timeoutMs);
+        },
+        cleanupProbe(handle) {
+          cleanedUpClis.push(handle.fullName);
+          if (handle.fullName.includes("-claude-") && fault === "cleanup_throw") {
+            throw new Error("cleanup pane already gone");
+          }
+          if (
+            handle.fullName.includes("-claude-") &&
+            fault === "cleanup_reject"
+          ) {
+            return Promise.reject(new Error("async cleanup failure"));
+          }
+          return base.cleanupProbe(handle);
+        },
+      };
+    }
+
+    const faultCases: readonly {
+      readonly fault:
+        | "spawn_throw"
+        | "spawn_reject"
+        | "ping_hang"
+        | "ping_reject_non_error"
+        | "ack_reject"
+        | "reply_reject"
+        | "cleanup_throw"
+        | "cleanup_reject";
+      readonly expectedClaudeStatus: "spawn_failed" | "timeout_ack" | "ready";
+      readonly expectedReportStatus: "degraded" | "ready";
+      readonly expectClaudeCleanup: boolean;
+      readonly expectedReasonPattern: RegExp;
+    }[] = [
+      {
+        fault: "spawn_throw",
+        expectedClaudeStatus: "spawn_failed",
+        expectedReportStatus: "degraded",
+        expectClaudeCleanup: false,
+        expectedReasonPattern: /claude binary crashed during spawn/,
+      },
+      {
+        fault: "spawn_reject",
+        expectedClaudeStatus: "spawn_failed",
+        expectedReportStatus: "degraded",
+        expectClaudeCleanup: false,
+        expectedReasonPattern: /claude async spawn failure/,
+      },
+      {
+        fault: "ping_hang",
+        expectedClaudeStatus: "timeout_ack",
+        expectedReportStatus: "degraded",
+        expectClaudeCleanup: true,
+        expectedReasonPattern: /timed out|30ms/i,
+      },
+      {
+        fault: "ping_reject_non_error",
+        expectedClaudeStatus: "spawn_failed",
+        expectedReportStatus: "degraded",
+        expectClaudeCleanup: true,
+        expectedReasonPattern: /raw string ping rejection/,
+      },
+      {
+        fault: "ack_reject",
+        expectedClaudeStatus: "spawn_failed",
+        expectedReportStatus: "degraded",
+        expectClaudeCleanup: true,
+        expectedReasonPattern: /ACK.*herdr socket closed during ACK/,
+      },
+      {
+        fault: "reply_reject",
+        expectedClaudeStatus: "spawn_failed",
+        expectedReportStatus: "degraded",
+        expectClaudeCleanup: true,
+        expectedReasonPattern: /reply.*herdr socket closed during reply/,
+      },
+      {
+        fault: "cleanup_throw",
+        expectedClaudeStatus: "ready",
+        expectedReportStatus: "ready",
+        expectClaudeCleanup: true,
+        expectedReasonPattern: /completed spawn -> ACK -> reply/,
+      },
+      {
+        fault: "cleanup_reject",
+        expectedClaudeStatus: "ready",
+        expectedReportStatus: "ready",
+        expectClaudeCleanup: true,
+        expectedReasonPattern: /completed spawn -> ACK -> reply/,
+      },
+    ];
+
+    for (const testCase of faultCases) {
+      const cleanedUp: string[] = [];
+      const startedAt = Date.now();
+      const report = await runPreflight({
+        ...basePreflightInputs,
+        cliTransport: makeFaultyClaudeTransport(testCase.fault, cleanedUp),
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.ok(
+        elapsedMs < 1500,
+        `Expected bounded completion for ${testCase.fault}, took ${elapsedMs}ms`,
+      );
+      assert.equal(
+        report.status,
+        testCase.expectedReportStatus,
+        `Unexpected report status for ${testCase.fault}`,
+      );
+      assert.equal(
+        report.cliProbes.length,
+        5,
+        `All 5 capability targets must be probed despite ${testCase.fault}`,
+      );
+
+      const claudeProbe = report.cliProbes.find((p) => p.cli === "claude");
+      assert.ok(claudeProbe !== undefined);
+      assert.equal(
+        claudeProbe.status,
+        testCase.expectedClaudeStatus,
+        `Unexpected claude probe status for ${testCase.fault}`,
+      );
+      assert.match(claudeProbe.reason, testCase.expectedReasonPattern);
+
+      const siblingProbes = report.cliProbes.filter((p) => p.cli !== "claude");
+      assert.equal(siblingProbes.length, 4);
+      assert.ok(
+        siblingProbes.every((p) => p.status === "ready"),
+        `All sibling codex/grok probes must finish ready despite ${testCase.fault}`,
+      );
+      assert.equal(
+        cleanedUp.length,
+        testCase.expectClaudeCleanup ? 5 : 4,
+        `Unexpected cleanup call count for ${testCase.fault}`,
+      );
+    }
+  });
 });
 
 function makeDefaultBudgets(): RunBudgetCaps {

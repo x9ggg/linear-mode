@@ -1365,7 +1365,271 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.equal(tokensNameSpawn.ok, true);
     if (tokensNameSpawn.ok) {
       assert.equal(tokensNameSpawn.handle.paneId, "w8:p13");
-      assert.equal(tokensNameSpawn.handle.fullName, "probe-tok-name");
+      assert.equal(tokensNameSpawn.handle.fullName, "linear-mode/probe-tok-name");
+    }
+  });
+
+  it("prioritizes entry.tokens over top-level roster keys for matching and fullName resolution, and omits --model for auto or inherit-parent", async () => {
+    // 1. entry.tokens match takes precedence over an earlier entry whose top-level keys collide,
+    //    and tokens.short takes precedence over top-level full_name/name when resolving fullName.
+    let precWhoCalls = 0;
+    const precedenceSpawn = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr") return okCmd("ok");
+      if (cmd === "patmat" && args[0] === "who") {
+        precWhoCalls += 1;
+        return okCmd(
+          precWhoCalls === 1
+            ? "[]"
+            : JSON.stringify([
+                {
+                  pane_id: "w9:p1",
+                  name: "probe-prec",
+                  full_name: "stale-top/probe-prec",
+                  tokens: {
+                    short: "unrelated-agent",
+                    name: "other-workspace",
+                  },
+                },
+                {
+                  pane_id: "w9:p2",
+                  name: "legacy-top-name",
+                  full_name: "legacy/top-name",
+                  tokens: {
+                    short: "probe-prec",
+                    name: "linear-mode",
+                  },
+                },
+              ]),
+        );
+      }
+      return okCmd("Spawned probe-prec\n");
+    }).spawnProbe({
+      probeId: "probe-prec",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(precedenceSpawn.ok, true);
+    if (precedenceSpawn.ok) {
+      assert.equal(precedenceSpawn.handle.paneId, "w9:p2");
+      assert.equal(precedenceSpawn.handle.fullName, "probe-prec");
+    }
+
+    // 2. rosterEntry.tokens.name takes precedence over top-level full_name/name when tokens.short is absent
+    let tokNameWhoCalls = 0;
+    const tokNamePrecedenceSpawn = await createHerdrPatmatPreflightTransport(
+      {},
+      (cmd, args) => {
+        if (cmd === "herdr") return okCmd("ok");
+        if (cmd === "patmat" && args[0] === "who") {
+          tokNameWhoCalls += 1;
+          return okCmd(
+            tokNameWhoCalls === 1
+              ? "[]"
+              : JSON.stringify([
+                  {
+                    pane_id: "w9:p3",
+                    full_name: "top-level/stale-name",
+                    name: "stale-name",
+                    tokens: {
+                      name: "linear-mode/probe-tok-only",
+                      role: "preflight-probe",
+                    },
+                  },
+                ]),
+          );
+        }
+        return okCmd("Spawned probe-tok-only\n");
+      },
+    ).spawnProbe({
+      probeId: "probe-tok-only",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(tokNamePrecedenceSpawn.ok, true);
+    if (tokNamePrecedenceSpawn.ok) {
+      assert.equal(tokNamePrecedenceSpawn.handle.paneId, "w9:p3");
+      assert.equal(
+        tokNamePrecedenceSpawn.handle.fullName,
+        "linear-mode/probe-tok-only",
+      );
+    }
+
+    // 3. Falls back cleanly to top-level keys when entry.tokens has no short/name
+    let topFallbackWhoCalls = 0;
+    const topFallbackSpawn = await createHerdrPatmatPreflightTransport(
+      {},
+      (cmd, args) => {
+        if (cmd === "herdr") return okCmd("ok");
+        if (cmd === "patmat" && args[0] === "who") {
+          topFallbackWhoCalls += 1;
+          return okCmd(
+            topFallbackWhoCalls === 1
+              ? "[]"
+              : JSON.stringify([
+                  {
+                    pane_id: "w9:p4",
+                    full_name: "linear-mode/probe-top-fallback",
+                    tokens: { role: "preflight-probe" },
+                  },
+                ]),
+          );
+        }
+        return okCmd("Spawned probe-top-fallback\n");
+      },
+    ).spawnProbe({
+      probeId: "probe-top-fallback",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(topFallbackSpawn.ok, true);
+    if (topFallbackSpawn.ok) {
+      assert.equal(topFallbackSpawn.handle.paneId, "w9:p4");
+      assert.equal(
+        topFallbackSpawn.handle.fullName,
+        "linear-mode/probe-top-fallback",
+      );
+    }
+
+    // 4. Omit --model when model is "auto" or "inherit-parent", and only include "--" when trailing CLI args exist
+    const spawnCases: readonly {
+      readonly request: {
+        readonly probeId: string;
+        readonly cli: string;
+        readonly model: string;
+        readonly afkArgs: readonly string[];
+        readonly cwd: string;
+      };
+      readonly expectedArgs: readonly string[];
+    }[] = [
+      {
+        request: {
+          probeId: "p-auto-empty",
+          cli: "codex",
+          model: "auto",
+          afkArgs: [],
+          cwd: "/tmp",
+        },
+        expectedArgs: [
+          "spawn",
+          "codex",
+          "--name",
+          "p-auto-empty",
+          "--role",
+          "preflight-probe",
+          "--cwd",
+          "/tmp",
+        ],
+      },
+      {
+        request: {
+          probeId: "p-auto-afk",
+          cli: "codex",
+          model: "auto",
+          afkArgs: ["--full-auto"],
+          cwd: "/tmp",
+        },
+        expectedArgs: [
+          "spawn",
+          "codex",
+          "--name",
+          "p-auto-afk",
+          "--role",
+          "preflight-probe",
+          "--cwd",
+          "/tmp",
+          "--",
+          "--full-auto",
+        ],
+      },
+      {
+        request: {
+          probeId: "p-inh-empty",
+          cli: "claude",
+          model: "inherit-parent",
+          afkArgs: [],
+          cwd: "/tmp",
+        },
+        expectedArgs: [
+          "spawn",
+          "claude",
+          "--name",
+          "p-inh-empty",
+          "--role",
+          "preflight-probe",
+          "--cwd",
+          "/tmp",
+        ],
+      },
+      {
+        request: {
+          probeId: "p-inh-afk",
+          cli: "gemini",
+          model: "inherit-parent",
+          afkArgs: ["--yolo", "--thinking-budget", "medium"],
+          cwd: "/tmp",
+        },
+        expectedArgs: [
+          "spawn",
+          "gemini",
+          "--name",
+          "p-inh-afk",
+          "--role",
+          "preflight-probe",
+          "--cwd",
+          "/tmp",
+          "--",
+          "--yolo",
+          "--thinking-budget",
+          "medium",
+        ],
+      },
+      {
+        request: {
+          probeId: "p-concrete",
+          cli: "codex",
+          model: "gpt-5.4",
+          afkArgs: ["--full-auto"],
+          cwd: "/tmp",
+        },
+        expectedArgs: [
+          "spawn",
+          "codex",
+          "--name",
+          "p-concrete",
+          "--role",
+          "preflight-probe",
+          "--cwd",
+          "/tmp",
+          "--",
+          "--model",
+          "gpt-5.4",
+          "--full-auto",
+        ],
+      },
+    ];
+
+    for (const testCase of spawnCases) {
+      let capturedSpawnArgs: readonly string[] | undefined;
+      const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+        if (cmd === "herdr") return okCmd("ok");
+        if (cmd === "patmat" && args[0] === "who") return okCmd("[]");
+        if (cmd === "patmat" && args[0] === "spawn") {
+          capturedSpawnArgs = [...args];
+          return okCmd(
+            JSON.stringify({ full_name: testCase.request.probeId, pane_id: "w1:p1" }),
+          );
+        }
+        return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+      });
+      const res = await transport.spawnProbe(testCase.request);
+      assert.equal(res.ok, true);
+      assert.deepEqual(capturedSpawnArgs, testCase.expectedArgs);
     }
   });
 

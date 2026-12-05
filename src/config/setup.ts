@@ -16,6 +16,7 @@ import {
   HostSyncValidationError,
   syncHostAdapters,
 } from "../adapters/host-sync.ts";
+import { isPlainRecord } from "../domain/guards.ts";
 import type {
   DetectedCli,
   ExecutionConfig,
@@ -44,7 +45,6 @@ import {
   DEFAULT_EXECUTION_CONFIG,
   DEFAULT_RED_LINE_POLICY,
   ENFORCEMENT_RANK,
-  isPlainRecord,
   parseConfig,
   parseRepoOverride,
   serializeCanonicalJson,

@@ -1,5 +1,4 @@
-import { isNonEmptyString } from "../../ledger/ledger.ts";
-import { isPlainRecord } from "../../state/checkpoint.ts";
+import { isNonEmptyString, isPlainRecord } from "../../domain/guards.ts";
 
 export function parseJsonSafe(
   raw: string,
