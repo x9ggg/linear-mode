@@ -125,15 +125,36 @@ function entryMatchesTopLevelHandle(
   );
 }
 
+type RosterMatchSource = "tokens" | "top-level";
+
+interface MatchedRosterEntry {
+  readonly entry: Record<string, unknown>;
+  readonly source: RosterMatchSource;
+}
+
+interface ResolvedRosterFields {
+  readonly fullName: string | undefined;
+  readonly agentId: string | undefined;
+  readonly paneId: string | undefined;
+}
+
 function findRosterEntry(
   rosterValue: unknown,
   candidates: ReadonlySet<string>,
-): Record<string, unknown> | undefined {
+): MatchedRosterEntry | undefined {
   const entries = extractRosterEntries(rosterValue).filter(isPlainRecord);
-  return (
-    entries.find((entry) => entryMatchesTokenHandle(entry, candidates)) ??
-    entries.find((entry) => entryMatchesTopLevelHandle(entry, candidates))
+  const tokenMatch = entries.find((entry) =>
+    entryMatchesTokenHandle(entry, candidates),
   );
+  if (tokenMatch !== undefined) {
+    return { entry: tokenMatch, source: "tokens" };
+  }
+  const topLevelMatch = entries.find((entry) =>
+    entryMatchesTopLevelHandle(entry, candidates),
+  );
+  return topLevelMatch !== undefined
+    ? { entry: topLevelMatch, source: "top-level" }
+    : undefined;
 }
 
 function extractSpawnRecordLayers(
@@ -151,7 +172,7 @@ function lookupPostSpawnRosterEntry(
   runner: LiveCommandRunner,
   cmdOpts: LiveCommandOptions,
   candidates: ReadonlySet<string>,
-): Record<string, unknown> | undefined {
+): MatchedRosterEntry | undefined {
   const postWho = runner("patmat", ["who", "--json"], cmdOpts);
   if (!postWho.ok) {
     return undefined;
@@ -161,13 +182,31 @@ function lookupPostSpawnRosterEntry(
 }
 
 function resolveRosterFullName(
-  rosterEntry: Record<string, unknown> | undefined,
+  rosterMatch: MatchedRosterEntry,
 ): string | undefined {
-  const rosterTokens = walkRecordPath(rosterEntry, ["tokens"]);
-  return (
-    firstStringField([rosterTokens], ["short", "name"]) ??
-    firstStringField([rosterEntry], ["full_name", "fullName", "name"])
+  if (rosterMatch.source === "tokens") {
+    return firstStringField(
+      [walkRecordPath(rosterMatch.entry, ["tokens"])],
+      ["short", "name"],
+    );
+  }
+  return firstStringField(
+    [rosterMatch.entry],
+    ["full_name", "fullName", "name"],
   );
+}
+
+function resolveRosterEntryFields(
+  rosterMatch: MatchedRosterEntry | undefined,
+): ResolvedRosterFields {
+  if (rosterMatch === undefined) {
+    return { fullName: undefined, agentId: undefined, paneId: undefined };
+  }
+  return {
+    fullName: resolveRosterFullName(rosterMatch),
+    agentId: firstStringField([rosterMatch.entry], ["agent_id", "agentId"]),
+    paneId: firstStringField([rosterMatch.entry], ["pane_id", "paneId"]),
+  };
 }
 
 function parseSpawnedProbeHandle(
@@ -185,24 +224,18 @@ function parseSpawnedProbeHandle(
   const parsedAgentId = firstStringField(records, ["agent_id", "agentId"]);
   const parsedPaneId = firstStringField(records, ["pane_id", "paneId"]);
   const initialName = parsedFullName ?? request.probeId;
-  const rosterEntry =
+  const rosterFields = resolveRosterEntryFields(
     parsedPaneId === undefined
       ? lookupPostSpawnRosterEntry(
           runner,
           cmdOpts,
           new Set([initialName, request.probeId]),
         )
-      : undefined;
-  const fullName =
-    parsedFullName ?? resolveRosterFullName(rosterEntry) ?? request.probeId;
-  const agentId =
-    parsedAgentId ??
-    firstStringField([rosterEntry], ["agent_id", "agentId"]) ??
-    fullName;
-  const paneId =
-    parsedPaneId ??
-    firstStringField([rosterEntry], ["pane_id", "paneId"]) ??
-    "";
+      : undefined,
+  );
+  const fullName = parsedFullName ?? rosterFields.fullName ?? request.probeId;
+  const agentId = parsedAgentId ?? rosterFields.agentId ?? fullName;
+  const paneId = parsedPaneId ?? rosterFields.paneId ?? "";
   return {
     probeId: request.probeId,
     agentId,
@@ -557,12 +590,13 @@ function cleanupHerdrProbe(
   handle: CliProbeHandle,
   runner: LiveCommandRunner,
   env: Readonly<Record<string, string | undefined>> | undefined,
+  defaultTimeoutMs: number,
   sentTokens: Map<string, string>,
 ): void {
   sentTokens.delete(handle.probeId);
   const cleanupOpts = buildCommandOptions({
     ...(env !== undefined ? { env } : {}),
-    timeoutMs: CLEANUP_TIMEOUT_MS,
+    timeoutMs: Math.min(CLEANUP_TIMEOUT_MS, defaultTimeoutMs),
   });
   const dismissRes = runner("patmat", ["dismiss", handle.fullName], cleanupOpts);
   if (dismissRes.ok) {
@@ -610,6 +644,12 @@ export function createHerdrPatmatPreflightTransport(
     waitForReply: (handle, timeoutMs) =>
       waitForHerdrReply(handle, timeoutMs, runner, options.env, sentTokens),
     cleanupProbe: (handle) =>
-      cleanupHerdrProbe(handle, runner, options.env, sentTokens),
+      cleanupHerdrProbe(
+        handle,
+        runner,
+        options.env,
+        defaultTimeoutMs,
+        sentTokens,
+      ),
   };
 }

@@ -1633,6 +1633,143 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     }
   });
 
+  it("uses top-level roster handle when entry.tokens does not match candidates and keeps entry.tokens precedence when tokens match", async () => {
+    // 1. patmat spawn omits full_name and post-spawn patmat who --json matches top-level full_name
+    //    while tokens.name holds an unrelated workspace name ("linear-mode"):
+    //    patmat ask and patmat dismiss MUST address "linear-mode/preflight-0-codex", never "linear-mode".
+    const fallbackCalls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
+    let fallbackWhoCalls = 0;
+    const fallbackTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      fallbackCalls.push({ cmd, args: [...args] });
+      if (cmd === "herdr" && args[0] === "status") {
+        return okCmd("server: running\n");
+      }
+      if (cmd === "patmat" && args[0] === "who") {
+        fallbackWhoCalls += 1;
+        return okCmd(
+          fallbackWhoCalls === 1
+            ? "[]"
+            : JSON.stringify([
+                {
+                  full_name: "linear-mode/preflight-0-codex",
+                  pane_id: "w1:p2",
+                  tokens: {
+                    name: "linear-mode",
+                    role: "preflight-probe",
+                  },
+                },
+              ]),
+        );
+      }
+      if (cmd === "patmat" && args[0] === "spawn") {
+        return okCmd("Spawned preflight-0-codex\n");
+      }
+      if (cmd === "patmat" && (args[0] === "ask" || args[0] === "dismiss")) {
+        return okCmd("ok\n");
+      }
+      return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+    });
+
+    const fallbackSpawn = await fallbackTransport.spawnProbe({
+      probeId: "preflight-0-codex",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(fallbackSpawn.ok, true);
+    if (!fallbackSpawn.ok) return;
+    assert.equal(fallbackSpawn.handle.paneId, "w1:p2");
+    assert.equal(fallbackSpawn.handle.fullName, "linear-mode/preflight-0-codex");
+
+    await fallbackTransport.sendProbePing(
+      fallbackSpawn.handle,
+      "PONG:preflight-0-codex",
+    );
+    await fallbackTransport.cleanupProbe(fallbackSpawn.handle);
+
+    const askCall = fallbackCalls.find(
+      (call) => call.cmd === "patmat" && call.args[0] === "ask",
+    );
+    const dismissCall = fallbackCalls.find(
+      (call) => call.cmd === "patmat" && call.args[0] === "dismiss",
+    );
+    assert.equal(askCall?.args[1], "linear-mode/preflight-0-codex");
+    assert.equal(dismissCall?.args[1], "linear-mode/preflight-0-codex");
+
+    // 2. When entry.tokens itself matches via short or name, patmat ask and dismiss keep using entry.tokens.
+    const tokenMatchCases = [
+      {
+        probeId: "preflight-short-codex",
+        entry: {
+          full_name: "legacy/top-short",
+          pane_id: "w1:p3",
+          tokens: {
+            short: "preflight-short-codex",
+            name: "linear-mode",
+            role: "preflight-probe",
+          },
+        },
+        expectedFullName: "preflight-short-codex",
+      },
+      {
+        probeId: "preflight-name-codex",
+        entry: {
+          full_name: "legacy/top-name",
+          pane_id: "w1:p4",
+          tokens: {
+            name: "linear-mode/preflight-name-codex",
+            role: "preflight-probe",
+          },
+        },
+        expectedFullName: "linear-mode/preflight-name-codex",
+      },
+    ] as const;
+
+    for (const tokenCase of tokenMatchCases) {
+      const tokenCalls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
+      let whoCount = 0;
+      const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+        tokenCalls.push({ cmd, args: [...args] });
+        if (cmd === "herdr" && args[0] === "status") return okCmd("running\n");
+        if (cmd === "patmat" && args[0] === "who") {
+          whoCount += 1;
+          return okCmd(whoCount === 1 ? "[]" : JSON.stringify([tokenCase.entry]));
+        }
+        if (cmd === "patmat" && args[0] === "spawn") {
+          return okCmd(`Spawned ${tokenCase.probeId}\n`);
+        }
+        if (cmd === "patmat" && (args[0] === "ask" || args[0] === "dismiss")) {
+          return okCmd("ok\n");
+        }
+        return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+      });
+
+      const spawned = await transport.spawnProbe({
+        probeId: tokenCase.probeId,
+        cli: "codex",
+        model: "gpt-5.4",
+        afkArgs: [],
+        cwd: "/tmp",
+      });
+      assert.equal(spawned.ok, true);
+      if (!spawned.ok) return;
+      assert.equal(spawned.handle.fullName, tokenCase.expectedFullName);
+
+      await transport.sendProbePing(spawned.handle, `PONG:${tokenCase.probeId}`);
+      await transport.cleanupProbe(spawned.handle);
+
+      const tokenAsk = tokenCalls.find(
+        (call) => call.cmd === "patmat" && call.args[0] === "ask",
+      );
+      const tokenDismiss = tokenCalls.find(
+        (call) => call.cmd === "patmat" && call.args[0] === "dismiss",
+      );
+      assert.equal(tokenAsk?.args[1], tokenCase.expectedFullName);
+      assert.equal(tokenDismiss?.args[1], tokenCase.expectedFullName);
+    }
+  });
+
   it("throws from cleanupProbe on non-zero patmat dismiss failure when herdr pane close also fails or paneId is empty", async () => {
     const handleWithPane = {
       probeId: "p-cleanup-1",
@@ -1704,6 +1841,63 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
         !err.message.includes("herdr pane close"),
     );
     assert.deepEqual(emptyPaneCalls, ["patmat dismiss probe-cleanup-1"]);
+  });
+
+  it("caps cleanupProbe runner timeoutMs by defaultTimeoutMs when smaller than CLEANUP_TIMEOUT_MS", async () => {
+    const handle = {
+      probeId: "p-cleanup-timeout",
+      agentId: "ag-cleanup-timeout",
+      paneId: "w7:p8",
+      fullName: "linear-mode/p-cleanup-timeout",
+    };
+
+    const smallTimeoutCalls: {
+      readonly cmd: string;
+      readonly args: readonly string[];
+      readonly timeoutMs: number | undefined;
+    }[] = [];
+    const smallTimeoutTransport = createHerdrPatmatPreflightTransport(
+      { defaultTimeoutMs: 500 },
+      (cmd, args, opts) => {
+        smallTimeoutCalls.push({
+          cmd,
+          args: [...args],
+          timeoutMs: opts?.timeoutMs,
+        });
+        if (cmd === "patmat" && args[0] === "dismiss") {
+          return failCmd("creator pane mismatch");
+        }
+        if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+          return okCmd("closed");
+        }
+        return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+      },
+    );
+
+    await smallTimeoutTransport.cleanupProbe(handle);
+    assert.deepEqual(smallTimeoutCalls, [
+      {
+        cmd: "patmat",
+        args: ["dismiss", "linear-mode/p-cleanup-timeout"],
+        timeoutMs: 500,
+      },
+      {
+        cmd: "herdr",
+        args: ["pane", "close", "w7:p8"],
+        timeoutMs: 500,
+      },
+    ]);
+
+    const largeTimeoutCalls: { readonly timeoutMs: number | undefined }[] = [];
+    const largeTimeoutTransport = createHerdrPatmatPreflightTransport(
+      { defaultTimeoutMs: 10_000 },
+      (_cmd, _args, opts) => {
+        largeTimeoutCalls.push({ timeoutMs: opts?.timeoutMs });
+        return okCmd("dismissed");
+      },
+    );
+    await largeTimeoutTransport.cleanupProbe(handle);
+    assert.deepEqual(largeTimeoutCalls, [{ timeoutMs: 3_000 }]);
   });
 
   it("createGhMergeGateRemoteAdapter uses valid gh pr view --json fields, GraphQL mergeQueueEntry lookup, and MERGED/QUEUED/DEQUEUED/CLOSED/OPEN reconciliation", async () => {
