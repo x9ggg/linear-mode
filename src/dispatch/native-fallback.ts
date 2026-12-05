@@ -14,41 +14,35 @@ import {
   redactStringList,
 } from "../ledger/redaction.ts";
 import {
+  AUTO_MERGE_REQUIRED_CAPABILITIES,
+  type AutoMergeRequiredCapability,
+  CAPABILITY_KEYS,
+  type CapabilityKey,
+  NATIVE_HOST_KINDS,
+  type NativeHostKind,
+  REQUESTED_LANDING_MODES,
+  type RequestedLandingMode,
+  TRANSPORT_MODES,
+  type TransportMode,
+} from "../domain/types.ts";
+import {
   buildRoleEnv,
   type DispatchTaskTag,
   formatDispatchTaskTag,
 } from "./herdr-patmat.ts";
 
-export const TRANSPORT_MODES = ["herdr-patmat", "host-native-subagent"] as const;
-export type TransportMode = (typeof TRANSPORT_MODES)[number];
-
-export const NATIVE_HOST_KINDS = [
-  "claude-code",
-  "cursor",
-  "agent-skills",
-  "generic",
-] as const;
-export type NativeHostKind = (typeof NATIVE_HOST_KINDS)[number];
-export type FallbackHostKind = NativeHostKind;
-
-export const CAPABILITY_KEYS = [
-  "crossVendorBlindReview",
-  "readOnlySandbox",
-  "paneHardExhaustionTakeover",
-  "independentProcessCancel",
-  "worktreeIsolation",
-] as const;
-export type CapabilityKey = (typeof CAPABILITY_KEYS)[number];
-
-export const AUTO_MERGE_REQUIRED_CAPABILITIES = [
-  "crossVendorBlindReview",
-  "paneHardExhaustionTakeover",
-  "independentProcessCancel",
-] as const;
-export type AutoMergeRequiredCapability =
-  (typeof AUTO_MERGE_REQUIRED_CAPABILITIES)[number];
-
-export type RequestedLandingMode = "full_auto" | "candidate_pr_only";
+export {
+  AUTO_MERGE_REQUIRED_CAPABILITIES,
+  type AutoMergeRequiredCapability,
+  CAPABILITY_KEYS,
+  type CapabilityKey,
+  NATIVE_HOST_KINDS,
+  type NativeHostKind,
+  REQUESTED_LANDING_MODES,
+  type RequestedLandingMode,
+  TRANSPORT_MODES,
+  type TransportMode,
+};
 
 export class NativeFallbackValidationError extends Error {
   override readonly name = "NativeFallbackValidationError";
@@ -91,7 +85,7 @@ export type CapabilityOverrides = Readonly<Partial<TransportCapabilityMatrix>>;
 export interface TransportCapabilityContext {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly forcedMode?: TransportMode;
-  readonly explicitHost?: FallbackHostKind;
+  readonly explicitHost?: NativeHostKind;
   readonly capabilityOverrides?: CapabilityOverrides;
 }
 

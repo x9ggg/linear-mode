@@ -1,8 +1,11 @@
+import { randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
   fstatSync,
   fsyncSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -76,14 +79,6 @@ export interface FileLockOptions {
   readonly writeLockContent?: (
     fd: number,
     serialized: string,
-    lockFile: string,
-  ) => void;
-  readonly beforeStaleReclaim?: (
-    lockFile: string,
-    staleHolder: LockMetadata,
-  ) => void;
-  readonly onReclaimLockAcquired?: (
-    reclaimFile: string,
     lockFile: string,
   ) => void;
 }
@@ -314,13 +309,17 @@ export function readOptionalJsonFile(
   }
 }
 
+function makeUniqueTempPath(basePath: string): string {
+  return `${basePath}.tmp-${process.pid}-${++tempFileSequence}-${randomUUID()}`;
+}
+
 export function writeJsonAtomic(
   targetPath: string,
   value: unknown,
   options: AtomicWriteOptions = {},
 ): void {
   mkdirSync(dirname(targetPath), { recursive: true });
-  const tempPath = `${targetPath}.tmp-${process.pid}-${++tempFileSequence}`;
+  const tempPath = makeUniqueTempPath(targetPath);
   const serialized = `${JSON.stringify(value, null, 2)}\n`;
   const fd = openSync(tempPath, "wx", 0o600);
 
@@ -417,28 +416,117 @@ function tryOpenExclusiveLock(lockFile: string): OpenExclusiveResult {
   }
 }
 
-function openExclusiveOrThrow(lockFile: string): number {
-  const attempt = tryOpenExclusiveLock(lockFile);
-  if (attempt.acquired) {
-    return attempt.fd;
-  }
-  throw new CheckpointLockError(lockFile, attempt.snapshot?.metadata);
+interface ReclaimGuardHandle {
+  readonly reclaimFile: string;
+  readonly dev: number;
+  readonly ino: number;
 }
 
-function openReclaimGuard(
-  lockFile: string,
-  fallbackHolder: LockMetadata,
-): { readonly reclaimFile: string; readonly reclaimFd: number } {
-  const reclaimFile = `${lockFile}.reclaim`;
+function createTempMetadataFile(
+  targetPath: string,
+  metadata: LockMetadata,
+  localHost: string,
+): { readonly tempPath: string; readonly dev: number; readonly ino: number } {
+  const tempPath = makeUniqueTempPath(targetPath);
+  const payload: LockMetadata = {
+    ...metadata,
+    hostname: metadata.hostname ?? localHost,
+  };
+  const serialized = `${JSON.stringify(payload)}\n`;
+  const fd = openSync(tempPath, "wx", 0o600);
   try {
-    const reclaimFd = openSync(reclaimFile, "wx", 0o600);
-    return { reclaimFile, reclaimFd };
+    writeSync(fd, serialized, undefined, "utf8");
+    fsyncSync(fd);
+    const stats = fstatSync(fd);
+    return { tempPath, dev: stats.dev, ino: stats.ino };
+  } catch (error) {
+    unlinkIfPresent(tempPath);
+    throw error;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function tryLinkExclusive(tempPath: string, targetPath: string): boolean {
+  try {
+    linkSync(tempPath, targetPath);
+    return true;
   } catch (error) {
     if (getErrorCode(error) === "EEXIST") {
-      const current = readLockSnapshotSafe(lockFile)?.metadata ?? fallbackHolder;
-      throw new CheckpointLockError(lockFile, current);
+      return false;
     }
     throw error;
+  }
+}
+
+function readFileIdentitySafe(
+  filePath: string,
+):
+  | { readonly dev: number; readonly ino: number; readonly isFile: boolean }
+  | undefined {
+  try {
+    const stats = lstatSync(filePath);
+    return { dev: stats.dev, ino: stats.ino, isFile: stats.isFile() };
+  } catch {
+    return undefined;
+  }
+}
+
+function unlinkIfMatchingInode(
+  filePath: string,
+  dev: number,
+  ino: number,
+): void {
+  const current = readFileIdentitySafe(filePath);
+  if (current !== undefined && current.dev === dev && current.ino === ino) {
+    unlinkIfPresent(filePath);
+  }
+}
+
+function clearStaleReclaimFile(
+  reclaimFile: string,
+  localHost: string,
+): boolean {
+  const identity = readFileIdentitySafe(reclaimFile);
+  if (identity === undefined) {
+    return true;
+  }
+  if (!identity.isFile) {
+    return false;
+  }
+  const snapshot = readLockSnapshotSafe(reclaimFile);
+  if (
+    snapshot !== undefined &&
+    !isStaleLockHolder(snapshot.metadata, localHost)
+  ) {
+    return false;
+  }
+  unlinkIfMatchingInode(reclaimFile, identity.dev, identity.ino);
+  return true;
+}
+
+function acquireReclaimGuard(
+  lockFile: string,
+  metadata: LockMetadata,
+  fallbackHolder: LockMetadata,
+  localHost: string,
+): ReclaimGuardHandle {
+  const reclaimFile = `${lockFile}.reclaim`;
+  const staged = createTempMetadataFile(reclaimFile, metadata, localHost);
+  try {
+    if (tryLinkExclusive(staged.tempPath, reclaimFile)) {
+      return { reclaimFile, dev: staged.dev, ino: staged.ino };
+    }
+    if (
+      clearStaleReclaimFile(reclaimFile, localHost) &&
+      tryLinkExclusive(staged.tempPath, reclaimFile)
+    ) {
+      return { reclaimFile, dev: staged.dev, ino: staged.ino };
+    }
+    const current = readLockSnapshotSafe(lockFile)?.metadata ?? fallbackHolder;
+    throw new CheckpointLockError(lockFile, current);
+  } finally {
+    unlinkIfPresent(staged.tempPath);
   }
 }
 
@@ -449,23 +537,28 @@ function reclaimStaleLock(
   localHost: string,
   options: FileLockOptions,
 ): void {
-  options.beforeStaleReclaim?.(lockFile, staleSnapshot.metadata);
-  const { reclaimFile, reclaimFd } = openReclaimGuard(
+  const guard = acquireReclaimGuard(
     lockFile,
+    metadata,
     staleSnapshot.metadata,
+    localHost,
   );
   try {
-    closeSync(reclaimFd);
-    options.onReclaimLockAcquired?.(reclaimFile, lockFile);
     const verified = readLockSnapshotSafe(lockFile);
     if (!matchesStaleSnapshot(verified, staleSnapshot, localHost)) {
       throw new CheckpointLockError(lockFile, verified?.metadata);
     }
-    unlinkSync(lockFile);
-    const fd = openExclusiveOrThrow(lockFile);
-    writeLockMetadata(fd, lockFile, metadata, localHost, options);
+    const stagedLock = makeUniqueTempPath(lockFile);
+    const fd = openSync(stagedLock, "wx", 0o600);
+    writeLockMetadata(fd, stagedLock, metadata, localHost, options);
+    try {
+      renameSync(stagedLock, lockFile);
+    } catch (error) {
+      unlinkIfPresent(stagedLock);
+      throw error;
+    }
   } finally {
-    unlinkIfPresent(reclaimFile);
+    unlinkIfMatchingInode(guard.reclaimFile, guard.dev, guard.ino);
   }
 }
 

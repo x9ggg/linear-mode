@@ -22,7 +22,7 @@ import {
   formatUnknownError,
   parseCsvList,
   type ParsedFlags,
-  parseNumberFlag,
+  parseIntegerFlagPair,
   readJsonArgFile,
   resolveCwd,
   resolveEnv,
@@ -163,6 +163,15 @@ async function runMergeGateExecute(
     io.stderr(`${trustedRes.error}\n`);
     return { exitCode: 1, command: "merge-gate" };
   }
+  const pollFlags = parseIntegerFlagPair(
+    flags,
+    { name: "--max-polls", fallback: 5, min: 1 },
+    { name: "--poll-interval-ms", fallback: 0, min: 0 },
+  );
+  if (!pollFlags.ok) {
+    io.stderr(`${pollFlags.error}\n`);
+    return { exitCode: 1, command: "merge-gate" };
+  }
   const remote = createMergeGateRemote(
     flags,
     io,
@@ -188,8 +197,9 @@ async function runMergeGateExecute(
         expectedBaseBranch: payload.candidate.expectedBaseBranch,
         expectedHeadSha: payload.candidate.expectedHeadSha,
         remote,
-        maxPolls: parseNumberFlag(flags, "--max-polls", 5),
-        pollIntervalMs: parseNumberFlag(flags, "--poll-interval-ms", 0),
+        maxPolls: pollFlags.first,
+        pollIntervalMs: pollFlags.second,
+        ...(io.sleep !== undefined ? { sleep: io.sleep } : {}),
         intentFence: { store, expectedEpoch: payload.expectedEpoch },
       })
     : undefined;

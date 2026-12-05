@@ -22,7 +22,7 @@ export const DEFAULT_REQUIRED_SKILLS = [
   "pat-mat",
 ] as const;
 
-export const DEFAULT_REQUIRED_CREDENTIALS = ["GH_TOKEN"] as const;
+const DEFAULT_REQUIRED_CREDENTIALS = ["GH_TOKEN"] as const;
 
 const GIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const TRUST_PROMPT_PATTERN =
@@ -256,7 +256,10 @@ export interface PreflightReport {
 function parseLsRemoteHeads(output: string): Map<string, string> {
   const refs = new Map<string, string>();
   for (const match of output.matchAll(/^(\S+)\s+refs\/heads\/(\S+)$/gm)) {
-    refs.set(match[2]!, match[1]!);
+    const [, sha, branch] = match;
+    if (sha !== undefined && branch !== undefined) {
+      refs.set(branch, sha);
+    }
   }
   return refs;
 }
@@ -311,8 +314,9 @@ function extractSkillVersion(content: string): string {
   const fmMatch = /^---\r?\n[\s\S]*?\r?\n---/.exec(content);
   const verMatch =
     fmMatch !== null ? /^version:\s*(\S.*)$/m.exec(fmMatch[0]) : null;
-  if (verMatch !== null) {
-    return verMatch[1]!.trim();
+  const version = verMatch?.[1];
+  if (version !== undefined) {
+    return version.trim();
   }
   const digest = createHash("sha256").update(content).digest("hex");
   return `sha256:${digest.slice(0, 12)}`;
@@ -673,7 +677,7 @@ async function waitWithBoundedDeadline(
   waitFn: () => Promise<CliProbeWaitResult> | CliProbeWaitResult,
   timeoutMs: number,
 ): Promise<CliProbeWaitResult> {
-  let timer!: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<CliProbeWaitResult>((resolveDeadline) => {
     timer = setTimeout(() => {
       resolveDeadline({ state: "unknown", timedOut: true });
@@ -779,6 +783,52 @@ function classifyReplyWait(
   );
 }
 
+async function executeSpawnedProbe(
+  handle: CliProbeHandle,
+  expectedToken: string,
+  target: CapabilityTarget,
+  cwd: string,
+  timeouts: PreflightTimeouts,
+  transport: CliProbeTransport,
+): Promise<CliCapabilityProbeResult> {
+  try {
+    await transport.sendProbePing(handle, expectedToken);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return buildCliProbeResult(
+      target,
+      cwd,
+      "spawn_failed",
+      `Failed to send probe ping to CLI "${target.cli}" (${target.model}): ${message}`,
+      timeouts.ackTimeoutMs,
+    );
+  }
+  const ackResult = await waitWithBoundedDeadline(
+    () => transport.waitForAck(handle, timeouts.ackTimeoutMs),
+    timeouts.ackTimeoutMs,
+  );
+  const ackFailure = classifyAckWait(
+    ackResult,
+    target,
+    cwd,
+    timeouts.ackTimeoutMs,
+  );
+  if (ackFailure !== undefined) {
+    return ackFailure;
+  }
+  const replyResult = await waitWithBoundedDeadline(
+    () => transport.waitForReply(handle, timeouts.replyTimeoutMs),
+    timeouts.replyTimeoutMs,
+  );
+  return classifyReplyWait(
+    replyResult,
+    expectedToken,
+    target,
+    cwd,
+    timeouts.replyTimeoutMs,
+  );
+}
+
 async function probeCapabilityTarget(
   target: CapabilityTarget,
   probeIndex: number,
@@ -806,31 +856,13 @@ async function probeCapabilityTarget(
   }
 
   try {
-    await transport.sendProbePing(spawned.handle, expectedToken);
-    const ackResult = await waitWithBoundedDeadline(
-      () => transport.waitForAck(spawned.handle, timeouts.ackTimeoutMs),
-      timeouts.ackTimeoutMs,
-    );
-    const ackFailure = classifyAckWait(
-      ackResult,
-      target,
-      cwd,
-      timeouts.ackTimeoutMs,
-    );
-    if (ackFailure !== undefined) {
-      return ackFailure;
-    }
-
-    const replyResult = await waitWithBoundedDeadline(
-      () => transport.waitForReply(spawned.handle, timeouts.replyTimeoutMs),
-      timeouts.replyTimeoutMs,
-    );
-    return classifyReplyWait(
-      replyResult,
+    return await executeSpawnedProbe(
+      spawned.handle,
       expectedToken,
       target,
       cwd,
-      timeouts.replyTimeoutMs,
+      timeouts,
+      transport,
     );
   } finally {
     await transport.cleanupProbe(spawned.handle);
@@ -874,6 +906,13 @@ function evaluateSingleRoleAvailability(
   };
 }
 
+function resolveProbeStatus(
+  probesByKey: ReadonlyMap<string, CliCapabilityProbeResult>,
+  capabilityKey: string,
+): CliCapabilityProbeStatus {
+  return probesByKey.get(capabilityKey)?.status ?? "spawn_failed";
+}
+
 function buildRoleAvailabilityReport(
   pairs: readonly RolePairDescriptor[],
   parent: ParentSessionContext | undefined,
@@ -890,8 +929,8 @@ function buildRoleAvailabilityReport(
       descriptor.pair.secondary,
       parent,
     ).capabilityKey;
-    const primaryStatus = probesByKey.get(primaryKey)!.status;
-    const secondaryStatus = probesByKey.get(secondaryKey)!.status;
+    const primaryStatus = resolveProbeStatus(probesByKey, primaryKey);
+    const secondaryStatus = resolveProbeStatus(probesByKey, secondaryKey);
     const availability = evaluateSingleRoleAvailability(
       descriptor,
       primaryStatus,
@@ -928,8 +967,7 @@ async function runCliConnectivityProbes(
   const cliProbes: CliCapabilityProbeResult[] = [];
   const probesByKey = new Map<string, CliCapabilityProbeResult>();
 
-  for (let i = 0; i < targets.length; i++) {
-    const target = targets[i]!;
+  for (const [i, target] of targets.entries()) {
     const result = await probeCapabilityTarget(
       target,
       i,

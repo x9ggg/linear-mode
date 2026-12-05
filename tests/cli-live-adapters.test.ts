@@ -1058,29 +1058,36 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
         }
         return okCmd("");
       };
-      await assert.rejects(
-        () =>
-          runPreflight({
-            repoId: "acme/app",
-            baseBranch: "main",
-            config,
-            worktreeParentDir: wtDir2,
-            timeouts: { ackTimeoutMs: 2000, replyTimeoutMs: 2000 },
-            repoProbe: {
-              inspectRemote: () => ({
-                ok: true,
-                isEmpty: false,
-                branches: ["main"],
-                baseBranchSha: SHA_BASE,
-              }),
-            },
-            branchProtectionProbe: { getBranchProtection: () => undefined },
-            credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
-            skillProbe: { check: () => ({ found: true, version: "1.0" }) },
-            worktreeParentProbe: createFsWorktreeParentProbe([wtDir2]),
-            cliTransport: createHerdrPatmatPreflightTransport({}, askFailPreflightRunner),
+      const askFailReport = await runPreflight({
+        repoId: "acme/app",
+        baseBranch: "main",
+        config,
+        worktreeParentDir: wtDir2,
+        timeouts: { ackTimeoutMs: 2000, replyTimeoutMs: 2000 },
+        repoProbe: {
+          inspectRemote: () => ({
+            ok: true,
+            isEmpty: false,
+            branches: ["main"],
+            baseBranchSha: SHA_BASE,
           }),
-        /patmat ask failed/,
+        },
+        branchProtectionProbe: { getBranchProtection: () => undefined },
+        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
+        skillProbe: { check: () => ({ found: true, version: "1.0" }) },
+        worktreeParentProbe: createFsWorktreeParentProbe([wtDir2]),
+        cliTransport: createHerdrPatmatPreflightTransport(
+          {},
+          askFailPreflightRunner,
+        ),
+      });
+      assert.equal(askFailReport.status, "blocked");
+      assert.ok(
+        askFailReport.cliProbes.some(
+          (probe) =>
+            probe.status === "spawn_failed" &&
+            /patmat ask failed/.test(probe.reason),
+        ),
       );
       assert.equal(cleanedUpAfterAskFail, true);
     } finally {
@@ -2602,7 +2609,13 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           headSha: SHA_HEAD,
         }),
       };
-      const queuedCap = createCapturedIo({ mergeGateRemote: queuedRemote });
+      const queuedSleeps: number[] = [];
+      const queuedCap = createCapturedIo({
+        mergeGateRemote: queuedRemote,
+        sleep: async (ms) => {
+          queuedSleeps.push(ms);
+        },
+      });
       const queuedRes = await runCli(
         [
           "merge-gate",
@@ -2613,11 +2626,47 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           "--execute",
           "--max-polls",
           "2",
+          "--poll-interval-ms",
+          "25",
         ],
         queuedCap.io,
       );
       assert.equal(queuedRes.exitCode, 1);
       assert.ok(queuedCap.getStdout().includes("reconcile queued"));
+      assert.deepEqual(queuedSleeps, [25]);
+
+      // 3b. Invalid numeric flags (--max-polls / --poll-interval-ms) fail at CLI boundary before executing merge
+      let mergeCalledOnBadFlag = false;
+      const badFlagRemote: MergeGateRemoteAdapter = {
+        getPullRequest: () => undefined,
+        mergePullRequest: () => {
+          mergeCalledOnBadFlag = true;
+          return { ok: false, error: "must not run" };
+        },
+        getMergeStatus: () => undefined,
+      };
+      for (const badArgs of [
+        ["--max-polls", "abc"],
+        ["--max-polls", "0"],
+        ["--poll-interval-ms", "-1"],
+      ]) {
+        const badFlagCap = createCapturedIo({ mergeGateRemote: badFlagRemote });
+        const badFlagRes = await runCli(
+          [
+            "merge-gate",
+            "--input",
+            queuedPath,
+            "--state-root",
+            stateRoot,
+            "--execute",
+            ...badArgs,
+          ],
+          badFlagCap.io,
+        );
+        assert.equal(badFlagRes.exitCode, 1);
+        assert.match(badFlagCap.getStderr(), /Invalid --(?:max-polls|poll-interval-ms)/);
+      }
+      assert.equal(mergeCalledOnBadFlag, false);
 
       // 4. --execute on existing pending intent reconciles pr_not_found -> exitCode 1
       const missingRemote: MergeGateRemoteAdapter = {
@@ -2731,6 +2780,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
             workspaceRef: gitRepo.workDir,
             branch: "main",
             headSha: null,
+            hasUncommittedChanges: true,
           },
           createdAt: "2026-12-05T05:10:00.000Z",
         }),
@@ -2747,6 +2797,8 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.equal(getStringField(softPkg, "mode"), "soft");
       assert.equal(getBooleanField(softPkg, "pointerOnly"), true);
       assert.ok(getStringField(softPkg, "reason").includes("[REDACTED:"));
+      const softResume = getRecordField(softPkg, "resumeTarget");
+      assert.equal(getBooleanField(softResume, "hasUncommittedChanges"), true);
 
       // Soft handoff with checkpoint resumeTarget
       const softCkptPath = join(tempDir, "soft-ckpt.json");
@@ -2859,6 +2911,53 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         minHardCap.io,
       );
       assert.equal(minHardRes.exitCode, 0);
+
+      // 2b. worktree_isolation_fallback forwards isolatedWorkspaceDir and --resume-workspace-dir
+      const freshResumeDir = join(tempDir, "fresh-resume-wt");
+      gitRepo.createWorktree(freshResumeDir, "ticket/fresh-resume");
+      const isolatedHardPath = join(tempDir, "hard-isolated.json");
+      writeFileSync(
+        isolatedHardPath,
+        JSON.stringify({
+          runId: "run-ho-1",
+          role: "Implementer",
+          ticketId: "T-1",
+          workspaceDir: gitRepo.workDir,
+          reason: "Worktree isolation fallback",
+          writerIsolation: {
+            method: "worktree_isolation_fallback",
+            targetRef: "wt-isolated",
+            isolatedAt: "2026-12-05T05:14:00.000Z",
+            workspaceDir: freshResumeDir,
+            isolatedWorkspaceDir: gitRepo.workDir,
+          },
+        }),
+        "utf8",
+      );
+      const isoCap = createCapturedIo({
+        env: { LINEAR_MODE_STATE_DIR: stateRoot },
+      });
+      const isoRes = await runCli(
+        [
+          "health",
+          "--input",
+          isolatedHardPath,
+          "--synthesize-handoff",
+          "--resume-workspace-dir",
+          freshResumeDir,
+        ],
+        isoCap.io,
+      );
+      assert.equal(isoRes.exitCode, 0);
+      const isoPkg = parseJsonRecord(isoCap.getStdout());
+      const isoResume = getRecordField(isoPkg, "resumeTarget");
+      assert.equal(getBooleanField(isoResume, "hasUncommittedChanges"), false);
+      const isoWriter = getRecordField(isoPkg, "writerIsolation");
+      assert.ok(typeof isoWriter.isolatedWorkspaceDir === "string");
+      const isoPointers = getRecordArrayField(isoPkg, "artifactPointers");
+      assert.ok(
+        isoPointers.some((entry) => entry.label === "isolated_workspace_dir"),
+      );
 
       // 3. Validation errors: bad mode, missing state/workspace, invalid resumeTarget kind, non-object
       for (const badDoc of [
@@ -3761,6 +3860,255 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
     const { cliExercise: _omitted, ...reportWithoutCli } = report;
     const fallbackMd = formatSmokeReportMarkdown(reportWithoutCli);
     assert.ok(fallbackMd.includes("not executed"));
+
+    // parseSmokeArgs parses --live-patmat-cli cleanly
+    assert.equal(
+      parseSmokeArgs(["--live-patmat-cli", "codex"]).livePatmatCli,
+      "codex",
+    );
+
+    // livePatmatCli path exercises real createHerdrPatmatPreflightTransport spawn -> ask -> ACK -> reply -> dismiss
+    let liveAskedToken = "";
+    let liveTabHeadSha = "";
+    const liveCliSmokeReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      livePatmatCli: "codex",
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: (cmd, args, opts) => {
+        if (cmd === "herdr" && args[0] === "--version") return okCmd("herdr 0.9.5\n");
+        if (cmd === "herdr" && args[0] === "status") return okCmd("running\n");
+        if (cmd === "herdr" && args[0] === "tab" && args[1] === "create") {
+          const cwdIdx = args.indexOf("--cwd");
+          const tabCwd = cwdIdx >= 0 ? args[cwdIdx + 1] : undefined;
+          if (tabCwd !== undefined) {
+            liveTabHeadSha = execFileSync("git", ["rev-parse", "HEAD"], {
+              cwd: tabCwd,
+              encoding: "utf8",
+            }).trim();
+          }
+          return okCmd(JSON.stringify({ result: { tab: { tab_id: "w1:tZ" }, root_pane: { pane_id: "w1:pZ" } } }));
+        }
+        if (cmd === "herdr" && args[0] === "tab" && (args[1] === "close" || args[1] === "list")) {
+          return okCmd("[]\n");
+        }
+        if (cmd === "herdr" && args[0] === "pane" && args[1] === "run") return okCmd("");
+        if (cmd === "herdr" && args[0] === "pane" && args[1] === "wait-output") return okCmd("");
+        if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+          return okCmd(`${liveTabHeadSha}\n${liveAskedToken}\n`);
+        }
+        if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") return okCmd("done");
+        if (cmd === "patmat" && args[0] === "doctor") return okCmd("All set.\n");
+        if (cmd === "patmat" && args[0] === "card") return okCmd("card ok\n");
+        if (cmd === "patmat" && args[0] === "who") {
+          return okCmd(
+            JSON.stringify([
+              {
+                pane_id: "w1:pS",
+                focused: true,
+                tokens: {
+                  short: "smoke-live-smoke-run-1",
+                  name: "smoke-live-smoke-run-1",
+                  role: "probe",
+                  doing: "smoke-verify:smoke-run-1",
+                },
+              },
+            ]),
+          );
+        }
+        if (cmd === "patmat" && args[0] === "spawn") return okCmd("spawned smoke-live-smoke-run-1");
+        if (cmd === "patmat" && args[0] === "ask") {
+          const match = /PONG:[^\s"']+/.exec(opts?.input ?? "");
+          liveAskedToken = match !== null ? match[0] : "";
+          return okCmd("ask-1");
+        }
+        if (cmd === "patmat" && args[0] === "dismiss") return okCmd("dismissed");
+        return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+      },
+    });
+    assert.equal(liveCliSmokeReport.ok, true);
+    assert.equal(liveCliSmokeReport.patmatProbe.doctorOk, true);
+    assert.equal(liveCliSmokeReport.patmatProbe.liveTransportExercise?.mode, "live_cli");
+    assert.equal(liveCliSmokeReport.patmatProbe.liveTransportExercise?.replyVerified, true);
+    assert.equal(liveCliSmokeReport.patmatProbe.liveTransportExercise?.dismissed, true);
+
+    // livePatmatCli spawn failure & ask failure paths fail closed cleanly without hanging
+    const liveCliSpawnFail = await runSmokeVerification({
+      requireLiveHerdr: true,
+      livePatmatCli: "codex",
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: (cmd, args) => {
+        if (cmd === "herdr" && (args[0] === "--version" || args[0] === "status")) return okCmd("ok");
+        if (cmd === "patmat" && (args[0] === "who" || args[0] === "doctor" || args[0] === "card")) return okCmd("[]");
+        return failCmd("spawn denied");
+      },
+    });
+    assert.equal(liveCliSpawnFail.ok, false);
+    assert.equal(liveCliSpawnFail.patmatProbe.liveTransportExercise?.spawned, false);
+
+    const liveCliAskFail = await runSmokeVerification({
+      requireLiveHerdr: true,
+      livePatmatCli: "codex",
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: (cmd, args) => {
+        if (cmd === "herdr" && (args[0] === "--version" || args[0] === "status")) return okCmd("ok");
+        if (cmd === "patmat" && args[0] === "spawn") return okCmd(JSON.stringify({ full_name: "p", pane_id: "w1:p1" }));
+        if (cmd === "patmat" && args[0] === "ask") return failCmd("ask refused");
+        if (cmd === "patmat" && (args[0] === "who" || args[0] === "doctor" || args[0] === "card" || args[0] === "dismiss")) return okCmd("[]");
+        return failCmd("tab err");
+      },
+    });
+    assert.equal(liveCliAskFail.ok, false);
+    assert.equal(liveCliAskFail.patmatProbe.liveTransportExercise?.askSent, false);
+    assert.equal(liveCliAskFail.patmatProbe.liveTransportExercise?.dismissed, true);
+  });
+
+  it("rejects invalid numeric flags on preflight/checkpoint and invalid workspace fields on health CLI", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-cli-bounds-"));
+    try {
+      const cfgPath = join(tempDir, "config.json");
+      const cfg = buildDefaultConfigFromClis([
+        { cli: "codex", path: "/usr/bin/codex", vendor: "openai", defaultModel: "gpt-5.4" },
+      ]);
+      saveConfigIdempotent(cfgPath, cfg);
+      const wtDir = join(tempDir, "wt");
+      mkdirSync(wtDir, { recursive: true });
+
+      const badAckCap = createCapturedIo();
+      const badAckRes = await runCli(
+        [
+          "preflight",
+          "--repo-id",
+          "acme/app",
+          "--config",
+          cfgPath,
+          "--worktree-parent",
+          wtDir,
+          "--trusted-parent",
+          wtDir,
+          "--ack-timeout-ms",
+          "abc",
+        ],
+        badAckCap.io,
+      );
+      assert.equal(badAckRes.exitCode, 1);
+      assert.match(badAckCap.getStderr(), /Invalid --ack-timeout-ms/);
+
+      const badReplyCap = createCapturedIo();
+      const badReplyRes = await runCli(
+        [
+          "preflight",
+          "--repo-id",
+          "acme/app",
+          "--config",
+          cfgPath,
+          "--worktree-parent",
+          wtDir,
+          "--trusted-parent",
+          wtDir,
+          "--reply-timeout-ms",
+          "0",
+        ],
+        badReplyCap.io,
+      );
+      assert.equal(badReplyRes.exitCode, 1);
+      assert.match(badReplyCap.getStderr(), /Invalid --reply-timeout-ms/);
+
+      const stateRoot = join(tempDir, "state");
+      mkdirSync(stateRoot, { recursive: true });
+      const paths = resolveRunStatePaths({ runId: "run-ep-1", stateRoot });
+      ensureRunStateDirs(paths);
+      initCheckpoint(createCheckpointStore({ paths }), {
+        holderId: "c1",
+        tier: "primary",
+      });
+      const badEpochCap = createCapturedIo();
+      const badEpochRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-ep-1",
+          "--action",
+          "bump-epoch",
+          "--holder",
+          "c2",
+          "--expected-epoch",
+          "not-a-number",
+        ],
+        badEpochCap.io,
+      );
+      assert.equal(badEpochRes.exitCode, 1);
+      assert.match(badEpochCap.getStderr(), /Invalid --expected-epoch/);
+
+      // Invalid non-boolean hasUncommittedChanges and whitespace-only --resume-workspace-dir on health CLI
+      const badBoolPath = join(tempDir, "bad-bool.json");
+      writeFileSync(
+        badBoolPath,
+        JSON.stringify({
+          mode: "soft",
+          runId: "run-ep-1",
+          role: "Implementer",
+          fromTier: "primary",
+          toTier: "secondary",
+          reason: "soft",
+          progressSummary: "p",
+          nextSteps: ["n"],
+          artifactPointers: [],
+          resumeTarget: {
+            kind: "workspace",
+            workspaceRef: wtDir,
+            hasUncommittedChanges: "yes",
+          },
+        }),
+        "utf8",
+      );
+      const badBoolCap = createCapturedIo();
+      const badBoolRes = await runCli(
+        ["health", "--input", badBoolPath, "--synthesize-handoff"],
+        badBoolCap.io,
+      );
+      assert.equal(badBoolRes.exitCode, 1);
+      assert.match(badBoolCap.getStderr(), /hasUncommittedChanges must be a boolean/);
+
+      const emptyResumePath = join(tempDir, "empty-resume.json");
+      writeFileSync(
+        emptyResumePath,
+        JSON.stringify({
+          runId: "run-ep-1",
+          role: "Implementer",
+          workspaceDir: wtDir,
+          reason: "hard",
+          writerIsolation: {
+            method: "patmat_dismiss",
+            targetRef: "p1",
+            isolatedAt: "2026-12-05T00:00:00Z",
+          },
+        }),
+        "utf8",
+      );
+      const emptyResumeCap = createCapturedIo({
+        env: { LINEAR_MODE_STATE_DIR: stateRoot },
+      });
+      const emptyResumeRes = await runCli(
+        [
+          "health",
+          "--input",
+          emptyResumePath,
+          "--synthesize-handoff",
+          "--resume-workspace-dir",
+          "   ",
+        ],
+        emptyResumeCap.io,
+      );
+      assert.equal(emptyResumeRes.exitCode, 1);
+      assert.match(emptyResumeCap.getStderr(), /--resume-workspace-dir must be a non-empty string/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("reconciles live adapter merge result cleanly through reconcileRemoteMerge", async () => {

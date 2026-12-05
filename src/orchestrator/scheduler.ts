@@ -349,7 +349,7 @@ export interface SchedulerRunResult {
   readonly notificationSent: boolean;
 }
 
-export class SchedulerValidationError extends Error {
+class SchedulerValidationError extends Error {
   override readonly name = "SchedulerValidationError";
 }
 
@@ -617,7 +617,7 @@ export function evaluateCircuitBreaker(
   return applyCapabilityScopeBreaker(state, event, nextEvents, roleRoutings);
 }
 
-export function computeBlockedDownstreamTickets(
+function computeBlockedDownstreamTickets(
   sourceTicketId: string,
   tickets: readonly SchedulerTicketNode[],
 ): readonly string[] {
@@ -679,14 +679,14 @@ interface FrontierBuckets<T extends SchedulerTicketNode> {
   }[];
 }
 
-export const DEFAULT_TICKET_EXECUTION_ROLES: readonly RoleName[] = [
+const DEFAULT_TICKET_EXECUTION_ROLES: readonly RoleName[] = [
   "Researcher",
   "Implementer",
   "Reviewer",
   "Verifier",
 ];
 
-export function resolveEffectiveTicketRoles(
+function resolveEffectiveTicketRoles(
   ticket: SchedulerTicketNode,
 ): readonly RoleName[] {
   return ticket.requiredRoles !== undefined
@@ -694,7 +694,7 @@ export function resolveEffectiveTicketRoles(
     : DEFAULT_TICKET_EXECUTION_ROLES;
 }
 
-export function canRetryTicketAfterCapabilityBreaker(
+function canRetryTicketAfterCapabilityBreaker(
   ticket: SchedulerTicketNode,
   evaluated: Extract<
     CircuitBreakerEvaluation,

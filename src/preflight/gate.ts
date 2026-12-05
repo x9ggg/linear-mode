@@ -39,7 +39,7 @@ import {
   type VerifiedSkillSnapshot,
 } from "./probe.ts";
 
-export const EXTERNAL_WRITE_OPERATIONS = [
+const EXTERNAL_WRITE_OPERATIONS = [
   "create_issue",
   "update_issue",
   "push_branch",

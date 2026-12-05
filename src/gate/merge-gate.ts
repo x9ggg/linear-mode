@@ -1270,23 +1270,48 @@ async function evaluateTerminalMergeStatus(
   return { done: false, pendingState: remoteStatus.state };
 }
 
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 async function maybePauseBeforeNextPoll(
   poll: number,
   maxPolls: number,
   pollIntervalMs: number,
   sleep: ((ms: number) => Promise<void>) | undefined,
 ): Promise<void> {
-  if (poll < maxPolls && pollIntervalMs > 0 && sleep !== undefined) {
-    await sleep(pollIntervalMs);
+  if (poll < maxPolls && pollIntervalMs > 0) {
+    const pause = sleep !== undefined ? sleep : defaultSleep;
+    await pause(pollIntervalMs);
   }
+}
+
+function resolveReconcilePollingBounds(input: ReconcileRemoteMergeInput): {
+  readonly maxPolls: number;
+  readonly pollIntervalMs: number;
+} {
+  const maxPolls = input.maxPolls !== undefined ? input.maxPolls : 5;
+  const pollIntervalMs =
+    input.pollIntervalMs !== undefined ? input.pollIntervalMs : 0;
+  if (!Number.isSafeInteger(maxPolls) || maxPolls < 1) {
+    throw new RangeError(
+      `Invalid reconcileRemoteMerge maxPolls (${String(maxPolls)}): expected an integer >= 1`,
+    );
+  }
+  if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs < 0) {
+    throw new RangeError(
+      `Invalid reconcileRemoteMerge pollIntervalMs (${String(pollIntervalMs)}): expected an integer >= 0`,
+    );
+  }
+  return { maxPolls, pollIntervalMs };
 }
 
 export async function reconcileRemoteMerge(
   input: ReconcileRemoteMergeInput,
 ): Promise<ReconcileRemoteMergeResult> {
-  const maxPolls = input.maxPolls !== undefined ? input.maxPolls : 5;
-  const pollIntervalMs =
-    input.pollIntervalMs !== undefined ? input.pollIntervalMs : 0;
+  const { maxPolls, pollIntervalMs } = resolveReconcilePollingBounds(input);
   let lastState: "OPEN" | "QUEUED" | undefined;
 
   for (let poll = 1; poll <= maxPolls; poll++) {

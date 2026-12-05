@@ -17,8 +17,6 @@ import {
   redactNullableText,
   redactSensitiveText,
   redactStringList,
-  redactStringRecord,
-  redactUnknownValue,
 } from "../src/ledger/redaction.ts";
 import {
   evaluateRoundLedger,
@@ -42,6 +40,7 @@ import {
   recordRoundEvaluation,
   startFixAttempt,
   type ConvergenceState,
+  type VerifierCheckoutState,
   validateVerifierCheckout,
 } from "../src/review/convergence.ts";
 import { createFakeGh, createTempGitRepo } from "./helpers/fakes.ts";
@@ -191,56 +190,7 @@ describe("Deterministic redaction filter", () => {
     assert.equal(redactSensitiveText(redacted), redacted);
   });
 
-  it("deeply redacts unknown values without mutating inputs and redacts sensitive keys", () => {
-    const original = {
-      summary: "Checked /Users/alice/work/app.ts with sk-live-1234567890",
-      count: 2,
-      passed: true,
-      nullable: null,
-      credentials: {
-        apiKey: "unprefixed-secret",
-        password: "hunter2",
-        emptySecret: "",
-      },
-      items: [
-        "GITHUB_TOKEN=ghp_1234567890abcdef",
-        { note: "See /home/bob/notes.txt", nestedSecret: "do-not-leak" },
-      ],
-    };
-
-    const redacted = redactUnknownValue(original);
-
-    assert.notEqual(redacted, original);
-    assert.equal(
-      original.summary,
-      "Checked /Users/alice/work/app.ts with sk-live-1234567890",
-    );
-    assert.equal(original.credentials.apiKey, "unprefixed-secret");
-
-    assert.deepEqual(redacted, {
-      summary: "Checked [REDACTED:PATH] with [REDACTED:API_KEY]",
-      count: 2,
-      passed: true,
-      nullable: null,
-      credentials: {
-        apiKey: "[REDACTED:SECRET]",
-        password: "[REDACTED:SECRET]",
-        emptySecret: "",
-      },
-      items: [
-        "GITHUB_TOKEN=[REDACTED:ENV]",
-        {
-          note: "See [REDACTED:PATH]",
-          nestedSecret: "[REDACTED:SECRET]",
-        },
-      ],
-    });
-    assert.equal(redactUnknownValue(42), 42);
-    assert.equal(redactUnknownValue(undefined), undefined);
-    assert.deepEqual(redactUnknownValue(redacted), redacted);
-  });
-
-  it("redacts string lists and string records cleanly with typed outputs and non-mutation", () => {
+  it("redacts string lists, nullable text, and optional fields cleanly with non-mutation", () => {
     const rawList = [
       "Checking /Users/alice/repo/file.ts",
       "GITHUB_TOKEN=ghp_1234567890abcdef",
@@ -259,33 +209,6 @@ describe("Deterministic redaction filter", () => {
     assert.deepEqual(redactStringList([]), []);
     assert.deepEqual(redactStringList(redactedList), redactedList);
 
-    const rawRecord = {
-      apiKey: "unprefixed-secret",
-      password: "hunter2",
-      authorization: "Bearer raw-bearer-token-1234",
-      emptySecret: "",
-      canonicalToken: "[REDACTED:API_KEY]",
-      spoofedSecret: "[REDACTED:fake]trailing-secret",
-      note: "Checked /home/bob/work/app.ts with sk-live-1234567890",
-      safeKey: "plain-value",
-    };
-    const redactedRecord = redactStringRecord(rawRecord);
-    assert.notEqual(redactedRecord, rawRecord);
-    assert.equal(rawRecord.apiKey, "unprefixed-secret");
-    assert.equal(redactedRecord.apiKey, "[REDACTED:SECRET]");
-    assert.equal(redactedRecord.password, "[REDACTED:SECRET]");
-    assert.equal(redactedRecord.authorization, "[REDACTED:SECRET]");
-    assert.equal(redactedRecord.emptySecret, "");
-    assert.equal(redactedRecord.canonicalToken, "[REDACTED:API_KEY]");
-    assert.equal(redactedRecord.spoofedSecret, "[REDACTED:SECRET]");
-    assert.equal(
-      redactedRecord.note,
-      "Checked [REDACTED:PATH] with [REDACTED:API_KEY]",
-    );
-    assert.equal(redactedRecord.safeKey, "plain-value");
-    assert.deepEqual(redactStringRecord(redactedRecord), redactedRecord);
-
-    // Typed nullable and optional field/object helpers omit undefined keys cleanly
     assert.equal(redactNullableText(null), null);
     assert.equal(
       redactNullableText("token ghp_1234567890abcdef at /Users/alice/app"),
@@ -337,25 +260,6 @@ describe("Deterministic redaction filter", () => {
     assert.match(redactedText, /TOKEN=\[REDACTED:ENV\]/);
     assert.match(redactedText, /VALID_TOKEN=\[REDACTED:ENV\]/);
     assert.equal(redactSensitiveText(redactedText), redactedText);
-
-    const spoofedObject = {
-      apiKey: "[REDACTED:fake]ghp_realSecret123456",
-      password: "[REDACTED:SECRET]trailing-secret",
-      token: "[REDACTED:lowercase]",
-      secret: "[REDACTED:]",
-      canonicalSecret: "[REDACTED:SECRET]",
-      canonicalToken: "[REDACTED:API_KEY]",
-    };
-    const redactedObject = redactUnknownValue(spoofedObject);
-    assert.deepEqual(redactedObject, {
-      apiKey: "[REDACTED:SECRET]",
-      password: "[REDACTED:SECRET]",
-      token: "[REDACTED:SECRET]",
-      secret: "[REDACTED:SECRET]",
-      canonicalSecret: "[REDACTED:SECRET]",
-      canonicalToken: "[REDACTED:API_KEY]",
-    });
-    assert.deepEqual(redactUnknownValue(redactedObject), redactedObject);
   });
 });
 
@@ -1275,7 +1179,8 @@ describe("Independent blind Review & clean-checkout Verification dispatch planni
         assert.doesNotMatch(serialized, new RegExp(siblingSeat));
       }
 
-      const verifier = plan.verifiers[0]!;
+      const verifier = plan.verifiers[0];
+      assertNarrow(verifier !== undefined);
       assert.equal(verifier.dispatchKind, "verification");
       assert.equal(verifier.role, "Verifier");
       assert.equal(verifier.freshContext, true);
@@ -1444,21 +1349,19 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
       initialHeadSha: SHA_1,
     });
 
-    const roundShas = [SHA_1, SHA_2, SHA_3, SHA_4];
-    const premises = [
-      "initial missing check",
-      "fix 1 assumed sync write",
-      "fix 2 assumed lockless read",
-      "fix 3 assumed single seat",
+    const steps: readonly (readonly [string, string, string | undefined])[] = [
+      [SHA_1, "initial missing check", SHA_2],
+      [SHA_2, "fix 1 assumed sync write", SHA_3],
+      [SHA_3, "fix 2 assumed lockless read", SHA_4],
+      [SHA_4, "fix 3 assumed single seat", undefined],
     ];
 
-    for (let i = 0; i < 4; i++) {
+    for (const [i, [headSha, premise, nextHeadSha]] of steps.entries()) {
       const roundNum = i + 1;
-      const headSha = roundShas[i]!;
       const defect = makeBlockingDefect({
         id: `def-r${roundNum}`,
         gate: "spec_fit",
-        premise: premises[i]!,
+        premise,
         summary: `Round ${roundNum} failure`,
       });
 
@@ -1476,13 +1379,13 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
       });
       assertNarrow(evalStep.ok);
 
-      if (roundNum < 4) {
+      if (nextHeadSha !== undefined) {
         assertNarrow(evalStep.state.status === "needs_fix");
         assert.equal(evalStep.state.nextFixRound, roundNum);
         assert.deepEqual(evalStep.state.regressionChecklist, [defect]);
 
         const started = startFixAttempt(evalStep.state, {
-          nextHeadSha: roundShas[i + 1]!,
+          nextHeadSha,
         });
         assertNarrow(started.ok);
         assert.equal(started.state.status, "awaiting_round");
@@ -1950,7 +1853,8 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       assert.equal(finIdempotent.round.finalizationReason, "finalized_with_missing_seats");
 
       // Ledger file schema errors (each root and nested round field broken individually)
-      const validRound = loadRunLedger(env.store).rounds[0]!;
+      const validRound = loadRunLedger(env.store).rounds[0];
+      assertNarrow(validRound !== undefined);
       const validReviewerVerdict = {
         runId: "run-contract-edge",
         ticketId: "ticket-5",
@@ -2350,9 +2254,15 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       );
 
       // Each tampered stored field causes evaluateRoundLedger to FAIL
-      const baseRound = validLedger.rounds[0]!;
-      const r1 = baseRound.verdicts.r1!;
-      const v1 = baseRound.verdicts.v1!;
+      const baseRound = validLedger.rounds[0];
+      if (baseRound === undefined) {
+        assert.fail("Expected initial round in ledger");
+      }
+      const r1 = baseRound.verdicts.r1;
+      const v1 = baseRound.verdicts.v1;
+      if (r1 === undefined || v1 === undefined) {
+        assert.fail("Expected recorded r1 and v1 verdicts");
+      }
       assertNarrow(v1.role === "Verifier");
       const tamperedVerdicts: readonly Readonly<Record<string, RecordedSeatVerdict>>[] = [
         { r1: { ...r1, runId: "tampered-run" }, v1 },
@@ -2367,7 +2277,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       ];
 
       for (const verdicts of tamperedVerdicts) {
-        const tamperedLedger = {
+        const tamperedLedger: typeof validLedger = {
           ...validLedger,
           rounds: [{ ...baseRound, verdicts }],
         };
@@ -2418,12 +2328,12 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
     assert.deepEqual(plan.reviewers[0]?.regressionChecklist, []);
 
     // Each dirty checkout condition independently fails
-    const cleanBase = {
+    const cleanBase: VerifierCheckoutState = {
       checkoutSha: SHA_1,
       isClean: true,
-      stagedFiles: [] as readonly string[],
-      unstagedFiles: [] as readonly string[],
-      untrackedFiles: [] as readonly string[],
+      stagedFiles: [],
+      unstagedFiles: [],
+      untrackedFiles: [],
       isImplementerWorktree: false,
     };
     const dirtyVariants = [

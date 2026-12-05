@@ -320,9 +320,11 @@ function validateDagEdges(
     dependents.set(key, []);
   }
   for (const draft of tickets) {
-    if (!byKey.has(draft.ticketKey)) {
+    const startDegree = inDegree.get(draft.ticketKey);
+    if (startDegree === undefined) {
       continue;
     }
+    let degree = startDegree;
     for (const blocker of new Set(draft.blockedBy)) {
       if (blocker === draft.ticketKey) {
         errors.push({
@@ -332,7 +334,8 @@ function validateDagEdges(
         });
         continue;
       }
-      if (!byKey.has(blocker)) {
+      const blockerDependents = dependents.get(blocker);
+      if (blockerDependents === undefined) {
         errors.push({
           code: "missing_blocker",
           ticketKey: draft.ticketKey,
@@ -340,9 +343,10 @@ function validateDagEdges(
         });
         continue;
       }
-      inDegree.set(draft.ticketKey, inDegree.get(draft.ticketKey)! + 1);
-      dependents.get(blocker)!.push(draft.ticketKey);
+      degree += 1;
+      blockerDependents.push(draft.ticketKey);
     }
+    inDegree.set(draft.ticketKey, degree);
   }
   return { inDegree, dependents };
 }
@@ -350,12 +354,27 @@ function validateDagEdges(
 function dequeueNextReadyKey(
   ready: string[],
   byKey: ReadonlyMap<string, SplitPlanTicketDraft>,
-): string {
+): string | undefined {
   const agentIndex = ready.findIndex(
-    (key) => byKey.get(key)!.executionClass === "agent",
+    (key) => byKey.get(key)?.executionClass === "agent",
   );
   const pickIndex = agentIndex !== -1 ? agentIndex : 0;
-  return ready.splice(pickIndex, 1)[0]!;
+  return ready.splice(pickIndex, 1)[0];
+}
+
+function releaseDependents(
+  current: string,
+  dependents: ReadonlyMap<string, readonly string[]>,
+  inDegree: Map<string, number>,
+  ready: string[],
+): void {
+  for (const next of dependents.get(current) ?? []) {
+    const remaining = (inDegree.get(next) ?? 0) - 1;
+    inDegree.set(next, remaining);
+    if (remaining === 0) {
+      ready.push(next);
+    }
+  }
 }
 
 function computeTopologicalOrder(
@@ -372,16 +391,11 @@ function computeTopologicalOrder(
   }
 
   const order: string[] = [];
-  while (ready.length > 0) {
-    const current = dequeueNextReadyKey(ready, byKey);
+  let current = dequeueNextReadyKey(ready, byKey);
+  while (current !== undefined) {
     order.push(current);
-    for (const next of dependents.get(current)!) {
-      const remaining = inDegree.get(next)! - 1;
-      inDegree.set(next, remaining);
-      if (remaining === 0) {
-        ready.push(next);
-      }
-    }
+    releaseDependents(current, dependents, inDegree, ready);
+    current = dequeueNextReadyKey(ready, byKey);
   }
 
   if (order.length < byKey.size) {
@@ -464,12 +478,12 @@ function validatePrefixSafetyAndPushRight(
 function recordCriteriaMapping(
   ownerKey: string,
   criteriaIds: readonly string[],
-  validCriteriaIds: ReadonlySet<string>,
   coverage: Map<string, string[]>,
   errors: SplitValidationError[],
 ): void {
   for (const criterionId of new Set(criteriaIds)) {
-    if (!validCriteriaIds.has(criterionId)) {
+    const owners = coverage.get(criterionId);
+    if (owners === undefined) {
       errors.push({
         code: "unknown_acceptance_criterion",
         ticketKey: ownerKey,
@@ -477,7 +491,7 @@ function recordCriteriaMapping(
       });
       continue;
     }
-    coverage.get(criterionId)!.push(ownerKey);
+    owners.push(ownerKey);
   }
 }
 
@@ -495,7 +509,6 @@ function validateAcceptanceCoverage(
     recordCriteriaMapping(
       draft.ticketKey,
       draft.acceptanceCriteriaIds,
-      validCriteriaIds,
       coverage,
       errors,
     );
@@ -504,7 +517,6 @@ function validateAcceptanceCoverage(
     recordCriteriaMapping(
       hq.itemKey,
       hq.acceptanceCriteriaIds,
-      validCriteriaIds,
       coverage,
       errors,
     );
@@ -587,9 +599,10 @@ export function validateSplitPlan(
     return { ok: false, errors };
   }
 
-  const normalizedTickets = topologicalOrder.map((key) =>
-    normalizeTicketDraft(plan.specId, byKey.get(key)!),
-  );
+  const normalizedTickets = topologicalOrder.flatMap((key) => {
+    const draft = byKey.get(key);
+    return draft !== undefined ? [normalizeTicketDraft(plan.specId, draft)] : [];
+  });
   return {
     ok: true,
     manifest: {
@@ -617,11 +630,16 @@ export async function materializeSplitPlan(
   const issueNumbersByKey: Record<string, number> = {};
   const materialized: MaterializedTicketRecord[] = [];
 
-  for (const ticketKey of options.manifest.topologicalOrder) {
-    const ticket = ticketMap.get(ticketKey)!;
-    const blockedByIssueNumbers = ticket.blockedBy.map(
-      (blockerKey) => issueNumbersByKey[blockerKey]!,
-    );
+  const orderedTickets = options.manifest.topologicalOrder.flatMap((key) => {
+    const ticket = ticketMap.get(key);
+    return ticket !== undefined ? [ticket] : [];
+  });
+
+  for (const ticket of orderedTickets) {
+    const blockedByIssueNumbers = ticket.blockedBy.flatMap((blockerKey) => {
+      const issueNumber = issueNumbersByKey[blockerKey];
+      return issueNumber !== undefined ? [issueNumber] : [];
+    });
 
     const writeResult = await executeIdempotentWrite<CreateIssueRemoteRef>({
       store: options.store,

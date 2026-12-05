@@ -424,15 +424,20 @@ function saveRunLedger(store: CheckpointStore, ledger: RunLedger): void {
   writeJsonAtomic(store.paths.ledgerFile, ledger, store.atomicWriteOptions);
 }
 
-function findRoundIndex(
+function findRoundEntry(
   rounds: readonly ReviewRoundRecord[],
   ticketId: string,
   round: number,
-): number {
-  return rounds.findIndex(
-    (entry) =>
-      entry.contract.ticketId === ticketId && entry.contract.round === round,
-  );
+): { readonly index: number; readonly round: ReviewRoundRecord } | undefined {
+  for (const [index, entry] of rounds.entries()) {
+    if (
+      entry.contract.ticketId === ticketId &&
+      entry.contract.round === round
+    ) {
+      return { index, round: entry };
+    }
+  }
+  return undefined;
 }
 
 function replaceRoundAt(
@@ -458,7 +463,7 @@ export function openReviewRound(
     options.expectedEpoch,
     () => {
       const ledger = loadRunLedger(options.store);
-      const existingIndex = findRoundIndex(
+      const existingEntry = findRoundEntry(
         ledger.rounds,
         options.ticketId,
         options.round,
@@ -472,8 +477,8 @@ export function openReviewRound(
         policyVersion: options.policyVersion,
       };
 
-      if (existingIndex !== -1) {
-        const existing = ledger.rounds[existingIndex]!;
+      if (existingEntry !== undefined) {
+        const existing = existingEntry.round;
         if (
           contractSignature(existing.contract) ===
           contractSignature(candidateContract)
@@ -992,15 +997,16 @@ function computeUpdatedRound(
     ...roundRecord.verdicts,
     [recorded.seatId]: recorded,
   };
-  const allReported = roundRecord.contract.requiredSeats.every(
-    (seat) => verdicts[seat.seatId] !== undefined,
-  );
-  if (!allReported) {
-    return { ...roundRecord, verdicts };
+  let allPassed = true;
+  for (const seat of roundRecord.contract.requiredSeats) {
+    const entry = verdicts[seat.seatId];
+    if (entry === undefined) {
+      return { ...roundRecord, verdicts };
+    }
+    if (entry.verdict !== "PASS") {
+      allPassed = false;
+    }
   }
-  const allPassed = roundRecord.contract.requiredSeats.every(
-    (seat) => verdicts[seat.seatId]!.verdict === "PASS",
-  );
   return {
     ...roundRecord,
     verdicts,
@@ -1025,12 +1031,12 @@ export function recordSeatVerdict(
     options.expectedEpoch,
     () => {
       const ledger = loadRunLedger(options.store);
-      const roundIndex = findRoundIndex(
+      const foundRound = findRoundEntry(
         ledger.rounds,
         parsed.envelope.ticketId,
         parsed.envelope.round,
       );
-      if (roundIndex === -1) {
+      if (foundRound === undefined) {
         return {
           accepted: false,
           code: "round_not_found",
@@ -1038,7 +1044,7 @@ export function recordSeatVerdict(
         };
       }
 
-      const roundRecord = ledger.rounds[roundIndex]!;
+      const { index: roundIndex, round: roundRecord } = foundRound;
       if (roundRecord.status !== "open") {
         const replayed = tryMatchFinalizedReplay(parsed.envelope, roundRecord);
         if (replayed !== undefined) {
@@ -1115,19 +1121,19 @@ export function finalizeReviewRound(
     options.expectedEpoch,
     () => {
       const ledger = loadRunLedger(options.store);
-      const roundIndex = findRoundIndex(
+      const foundRound = findRoundEntry(
         ledger.rounds,
         options.ticketId,
         options.round,
       );
-      if (roundIndex === -1) {
+      if (foundRound === undefined) {
         return {
           finalized: false,
           code: "round_not_found",
           reason: `Round ${options.round} for ticket "${options.ticketId}" does not exist`,
         };
       }
-      const existing = ledger.rounds[roundIndex]!;
+      const { index: roundIndex, round: existing } = foundRound;
       if (existing.status !== "open") {
         return { finalized: true, round: existing };
       }
@@ -1260,14 +1266,14 @@ export function evaluateRoundLedger(
       `Ledger runId "${ledger.runId}" does not match query runId "${query.runId}"`,
     );
   }
-  const roundIndex = findRoundIndex(ledger.rounds, query.ticketId, query.round);
-  if (roundIndex === -1) {
+  const foundRound = findRoundEntry(ledger.rounds, query.ticketId, query.round);
+  if (foundRound === undefined) {
     return buildFailedEvaluation(
       query,
       `Round ${query.round} for ticket "${query.ticketId}" was not found in ledger`,
     );
   }
-  const roundRecord = ledger.rounds[roundIndex]!;
+  const roundRecord = foundRound.round;
   if (roundRecord.contract.headSha !== query.headSha) {
     return buildFailedEvaluation(
       query,

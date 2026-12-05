@@ -15,7 +15,7 @@ import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { buildAuditDigest } from "../src/audit/digest.ts";
 import { openReviewRound, recordSeatVerdict } from "../src/ledger/ledger.ts";
-import { createCheckpointStore, initCheckpoint } from "../src/state/checkpoint.ts";
+import { createCheckpointStore, initCheckpoint, isPlainRecord } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 import {
   applyRatchetToRepo,
@@ -44,6 +44,31 @@ const SHA_2 = "f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d";
 
 function createTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function assertDefined<T>(value: T | undefined, label = "value"): T {
+  assert.notEqual(value, undefined, `Expected ${label} to be defined`);
+  if (value === undefined) {
+    throw new Error(`Expected ${label} to be defined`);
+  }
+  return value;
+}
+
+function parseJsonRecord(text: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(text);
+  if (!isPlainRecord(value)) {
+    throw new Error("Expected JSON object output");
+  }
+  return value;
+}
+
+function createWriteCapture(
+  onChunk: (text: string) => void,
+): typeof process.stdout.write {
+  return (chunk: unknown): boolean => {
+    onChunk(String(chunk));
+    return true;
+  };
 }
 
 function seedRunWithLedgerAndDigest(options: {
@@ -284,7 +309,7 @@ describe("Retro context & evidence loading (/linear-retro)", () => {
       assert.ok(!reviewerSummary.includes("/Users/alice/repo"));
       assert.ok(reviewerSummary.includes("[REDACTED:"));
       assert.ok(
-        !byRun.context.remoteEvidence[0]!.summary.includes("abcdef1234567890"),
+        !assertDefined(byRun.context.remoteEvidence[0]).summary.includes("abcdef1234567890"),
       );
       assert.deepEqual(byRun.context.localEvidenceFiles, ["t1-test.log"]);
 
@@ -718,7 +743,7 @@ describe("Strict dual-path Retro outputs (Code Correction Tickets vs Governance 
     if (!valid.ok) return;
 
     assert.equal(valid.tickets.length, 2);
-    const fixTicket = valid.tickets[0]!;
+    const fixTicket = assertDefined(valid.tickets[0]);
     assert.equal(fixTicket.outputKind, "code_correction_ticket");
     assert.equal(fixTicket.action, "fix");
     assert.equal(fixTicket.queuedForNextRun, true);
@@ -731,7 +756,7 @@ describe("Strict dual-path Retro outputs (Code Correction Tickets vs Governance 
     assert.ok(fixTicket.body.includes("- Parent PR: PR #12"));
     assert.ok(fixTicket.body.includes(SHA_2));
 
-    const rollbackTicket = valid.tickets[1]!;
+    const rollbackTicket = assertDefined(valid.tickets[1]);
     assert.equal(rollbackTicket.action, "rollback");
     assert.equal(rollbackTicket.parentPrNumber, undefined);
     assert.ok(!rollbackTicket.body.includes("Parent PR:"));
@@ -900,11 +925,13 @@ describe("Strict dual-path Retro outputs (Code Correction Tickets vs Governance 
     assert.equal(okRes.ok, true);
     if (!okRes.ok) return;
     assert.equal(okRes.ratchets.length, 4);
-    assert.equal(okRes.ratchets[0]!.outputKind, "governance_ratchet");
-    assert.equal(okRes.ratchets[0]!.appliesToInFlightRuns, false);
-    assert.equal(okRes.ratchets[0]!.effectiveAfterIso, "2026-12-04T15:00:00.000Z");
-    assert.match(okRes.ratchets[0]!.ratchetVersion, /^ratchet-merge-verify@[0-9a-f]{12}$/);
-    assert.equal(okRes.ratchets[1]!.targetPath, "GLOSSARY.md");
+    const firstRatchet = assertDefined(okRes.ratchets[0]);
+    const secondRatchet = assertDefined(okRes.ratchets[1]);
+    assert.equal(firstRatchet.outputKind, "governance_ratchet");
+    assert.equal(firstRatchet.appliesToInFlightRuns, false);
+    assert.equal(firstRatchet.effectiveAfterIso, "2026-12-04T15:00:00.000Z");
+    assert.match(firstRatchet.ratchetVersion, /^ratchet-merge-verify@[0-9a-f]{12}$/);
+    assert.equal(secondRatchet.targetPath, "GLOSSARY.md");
 
     // Reject missing EACH of the 4 mandatory fields individually
     for (const requiredField of [
@@ -1188,7 +1215,7 @@ describe("ADR supersede protocol & future-runs-only Ratchet isolation", () => {
       assert.equal(drafted.ok, true);
       if (!drafted.ok) return;
 
-      const adrRatchet = drafted.ratchets[0]!;
+      const adrRatchet = assertDefined(drafted.ratchets[0]);
       const applied = applyRatchetToRepo({ repoDir, ratchet: adrRatchet });
       assert.equal(applied.ok, true);
       if (!applied.ok) return;
@@ -1197,7 +1224,7 @@ describe("ADR supersede protocol & future-runs-only Ratchet isolation", () => {
       assert.equal(applied.newAdrFilename, "0003-require-clean-verification-hash-proof.md");
       assert.equal(applied.supersededAdrFilename, "0002-merge-gate.md");
 
-      const newAdrContent = readFileSync(applied.createdPath!, "utf8");
+      const newAdrContent = readFileSync(assertDefined(applied.createdPath), "utf8");
       assert.ok(newAdrContent.includes("status: accepted"));
       assert.ok(newAdrContent.includes("supersedes: 0002-merge-gate.md"));
       assert.ok(newAdrContent.includes("ratchet_id: ratchet-adr-0003"));
@@ -1242,7 +1269,7 @@ describe("ADR supersede protocol & future-runs-only Ratchet isolation", () => {
       if (conflictDraft.ok) {
         const conflictRes = applyRatchetToRepo({
           repoDir,
-          ratchet: conflictDraft.ratchets[0]!,
+          ratchet: assertDefined(conflictDraft.ratchets[0]),
         });
         assert.equal(conflictRes.ok, false);
         if (!conflictRes.ok) {
@@ -1251,7 +1278,7 @@ describe("ADR supersede protocol & future-runs-only Ratchet isolation", () => {
       }
 
       // Applying non-ADR Ratchet appends idempotently to GLOSSARY.md
-      const glossaryRatchet = drafted.ratchets[1]!;
+      const glossaryRatchet = assertDefined(drafted.ratchets[1]);
       const glossFirst = applyRatchetToRepo({ repoDir, ratchet: glossaryRatchet });
       assert.equal(glossFirst.ok, true);
       if (glossFirst.ok) {
@@ -1330,7 +1357,7 @@ describe("ADR supersede protocol & future-runs-only Ratchet isolation", () => {
       });
       assert.equal(drafted.ok, true);
       if (!drafted.ok) return;
-      const ratchet = drafted.ratchets[0]!;
+      const ratchet = assertDefined(drafted.ratchets[0]);
 
       // First retry after mid-write crash MUST repair old ADR and return changed: true
       const recovered = applyRatchetToRepo({ repoDir, ratchet });
@@ -1404,7 +1431,7 @@ describe("ADR supersede protocol & future-runs-only Ratchet isolation", () => {
     });
     assert.equal(drafted.ok, true);
     if (!drafted.ok) return;
-    const ratchet = drafted.ratchets[0]!;
+    const ratchet = assertDefined(drafted.ratchets[0]);
 
     // In-flight run frozen BEFORE Ratchet -> strictly unaffected
     assert.equal(
@@ -1496,14 +1523,12 @@ describe("CLI dispatcher (src/cli.ts)", () => {
     const origStderrWrite = process.stderr.write.bind(process.stderr);
     let capturedDefaultOut = "";
     let capturedDefaultErr = "";
-    process.stdout.write = ((chunk: string | Uint8Array) => {
-      capturedDefaultOut += String(chunk);
-      return true;
-    }) as typeof process.stdout.write;
-    process.stderr.write = ((chunk: string | Uint8Array) => {
-      capturedDefaultErr += String(chunk);
-      return true;
-    }) as typeof process.stderr.write;
+    process.stdout.write = createWriteCapture((text) => {
+      capturedDefaultOut += text;
+    });
+    process.stderr.write = createWriteCapture((text) => {
+      capturedDefaultErr += text;
+    });
     try {
       const defHelp = await runCli(["help"]);
       assert.equal(defHelp.exitCode, 0);
@@ -1568,8 +1593,9 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       assert.equal(res.exitCode, 0);
       assert.equal(existsSync(globalPath), true);
       assert.equal(existsSync(repoPath), true);
-      const parsed = JSON.parse(cap.getStdout()) as { ok: boolean; detectedClis: unknown[] };
+      const parsed = parseJsonRecord(cap.getStdout());
       assert.equal(parsed.ok, true);
+      assert.ok(Array.isArray(parsed.detectedClis));
       assert.equal(parsed.detectedClis.length, 2);
 
       // Text mode without override
@@ -1712,7 +1738,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         digestByRunCap.io,
       );
       assert.equal(digestByRunRes.exitCode, 0);
-      const digestJson = JSON.parse(digestByRunCap.getStdout()) as { runId: string };
+      const digestJson = parseJsonRecord(digestByRunCap.getStdout());
       assert.equal(digestJson.runId, "run-cli-1");
 
       const retroCap = createCapturedIo();
@@ -1729,7 +1755,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         retroJsonCap.io,
       );
       assert.equal(retroJsonRes.exitCode, 0);
-      const retroJson = JSON.parse(retroJsonCap.getStdout()) as { specId: string };
+      const retroJson = parseJsonRecord(retroJsonCap.getStdout());
       assert.equal(retroJson.specId, "spec-cli");
 
       const retroMissingCap = createCapturedIo();
@@ -1791,10 +1817,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         syncRepeatCap.io,
       );
       assert.equal(syncRepeatRes.exitCode, 0);
-      const syncJson = JSON.parse(syncRepeatCap.getStdout()) as {
-        changed: boolean;
-        hosts: string[];
-      };
+      const syncJson = parseJsonRecord(syncRepeatCap.getStdout());
       assert.equal(syncJson.changed, false);
       assert.deepEqual(syncJson.hosts, ["claude-code", "cursor"]);
 
@@ -1901,7 +1924,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         mgJsonCap.io,
       );
       assert.equal(mgJsonRes.exitCode, 0);
-      const mgJson = JSON.parse(mgJsonCap.getStdout()) as { allowed: boolean; leaseEpoch: number };
+      const mgJson = parseJsonRecord(mgJsonCap.getStdout());
       assert.equal(mgJson.allowed, true);
       assert.equal(mgJson.leaseEpoch, 1);
 
@@ -1937,7 +1960,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       );
       assert.equal(mgBreakerRes.exitCode, 1);
       assert.equal(
-        (JSON.parse(mgBreakerCap.getStdout()) as { code: string }).code,
+        parseJsonRecord(mgBreakerCap.getStdout()).code,
         "circuit_breaker_active",
       );
 
@@ -2099,11 +2122,9 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         inspectJsonCap.io,
       );
       assert.equal(inspectJsonRes.exitCode, 0);
-      const inspected = JSON.parse(inspectJsonCap.getStdout()) as {
-        leaseEpoch: number;
-        coordinator: { holderId: string; tier: string };
-      };
+      const inspected = parseJsonRecord(inspectJsonCap.getStdout());
       assert.equal(inspected.leaseEpoch, 1);
+      assert.ok(isPlainRecord(inspected.coordinator));
       assert.equal(inspected.coordinator.holderId, "coord-primary");
       assert.equal(inspected.coordinator.tier, "primary");
 
@@ -2143,11 +2164,9 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         bumpCap.io,
       );
       assert.equal(bumpRes.exitCode, 0);
-      const bumped = JSON.parse(bumpCap.getStdout()) as {
-        leaseEpoch: number;
-        coordinator: { holderId: string; tier: string };
-      };
+      const bumped = parseJsonRecord(bumpCap.getStdout());
       assert.equal(bumped.leaseEpoch, 2);
+      assert.ok(isPlainRecord(bumped.coordinator));
       assert.equal(bumped.coordinator.holderId, "coord-secondary");
       assert.equal(bumped.coordinator.tier, "secondary");
 
@@ -2352,7 +2371,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       );
       assert.equal(softJsonRes.exitCode, 0);
       assert.equal(
-        (JSON.parse(softJsonCap.getStdout()) as { status: string }).status,
+        parseJsonRecord(softJsonCap.getStdout()).status,
         "soft_warning",
       );
 
@@ -2383,7 +2402,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       );
       assert.equal(hardJsonRes.exitCode, 1);
       assert.equal(
-        (JSON.parse(hardJsonCap.getStdout()) as { status: string }).status,
+        parseJsonRecord(hardJsonCap.getStdout()).status,
         "hard_exhausted",
       );
 
@@ -2498,15 +2517,13 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
         assert.ok(!content.includes("ghp_"), `Unredacted token found in ${fileName}`);
       }
 
-      const retroOutputs = JSON.parse(
+      const retroOutputs = parseJsonRecord(
         readFileSync(join(outputDir, "retro-outputs.json"), "utf8"),
-      ) as {
-        strictPathSeparation: boolean;
-        codeCorrectionTickets: unknown[];
-        governanceRatchets: unknown[];
-      };
+      );
       assert.equal(retroOutputs.strictPathSeparation, true);
+      assert.ok(Array.isArray(retroOutputs.codeCorrectionTickets));
       assert.equal(retroOutputs.codeCorrectionTickets.length, 1);
+      assert.ok(Array.isArray(retroOutputs.governanceRatchets));
       assert.equal(retroOutputs.governanceRatchets.length, 1);
 
       const implStage = report.stages.find((s) => s.stage === "implementation");
@@ -3356,14 +3373,20 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       assert.equal(brandNew.ok, true);
       if (!brandNew.ok) return;
 
-      const firstRes = applyRatchetToRepo({ repoDir, ratchet: brandNew.ratchets[0]! });
+      const firstRatchet = assertDefined(brandNew.ratchets[0]);
+      const docRatchet = assertDefined(brandNew.ratchets[1]);
+      const missingAdrRatchet = assertDefined(brandNew.ratchets[2]);
+      const badAdrPathRatchet = assertDefined(brandNew.ratchets[3]);
+      const noFmRatchet = assertDefined(brandNew.ratchets[4]);
+
+      const firstRes = applyRatchetToRepo({ repoDir, ratchet: firstRatchet });
       assert.equal(firstRes.ok, true);
       if (firstRes.ok) {
         assert.equal(firstRes.changed, true);
         assert.equal(firstRes.newAdrFilename, "0001-ratchet-adr.md");
       }
       // Repeat without supersedesAdr is idempotent
-      const firstRepeat = applyRatchetToRepo({ repoDir, ratchet: brandNew.ratchets[0]! });
+      const firstRepeat = applyRatchetToRepo({ repoDir, ratchet: firstRatchet });
       assert.equal(firstRepeat.ok, true);
       if (firstRepeat.ok) {
         assert.equal(firstRepeat.changed, false);
@@ -3371,23 +3394,23 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       }
 
       // Non-ADR creates brand-new nested document cleanly
-      const docRes = applyRatchetToRepo({ repoDir, ratchet: brandNew.ratchets[1]! });
+      const docRes = applyRatchetToRepo({ repoDir, ratchet: docRatchet });
       assert.equal(docRes.ok, true);
       if (docRes.ok) {
         assert.equal(docRes.changed, true);
-        const content = readFileSync(docRes.updatedPath!, "utf8");
+        const content = readFileSync(assertDefined(docRes.updatedPath), "utf8");
         assert.ok(content.startsWith("<!-- linear-mode:ratchet-id=ratchet-new-doc -->"));
       }
 
       // Missing ADR -> adr_not_found
-      const missingAdr = applyRatchetToRepo({ repoDir, ratchet: brandNew.ratchets[2]! });
+      const missingAdr = applyRatchetToRepo({ repoDir, ratchet: missingAdrRatchet });
       assert.equal(missingAdr.ok, false);
       if (!missingAdr.ok) {
         assert.equal(missingAdr.code, "adr_not_found");
       }
 
       // Path traversal in supersedesAdr -> invalid_target_path
-      const badAdrPath = applyRatchetToRepo({ repoDir, ratchet: brandNew.ratchets[3]! });
+      const badAdrPath = applyRatchetToRepo({ repoDir, ratchet: badAdrPathRatchet });
       assert.equal(badAdrPath.ok, false);
       if (!badAdrPath.ok) {
         assert.equal(badAdrPath.code, "invalid_target_path");
@@ -3395,7 +3418,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
 
       // ADR without frontmatter -> adr_not_accepted
       writeFileSync(join(repoDir, "docs", "adr", "0002-no-fm.md"), "# No Frontmatter\n", "utf8");
-      const noFm = applyRatchetToRepo({ repoDir, ratchet: brandNew.ratchets[4]! });
+      const noFm = applyRatchetToRepo({ repoDir, ratchet: noFmRatchet });
       assert.equal(noFm.ok, false);
       if (!noFm.ok) {
         assert.equal(noFm.code, "adr_not_accepted");
@@ -3404,7 +3427,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       // Document ratchet with forced unsafe targetPath -> invalid_target_path
       const unsafeDoc = applyRatchetToRepo({
         repoDir,
-        ratchet: { ...brandNew.ratchets[1]!, targetPath: "../escape.md" },
+        ratchet: { ...docRatchet, targetPath: "../escape.md" },
       });
       assert.equal(unsafeDoc.ok, false);
       if (!unsafeDoc.ok) {
@@ -3480,17 +3503,20 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
         const defaultProbeCap = createCapturedIo();
         const defaultProbeRes = await runCli(["setup", "--json"], defaultProbeCap.io);
         assert.equal(defaultProbeRes.exitCode, 0);
-        const defaultSetupJson = JSON.parse(defaultProbeCap.getStdout()) as {
-          ok: boolean;
-          detectedClis: readonly { cli: string; path: string; version?: string }[];
-        };
+        const defaultSetupJson = parseJsonRecord(defaultProbeCap.getStdout());
         assert.equal(defaultSetupJson.ok, true);
+        assert.ok(Array.isArray(defaultSetupJson.detectedClis));
         assert.deepEqual(
-          defaultSetupJson.detectedClis.map((c) => ({
-            cli: c.cli,
-            path: c.path,
-            version: c.version,
-          })),
+          defaultSetupJson.detectedClis.map((c: unknown) => {
+            if (!isPlainRecord(c)) {
+              throw new Error("Expected detected CLI record");
+            }
+            return {
+              cli: c.cli,
+              path: c.path,
+              version: c.version,
+            };
+          }),
           [{ cli: "codex", path: fakeCodexPath, version: "codex 9.9.9-test" }],
         );
 
@@ -3514,15 +3540,15 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
         encoding: "utf8",
         env: { ...process.env, PATH: `${fakeBinDir}:${whichOnlyBin}` },
       });
-      const binSetupJson = JSON.parse(binSetupOut) as {
-        ok: boolean;
-        detectedClis: readonly { cli: string; path: string; version?: string }[];
-      };
+      const binSetupJson = parseJsonRecord(binSetupOut);
       assert.equal(binSetupJson.ok, true);
+      assert.ok(Array.isArray(binSetupJson.detectedClis));
       assert.equal(binSetupJson.detectedClis.length, 1);
-      assert.equal(binSetupJson.detectedClis[0]?.cli, "codex");
-      assert.equal(binSetupJson.detectedClis[0]?.path, fakeCodexPath);
-      assert.equal(binSetupJson.detectedClis[0]?.version, "codex 9.9.9-test");
+      const firstDetected = binSetupJson.detectedClis[0];
+      assert.ok(isPlainRecord(firstDetected));
+      assert.equal(firstDetected.cli, "codex");
+      assert.equal(firstDetected.path, fakeCodexPath);
+      assert.equal(firstDetected.version, "codex 9.9.9-test");
 
       // Preflight blocked with default probes + omitted io.cwd/io.env + explicit --repo-dir -> exit 1 (100% local, no network)
       const blockedCap = createCapturedIo({
@@ -3560,14 +3586,15 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
         blockedCap.io,
       );
       assert.equal(blockedRes.exitCode, 1);
-      const blockedReport = JSON.parse(blockedCap.getStdout()) as {
-        status: string;
-        baseBranch: string;
-        findings: readonly { code: string }[];
-      };
+      const blockedReport = parseJsonRecord(blockedCap.getStdout());
       assert.equal(blockedReport.status, "blocked");
       assert.equal(blockedReport.baseBranch, "develop");
-      assert.ok(blockedReport.findings.some((f) => f.code === "missing_base_branch"));
+      assert.ok(Array.isArray(blockedReport.findings));
+      assert.ok(
+        blockedReport.findings.some(
+          (f: unknown) => isPlainRecord(f) && f.code === "missing_base_branch",
+        ),
+      );
 
       // Preflight using io.cwd fallback when --repo-dir is omitted (still 100% local)
       const cwdFallbackCap = createCapturedIo({
@@ -3599,11 +3626,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
         cwdFallbackCap.io,
       );
       assert.equal(cwdFallbackRes.exitCode, 1);
-      const cwdFallbackReport = JSON.parse(cwdFallbackCap.getStdout()) as {
-        status: string;
-        baseBranch: string;
-        baseSha?: string;
-      };
+      const cwdFallbackReport = parseJsonRecord(cwdFallbackCap.getStdout());
       assert.equal(cwdFallbackReport.status, "blocked");
       assert.equal(cwdFallbackReport.baseBranch, "main");
       assert.equal(cwdFallbackReport.baseSha, gitRepo.headSha());

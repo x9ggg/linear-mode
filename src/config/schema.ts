@@ -18,6 +18,9 @@ import type {
   SingleRoleName,
   ValidationIssue,
 } from "../domain/types.ts";
+import { isPlainRecord } from "../state/checkpoint.ts";
+
+export { isPlainRecord };
 
 const SINGLE_ROLES: readonly SingleRoleName[] = [
   "Coordinator",
@@ -70,10 +73,6 @@ export const DEFAULT_EXECUTION_CONFIG: ResolvedExecutionConfig = {
   maxParallelTickets: 1,
   serializeVerification: false,
 };
-
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 export function canonicalizeJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {

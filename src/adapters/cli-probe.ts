@@ -21,7 +21,7 @@ export interface CliMetadata {
   readonly defaultModel: string;
 }
 
-export const KNOWN_AGENT_CLI_METADATA: Readonly<
+const KNOWN_AGENT_CLI_METADATA: Readonly<
   Record<KnownAgentCli, CliMetadata>
 > = {
   claude: { vendor: "anthropic", defaultModel: "claude-opus-4-6" },
@@ -35,7 +35,11 @@ export const KNOWN_AGENT_CLI_METADATA: Readonly<
   pi: { vendor: "pi", defaultModel: "auto" },
 };
 
-export const DEFAULT_CLI_CANDIDATES: readonly KnownAgentCli[] = [
+const KNOWN_AGENT_CLI_METADATA_MAP: ReadonlyMap<string, CliMetadata> = new Map(
+  Object.entries(KNOWN_AGENT_CLI_METADATA),
+);
+
+const DEFAULT_CLI_CANDIDATES: readonly KnownAgentCli[] = [
   "claude",
   "codex",
   "gemini",
@@ -60,14 +64,10 @@ const MODEL_VENDOR_PREFIXES: readonly (readonly [string, string])[] = [
 ];
 
 export function getCliMetadata(cli: string): CliMetadata | undefined {
-  const key = cli.trim().toLowerCase();
-  if (Object.hasOwn(KNOWN_AGENT_CLI_METADATA, key)) {
-    return KNOWN_AGENT_CLI_METADATA[key as KnownAgentCli];
-  }
-  return undefined;
+  return KNOWN_AGENT_CLI_METADATA_MAP.get(cli.trim().toLowerCase());
 }
 
-export function inferVendorForModel(model: string): string | undefined {
+function inferVendorForModel(model: string): string | undefined {
   const normalized = model.trim().toLowerCase();
   for (const [prefix, vendor] of MODEL_VENDOR_PREFIXES) {
     if (normalized.startsWith(prefix)) {

@@ -2270,6 +2270,47 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       assert.equal(stillQueuedExplicitZeroSleep.status, "queued");
       assert.deepEqual<number[]>(zeroSleeps, []);
 
+      // Without custom sleep, pollIntervalMs > 0 actually pauses via default timer sleep
+      const defaultSleepStart = Date.now();
+      const stillQueuedDefaultRealSleep = await reconcileRemoteMerge({
+        runId: fixture.runId,
+        ticketId: fixture.ticketId,
+        prNumber: pr.number,
+        expectedBaseBranch: "main",
+        remote: remote.adapter,
+        maxPolls: 2,
+        pollIntervalMs: 15,
+      });
+      assert.equal(stillQueuedDefaultRealSleep.status, "queued");
+      assert.ok(Date.now() - defaultSleepStart >= 10);
+
+      // Invalid maxPolls / pollIntervalMs rejected at boundary
+      await assert.rejects(
+        () =>
+          reconcileRemoteMerge({
+            runId: fixture.runId,
+            ticketId: fixture.ticketId,
+            prNumber: pr.number,
+            expectedBaseBranch: "main",
+            remote: remote.adapter,
+            maxPolls: Number.NaN,
+          }),
+        RangeError,
+      );
+      await assert.rejects(
+        () =>
+          reconcileRemoteMerge({
+            runId: fixture.runId,
+            ticketId: fixture.ticketId,
+            prNumber: pr.number,
+            expectedBaseBranch: "main",
+            remote: remote.adapter,
+            maxPolls: 1,
+            pollIntervalMs: -5,
+          }),
+        RangeError,
+      );
+
       // Once Merge Queue lands the PR -> MERGED unlocks downstream and settles pending intent!
       const landedSha = "fffffff111111122222223333333444444455555";
       gh.completeMergeQueue(pr.number, landedSha);

@@ -9,16 +9,18 @@ import type {
 } from "../../preflight/probe.ts";
 import { isPlainRecord } from "../../state/checkpoint.ts";
 import {
+  firstStringField,
+  parseJsonSafe,
+  walkRecordPath,
+} from "./json-helpers.ts";
+import {
   buildCommandOptions,
   createSpawnLiveRunner,
   DEFAULT_LIVE_COMMAND_TIMEOUT_MS,
-  firstStringField,
   type LiveCommandOptions,
   type LiveCommandResult,
   type LiveCommandRunner,
-  parseJsonSafe,
   summarizeCommandFailure,
-  walkRecordPath,
 } from "./runner.ts";
 
 const CLEANUP_TIMEOUT_MS = 3_000;

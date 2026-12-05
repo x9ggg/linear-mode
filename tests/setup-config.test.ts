@@ -17,14 +17,9 @@ import {
 } from "../src/adapters/cli-probe.ts";
 import {
   renderHostAdapterFiles,
-  serializeCanonicalJson as hostSyncSerializeCanonicalJson,
   SUPPORTED_HOSTS as HOST_SYNC_SUPPORTED_HOSTS,
 } from "../src/adapters/host-sync.ts";
-import {
-  canonicalizeJsonValue,
-  parseConfig as schemaParseConfig,
-  serializeCanonicalJson as schemaSerializeCanonicalJson,
-} from "../src/config/schema.ts";
+import { canonicalizeJsonValue } from "../src/config/schema.ts";
 import {
   buildDefaultConfigFromClis,
   DEFAULT_EXECUTION_CONFIG,
@@ -37,7 +32,7 @@ import {
   resolveExecutionConfig,
   runSetupLinearMode,
   saveConfigIdempotent,
-  serializeCanonicalJson as setupSerializeCanonicalJson,
+  serializeCanonicalJson,
 } from "../src/config/setup.ts";
 import {
   type LinearModeConfig,
@@ -248,44 +243,37 @@ describe("Real CLI probe, setup defaults, host-sync decoupling, and router I/O s
     }
   });
 
-  it("keeps host-sync circular-import-free and shares SUPPORTED_HOSTS from domain/types.ts", () => {
-    const hostSyncSource = readFileSync(
-      join(process.cwd(), "src/adapters/host-sync.ts"),
-      "utf8",
-    );
-    const schemaSource = readFileSync(
-      join(process.cwd(), "src/config/schema.ts"),
-      "utf8",
-    );
-    assert.equal(
-      hostSyncSource.includes("../config/setup.ts"),
-      false,
-      "src/adapters/host-sync.ts must not import ../config/setup.ts",
-    );
-    assert.equal(
-      hostSyncSource.includes("../config/schema.ts"),
-      true,
-      "src/adapters/host-sync.ts must import shared validation & JSON serializer from ../config/schema.ts",
-    );
-    assert.equal(
-      schemaSource.includes("./setup.ts") ||
-        schemaSource.includes("../adapters/host-sync.ts"),
-      false,
-      "src/config/schema.ts must remain a neutral zero-cycle module",
-    );
-    assert.equal(parseConfig, schemaParseConfig);
-    assert.equal(setupSerializeCanonicalJson, schemaSerializeCanonicalJson);
-    assert.equal(hostSyncSerializeCanonicalJson, schemaSerializeCanonicalJson);
+  it("enforces full config validation and canonical JSON determinism through host-sync for all supported hosts", () => {
+    assert.deepEqual(HOST_SYNC_SUPPORTED_HOSTS, SUPPORTED_HOSTS);
     assert.deepEqual(
       canonicalizeJsonValue({ b: 2, a: [{ z: 1, y: undefined, x: 3 }] }),
       { a: [{ x: 3, z: 1 }], b: 2 },
     );
-    assert.deepEqual(HOST_SYNC_SUPPORTED_HOSTS, SUPPORTED_HOSTS);
+    assert.equal(
+      serializeCanonicalJson({ b: 2, a: 1 }),
+      '{\n  "a": 1,\n  "b": 2\n}\n',
+    );
     const rendered = renderHostAdapterFiles({
       config: makeValidConfig(),
-      hosts: ["claude-code"],
+      hosts: [...SUPPORTED_HOSTS],
     });
-    assert.equal(rendered.length, 2);
+    assert.equal(rendered.length, 6);
+    const badSeatConfig = makeValidConfig();
+    const firstSeat = badSeatConfig.roles.Reviewer[0];
+    assert.ok(firstSeat !== undefined);
+    const invalidCfg: LinearModeConfig = {
+      ...badSeatConfig,
+      roles: {
+        ...badSeatConfig.roles,
+        Reviewer: [firstSeat, firstSeat],
+      },
+    };
+    assert.throws(() =>
+      renderHostAdapterFiles({
+        config: invalidCfg,
+        hosts: ["claude-code"],
+      }),
+    );
   });
 
   it("propagates OS I/O errors from loadPersistedPlaybookRoutes instead of masking them as corrupt JSON", () => {

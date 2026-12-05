@@ -111,7 +111,7 @@ import {
   RunPausedError,
 } from "../state/intents.ts";
 
-export const UB_MODE_QUALITY_TOOLS = ["crapper", "dryer", "mutator"] as const;
+const UB_MODE_QUALITY_TOOLS = ["crapper", "dryer", "mutator"] as const;
 export type UbModeQualityTool = (typeof UB_MODE_QUALITY_TOOLS)[number];
 
 const TOOL_GUIDANCE: Readonly<
@@ -372,8 +372,6 @@ export type RunSingleTicketLoopOptions = RunSingleTicketLoopBaseOptions &
         readonly transport?: HerdrPatmatTransport;
       }
   );
-
-export type SingleTicketLoopOptions = RunSingleTicketLoopOptions;
 
 interface SingleTicketHaltedResultBase {
   readonly ticketId: string;
@@ -1288,7 +1286,6 @@ function buildSyntheticHealthObservation(
     cli: tier.cli,
     state: timedOut ? "unknown" : "blocked",
     paneOutput: failure.reason,
-    cliStderr: failure.reason,
     elapsedSinceLastProgressMs: timedOut ? turnTimeoutMs : 0,
     turnTimeoutMs,
   };

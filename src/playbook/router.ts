@@ -12,7 +12,7 @@ import {
   writeJsonAtomic,
 } from "../state/checkpoint.ts";
 
-export const PLAYBOOK_KINDS: readonly PlaybookKind[] = [
+const PLAYBOOK_KINDS: readonly PlaybookKind[] = [
   "feature",
   "bug-fix",
   "refactoring",

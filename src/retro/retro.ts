@@ -38,9 +38,9 @@ import {
   type RunStatePaths,
 } from "../state/paths.ts";
 
-export const AUDIT_DIGEST_FILENAME = "audit-digest.json";
+const AUDIT_DIGEST_FILENAME = "audit-digest.json";
 
-export const RATCHET_TARGETS = [
+const RATCHET_TARGETS = [
   "glossary",
   "adr",
   "standard_or_test",
@@ -1372,8 +1372,8 @@ function nextAdrNumber(adrDir: string): string {
   let maxNumber = 0;
   for (const name of readdirSync(adrDir)) {
     const match = ADR_FILE_PATTERN.exec(name);
-    if (match !== null) {
-      maxNumber = Math.max(maxNumber, Number(match[1]!));
+    if (match?.[1] !== undefined) {
+      maxNumber = Math.max(maxNumber, Number(match[1]));
     }
   }
   return String(maxNumber + 1).padStart(4, "0");
@@ -1432,20 +1432,33 @@ function renderNewAdrMarkdown(
   );
 }
 
+function parseAdrFrontmatter(
+  content: string,
+): { readonly frontmatter: string; readonly body: string } | undefined {
+  const match = FRONTMATTER_PATTERN.exec(content);
+  if (match === null) {
+    return undefined;
+  }
+  return {
+    frontmatter: match[1] ?? "",
+    body: match[2] ?? "",
+  };
+}
+
 function supersedeAdrFrontmatter(
   content: string,
   newAdrFilename: string,
 ):
   | { readonly ok: true; readonly updated: string }
   | { readonly ok: false; readonly reason: string } {
-  const match = FRONTMATTER_PATTERN.exec(content);
-  if (match === null) {
+  const parsed = parseAdrFrontmatter(content);
+  if (parsed === undefined) {
     return {
       ok: false,
       reason: "Existing ADR does not contain YAML frontmatter with status: accepted",
     };
   }
-  const updatedLines = match[1]!
+  const updatedLines = parsed.frontmatter
     .split(/\r?\n/)
     .filter((line) => !/^superseded_by:/i.test(line.trim()));
   const statusIndex = updatedLines.findIndex((line) =>
@@ -1465,7 +1478,7 @@ function supersedeAdrFrontmatter(
   );
   return {
     ok: true,
-    updated: `---\n${updatedLines.join("\n")}\n---\n${match[2]!}`,
+    updated: `---\n${updatedLines.join("\n")}\n---\n${parsed.body}`,
   };
 }
 
@@ -1573,11 +1586,11 @@ function writeNewAdrWithOptionalSupersede(
 }
 
 function isAdrSupersededBy(content: string, newAdrFilename: string): boolean {
-  const match = FRONTMATTER_PATTERN.exec(content);
-  if (match === null) {
+  const parsed = parseAdrFrontmatter(content);
+  if (parsed === undefined) {
     return false;
   }
-  const lines = match[1]!.split(/\r?\n/).map((line) => line.trim());
+  const lines = parsed.frontmatter.split(/\r?\n/).map((line) => line.trim());
   return (
     lines.some((line) => /^status:\s*superseded$/i.test(line)) &&
     lines.includes(`superseded_by: ${newAdrFilename}`)

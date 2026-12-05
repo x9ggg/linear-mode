@@ -39,7 +39,7 @@ export interface RunStatePaths {
   readonly evidenceDir: string;
 }
 
-export function validateRunId(runId: string): string {
+function validateRunId(runId: string): string {
   if (!SAFE_RUN_ID_PATTERN.test(runId) || runId.includes("..")) {
     throw new StatePathError(
       "invalid_run_id",

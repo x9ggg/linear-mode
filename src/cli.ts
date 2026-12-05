@@ -1,4 +1,5 @@
 import { handleAuditDigest } from "./cli/audit-digest-cli.ts";
+import { handleCheckpoint } from "./cli/checkpoint-cli.ts";
 import {
   type CliIo,
   type CliPreflightDeps,
@@ -7,16 +8,12 @@ import {
   HELP_TOKENS,
   parseFlags,
 } from "./cli/flags.ts";
-import {
-  formatCliHelp,
-  handleCheckpoint,
-  handleRetro,
-  handleSetup,
-  handleSyncHosts,
-} from "./cli/handlers.ts";
 import { handleHealth } from "./cli/health-cli.ts";
+import { formatCliHelp } from "./cli/help.ts";
 import { handleMergeGate } from "./cli/merge-gate-cli.ts";
 import { handlePreflight } from "./cli/preflight-cli.ts";
+import { handleRetro } from "./cli/retro-cli.ts";
+import { handleSetup, handleSyncHosts } from "./cli/setup-cli.ts";
 
 export type { CliIo, CliPreflightDeps, CliResult };
 export { formatCliHelp };

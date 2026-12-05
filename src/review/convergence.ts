@@ -9,7 +9,7 @@ import {
 } from "../ledger/ledger.ts";
 
 export const DEFAULT_MAX_FIX_ROUNDS = 3;
-export const PREMISE_ATTACK_THRESHOLD = 2;
+const PREMISE_ATTACK_THRESHOLD = 2;
 
 const REVIEW_FOCUS_AREAS = [
   "spec_fit",

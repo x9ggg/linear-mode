@@ -11,7 +11,6 @@ import {
 } from "./checkpoint.ts";
 
 export type ExternalWriteKind = "create_issue" | "create_pr" | "merge_pr";
-export type IntentStatus = "pending" | "reconciled" | "committed" | "aborted";
 
 export interface CreateIssuePrecondition {
   readonly kind: "create_issue";

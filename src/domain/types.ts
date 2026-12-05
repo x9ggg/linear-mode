@@ -225,3 +225,37 @@ export type AgentLifecycleState =
   | "blocked"
   | "done"
   | "unknown";
+
+export const TRANSPORT_MODES = ["herdr-patmat", "host-native-subagent"] as const;
+export type TransportMode = (typeof TRANSPORT_MODES)[number];
+
+export const NATIVE_HOST_KINDS = [
+  "claude-code",
+  "cursor",
+  "agent-skills",
+  "generic",
+] as const;
+export type NativeHostKind = (typeof NATIVE_HOST_KINDS)[number];
+
+export const CAPABILITY_KEYS = [
+  "crossVendorBlindReview",
+  "readOnlySandbox",
+  "paneHardExhaustionTakeover",
+  "independentProcessCancel",
+  "worktreeIsolation",
+] as const;
+export type CapabilityKey = (typeof CAPABILITY_KEYS)[number];
+
+export const AUTO_MERGE_REQUIRED_CAPABILITIES = [
+  "crossVendorBlindReview",
+  "paneHardExhaustionTakeover",
+  "independentProcessCancel",
+] as const;
+export type AutoMergeRequiredCapability =
+  (typeof AUTO_MERGE_REQUIRED_CAPABILITIES)[number];
+
+export const REQUESTED_LANDING_MODES = [
+  "full_auto",
+  "candidate_pr_only",
+] as const;
+export type RequestedLandingMode = (typeof REQUESTED_LANDING_MODES)[number];

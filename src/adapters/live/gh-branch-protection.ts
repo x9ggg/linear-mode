@@ -5,16 +5,21 @@ import type {
   PreflightFinding,
 } from "../../preflight/probe.ts";
 import { isNonNegativeInteger, isPlainRecord } from "../../state/checkpoint.ts";
+import { parseJsonSafe } from "./json-helpers.ts";
 import {
   buildCommandOptions,
   createSpawnLiveRunner,
-  isValidRepoSlug,
   type LiveCommandOptions,
   type LiveCommandResult,
   type LiveCommandRunner,
-  parseJsonSafe,
   summarizeCommandFailure,
 } from "./runner.ts";
+
+const REPO_ID_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+export function isValidRepoSlug(repoId: string): boolean {
+  return REPO_ID_PATTERN.test(repoId) && !repoId.includes("..");
+}
 
 const UNPROTECTED_404_PATTERN = /\b404\b|branch not protected/i;
 const AUTH_FAILURE_PATTERN =

@@ -29,9 +29,9 @@ import {
   detectTransportMode,
   dispatchNativeSubagent,
   evaluateAutoMergeEligibility,
-  type FallbackHostKind,
   getAutoMergeLockoutReason,
   NativeFallbackValidationError,
+  type NativeHostKind,
   resolveCapabilityMatrixFromContext,
   routeCandidatePrForFallback,
   type NativeSubagentRequest,
@@ -774,7 +774,7 @@ describe("Non-Herdr environment detection & Startup Gate Capability Matrix", () 
     assert.equal(emptyDefault.transportMode, "host-native-subagent");
     assert.equal(emptyDefault.host, "generic");
 
-    const host: FallbackHostKind = "cursor";
+    const host: NativeHostKind = "cursor";
     const overrides: CapabilityOverrides = {
       crossVendorBlindReview: true,
       paneHardExhaustionTakeover: true,

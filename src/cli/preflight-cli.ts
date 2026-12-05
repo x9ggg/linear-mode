@@ -31,7 +31,7 @@ import {
   type CliResult,
   parseCsvList,
   type ParsedFlags,
-  parseNumberFlag,
+  parseIntegerFlagPair,
   resolveCwd,
   resolveEnv,
 } from "./flags.ts";
@@ -121,6 +121,14 @@ function parsePreflightArgs(
   if (!worktreeProbe.ok) {
     return worktreeProbe;
   }
+  const timeouts = parseIntegerFlagPair(
+    flags,
+    { name: "--ack-timeout-ms", fallback: 5000, min: 1 },
+    { name: "--reply-timeout-ms", fallback: 10000, min: 1 },
+  );
+  if (!timeouts.ok) {
+    return timeouts;
+  }
   const cliTransport =
     deps.cliTransport !== undefined
       ? deps.cliTransport
@@ -139,8 +147,8 @@ function parsePreflightArgs(
       worktreeParentProbe: worktreeProbe.probe,
       repoDir: repoDirFlag !== undefined ? repoDirFlag : resolveCwd(io),
       baseBranch: baseBranchFlag !== undefined ? baseBranchFlag : "main",
-      ackTimeoutMs: parseNumberFlag(flags, "--ack-timeout-ms", 5000),
-      replyTimeoutMs: parseNumberFlag(flags, "--reply-timeout-ms", 10000),
+      ackTimeoutMs: timeouts.first,
+      replyTimeoutMs: timeouts.second,
       deps,
       cliTransport,
     },

@@ -1,22 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
-  AUTO_MERGE_PREREQ_MAP,
   type AuditDigest,
-  BREAKER_SCOPE_MAP,
   buildAuditDigest,
-  CAPABILITY_KEY_MAP,
-  DEGRADATION_HOST_MAP,
-  EVIDENCE_STATUS_MAP,
   formatAuditDigestMarkdown,
-  HUMAN_QUEUE_CATEGORY_MAP,
-  LANDING_MODE_MAP,
   parseAuditDigest,
   parseBuildAuditDigestInput,
-  RISK_SEVERITY_MAP,
-  SPEC_STATUS_MAP,
-  TRANSPORT_MODE_MAP,
-  VERDICT_MAP,
 } from "../src/audit/digest.ts";
 import {
   HUMAN_QUEUE_LABEL,
@@ -381,49 +370,47 @@ describe("Unified AuditDigest schema parsers & canonical enum maps (src/audit/di
     markdown: "## Transport Mode & Degradation Summary",
   };
 
-  it("exports canonical enum maps covering every AuditDigest domain union", () => {
-    assert.deepEqual(
-      [...SPEC_STATUS_MAP.keys()],
-      ["open_awaiting_human", "open_halted", "closed_accepted"],
+  it("accepts every valid AuditDigest domain enum variant and rejects unknown enum values at the parser seam", () => {
+    const parsedInput = parseBuildAuditDigestInput({
+      ...validBaseInput,
+      degradation: validDegradation,
+    });
+    assert.equal(parsedInput.ok, true);
+    if (!parsedInput.ok) return;
+    const built = buildAuditDigest(parsedInput.value);
+    for (const status of ["open_awaiting_human", "open_halted", "closed_accepted"]) {
+      assert.equal(parseAuditDigest({ ...built, specStatus: status }).ok, true);
+    }
+    assert.equal(parseAuditDigest({ ...built, specStatus: "invalid_status" }).ok, false);
+
+    for (const host of ["herdr", "claude-code", "cursor", "agent-skills", "generic"]) {
+      const parsed = parseAuditDigest({
+        ...built,
+        degradation: { ...validDegradation, host },
+      });
+      assert.equal(parsed.ok, true);
+    }
+    assert.equal(
+      parseAuditDigest({
+        ...built,
+        degradation: { ...validDegradation, host: "unknown-host" },
+      }).ok,
+      false,
     );
-    assert.deepEqual([...VERDICT_MAP.keys()], ["PASS", "FAIL"]);
-    assert.deepEqual([...RISK_SEVERITY_MAP.keys()], ["low", "medium", "high"]);
-    assert.deepEqual([...EVIDENCE_STATUS_MAP.keys()], ["stale", "inaccessible"]);
-    assert.deepEqual(
-      [...BREAKER_SCOPE_MAP.keys()],
-      ["ticket", "cli_capability", "run"],
+    assert.equal(
+      parseAuditDigest({
+        ...built,
+        degradation: { ...validDegradation, transportMode: "ssh-tunnel" },
+      }).ok,
+      false,
     );
-    assert.deepEqual([...HUMAN_QUEUE_CATEGORY_MAP.keys()], [
-      "run_halted",
-      "circuit_breaker",
-      "cli_capability_blocked",
-      "inherent_human",
-      "acceptance_pending",
-    ]);
-    assert.deepEqual(
-      [...TRANSPORT_MODE_MAP.keys()],
-      ["herdr-patmat", "host-native-subagent"],
+    assert.equal(
+      parseAuditDigest({
+        ...built,
+        degradation: { ...validDegradation, effectiveLandingMode: "yolo" },
+      }).ok,
+      false,
     );
-    assert.deepEqual(
-      [...DEGRADATION_HOST_MAP.keys()],
-      ["herdr", "claude-code", "cursor", "agent-skills", "generic"],
-    );
-    assert.deepEqual(
-      [...LANDING_MODE_MAP.keys()],
-      ["full_auto", "candidate_pr_only"],
-    );
-    assert.deepEqual([...CAPABILITY_KEY_MAP.keys()], [
-      "crossVendorBlindReview",
-      "readOnlySandbox",
-      "paneHardExhaustionTakeover",
-      "independentProcessCancel",
-      "worktreeIsolation",
-    ]);
-    assert.deepEqual([...AUTO_MERGE_PREREQ_MAP.keys()], [
-      "crossVendorBlindReview",
-      "paneHardExhaustionTakeover",
-      "independentProcessCancel",
-    ]);
   });
 
   it("parses minimal and full BuildAuditDigestInput and round-trips through buildAuditDigest and parseAuditDigest", () => {

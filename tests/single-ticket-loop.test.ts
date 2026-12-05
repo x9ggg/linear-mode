@@ -6021,6 +6021,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             | "quota_error"
             | "timeout"
             | "app_429_error"
+            | "app_429_rate_limit_error"
             | "ordinary_error"
             | "delivery_unacked";
           readonly observeHealth?: Parameters<typeof runSingleTicketLoop>[0]["observeSubagentHealth"];
@@ -6094,6 +6095,15 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
                   timedOut: false,
                   state: "blocked",
                   error: "TypeError: cannot read properties of undefined in parser.ts",
+                };
+              }
+              if (opts.primaryMode === "app_429_rate_limit_error") {
+                return {
+                  completed: false,
+                  timedOut: false,
+                  state: "blocked",
+                  error:
+                    '[app] mock-server HTTP/1.1 429 {"type":"rate_limit_error","message":"rate limit reached"}',
                 };
               }
               return {
@@ -6315,6 +6325,20 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         assert.equal(syntheticApp429.result.code, "execution_failed");
       }
       assert.equal(syntheticApp429.observedTriggers.length, 0);
+
+      // 5b. App-log HTTP 429 containing "rate_limit_error" WITHOUT observeSubagentHealth must still be filtered (never bypass via cliStderr)
+      const syntheticApp429RateLimit = await runHealthScenario(
+        "run-health-synth-429-rl",
+        {
+          primaryMode: "app_429_rate_limit_error",
+          enableFallback: true,
+        },
+      );
+      assert.equal(syntheticApp429RateLimit.result.status, "circuit_breaker");
+      if (syntheticApp429RateLimit.result.status === "circuit_breaker") {
+        assert.equal(syntheticApp429RateLimit.result.code, "execution_failed");
+      }
+      assert.equal(syntheticApp429RateLimit.observedTriggers.length, 0);
 
       // 6. Ordinary execution_failed WITHOUT observeSubagentHealth synthesizes healthy and MUST NOT trigger false fallback
       const syntheticOrdinary = await runHealthScenario("run-health-synth-err", {

@@ -1,12 +1,14 @@
-import { join } from "node:path";
 import {
   buildAuditDigest,
   formatAuditDigestMarkdown,
   parseBuildAuditDigestInput,
 } from "../audit/digest.ts";
 import { isNonEmptyString } from "../ledger/ledger.ts";
-import { loadAuditDigestFile } from "../retro/retro.ts";
-import { writeJsonAtomic } from "../state/checkpoint.ts";
+import {
+  getAuditDigestPath,
+  loadAuditDigestFile,
+  saveAuditDigest,
+} from "../retro/retro.ts";
 import { resolveRunStatePaths } from "../state/paths.ts";
 import {
   type CliIo,
@@ -29,7 +31,7 @@ function persistBuiltAuditDigest(
   }
   try {
     const paths = resolveRunStatePaths({ runId, stateRoot });
-    writeJsonAtomic(join(paths.runDir, "audit-digest.json"), digest);
+    saveAuditDigest(paths, digest);
     return undefined;
   } catch (error) {
     return formatUnknownError(error);
@@ -89,7 +91,7 @@ function resolveAuditDigestPath(
     };
   }
   const paths = resolveRunStatePaths({ runId, stateRoot });
-  return { ok: true, digestPath: join(paths.runDir, "audit-digest.json") };
+  return { ok: true, digestPath: getAuditDigestPath(paths) };
 }
 
 export function handleAuditDigest(flags: ParsedFlags, io: CliIo): CliResult {

@@ -557,11 +557,14 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
             precondition: mergePr1,
             executeRemote() {
               gh.mergePr(pr1.number, { method: "squash", matchHeadCommit: "sha-pr1" });
-              const merged = gh.viewPr(pr1.number)!;
+              const merged = gh.viewPr(pr1.number);
+              if (!merged || !merged.mergeCommitSha) {
+                throw new Error("expected merged PR with mergeCommitSha");
+              }
               return {
                 kind: "merge_pr" as const,
                 prNumber: pr1.number,
-                mergeCommitSha: merged.mergeCommitSha!,
+                mergeCommitSha: merged.mergeCommitSha,
                 state: "MERGED" as const,
               };
             },

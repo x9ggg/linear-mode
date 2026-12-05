@@ -12,7 +12,11 @@ import type {
   PreflightWorktreeParentProbe,
 } from "../preflight/probe.ts";
 import type { GitCommandRunner } from "../resilience/handoff.ts";
-import { isPlainRecord, isPositiveInteger } from "../state/checkpoint.ts";
+import {
+  isPlainRecord,
+  isPositiveInteger,
+  type ModelTierLevel,
+} from "../state/checkpoint.ts";
 
 export interface CliPreflightDeps {
   readonly repoProbe?: PreflightRepoProbe;
@@ -34,6 +38,7 @@ export interface CliIo {
   readonly mergeGateRemote?: MergeGateRemoteAdapter;
   readonly runGit?: GitCommandRunner;
   readonly readTextFile?: (filePath: string) => string;
+  readonly sleep?: (ms: number) => Promise<void>;
 }
 
 export interface CliResult {
@@ -65,6 +70,11 @@ const BOOLEAN_FLAGS = new Set<string>([
 ]);
 
 export const HELP_TOKENS = new Set<string>(["help", "--help", "-h"]);
+
+export const TIER_LEVEL_MAP: ReadonlyMap<string, ModelTierLevel> = new Map([
+  ["primary", "primary"],
+  ["secondary", "secondary"],
+]);
 
 export function parseFlags(args: readonly string[]): ParseFlagsResult {
   const values = new Map<string, string>();
@@ -107,13 +117,55 @@ export function parseCsvList(raw: string): readonly string[] {
     .filter((entry) => entry !== "");
 }
 
-export function parseNumberFlag(
+export function parseIntegerFlag(
   flags: ParsedFlags,
   name: string,
   fallback: number,
-): number {
+  min: number,
+):
+  | { readonly ok: true; readonly value: number }
+  | { readonly ok: false; readonly error: string } {
   const raw = flags.values.get(name);
-  return raw !== undefined ? Number(raw) : fallback;
+  if (raw === undefined) {
+    return { ok: true, value: fallback };
+  }
+  const trimmed = raw.trim();
+  const parsed = /^-?\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    return {
+      ok: false,
+      error: `Invalid ${name} "${raw}": expected an integer >= ${min}`,
+    };
+  }
+  return { ok: true, value: parsed };
+}
+
+export function parseIntegerFlagPair(
+  flags: ParsedFlags,
+  first: { readonly name: string; readonly fallback: number; readonly min: number },
+  second: { readonly name: string; readonly fallback: number; readonly min: number },
+):
+  | { readonly ok: true; readonly first: number; readonly second: number }
+  | { readonly ok: false; readonly error: string } {
+  const firstRes = parseIntegerFlag(
+    flags,
+    first.name,
+    first.fallback,
+    first.min,
+  );
+  if (!firstRes.ok) {
+    return firstRes;
+  }
+  const secondRes = parseIntegerFlag(
+    flags,
+    second.name,
+    second.fallback,
+    second.min,
+  );
+  if (!secondRes.ok) {
+    return secondRes;
+  }
+  return { ok: true, first: firstRes.value, second: secondRes.value };
 }
 
 export function formatUnknownError(error: unknown): string {
@@ -233,6 +285,21 @@ export function expectStringItem(item: unknown, label: string): string {
     throw new Error(`${label} must be a non-empty string`);
   }
   return item;
+}
+
+export function optionalBooleanField(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+): boolean | undefined {
+  const value = record[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "boolean") {
+    throw new Error(`${label}.${key} must be a boolean when provided`);
+  }
+  return value;
 }
 
 export function expectPositiveIntField(

@@ -1,13 +1,20 @@
 import type {
-  AutoMergeRequiredCapability,
-  CapabilityKey,
   DegradedAuditSection,
-  NativeHostKind,
-  RequestedLandingMode,
   RoutedCandidatePrSummary,
-  TransportMode,
 } from "../dispatch/native-fallback.ts";
-import type { CircuitBreakerScope } from "../domain/types.ts";
+import {
+  AUTO_MERGE_REQUIRED_CAPABILITIES,
+  type AutoMergeRequiredCapability,
+  CAPABILITY_KEYS,
+  type CapabilityKey,
+  type CircuitBreakerScope,
+  NATIVE_HOST_KINDS,
+  type NativeHostKind,
+  REQUESTED_LANDING_MODES,
+  type RequestedLandingMode,
+  TRANSPORT_MODES,
+  type TransportMode,
+} from "../domain/types.ts";
 import {
   optionalRedactedField,
   optionalRedactedObject,
@@ -179,27 +186,27 @@ function buildEnumMap<T extends string>(
   );
 }
 
-export const SPEC_STATUS_MAP: ReadonlyMap<string, SpecLifecycleStatus> =
+const SPEC_STATUS_MAP: ReadonlyMap<string, SpecLifecycleStatus> =
   buildEnumMap<SpecLifecycleStatus>([
     "open_awaiting_human",
     "open_halted",
     "closed_accepted",
   ]);
 
-export const VERDICT_MAP: ReadonlyMap<string, "PASS" | "FAIL"> = buildEnumMap<
+const VERDICT_MAP: ReadonlyMap<string, "PASS" | "FAIL"> = buildEnumMap<
   "PASS" | "FAIL"
 >(["PASS", "FAIL"]);
 
-export const RISK_SEVERITY_MAP: ReadonlyMap<string, "low" | "medium" | "high"> =
+const RISK_SEVERITY_MAP: ReadonlyMap<string, "low" | "medium" | "high"> =
   buildEnumMap<"low" | "medium" | "high">(["low", "medium", "high"]);
 
-export const EVIDENCE_STATUS_MAP: ReadonlyMap<string, "stale" | "inaccessible"> =
+const EVIDENCE_STATUS_MAP: ReadonlyMap<string, "stale" | "inaccessible"> =
   buildEnumMap<"stale" | "inaccessible">(["stale", "inaccessible"]);
 
-export const BREAKER_SCOPE_MAP: ReadonlyMap<string, CircuitBreakerScope> =
+const BREAKER_SCOPE_MAP: ReadonlyMap<string, CircuitBreakerScope> =
   buildEnumMap<CircuitBreakerScope>(["ticket", "cli_capability", "run"]);
 
-export const HUMAN_QUEUE_CATEGORY_MAP: ReadonlyMap<string, HumanQueueCategory> =
+const HUMAN_QUEUE_CATEGORY_MAP: ReadonlyMap<string, HumanQueueCategory> =
   buildEnumMap<HumanQueueCategory>([
     "run_halted",
     "circuit_breaker",
@@ -208,40 +215,20 @@ export const HUMAN_QUEUE_CATEGORY_MAP: ReadonlyMap<string, HumanQueueCategory> =
     "acceptance_pending",
   ]);
 
-export const TRANSPORT_MODE_MAP: ReadonlyMap<string, TransportMode> =
-  buildEnumMap<TransportMode>(["herdr-patmat", "host-native-subagent"]);
+const TRANSPORT_MODE_MAP: ReadonlyMap<string, TransportMode> =
+  buildEnumMap<TransportMode>(TRANSPORT_MODES);
 
-export const DEGRADATION_HOST_MAP: ReadonlyMap<
-  string,
-  "herdr" | NativeHostKind
-> = buildEnumMap<"herdr" | NativeHostKind>([
-  "herdr",
-  "claude-code",
-  "cursor",
-  "agent-skills",
-  "generic",
-]);
+const DEGRADATION_HOST_MAP: ReadonlyMap<string, "herdr" | NativeHostKind> =
+  buildEnumMap<"herdr" | NativeHostKind>(["herdr", ...NATIVE_HOST_KINDS]);
 
-export const LANDING_MODE_MAP: ReadonlyMap<string, RequestedLandingMode> =
-  buildEnumMap<RequestedLandingMode>(["full_auto", "candidate_pr_only"]);
+const LANDING_MODE_MAP: ReadonlyMap<string, RequestedLandingMode> =
+  buildEnumMap<RequestedLandingMode>(REQUESTED_LANDING_MODES);
 
-export const CAPABILITY_KEY_MAP: ReadonlyMap<string, CapabilityKey> =
-  buildEnumMap<CapabilityKey>([
-    "crossVendorBlindReview",
-    "readOnlySandbox",
-    "paneHardExhaustionTakeover",
-    "independentProcessCancel",
-    "worktreeIsolation",
-  ]);
+const CAPABILITY_KEY_MAP: ReadonlyMap<string, CapabilityKey> =
+  buildEnumMap<CapabilityKey>(CAPABILITY_KEYS);
 
-export const AUTO_MERGE_PREREQ_MAP: ReadonlyMap<
-  string,
-  AutoMergeRequiredCapability
-> = buildEnumMap<AutoMergeRequiredCapability>([
-  "crossVendorBlindReview",
-  "paneHardExhaustionTakeover",
-  "independentProcessCancel",
-]);
+const AUTO_MERGE_PREREQ_MAP: ReadonlyMap<string, AutoMergeRequiredCapability> =
+  buildEnumMap<AutoMergeRequiredCapability>(AUTO_MERGE_REQUIRED_CAPABILITIES);
 
 interface DigestParseState {
   error: string | undefined;
@@ -813,7 +800,7 @@ const CATEGORY_PRIORITY: Readonly<Record<HumanQueueCategory, number>> = {
   acceptance_pending: 4,
 };
 
-export function sortHumanQueueByImpact(
+function sortHumanQueueByImpact(
   items: readonly HumanQueueItem[],
 ): readonly HumanQueueItem[] {
   return [...items].sort((a, b) => {
@@ -1138,7 +1125,7 @@ export function formatAuditDigestMarkdown(digest: AuditDigest): string {
   return redactSensitiveText(sections.join("\n\n"));
 }
 
-export function buildHerdrNotificationPayload(
+function buildHerdrNotificationPayload(
   digest: AuditDigest,
 ): HerdrNotificationPayload {
   if (digest.specStatus === "closed_accepted") {

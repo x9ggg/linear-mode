@@ -298,7 +298,7 @@ function unsafeArgSkipCount(
   return 0;
 }
 
-export function stripUnsafeReadOnlyArgs(
+function stripUnsafeReadOnlyArgs(
   args: readonly string[],
 ): readonly string[] {
   const safe: string[] = [];

@@ -2,13 +2,10 @@ import {
   spawnSync,
   type SpawnSyncOptionsWithStringEncoding,
 } from "node:child_process";
-import { isNonEmptyString } from "../../ledger/ledger.ts";
 import { redactSensitiveText } from "../../ledger/redaction.ts";
 import { isPlainRecord } from "../../state/checkpoint.ts";
 
 export const DEFAULT_LIVE_COMMAND_TIMEOUT_MS = 10_000;
-
-const REPO_ID_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 export interface LiveCommandOptions {
   readonly cwd?: string;
@@ -101,17 +98,6 @@ export function createSpawnLiveRunner(
     );
 }
 
-export function parseJsonSafe(
-  raw: string,
-): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
-  try {
-    const value: unknown = JSON.parse(raw);
-    return { ok: true, value };
-  } catch {
-    return { ok: false };
-  }
-}
-
 export function summarizeCommandFailure(result: LiveCommandResult): string {
   const detail = result.stderr.trim() || result.stdout.trim();
   const safeDetail = redactSensitiveText(detail);
@@ -135,40 +121,4 @@ export function buildCommandOptions(options: {
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.input !== undefined ? { input: options.input } : {}),
   };
-}
-
-export function isValidRepoSlug(repoId: string): boolean {
-  return REPO_ID_PATTERN.test(repoId) && !repoId.includes("..");
-}
-
-export function firstStringField(
-  records: readonly (Record<string, unknown> | undefined)[],
-  keys: readonly string[],
-): string | undefined {
-  for (const record of records) {
-    if (record === undefined) {
-      continue;
-    }
-    for (const key of keys) {
-      const value = record[key];
-      if (isNonEmptyString(value)) {
-        return value.trim();
-      }
-    }
-  }
-  return undefined;
-}
-
-export function walkRecordPath(
-  root: unknown,
-  path: readonly string[],
-): Record<string, unknown> | undefined {
-  let current: unknown = root;
-  for (const key of path) {
-    if (!isPlainRecord(current)) {
-      return undefined;
-    }
-    current = current[key];
-  }
-  return isPlainRecord(current) ? current : undefined;
 }

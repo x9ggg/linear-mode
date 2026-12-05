@@ -30,10 +30,12 @@ import {
   expectRecord,
   expectStringItem,
   formatUnknownError,
+  optionalBooleanField,
   optionalNonEmptyStringField,
   type ParsedFlags,
   readJsonArgFile,
   resolveStateRootFlag,
+  TIER_LEVEL_MAP,
 } from "./flags.ts";
 
 const ROLE_NAME_MAP: ReadonlyMap<string, RoleName> = new Map([
@@ -42,11 +44,6 @@ const ROLE_NAME_MAP: ReadonlyMap<string, RoleName> = new Map([
   ["Implementer", "Implementer"],
   ["Reviewer", "Reviewer"],
   ["Verifier", "Verifier"],
-]);
-
-const TIER_LEVEL_MAP: ReadonlyMap<string, ModelTierLevel> = new Map([
-  ["primary", "primary"],
-  ["secondary", "secondary"],
 ]);
 
 const ARTIFACT_KIND_MAP: ReadonlyMap<string, HandoffArtifactKind> = new Map([
@@ -97,6 +94,11 @@ function parseResumeTargetField(raw: unknown): HandoffResumeTarget {
       rec.headSha === null
         ? null
         : optionalNonEmptyStringField(rec, "headSha", "resumeTarget");
+    const hasUncommittedChanges = optionalBooleanField(
+      rec,
+      "hasUncommittedChanges",
+      "resumeTarget",
+    );
     return {
       kind: "workspace",
       workspaceRef: expectNonEmptyStringField(
@@ -106,6 +108,7 @@ function parseResumeTargetField(raw: unknown): HandoffResumeTarget {
       ),
       ...(branch !== undefined ? { branch } : {}),
       ...(headSha !== undefined ? { headSha } : {}),
+      ...(hasUncommittedChanges !== undefined ? { hasUncommittedChanges } : {}),
     };
   }
   throw new Error(`Invalid resumeTarget.kind: "${String(rec.kind)}"`);
@@ -118,6 +121,11 @@ function parseWriterIsolationField(raw: unknown): WriterIsolationEvidence {
     "workspaceDir",
     "writerIsolation",
   );
+  const isolatedWorkspaceDir = optionalNonEmptyStringField(
+    rec,
+    "isolatedWorkspaceDir",
+    "writerIsolation",
+  );
   return {
     method: expectMappedEnum(
       rec,
@@ -128,6 +136,7 @@ function parseWriterIsolationField(raw: unknown): WriterIsolationEvidence {
     targetRef: expectNonEmptyStringField(rec, "targetRef", "writerIsolation"),
     isolatedAt: expectNonEmptyStringField(rec, "isolatedAt", "writerIsolation"),
     ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+    ...(isolatedWorkspaceDir !== undefined ? { isolatedWorkspaceDir } : {}),
   };
 }
 
@@ -195,20 +204,45 @@ function parseOptionalHardHandoffFields(rec: Record<string, unknown>): {
   };
 }
 
+function resolveOptionalWorkspaceDirFlag(
+  flags: ParsedFlags,
+  flagName: string,
+  rec: Record<string, unknown>,
+  fieldName: string,
+): string | undefined {
+  const fromFlag = flags.values.get(flagName);
+  if (fromFlag !== undefined) {
+    if (!isNonEmptyString(fromFlag)) {
+      throw new Error(`${flagName} must be a non-empty string`);
+    }
+    return fromFlag;
+  }
+  return optionalNonEmptyStringField(rec, fieldName, "handoff");
+}
+
 function synthesizeHardHandoffFromRecord(
   rec: Record<string, unknown>,
   flags: ParsedFlags,
   io: CliIo,
 ): HandoffPackage {
   const stateRoot = resolveStateRootFlag(flags, io);
-  const workspaceDir =
-    flags.values.get("--workspace-dir") ??
-    optionalNonEmptyStringField(rec, "workspaceDir", "handoff");
+  const workspaceDir = resolveOptionalWorkspaceDirFlag(
+    flags,
+    "--workspace-dir",
+    rec,
+    "workspaceDir",
+  );
   if (!isNonEmptyString(stateRoot) || !isNonEmptyString(workspaceDir)) {
     throw new Error(
       "hard_takeover handoff requires --state-root <dir> (or LINEAR_MODE_STATE_DIR) and --workspace-dir <dir> (or payload.workspaceDir)",
     );
   }
+  const resumeWorkspaceDir = resolveOptionalWorkspaceDirFlag(
+    flags,
+    "--resume-workspace-dir",
+    rec,
+    "resumeWorkspaceDir",
+  );
   const runId = expectNonEmptyStringField(rec, "runId", "handoff");
   const paths = resolveRunStatePaths({ runId, stateRoot });
   const store = createCheckpointStore({ paths });
@@ -219,6 +253,7 @@ function synthesizeHardHandoffFromRecord(
     role: expectMappedEnum(rec, "role", ROLE_NAME_MAP, "handoff"),
     ticketId: optionalNonEmptyStringField(rec, "ticketId", "handoff"),
     workspaceDir,
+    ...(resumeWorkspaceDir !== undefined ? { resumeWorkspaceDir } : {}),
     baseRef: optionalNonEmptyStringField(rec, "baseRef", "handoff"),
     fromTier: optional.fromTier,
     toTier: optional.toTier,

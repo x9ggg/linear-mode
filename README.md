@@ -15,12 +15,22 @@ See [skills/setup-linear-mode/SKILL.md](./skills/setup-linear-mode/SKILL.md) for
 
 ## Development & Quality Checks
 
-Requires Node.js >= 26 (native TypeScript execution, zero external npm dependencies).
+Requires Node.js >= 26 (native TypeScript execution, zero external runtime npm dependencies).
 
 ```bash
-npm test          # Run behavioral test suite offline
-npm run coverage  # Generate LCOV coverage report
-npm run crap      # Enforce CRAP <= 10 on src/
-npm run dry       # Enforce zero structural duplicates >= 0.8 on src/
-npm run mutate    # Run mutation testing on src/
+npm run check          # Full quality gate: static-check, typecheck, dry, crap (with test coverage)
+npm run check:fast     # Fast local loop: static-check, typecheck, dry
+npm run static-check   # Deterministic checks: import cycles, domain root, unsafe TS escapes, dead exports, test source reads
+npm run typecheck      # Offline-first strict TypeScript check (tsc --noEmit)
+npm run install-hooks  # Configure Git pre-commit hook (.githooks/pre-commit)
+npm test               # Run behavioral test suite offline
+npm run coverage       # Generate LCOV coverage report
+npm run crap           # Enforce CRAP <= 10 on src/ and scripts/
+npm run crap:existing  # Enforce CRAP <= 10 using existing coverage
+npm run crap:fast      # Enforce CRAP <= 10 on changed files using existing coverage
+npm run dry            # Enforce zero structural duplicates >= 0.8 on src/ and scripts/
+npm run mutate         # Run mutation testing on src/
 ```
+
+- Engineering judgement rules for **Review**: [CODING_STANDARDS.md](./CODING_STANDARDS.md)
+- Verified Herdr 0.9.5 + `patmat` runtime invariants: [docs/herdr-patmat-runtime.md](./docs/herdr-patmat-runtime.md)

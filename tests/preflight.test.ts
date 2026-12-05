@@ -2517,4 +2517,68 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       assert.match(invalidTransportFrozen.message, /HERDR_ENV/);
     }
   });
+
+  it("isolates a single CLI sendProbePing error during Preflight instead of aborting remaining probes", async () => {
+    const cleanedUp: string[] = [];
+    const tokens = new Map<string, string>();
+    const transport: CliProbeTransport = {
+      spawnProbe(req) {
+        return {
+          ok: true,
+          handle: {
+            probeId: req.probeId,
+            agentId: `a-${req.cli}`,
+            paneId: `p-${req.cli}`,
+            fullName: `f-${req.cli}`,
+          },
+        };
+      },
+      sendProbePing(handle, expectedReplyToken) {
+        if (handle.agentId === "a-claude") {
+          throw new Error('patmat ask failed for preflight probe "f-claude": peer closed');
+        }
+        tokens.set(handle.probeId, expectedReplyToken);
+      },
+      waitForAck() {
+        return { state: "working", timedOut: false, acked: true };
+      },
+      waitForReply(handle) {
+        return { state: "done", timedOut: false, reply: tokens.get(handle.probeId) ?? "" };
+      },
+      cleanupProbe(handle) {
+        cleanedUp.push(handle.fullName);
+      },
+    };
+
+    const report = await runPreflight({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      config: makeValidConfig(),
+      worktreeParentDir: "/trusted/worktrees",
+      timeouts: { ackTimeoutMs: 50, replyTimeoutMs: 50 },
+      repoProbe: {
+        inspectRemote: () => ({
+          ok: true,
+          isEmpty: false,
+          branches: ["main"],
+          baseBranchSha: "1".repeat(40),
+        }),
+      },
+      branchProtectionProbe: { getBranchProtection: () => undefined },
+      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
+      skillProbe: makeAllSkillsPresentProbe(),
+      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
+      cliTransport: transport,
+    });
+
+    assert.equal(report.status, "degraded");
+    const claudeProbe = report.cliProbes.find((p) => p.cli === "claude");
+    const codexProbe = report.cliProbes.find((p) => p.cli === "codex");
+    assert.equal(claudeProbe?.status, "spawn_failed");
+    assert.match(claudeProbe?.reason ?? "", /patmat ask failed/);
+    assert.equal(codexProbe?.status, "ready");
+    assert.equal(cleanedUp.includes("f-claude"), true);
+    assert.equal(cleanedUp.includes("f-codex"), true);
+    assert.equal(report.blockedRoles.length, 0);
+  });
 });
