@@ -18,6 +18,7 @@ import {
   validateSplitPlan,
 } from "../src/planner/splitter.ts";
 import { createCheckpointStore, initCheckpoint } from "../src/state/checkpoint.ts";
+import { loadIntentJournal } from "../src/state/intents.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 
 function makeInherentHumanPlan(
@@ -293,6 +294,226 @@ describe("Splitter fail-loud invariants (materializeSplitPlan corrupt manifest g
       } finally {
         cleanup();
       }
+    }
+  });
+
+  function makeValidThreeTicketManifest(): ValidatedSplitManifest {
+    const validated = validateSplitPlan({
+      specId: "spec-corrupt-guard-3",
+      specTitle: "Upfront manifest integrity invariants",
+      acceptanceCriteria: [
+        { id: "AC-1", description: "Base ticket" },
+        { id: "AC-2", description: "Middle ticket" },
+        { id: "AC-3", description: "Tail ticket" },
+      ],
+      tickets: [
+        {
+          ticketKey: "T-1",
+          title: "Base ticket",
+          body: "Implements base layer",
+          blockedBy: [],
+          acceptanceCriteriaIds: ["AC-1"],
+          prefixSafety: "prefix_safe",
+          executionClass: "agent",
+        },
+        {
+          ticketKey: "T-2",
+          title: "Middle ticket",
+          body: "Builds on T-1",
+          blockedBy: ["T-1"],
+          acceptanceCriteriaIds: ["AC-2"],
+          prefixSafety: "prefix_safe",
+          executionClass: "agent",
+        },
+        {
+          ticketKey: "T-3",
+          title: "Tail ticket",
+          body: "Builds on T-2",
+          blockedBy: ["T-2"],
+          acceptanceCriteriaIds: ["AC-3"],
+          prefixSafety: "prefix_safe",
+          executionClass: "agent",
+        },
+      ],
+    });
+    assert.equal(validated.ok, true);
+    if (!validated.ok) {
+      throw new Error("Expected valid three-ticket manifest");
+    }
+    return validated.manifest;
+  }
+
+  async function assertCorruptManifestRejectedWithZeroRemoteWrites(
+    runId: string,
+    manifest: ValidatedSplitManifest,
+    expectedErrorPredicate: (error: Error) => boolean,
+    label: string,
+  ): Promise<void> {
+    const { store, cleanup } = createTempCheckpointStore(runId);
+    let createIssueCalls = 0;
+    try {
+      await assert.rejects(
+        () =>
+          materializeSplitPlan({
+            manifest,
+            store,
+            expectedEpoch: 1,
+            remote: {
+              createIssue() {
+                createIssueCalls += 1;
+                return { issueNumber: createIssueCalls };
+              },
+            },
+          }),
+        (err: unknown) => err instanceof Error && expectedErrorPredicate(err),
+        `Expected fail-loud upfront rejection for ${label}`,
+      );
+      assert.equal(
+        createIssueCalls,
+        0,
+        `Expected 0 remote.createIssue calls for ${label}`,
+      );
+      assert.deepEqual(
+        loadIntentJournal(store).intents,
+        [],
+        `Expected 0 persisted write intents for ${label}`,
+      );
+    } finally {
+      cleanup();
+    }
+  }
+
+  it("validates all blockedBy dependencies upfront so a later corrupt, inverted, self-dependent, or cyclic ticket performs zero remote writes", async () => {
+    const baseManifest = makeValidThreeTicketManifest();
+    const t1 = baseManifest.tickets.find((ticket) => ticket.ticketKey === "T-1");
+    const t2 = baseManifest.tickets.find((ticket) => ticket.ticketKey === "T-2");
+    const t3 = baseManifest.tickets.find((ticket) => ticket.ticketKey === "T-3");
+    assert.ok(t1 !== undefined && t2 !== undefined && t3 !== undefined);
+
+    const cases: readonly {
+      readonly label: string;
+      readonly manifest: ValidatedSplitManifest;
+      readonly expectedTokens: readonly string[];
+    }[] = [
+      {
+        label: "later ticket missing blocker",
+        manifest: {
+          ...baseManifest,
+          tickets: [t1, t2, { ...t3, blockedBy: ["T-2", "T-MISSING"] }],
+        },
+        expectedTokens: ["T-3", "T-MISSING"],
+      },
+      {
+        label: "later ticket inverted order",
+        manifest: {
+          ...baseManifest,
+          topologicalOrder: ["T-1", "T-3", "T-2"],
+        },
+        expectedTokens: ["T-3", "T-2"],
+      },
+      {
+        label: "later ticket self-dependency",
+        manifest: {
+          ...baseManifest,
+          tickets: [t1, { ...t2, blockedBy: ["T-1", "T-2"] }, t3],
+        },
+        expectedTokens: ["T-2"],
+      },
+      {
+        label: "later tickets dependency cycle",
+        manifest: {
+          ...baseManifest,
+          tickets: [
+            t1,
+            { ...t2, blockedBy: ["T-1", "T-3"] },
+            { ...t3, blockedBy: ["T-2"] },
+          ],
+        },
+        expectedTokens: ["T-2", "T-3"],
+      },
+      {
+        label: "later ticket prototype blocker",
+        manifest: {
+          ...baseManifest,
+          tickets: [t1, { ...t2, blockedBy: ["T-1", "constructor"] }, t3],
+        },
+        expectedTokens: ["T-2", "constructor"],
+      },
+    ];
+
+    for (const testCase of cases) {
+      await assertCorruptManifestRejectedWithZeroRemoteWrites(
+        `run-upfront-blocker-${testCase.label.replaceAll(" ", "-")}`,
+        testCase.manifest,
+        (err) =>
+          /unmaterialized blocker/i.test(err.message) &&
+          testCase.expectedTokens.every((token) => err.message.includes(token)),
+        testCase.label,
+      );
+    }
+  });
+
+  it("rejects manifests when topologicalOrder omits any ticket from manifest.tickets or manifest.tickets has duplicate keys with zero remote writes", async () => {
+    const baseManifest = makeValidThreeTicketManifest();
+    const t1 = baseManifest.tickets.find((ticket) => ticket.ticketKey === "T-1");
+    const t2 = baseManifest.tickets.find((ticket) => ticket.ticketKey === "T-2");
+    assert.ok(t1 !== undefined && t2 !== undefined);
+
+    await assertCorruptManifestRejectedWithZeroRemoteWrites(
+      "run-omitted-tail",
+      {
+        ...baseManifest,
+        topologicalOrder: ["T-1", "T-2"],
+      },
+      (err) => /omit/i.test(err.message) && err.message.includes("T-3"),
+      "omitted single tail ticket",
+    );
+
+    await assertCorruptManifestRejectedWithZeroRemoteWrites(
+      "run-omitted-multiple",
+      {
+        ...baseManifest,
+        topologicalOrder: ["T-1"],
+      },
+      (err) =>
+        /omit/i.test(err.message) &&
+        err.message.includes("T-2") &&
+        err.message.includes("T-3"),
+      "omitted multiple tickets",
+    );
+
+    await assertCorruptManifestRejectedWithZeroRemoteWrites(
+      "run-duplicate-manifest-ticket",
+      {
+        ...baseManifest,
+        tickets: [t1, { ...t1, title: "Duplicate T-1" }, t2],
+        topologicalOrder: ["T-1", "T-2"],
+      },
+      (err) => /duplicate/i.test(err.message) && err.message.includes("T-1"),
+      "duplicate ticketKey in manifest.tickets",
+    );
+  });
+
+  it("rejects manifests when topologicalOrder contains duplicate ticket keys with zero remote writes", async () => {
+    const baseManifest = makeValidTwoTicketManifest();
+
+    for (const [label, topologicalOrder] of [
+      ["adjacent duplicate key", ["T-1", "T-1", "T-2"]],
+      ["trailing duplicate key", ["T-1", "T-2", "T-1"]],
+      ["duplicate key matching tickets length", ["T-1", "T-1"]],
+    ] as const) {
+      await assertCorruptManifestRejectedWithZeroRemoteWrites(
+        `run-dup-topo-${label.replaceAll(" ", "-")}`,
+        {
+          ...baseManifest,
+          topologicalOrder,
+        },
+        (err) =>
+          /duplicate/i.test(err.message) &&
+          /topologicalOrder/i.test(err.message) &&
+          err.message.includes("T-1"),
+        label,
+      );
     }
   });
 });
