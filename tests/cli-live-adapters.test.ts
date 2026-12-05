@@ -1770,6 +1770,124 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     }
   });
 
+  it("addresses the exact matched roster handle within tokens and top-level layers and falls back to probeId on agent_id-only matches", async () => {
+    const intraLayerCases = [
+      {
+        label: "tokens layer skips unmatched short and uses matched tokens.name",
+        probeId: "preflight-0-codex",
+        entries: [
+          {
+            full_name: "legacy/unrelated-top",
+            pane_id: "w2:p1",
+            tokens: {
+              short: "alias",
+              name: "linear-mode/preflight-0-codex",
+              role: "preflight-probe",
+            },
+          },
+        ],
+        expectedFullName: "linear-mode/preflight-0-codex",
+        expectedAgentId: "linear-mode/preflight-0-codex",
+        expectedPaneId: "w2:p1",
+      },
+      {
+        label:
+          "top-level layer skips unmatched full_name and uses matched top-level name",
+        probeId: "preflight-0-codex",
+        entries: [
+          {
+            full_name: "other/unrelated",
+            name: "  linear-mode/preflight-0-codex  ",
+            pane_id: "w2:p2",
+          },
+        ],
+        expectedFullName: "linear-mode/preflight-0-codex",
+        expectedAgentId: "linear-mode/preflight-0-codex",
+        expectedPaneId: "w2:p2",
+      },
+      {
+        label:
+          "top-level agent_id-only match falls back to request.probeId instead of unmatched name",
+        probeId: "preflight-0-codex",
+        entries: [
+          {
+            name: "linear-mode",
+            agent_id: "preflight-0-codex",
+            pane_id: "w2:p3",
+          },
+        ],
+        expectedFullName: "preflight-0-codex",
+        expectedAgentId: "preflight-0-codex",
+        expectedPaneId: "w2:p3",
+      },
+      {
+        label:
+          "top-level name match takes precedence over an earlier agent_id-only roster entry",
+        probeId: "preflight-0-codex",
+        entries: [
+          {
+            name: "linear-mode",
+            agent_id: "preflight-0-codex",
+            pane_id: "w2:p4",
+          },
+          {
+            full_name: "other/unrelated",
+            name: "linear-mode/preflight-0-codex",
+            pane_id: "w2:p5",
+          },
+        ],
+        expectedFullName: "linear-mode/preflight-0-codex",
+        expectedAgentId: "linear-mode/preflight-0-codex",
+        expectedPaneId: "w2:p5",
+      },
+    ] as const;
+
+    for (const testCase of intraLayerCases) {
+      const calls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
+      let whoCount = 0;
+      const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+        calls.push({ cmd, args: [...args] });
+        if (cmd === "herdr" && args[0] === "status") return okCmd("running\n");
+        if (cmd === "patmat" && args[0] === "who") {
+          whoCount += 1;
+          return okCmd(whoCount === 1 ? "[]" : JSON.stringify(testCase.entries));
+        }
+        if (cmd === "patmat" && args[0] === "spawn") {
+          return okCmd(`Spawned ${testCase.probeId}\n`);
+        }
+        if (cmd === "patmat" && (args[0] === "ask" || args[0] === "dismiss")) {
+          return okCmd("ok\n");
+        }
+        return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+      });
+
+      const spawned = await transport.spawnProbe({
+        probeId: testCase.probeId,
+        cli: "codex",
+        model: "gpt-5.4",
+        afkArgs: [],
+        cwd: "/tmp",
+      });
+      assert.equal(spawned.ok, true, testCase.label);
+      if (!spawned.ok) return;
+      assert.equal(spawned.handle.paneId, testCase.expectedPaneId, testCase.label);
+      assert.equal(spawned.handle.agentId, testCase.expectedAgentId, testCase.label);
+      assert.equal(spawned.handle.fullName, testCase.expectedFullName, testCase.label);
+
+      await transport.sendProbePing(spawned.handle, `PONG:${testCase.probeId}`);
+      await transport.cleanupProbe(spawned.handle);
+
+      const askCall = calls.find(
+        (call) => call.cmd === "patmat" && call.args[0] === "ask",
+      );
+      const dismissCall = calls.find(
+        (call) => call.cmd === "patmat" && call.args[0] === "dismiss",
+      );
+      assert.equal(askCall?.args[1], testCase.expectedFullName, testCase.label);
+      assert.equal(dismissCall?.args[1], testCase.expectedFullName, testCase.label);
+    }
+  });
+
   it("throws from cleanupProbe on non-zero patmat dismiss failure when herdr pane close also fails or paneId is empty", async () => {
     const handleWithPane = {
       probeId: "p-cleanup-1",

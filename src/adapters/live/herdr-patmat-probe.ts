@@ -46,6 +46,11 @@ const REPLY_WAIT_STATES: readonly AgentLifecycleState[] = [
 
 const OMITTED_MODEL_FLAGS = new Set<string>(["auto", "inherit-parent"]);
 
+const TOKEN_HANDLE_KEYS: readonly string[] = ["short", "name"];
+const TOP_LEVEL_NAME_KEYS: readonly string[] = ["full_name", "fullName", "name"];
+const TOP_LEVEL_AGENT_ID_KEYS: readonly string[] = ["agent_id", "agentId"];
+const PANE_ID_KEYS: readonly string[] = ["pane_id", "paneId"];
+
 const AGENT_STATE_MAP: ReadonlyMap<string, AgentLifecycleState> = new Map([
   ["idle", "idle"],
   ["working", "working"],
@@ -90,46 +95,23 @@ function matchesHandleCandidate(
   return slashIndex !== -1 && candidates.has(trimmed.slice(slashIndex + 1));
 }
 
-function recordMatchesHandleKeys(
+function findMatchingHandleValue(
   record: Record<string, unknown>,
   keys: readonly string[],
   candidates: ReadonlySet<string>,
-): boolean {
+): string | undefined {
   for (const key of keys) {
     const value = record[key];
     if (isNonEmptyString(value) && matchesHandleCandidate(value, candidates)) {
-      return true;
+      return value.trim();
     }
   }
-  return false;
+  return undefined;
 }
-
-function entryMatchesTokenHandle(
-  entry: Record<string, unknown>,
-  candidates: ReadonlySet<string>,
-): boolean {
-  return (
-    isPlainRecord(entry.tokens) &&
-    recordMatchesHandleKeys(entry.tokens, ["short", "name"], candidates)
-  );
-}
-
-function entryMatchesTopLevelHandle(
-  entry: Record<string, unknown>,
-  candidates: ReadonlySet<string>,
-): boolean {
-  return recordMatchesHandleKeys(
-    entry,
-    ["full_name", "fullName", "name", "agent_id", "agentId"],
-    candidates,
-  );
-}
-
-type RosterMatchSource = "tokens" | "top-level";
 
 interface MatchedRosterEntry {
   readonly entry: Record<string, unknown>;
-  readonly source: RosterMatchSource;
+  readonly fullName: string | undefined;
 }
 
 interface ResolvedRosterFields {
@@ -138,22 +120,69 @@ interface ResolvedRosterFields {
   readonly paneId: string | undefined;
 }
 
+const EMPTY_ROSTER_FIELDS: ResolvedRosterFields = {
+  fullName: undefined,
+  agentId: undefined,
+  paneId: undefined,
+};
+
+function findMatchedEntry(
+  entries: readonly Record<string, unknown>[],
+  selectRecord: (
+    entry: Record<string, unknown>,
+  ) => Record<string, unknown> | undefined,
+  keys: readonly string[],
+  candidates: ReadonlySet<string>,
+):
+  | { readonly entry: Record<string, unknown>; readonly matchedValue: string }
+  | undefined {
+  for (const entry of entries) {
+    const record = selectRecord(entry);
+    if (record === undefined) {
+      continue;
+    }
+    const matchedValue = findMatchingHandleValue(record, keys, candidates);
+    if (matchedValue !== undefined) {
+      return { entry, matchedValue };
+    }
+  }
+  return undefined;
+}
+
 function findRosterEntry(
   rosterValue: unknown,
   candidates: ReadonlySet<string>,
 ): MatchedRosterEntry | undefined {
   const entries = extractRosterEntries(rosterValue).filter(isPlainRecord);
-  const tokenMatch = entries.find((entry) =>
-    entryMatchesTokenHandle(entry, candidates),
+  const tokenMatch = findMatchedEntry(
+    entries,
+    (entry) => walkRecordPath(entry, ["tokens"]),
+    TOKEN_HANDLE_KEYS,
+    candidates,
   );
   if (tokenMatch !== undefined) {
-    return { entry: tokenMatch, source: "tokens" };
+    return { entry: tokenMatch.entry, fullName: tokenMatch.matchedValue };
   }
-  const topLevelMatch = entries.find((entry) =>
-    entryMatchesTopLevelHandle(entry, candidates),
+  const topLevelNameMatch = findMatchedEntry(
+    entries,
+    (entry) => entry,
+    TOP_LEVEL_NAME_KEYS,
+    candidates,
   );
-  return topLevelMatch !== undefined
-    ? { entry: topLevelMatch, source: "top-level" }
+  if (topLevelNameMatch !== undefined) {
+    return {
+      entry: topLevelNameMatch.entry,
+      fullName: topLevelNameMatch.matchedValue,
+    };
+  }
+  const agentIdMatch = findMatchedEntry(
+    entries,
+    (entry) => entry,
+    TOP_LEVEL_AGENT_ID_KEYS,
+    candidates,
+  );
+  return agentIdMatch !== undefined
+    ? { entry: agentIdMatch.entry, fullName: undefined }
     : undefined;
 }
 
@@ -168,44 +197,26 @@ function extractSpawnRecordLayers(
   return [nested, root];
 }
 
-function lookupPostSpawnRosterEntry(
+function lookupPostSpawnRosterFields(
   runner: LiveCommandRunner,
   cmdOpts: LiveCommandOptions,
   candidates: ReadonlySet<string>,
-): MatchedRosterEntry | undefined {
+): ResolvedRosterFields {
   const postWho = runner("patmat", ["who", "--json"], cmdOpts);
   if (!postWho.ok) {
-    return undefined;
+    return EMPTY_ROSTER_FIELDS;
   }
   const parsed = parseJsonSafe(postWho.stdout);
-  return parsed.ok ? findRosterEntry(parsed.value, candidates) : undefined;
-}
-
-function resolveRosterFullName(
-  rosterMatch: MatchedRosterEntry,
-): string | undefined {
-  if (rosterMatch.source === "tokens") {
-    return firstStringField(
-      [walkRecordPath(rosterMatch.entry, ["tokens"])],
-      ["short", "name"],
-    );
-  }
-  return firstStringField(
-    [rosterMatch.entry],
-    ["full_name", "fullName", "name"],
-  );
-}
-
-function resolveRosterEntryFields(
-  rosterMatch: MatchedRosterEntry | undefined,
-): ResolvedRosterFields {
-  if (rosterMatch === undefined) {
-    return { fullName: undefined, agentId: undefined, paneId: undefined };
+  const match = parsed.ok
+    ? findRosterEntry(parsed.value, candidates)
+    : undefined;
+  if (match === undefined) {
+    return EMPTY_ROSTER_FIELDS;
   }
   return {
-    fullName: resolveRosterFullName(rosterMatch),
-    agentId: firstStringField([rosterMatch.entry], ["agent_id", "agentId"]),
-    paneId: firstStringField([rosterMatch.entry], ["pane_id", "paneId"]),
+    fullName: match.fullName,
+    agentId: firstStringField([match.entry], TOP_LEVEL_AGENT_ID_KEYS),
+    paneId: firstStringField([match.entry], PANE_ID_KEYS),
   };
 }
 
@@ -216,23 +227,18 @@ function parseSpawnedProbeHandle(
   cmdOpts: LiveCommandOptions,
 ): CliProbeHandle {
   const records = extractSpawnRecordLayers(spawnStdout);
-  const parsedFullName = firstStringField(records, [
-    "full_name",
-    "fullName",
-    "name",
-  ]);
-  const parsedAgentId = firstStringField(records, ["agent_id", "agentId"]);
-  const parsedPaneId = firstStringField(records, ["pane_id", "paneId"]);
+  const parsedFullName = firstStringField(records, TOP_LEVEL_NAME_KEYS);
+  const parsedAgentId = firstStringField(records, TOP_LEVEL_AGENT_ID_KEYS);
+  const parsedPaneId = firstStringField(records, PANE_ID_KEYS);
   const initialName = parsedFullName ?? request.probeId;
-  const rosterFields = resolveRosterEntryFields(
+  const rosterFields =
     parsedPaneId === undefined
-      ? lookupPostSpawnRosterEntry(
+      ? lookupPostSpawnRosterFields(
           runner,
           cmdOpts,
           new Set([initialName, request.probeId]),
         )
-      : undefined,
-  );
+      : EMPTY_ROSTER_FIELDS;
   const fullName = parsedFullName ?? rosterFields.fullName ?? request.probeId;
   const agentId = parsedAgentId ?? rosterFields.agentId ?? fullName;
   const paneId = parsedPaneId ?? rosterFields.paneId ?? "";
