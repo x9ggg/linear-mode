@@ -638,24 +638,79 @@ export function validateSplitPlan(
   };
 }
 
+function indexManifestTickets(
+  manifest: ValidatedSplitManifest,
+): Map<string, NormalizedSplitTicket> {
+  const ticketMap = new Map<string, NormalizedSplitTicket>();
+  for (const ticket of manifest.tickets) {
+    if (ticketMap.has(ticket.ticketKey)) {
+      throw new Error(
+        `Corrupt split manifest for spec "${manifest.specId}": manifest.tickets contains duplicate ticket key "${ticket.ticketKey}"`,
+      );
+    }
+    ticketMap.set(ticket.ticketKey, ticket);
+  }
+  return ticketMap;
+}
+
+function validateOrderedManifestDependencies(
+  specId: string,
+  orderedTickets: readonly NormalizedSplitTicket[],
+): void {
+  const precedingKeys = new Set<string>();
+  for (const ticket of orderedTickets) {
+    for (const blockerKey of ticket.blockedBy) {
+      if (!precedingKeys.has(blockerKey)) {
+        throw new Error(
+          `Corrupt split manifest for spec "${specId}": ticket "${ticket.ticketKey}" references unmaterialized blocker "${blockerKey}"`,
+        );
+      }
+    }
+    precedingKeys.add(ticket.ticketKey);
+  }
+}
+
+function resolveOrderedManifestTickets(
+  manifest: ValidatedSplitManifest,
+): readonly NormalizedSplitTicket[] {
+  const ticketMap = indexManifestTickets(manifest);
+  const seenKeys = new Set<string>();
+  const orderedTickets: NormalizedSplitTicket[] = [];
+
+  for (const key of manifest.topologicalOrder) {
+    if (seenKeys.has(key)) {
+      throw new Error(
+        `Corrupt split manifest for spec "${manifest.specId}": topologicalOrder contains duplicate ticket key "${key}"`,
+      );
+    }
+    const ticket = requireMapEntry(
+      ticketMap,
+      key,
+      `Corrupt split manifest for spec "${manifest.specId}": topologicalOrder references missing ticket key "${key}"`,
+    );
+    seenKeys.add(key);
+    orderedTickets.push(ticket);
+  }
+
+  if (seenKeys.size !== ticketMap.size) {
+    const omittedKeys = [...ticketMap.keys()].filter((key) => !seenKeys.has(key));
+    throw new Error(
+      `Corrupt split manifest for spec "${manifest.specId}": topologicalOrder omits ticket key(s): ${omittedKeys.join(", ")}`,
+    );
+  }
+
+  validateOrderedManifestDependencies(manifest.specId, orderedTickets);
+  return orderedTickets;
+}
+
 export async function materializeSplitPlan(
   options: MaterializeSplitPlanOptions,
 ): Promise<MaterializeSplitPlanResult> {
   const { holderId = "split-planner" } = options;
-  const ticketMap = new Map(
-    options.manifest.tickets.map((ticket) => [ticket.ticketKey, ticket]),
-  );
+  const orderedTickets = resolveOrderedManifestTickets(options.manifest);
   const issueNumbersByKey: Record<string, number> = {};
   const issueNumberMap = new Map<string, number>();
   const materialized: MaterializedTicketRecord[] = [];
-
-  const orderedTickets = options.manifest.topologicalOrder.map((key) =>
-    requireMapEntry(
-      ticketMap,
-      key,
-      `Corrupt split manifest for spec "${options.manifest.specId}": topologicalOrder references missing ticket key "${key}"`,
-    ),
-  );
 
   for (const ticket of orderedTickets) {
     const blockedByIssueNumbers = ticket.blockedBy.map((blockerKey) =>
