@@ -686,17 +686,20 @@ function formatTransportError(error: unknown): string {
   );
 }
 
-interface ProbeTargetContext {
+interface ProbeTargetSpec {
   readonly target: CapabilityTarget;
   readonly cwd: string;
   readonly timeouts: PreflightTimeouts;
+}
+
+interface ProbeTargetContext extends ProbeTargetSpec {
   readonly transport: CliProbeTransport;
 }
 
 async function runBoundedTransportOp<T>(
   op: () => Promise<T> | T,
   timeoutMs: number,
-  onLateResolve?: (value: T) => Promise<unknown> | unknown,
+  onLateResolve?: (value: T) => Promise<void> | void,
 ): Promise<BoundedTransportOutcome<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
@@ -731,12 +734,12 @@ async function runBoundedTransportOp<T>(
 }
 
 function buildCliProbeResult(
-  ctx: ProbeTargetContext,
+  spec: ProbeTargetSpec,
   status: CliCapabilityProbeStatus,
   reason: string,
   timeoutBoundMs: number,
 ): CliCapabilityProbeResult {
-  const { target, cwd } = ctx;
+  const { target, cwd } = spec;
   return {
     capabilityKey: target.capabilityKey,
     cli: target.cli,
@@ -752,12 +755,12 @@ function buildCliProbeResult(
 
 function classifyAckWait(
   ackResult: CliProbeWaitResult,
-  ctx: ProbeTargetContext,
+  spec: ProbeTargetSpec,
 ): CliCapabilityProbeResult | undefined {
-  const { target, cwd, timeouts } = ctx;
+  const { target, cwd, timeouts } = spec;
   if (isTrustPromptBlocked(ackResult)) {
     return buildCliProbeResult(
-      ctx,
+      spec,
       "blocked_trust_prompt",
       `CLI "${target.cli}" (${target.model}) blocked on directory trust confirmation prompt in "${cwd}" without expanding trust scope.`,
       timeouts.ackTimeoutMs,
@@ -765,7 +768,7 @@ function classifyAckWait(
   }
   if (ackResult.timedOut || ackResult.acked === false) {
     return buildCliProbeResult(
-      ctx,
+      spec,
       "timeout_ack",
       `CLI "${target.cli}" (${target.model}) did not ACK probe within ${timeouts.ackTimeoutMs}ms.`,
       timeouts.ackTimeoutMs,
@@ -777,12 +780,12 @@ function classifyAckWait(
 function classifyReplyWait(
   replyResult: CliProbeWaitResult,
   expectedToken: string,
-  ctx: ProbeTargetContext,
+  spec: ProbeTargetSpec,
 ): CliCapabilityProbeResult {
-  const { target, cwd, timeouts } = ctx;
+  const { target, cwd, timeouts } = spec;
   if (isTrustPromptBlocked(replyResult)) {
     return buildCliProbeResult(
-      ctx,
+      spec,
       "blocked_trust_prompt",
       `CLI "${target.cli}" (${target.model}) blocked on directory trust confirmation prompt in "${cwd}" without expanding trust scope.`,
       timeouts.replyTimeoutMs,
@@ -790,7 +793,7 @@ function classifyReplyWait(
   }
   if (replyResult.timedOut) {
     return buildCliProbeResult(
-      ctx,
+      spec,
       "timeout_reply",
       `CLI "${target.cli}" (${target.model}) did not reply to probe within ${timeouts.replyTimeoutMs}ms.`,
       timeouts.replyTimeoutMs,
@@ -801,14 +804,14 @@ function classifyReplyWait(
     !replyResult.reply.includes(expectedToken)
   ) {
     return buildCliProbeResult(
-      ctx,
+      spec,
       "invalid_reply",
       `CLI "${target.cli}" (${target.model}) replied without matching probe token "${expectedToken}".`,
       timeouts.replyTimeoutMs,
     );
   }
   return buildCliProbeResult(
-    ctx,
+    spec,
     "ready",
     `CLI "${target.cli}" (${target.model}) completed spawn -> ACK -> reply within timeout bounds.`,
     timeouts.replyTimeoutMs,
@@ -911,15 +914,16 @@ async function executeSpawnedProbe(
 function cleanupLateSpawnedHandle(
   spawned: CliProbeSpawnResult,
   ctx: ProbeTargetContext,
-): Promise<ProbeCleanupOutcome> | undefined {
+): Promise<void> | undefined {
   if (!spawned.ok) {
     return undefined;
   }
+  // Spawn resolved after ackTimeoutMs expired; reclaim in background and discard outcome.
   return cleanupProbeBestEffort(
     spawned.handle,
     ctx.transport,
     ctx.timeouts.ackTimeoutMs,
-  );
+  ).then(() => undefined);
 }
 
 async function spawnProbeSafely(

@@ -1633,36 +1633,25 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     }
   });
 
-  it("uses top-level roster handle when entry.tokens does not match candidates and keeps entry.tokens precedence when tokens match", async () => {
-    // 1. patmat spawn omits full_name and post-spawn patmat who --json matches top-level full_name
-    //    while tokens.name holds an unrelated workspace name ("linear-mode"):
-    //    patmat ask and patmat dismiss MUST address "linear-mode/preflight-0-codex", never "linear-mode".
-    const fallbackCalls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
-    let fallbackWhoCalls = 0;
-    const fallbackTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
-      fallbackCalls.push({ cmd, args: [...args] });
-      if (cmd === "herdr" && args[0] === "status") {
-        return okCmd("server: running\n");
-      }
+  async function verifyRosterHandleAddressing(testCase: {
+    readonly label: string;
+    readonly probeId: string;
+    readonly entries: readonly Record<string, unknown>[];
+    readonly expectedFullName: string;
+    readonly expectedPaneId?: string;
+    readonly expectedAgentId?: string;
+  }): Promise<void> {
+    const calls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
+    let whoCount = 0;
+    const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      calls.push({ cmd, args: [...args] });
+      if (cmd === "herdr" && args[0] === "status") return okCmd("running\n");
       if (cmd === "patmat" && args[0] === "who") {
-        fallbackWhoCalls += 1;
-        return okCmd(
-          fallbackWhoCalls === 1
-            ? "[]"
-            : JSON.stringify([
-                {
-                  full_name: "linear-mode/preflight-0-codex",
-                  pane_id: "w1:p2",
-                  tokens: {
-                    name: "linear-mode",
-                    role: "preflight-probe",
-                  },
-                },
-              ]),
-        );
+        whoCount += 1;
+        return okCmd(whoCount === 1 ? "[]" : JSON.stringify(testCase.entries));
       }
       if (cmd === "patmat" && args[0] === "spawn") {
-        return okCmd("Spawned preflight-0-codex\n");
+        return okCmd(`Spawned ${testCase.probeId}\n`);
       }
       if (cmd === "patmat" && (args[0] === "ask" || args[0] === "dismiss")) {
         return okCmd("ok\n");
@@ -1670,103 +1659,92 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
       return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
     });
 
-    const fallbackSpawn = await fallbackTransport.spawnProbe({
-      probeId: "preflight-0-codex",
+    const spawned = await transport.spawnProbe({
+      probeId: testCase.probeId,
       cli: "codex",
       model: "gpt-5.4",
       afkArgs: [],
       cwd: "/tmp",
     });
-    assert.equal(fallbackSpawn.ok, true);
-    if (!fallbackSpawn.ok) return;
-    assert.equal(fallbackSpawn.handle.paneId, "w1:p2");
-    assert.equal(fallbackSpawn.handle.fullName, "linear-mode/preflight-0-codex");
+    assert.equal(spawned.ok, true, testCase.label);
+    if (!spawned.ok) return;
+    if (testCase.expectedPaneId !== undefined) {
+      assert.equal(spawned.handle.paneId, testCase.expectedPaneId, testCase.label);
+    }
+    if (testCase.expectedAgentId !== undefined) {
+      assert.equal(spawned.handle.agentId, testCase.expectedAgentId, testCase.label);
+    }
+    assert.equal(spawned.handle.fullName, testCase.expectedFullName, testCase.label);
 
-    await fallbackTransport.sendProbePing(
-      fallbackSpawn.handle,
-      "PONG:preflight-0-codex",
-    );
-    await fallbackTransport.cleanupProbe(fallbackSpawn.handle);
+    await transport.sendProbePing(spawned.handle, `PONG:${testCase.probeId}`);
+    await transport.cleanupProbe(spawned.handle);
 
-    const askCall = fallbackCalls.find(
+    const askCall = calls.find(
       (call) => call.cmd === "patmat" && call.args[0] === "ask",
     );
-    const dismissCall = fallbackCalls.find(
+    const dismissCall = calls.find(
       (call) => call.cmd === "patmat" && call.args[0] === "dismiss",
     );
-    assert.equal(askCall?.args[1], "linear-mode/preflight-0-codex");
-    assert.equal(dismissCall?.args[1], "linear-mode/preflight-0-codex");
+    assert.equal(askCall?.args[1], testCase.expectedFullName, testCase.label);
+    assert.equal(dismissCall?.args[1], testCase.expectedFullName, testCase.label);
+  }
 
-    // 2. When entry.tokens itself matches via short or name, patmat ask and dismiss keep using entry.tokens.
-    const tokenMatchCases = [
+  it("uses top-level roster handle when entry.tokens does not match candidates and keeps entry.tokens precedence when tokens match", async () => {
+    const crossLayerCases = [
       {
-        probeId: "preflight-short-codex",
-        entry: {
-          full_name: "legacy/top-short",
-          pane_id: "w1:p3",
-          tokens: {
-            short: "preflight-short-codex",
-            name: "linear-mode",
-            role: "preflight-probe",
+        label:
+          "top-level full_name fallback when tokens.name holds unrelated workspace name",
+        probeId: "preflight-0-codex",
+        entries: [
+          {
+            full_name: "linear-mode/preflight-0-codex",
+            pane_id: "w1:p2",
+            tokens: {
+              name: "linear-mode",
+              role: "preflight-probe",
+            },
           },
-        },
-        expectedFullName: "preflight-short-codex",
+        ],
+        expectedFullName: "linear-mode/preflight-0-codex",
+        expectedPaneId: "w1:p2",
       },
       {
-        probeId: "preflight-name-codex",
-        entry: {
-          full_name: "legacy/top-name",
-          pane_id: "w1:p4",
-          tokens: {
-            name: "linear-mode/preflight-name-codex",
-            role: "preflight-probe",
+        label: "entry.tokens.short takes precedence over top-level full_name",
+        probeId: "preflight-short-codex",
+        entries: [
+          {
+            full_name: "legacy/top-short",
+            pane_id: "w1:p3",
+            tokens: {
+              short: "preflight-short-codex",
+              name: "linear-mode",
+              role: "preflight-probe",
+            },
           },
-        },
+        ],
+        expectedFullName: "preflight-short-codex",
+        expectedPaneId: "w1:p3",
+      },
+      {
+        label: "entry.tokens.name takes precedence over top-level full_name",
+        probeId: "preflight-name-codex",
+        entries: [
+          {
+            full_name: "legacy/top-name",
+            pane_id: "w1:p4",
+            tokens: {
+              name: "linear-mode/preflight-name-codex",
+              role: "preflight-probe",
+            },
+          },
+        ],
         expectedFullName: "linear-mode/preflight-name-codex",
+        expectedPaneId: "w1:p4",
       },
     ] as const;
 
-    for (const tokenCase of tokenMatchCases) {
-      const tokenCalls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
-      let whoCount = 0;
-      const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
-        tokenCalls.push({ cmd, args: [...args] });
-        if (cmd === "herdr" && args[0] === "status") return okCmd("running\n");
-        if (cmd === "patmat" && args[0] === "who") {
-          whoCount += 1;
-          return okCmd(whoCount === 1 ? "[]" : JSON.stringify([tokenCase.entry]));
-        }
-        if (cmd === "patmat" && args[0] === "spawn") {
-          return okCmd(`Spawned ${tokenCase.probeId}\n`);
-        }
-        if (cmd === "patmat" && (args[0] === "ask" || args[0] === "dismiss")) {
-          return okCmd("ok\n");
-        }
-        return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
-      });
-
-      const spawned = await transport.spawnProbe({
-        probeId: tokenCase.probeId,
-        cli: "codex",
-        model: "gpt-5.4",
-        afkArgs: [],
-        cwd: "/tmp",
-      });
-      assert.equal(spawned.ok, true);
-      if (!spawned.ok) return;
-      assert.equal(spawned.handle.fullName, tokenCase.expectedFullName);
-
-      await transport.sendProbePing(spawned.handle, `PONG:${tokenCase.probeId}`);
-      await transport.cleanupProbe(spawned.handle);
-
-      const tokenAsk = tokenCalls.find(
-        (call) => call.cmd === "patmat" && call.args[0] === "ask",
-      );
-      const tokenDismiss = tokenCalls.find(
-        (call) => call.cmd === "patmat" && call.args[0] === "dismiss",
-      );
-      assert.equal(tokenAsk?.args[1], tokenCase.expectedFullName);
-      assert.equal(tokenDismiss?.args[1], tokenCase.expectedFullName);
+    for (const testCase of crossLayerCases) {
+      await verifyRosterHandleAddressing(testCase);
     }
   });
 
@@ -1843,48 +1821,7 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     ] as const;
 
     for (const testCase of intraLayerCases) {
-      const calls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
-      let whoCount = 0;
-      const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
-        calls.push({ cmd, args: [...args] });
-        if (cmd === "herdr" && args[0] === "status") return okCmd("running\n");
-        if (cmd === "patmat" && args[0] === "who") {
-          whoCount += 1;
-          return okCmd(whoCount === 1 ? "[]" : JSON.stringify(testCase.entries));
-        }
-        if (cmd === "patmat" && args[0] === "spawn") {
-          return okCmd(`Spawned ${testCase.probeId}\n`);
-        }
-        if (cmd === "patmat" && (args[0] === "ask" || args[0] === "dismiss")) {
-          return okCmd("ok\n");
-        }
-        return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
-      });
-
-      const spawned = await transport.spawnProbe({
-        probeId: testCase.probeId,
-        cli: "codex",
-        model: "gpt-5.4",
-        afkArgs: [],
-        cwd: "/tmp",
-      });
-      assert.equal(spawned.ok, true, testCase.label);
-      if (!spawned.ok) return;
-      assert.equal(spawned.handle.paneId, testCase.expectedPaneId, testCase.label);
-      assert.equal(spawned.handle.agentId, testCase.expectedAgentId, testCase.label);
-      assert.equal(spawned.handle.fullName, testCase.expectedFullName, testCase.label);
-
-      await transport.sendProbePing(spawned.handle, `PONG:${testCase.probeId}`);
-      await transport.cleanupProbe(spawned.handle);
-
-      const askCall = calls.find(
-        (call) => call.cmd === "patmat" && call.args[0] === "ask",
-      );
-      const dismissCall = calls.find(
-        (call) => call.cmd === "patmat" && call.args[0] === "dismiss",
-      );
-      assert.equal(askCall?.args[1], testCase.expectedFullName, testCase.label);
-      assert.equal(dismissCall?.args[1], testCase.expectedFullName, testCase.label);
+      await verifyRosterHandleAddressing(testCase);
     }
   });
 

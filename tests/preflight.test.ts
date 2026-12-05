@@ -1548,21 +1548,41 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     };
     process.on("unhandledRejection", onUnhandledRejection);
 
-    try {
-      // 1. Late { ok: true, handle } resolution triggers bounded cleanupProbe(handle)
+    async function waitWithTimeout<T>(
+      promise: Promise<T>,
+      fallback: T,
+      timeoutMs = 500,
+    ): Promise<T> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<T>((resolve) => {
+            timer = setTimeout(() => resolve(fallback), timeoutMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function runDeferredClaudeSpawn(
+      onCleanup: (
+        handle: CliProbeHandle,
+        baseCleanup: CliProbeTransport["cleanupProbe"],
+      ) => Promise<void> | void,
+    ): Promise<{
+      readonly report: Awaited<ReturnType<typeof runPreflight>>;
+      readonly lateProbeId: string;
+      readonly resolveLateSpawn: (res: CliProbeSpawnResult) => void;
+    }> {
       let resolveLateSpawn: ((res: CliProbeSpawnResult) => void) | undefined;
       let lateProbeId = "";
-      let resolveLateCleanup: ((handle: CliProbeHandle) => void) | undefined;
-      const lateCleanupPromise = new Promise<CliProbeHandle>((resolve) => {
-        resolveLateCleanup = resolve;
-      });
-      const cleanedUpHandles: CliProbeHandle[] = [];
-      const baseReady = makeReadyCliTransport();
-
-      const lateSuccessReport = await runPreflight({
+      const base = makeReadyCliTransport();
+      const report = await runPreflight({
         ...basePreflightInputs,
         cliTransport: {
-          ...baseReady,
+          ...base,
           spawnProbe(req) {
             if (req.cli === "claude") {
               lateProbeId = req.probeId;
@@ -1570,50 +1590,62 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
                 resolveLateSpawn = resolve;
               });
             }
-            return baseReady.spawnProbe(req);
+            return base.spawnProbe(req);
           },
           cleanupProbe(handle) {
-            cleanedUpHandles.push(handle);
-            if (handle.probeId === lateProbeId) {
-              resolveLateCleanup?.(handle);
-            }
-            return baseReady.cleanupProbe(handle);
+            return onCleanup(handle, (targetHandle) =>
+              base.cleanupProbe(targetHandle),
+            );
           },
         },
       });
+      assert.ok(resolveLateSpawn !== undefined);
+      return { report, lateProbeId, resolveLateSpawn };
+    }
 
-      assert.equal(lateSuccessReport.status, "degraded");
-      const claudeProbe = lateSuccessReport.cliProbes.find(
+    try {
+      // 1. Late { ok: true, handle } resolution triggers bounded cleanupProbe(handle)
+      let resolveLateCleanup: ((handle: CliProbeHandle) => void) | undefined;
+      const lateCleanupPromise = new Promise<CliProbeHandle>((resolve) => {
+        resolveLateCleanup = resolve;
+      });
+      const cleanedUpHandles: CliProbeHandle[] = [];
+      let expectedLateProbeId = "";
+
+      const lateSuccess = await runDeferredClaudeSpawn((handle, baseCleanup) => {
+        cleanedUpHandles.push(handle);
+        if (expectedLateProbeId !== "" && handle.probeId === expectedLateProbeId) {
+          resolveLateCleanup?.(handle);
+        }
+        return baseCleanup(handle);
+      });
+      expectedLateProbeId = lateSuccess.lateProbeId;
+
+      assert.equal(lateSuccess.report.status, "degraded");
+      const claudeProbe = lateSuccess.report.cliProbes.find(
         (p) => p.cli === "claude",
       );
       assert.equal(claudeProbe?.status, "spawn_failed");
       assert.match(claudeProbe?.reason ?? "", /did not complete spawn within 30ms/);
       assert.equal(cleanedUpHandles.length, 4);
-      assert.ok(resolveLateSpawn !== undefined);
 
       const lateHandle: CliProbeHandle = {
-        probeId: lateProbeId,
+        probeId: lateSuccess.lateProbeId,
         agentId: "late-agent-claude",
         paneId: "w8:pLate",
         fullName: "probe-claude-late",
       };
-      resolveLateSpawn({ ok: true, handle: lateHandle });
-
-      const cleanedLateHandle = await Promise.race([
-        lateCleanupPromise,
-        new Promise<undefined>((resolve) => {
-          setTimeout(() => resolve(undefined), 500);
-        }),
-      ]);
-      assert.deepEqual(cleanedLateHandle, lateHandle);
+      lateSuccess.resolveLateSpawn({ ok: true, handle: lateHandle });
+      assert.deepEqual(
+        await waitWithTimeout(lateCleanupPromise, undefined),
+        lateHandle,
+      );
 
       // 2. Late cleanup rejection is absorbed without crashing or emitting unhandledRejection
-      let resolveFailingLateSpawn: ((res: CliProbeSpawnResult) => void) | undefined;
       let failingLateCleanupInvoked: (() => void) | undefined;
       const failingLateCleanupPromise = new Promise<boolean>((resolve) => {
         failingLateCleanupInvoked = () => resolve(true);
       });
-      const baseFailing = makeReadyCliTransport();
       const lateRejectHandle: CliProbeHandle = {
         probeId: "preflight-0-claude",
         agentId: "late-agent-reject",
@@ -1621,64 +1653,25 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         fullName: "probe-claude-late-reject",
       };
 
-      await runPreflight({
-        ...basePreflightInputs,
-        cliTransport: {
-          ...baseFailing,
-          spawnProbe(req) {
-            if (req.cli === "claude") {
-              return new Promise<CliProbeSpawnResult>((resolve) => {
-                resolveFailingLateSpawn = resolve;
-              });
-            }
-            return baseFailing.spawnProbe(req);
-          },
-          cleanupProbe(handle) {
-            if (handle.agentId === lateRejectHandle.agentId) {
-              failingLateCleanupInvoked?.();
-              return Promise.reject(new Error("late cleanup socket closed"));
-            }
-            return baseFailing.cleanupProbe(handle);
-          },
-        },
+      const lateFailing = await runDeferredClaudeSpawn((handle, baseCleanup) => {
+        if (handle.agentId === lateRejectHandle.agentId) {
+          failingLateCleanupInvoked?.();
+          return Promise.reject(new Error("late cleanup socket closed"));
+        }
+        return baseCleanup(handle);
       });
 
-      assert.ok(resolveFailingLateSpawn !== undefined);
-      resolveFailingLateSpawn({ ok: true, handle: lateRejectHandle });
-      const invoked = await Promise.race([
-        failingLateCleanupPromise,
-        new Promise<boolean>((resolve) => {
-          setTimeout(() => resolve(false), 500);
-        }),
-      ]);
-      assert.equal(invoked, true);
+      lateFailing.resolveLateSpawn({ ok: true, handle: lateRejectHandle });
+      assert.equal(await waitWithTimeout(failingLateCleanupPromise, false), true);
 
       // 3. Late { ok: false, error } resolution does not call cleanupProbe
-      let resolveErrLateSpawn: ((res: CliProbeSpawnResult) => void) | undefined;
       const errCaseCleanups: string[] = [];
-      const baseErr = makeReadyCliTransport();
-
-      await runPreflight({
-        ...basePreflightInputs,
-        cliTransport: {
-          ...baseErr,
-          spawnProbe(req) {
-            if (req.cli === "claude") {
-              return new Promise<CliProbeSpawnResult>((resolve) => {
-                resolveErrLateSpawn = resolve;
-              });
-            }
-            return baseErr.spawnProbe(req);
-          },
-          cleanupProbe(handle) {
-            errCaseCleanups.push(handle.fullName);
-            return baseErr.cleanupProbe(handle);
-          },
-        },
+      const lateError = await runDeferredClaudeSpawn((handle, baseCleanup) => {
+        errCaseCleanups.push(handle.fullName);
+        return baseCleanup(handle);
       });
 
-      assert.ok(resolveErrLateSpawn !== undefined);
-      resolveErrLateSpawn({ ok: false, error: "spawn eventually failed" });
+      lateError.resolveLateSpawn({ ok: false, error: "spawn eventually failed" });
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 30);
       });

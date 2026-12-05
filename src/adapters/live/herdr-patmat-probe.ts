@@ -456,11 +456,19 @@ function buildSpawnProbeArgs(request: CliProbeSpawnRequest): readonly string[] {
     : baseArgs;
 }
 
+interface HerdrProbeRuntime {
+  readonly runner: LiveCommandRunner;
+  readonly env: Readonly<Record<string, string | undefined>> | undefined;
+  readonly baseOpts: LiveCommandOptions;
+  readonly defaultTimeoutMs: number;
+  readonly sentTokens: Map<string, string>;
+}
+
 function spawnHerdrPatmatProbe(
   request: CliProbeSpawnRequest,
-  runner: LiveCommandRunner,
-  baseOpts: LiveCommandOptions,
+  runtime: HerdrProbeRuntime,
 ): CliProbeSpawnResult {
+  const { runner, baseOpts } = runtime;
   const readiness = checkHerdrAndPatmatReady(runner, baseOpts);
   if (!readiness.ok) {
     return readiness;
@@ -484,16 +492,14 @@ function spawnHerdrPatmatProbe(
 function sendHerdrProbePing(
   handle: CliProbeHandle,
   expectedReplyToken: string,
-  runner: LiveCommandRunner,
-  baseOpts: LiveCommandOptions,
-  sentTokens: Map<string, string>,
+  runtime: HerdrProbeRuntime,
 ): void {
-  sentTokens.set(handle.probeId, expectedReplyToken);
-  const res = runner(
+  runtime.sentTokens.set(handle.probeId, expectedReplyToken);
+  const res = runtime.runner(
     "patmat",
     ["ask", handle.fullName, "-s", `preflight-probe ${handle.probeId}`],
     {
-      ...baseOpts,
+      ...runtime.baseOpts,
       input: `${formatProbePingInstruction(expectedReplyToken)}\n`,
     },
   );
@@ -517,9 +523,9 @@ function resolveUnackedState(
 function waitForHerdrAck(
   handle: CliProbeHandle,
   timeoutMs: number,
-  runner: LiveCommandRunner,
-  env: Readonly<Record<string, string | undefined>> | undefined,
+  runtime: HerdrProbeRuntime,
 ): CliProbeWaitResult {
+  const { runner, env } = runtime;
   const waitRes = runAgentStateWait(
     runner,
     handle,
@@ -557,10 +563,9 @@ function buildFailedReplyWait(
 function waitForHerdrReply(
   handle: CliProbeHandle,
   timeoutMs: number,
-  runner: LiveCommandRunner,
-  env: Readonly<Record<string, string | undefined>> | undefined,
-  sentTokens: ReadonlyMap<string, string>,
+  runtime: HerdrProbeRuntime,
 ): CliProbeWaitResult {
+  const { runner, env, sentTokens } = runtime;
   const waitRes = runAgentStateWait(
     runner,
     handle,
@@ -594,11 +599,9 @@ function waitForHerdrReply(
 
 function cleanupHerdrProbe(
   handle: CliProbeHandle,
-  runner: LiveCommandRunner,
-  env: Readonly<Record<string, string | undefined>> | undefined,
-  defaultTimeoutMs: number,
-  sentTokens: Map<string, string>,
+  runtime: HerdrProbeRuntime,
 ): void {
+  const { runner, env, defaultTimeoutMs, sentTokens } = runtime;
   sentTokens.delete(handle.probeId);
   const cleanupOpts = buildCommandOptions({
     ...(env !== undefined ? { env } : {}),
@@ -629,33 +632,25 @@ export function createHerdrPatmatPreflightTransport(
     options.defaultTimeoutMs !== undefined
       ? options.defaultTimeoutMs
       : DEFAULT_LIVE_COMMAND_TIMEOUT_MS;
-  const baseOpts = buildCommandOptions({
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    timeoutMs: defaultTimeoutMs,
-  });
-  const sentTokens = new Map<string, string>();
+  const runtime: HerdrProbeRuntime = {
+    runner,
+    env: options.env,
+    baseOpts: buildCommandOptions({
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      timeoutMs: defaultTimeoutMs,
+    }),
+    defaultTimeoutMs,
+    sentTokens: new Map<string, string>(),
+  };
 
   return {
-    spawnProbe: (request) => spawnHerdrPatmatProbe(request, runner, baseOpts),
+    spawnProbe: (request) => spawnHerdrPatmatProbe(request, runtime),
     sendProbePing: (handle, expectedReplyToken) =>
-      sendHerdrProbePing(
-        handle,
-        expectedReplyToken,
-        runner,
-        baseOpts,
-        sentTokens,
-      ),
+      sendHerdrProbePing(handle, expectedReplyToken, runtime),
     waitForAck: (handle, timeoutMs) =>
-      waitForHerdrAck(handle, timeoutMs, runner, options.env),
+      waitForHerdrAck(handle, timeoutMs, runtime),
     waitForReply: (handle, timeoutMs) =>
-      waitForHerdrReply(handle, timeoutMs, runner, options.env, sentTokens),
-    cleanupProbe: (handle) =>
-      cleanupHerdrProbe(
-        handle,
-        runner,
-        options.env,
-        defaultTimeoutMs,
-        sentTokens,
-      ),
+      waitForHerdrReply(handle, timeoutMs, runtime),
+    cleanupProbe: (handle) => cleanupHerdrProbe(handle, runtime),
   };
 }
