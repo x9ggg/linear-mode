@@ -194,7 +194,8 @@ export interface LoadRetroContextInput {
 export type LoadRetroContextErrorCode =
   | "invalid_query"
   | "run_not_found"
-  | "invalid_digest";
+  | "invalid_digest"
+  | "io_error";
 
 export type LoadRetroContextResult =
   | { readonly ok: true; readonly context: RetroContext }
@@ -202,6 +203,7 @@ export type LoadRetroContextResult =
       readonly ok: false;
       readonly code: LoadRetroContextErrorCode;
       readonly message: string;
+      readonly errorCode?: string;
     };
 
 export type CodeCorrectionAction = "fix" | "rollback";
@@ -471,40 +473,92 @@ function isAuditDigestShape(raw: unknown): raw is AuditDigest {
   );
 }
 
+function readAuditDigestText(
+  filePath: string,
+):
+  | { readonly ok: true; readonly content: string }
+  | {
+      readonly ok: false;
+      readonly code: "run_not_found" | "io_error";
+      readonly message: string;
+      readonly errorCode?: string;
+    } {
+  try {
+    return { ok: true, content: readFileSync(filePath, "utf8") };
+  } catch (error) {
+    const errorCode =
+      isPlainRecord(error) && isNonEmptyString(error.code)
+        ? error.code
+        : undefined;
+    if (errorCode === "ENOENT") {
+      return {
+        ok: false,
+        code: "run_not_found",
+        message: `Audit Digest file not found at "${filePath}"`,
+      };
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    const codeTag = errorCode !== undefined ? ` (${errorCode})` : "";
+    return {
+      ok: false,
+      code: "io_error",
+      message: `Failed to read Audit Digest file at "${filePath}"${codeTag}: ${detail}`,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+    };
+  }
+}
+
+function parseAuditDigestJson(
+  content: string,
+  filePath: string,
+):
+  | { readonly ok: true; readonly value: unknown }
+  | {
+      readonly ok: false;
+      readonly code: "invalid_digest";
+      readonly message: string;
+    } {
+  try {
+    const value: unknown = JSON.parse(content);
+    return { ok: true, value };
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return {
+        ok: false,
+        code: "invalid_digest",
+        message: `Audit Digest file at "${filePath}" contains invalid JSON`,
+      };
+    }
+    throw error;
+  }
+}
+
 export function loadAuditDigestFile(
   filePath: string,
 ):
   | { readonly ok: true; readonly digest: AuditDigest }
   | {
       readonly ok: false;
-      readonly code: "run_not_found" | "invalid_digest";
+      readonly code: "run_not_found" | "invalid_digest" | "io_error";
       readonly message: string;
+      readonly errorCode?: string;
     } {
-  if (!existsSync(filePath)) {
-    return {
-      ok: false,
-      code: "run_not_found",
-      message: `Audit Digest file not found at "${filePath}"`,
-    };
+  const raw = readAuditDigestText(filePath);
+  if (!raw.ok) {
+    return raw;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(filePath, "utf8"));
-  } catch {
-    return {
-      ok: false,
-      code: "invalid_digest",
-      message: `Audit Digest file at "${filePath}" contains invalid JSON`,
-    };
+  const parsed = parseAuditDigestJson(raw.content, filePath);
+  if (!parsed.ok) {
+    return parsed;
   }
-  if (!isAuditDigestShape(parsed)) {
+  if (!isAuditDigestShape(parsed.value)) {
     return {
       ok: false,
       code: "invalid_digest",
       message: `Audit Digest file at "${filePath}" does not match schemaVersion 1`,
     };
   }
-  return { ok: true, digest: redactStructuredObject(parsed) };
+  return { ok: true, digest: redactStructuredObject(parsed.value) };
 }
 
 type ResolvedDigestCandidate =
@@ -518,6 +572,7 @@ type ResolvedDigestCandidate =
       readonly ok: false;
       readonly code: LoadRetroContextErrorCode;
       readonly message: string;
+      readonly errorCode?: string;
     };
 
 function resolveDigestCandidateByRunId(

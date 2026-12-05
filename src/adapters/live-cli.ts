@@ -27,6 +27,7 @@ import { isNonNegativeInteger, isPlainRecord } from "../state/checkpoint.ts";
 export const DEFAULT_LIVE_COMMAND_TIMEOUT_MS = 10_000;
 const CLEANUP_TIMEOUT_MS = 3_000;
 const PANE_READ_TIMEOUT_MS = 2_000;
+const WAIT_PROCESS_GRACE_MS = 1_000;
 
 const REPO_ID_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const GITHUB_PR_URL_REPO_PATTERN =
@@ -37,11 +38,26 @@ const PR_NOT_FOUND_PATTERN =
 const AUTH_FAILURE_PATTERN =
   /\b401\b|\b403\b|bad credentials|not logged into|gh auth login|requires authentication|authentication failed|resource not accessible|forbidden/i;
 const MERGE_QUEUED_OUTPUT_PATTERN = /merge queue|\bqueued\b/i;
+const WAIT_TIMEOUT_OUTPUT_PATTERN = /(?:^|[^-\w])(?:timed?[\s_]?out|timeout)\b/i;
 
 const PR_VIEW_JSON_FIELDS =
-  "number,url,headRefName,headRefOid,baseRefName,baseRefOid,state,mergeable,mergeQueueEntry,statusCheckRollup,mergeCommit";
+  "number,url,headRefName,headRefOid,baseRefName,baseRefOid,state,mergeable,mergeCommit,statusCheckRollup,reviewDecision";
 const MERGE_STATUS_JSON_FIELDS =
-  "number,state,baseRefName,headRefOid,mergeCommit,mergeQueueEntry";
+  "number,url,state,baseRefName,headRefOid,mergeCommit";
+const MERGE_QUEUE_GRAPHQL_QUERY =
+  "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeQueueEntry { state position } } } }";
+
+const ACK_WAIT_STATES: readonly AgentLifecycleState[] = [
+  "working",
+  "idle",
+  "done",
+  "blocked",
+];
+const REPLY_WAIT_STATES: readonly AgentLifecycleState[] = [
+  "done",
+  "idle",
+  "blocked",
+];
 
 const AGENT_STATE_MAP: ReadonlyMap<string, AgentLifecycleState> = new Map([
   ["idle", "idle"],
@@ -522,30 +538,67 @@ function firstStringField(
   return undefined;
 }
 
-function matchRosterEntryPaneId(
-  entry: unknown,
-  fullName: string,
-): string | undefined {
-  if (!isPlainRecord(entry)) {
-    return undefined;
+function walkRecordPath(
+  root: unknown,
+  path: readonly string[],
+): Record<string, unknown> | undefined {
+  let current: unknown = root;
+  for (const key of path) {
+    if (!isPlainRecord(current)) {
+      return undefined;
+    }
+    current = current[key];
   }
-  const name = firstStringField([entry], ["full_name", "fullName", "name"]);
-  return name === fullName
-    ? firstStringField([entry], ["pane_id", "paneId"])
-    : undefined;
+  return isPlainRecord(current) ? current : undefined;
 }
 
-function findRosterPaneId(
-  rosterValue: unknown,
-  fullName: string,
-): string | undefined {
-  if (!Array.isArray(rosterValue)) {
-    return undefined;
+function extractRosterEntries(rosterValue: unknown): readonly unknown[] {
+  if (Array.isArray(rosterValue)) {
+    return rosterValue;
   }
-  for (const entry of rosterValue) {
-    const paneId = matchRosterEntryPaneId(entry, fullName);
-    if (paneId !== undefined) {
-      return paneId;
+  if (isPlainRecord(rosterValue)) {
+    for (const key of ["agents", "peers", "members", "roster"]) {
+      const candidate = rosterValue[key];
+      if (Array.isArray(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return [];
+}
+
+function matchesHandleCandidate(
+  value: string,
+  candidates: ReadonlySet<string>,
+): boolean {
+  const trimmed = value.trim();
+  if (candidates.has(trimmed)) {
+    return true;
+  }
+  const slashIndex = trimmed.lastIndexOf("/");
+  return slashIndex !== -1 && candidates.has(trimmed.slice(slashIndex + 1));
+}
+
+function entryMatchesHandleName(
+  entry: Record<string, unknown>,
+  candidates: ReadonlySet<string>,
+): boolean {
+  for (const key of ["full_name", "fullName", "name", "agent_id", "agentId"]) {
+    const value = entry[key];
+    if (isNonEmptyString(value) && matchesHandleCandidate(value, candidates)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findRosterEntry(
+  rosterValue: unknown,
+  candidates: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  for (const entry of extractRosterEntries(rosterValue)) {
+    if (isPlainRecord(entry) && entryMatchesHandleName(entry, candidates)) {
+      return entry;
     }
   }
   return undefined;
@@ -562,20 +615,53 @@ function extractSpawnRecordLayers(
   return [nested, root];
 }
 
+function lookupPostSpawnRosterEntry(
+  runner: LiveCommandRunner,
+  cmdOpts: LiveCommandOptions,
+  candidates: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  const postWho = runner("patmat", ["who", "--json"], cmdOpts);
+  if (!postWho.ok) {
+    return undefined;
+  }
+  const parsed = parseJsonSafe(postWho.stdout);
+  return parsed.ok ? findRosterEntry(parsed.value, candidates) : undefined;
+}
+
 function parseSpawnedProbeHandle(
   request: CliProbeSpawnRequest,
   spawnStdout: string,
-  rosterValue: unknown,
+  runner: LiveCommandRunner,
+  cmdOpts: LiveCommandOptions,
 ): CliProbeHandle {
   const records = extractSpawnRecordLayers(spawnStdout);
+  const parsedFullName = firstStringField(records, [
+    "full_name",
+    "fullName",
+    "name",
+  ]);
+  const parsedAgentId = firstStringField(records, ["agent_id", "agentId"]);
+  const parsedPaneId = firstStringField(records, ["pane_id", "paneId"]);
+  const initialName = parsedFullName ?? request.probeId;
+  const rosterEntry =
+    parsedPaneId === undefined
+      ? lookupPostSpawnRosterEntry(
+          runner,
+          cmdOpts,
+          new Set([initialName, request.probeId]),
+        )
+      : undefined;
   const fullName =
-    firstStringField(records, ["full_name", "fullName", "name"]) ??
+    parsedFullName ??
+    firstStringField([rosterEntry], ["full_name", "fullName", "name"]) ??
     request.probeId;
   const agentId =
-    firstStringField(records, ["agent_id", "agentId"]) ?? fullName;
+    parsedAgentId ??
+    firstStringField([rosterEntry], ["agent_id", "agentId"]) ??
+    fullName;
   const paneId =
-    firstStringField(records, ["pane_id", "paneId"]) ??
-    findRosterPaneId(rosterValue, fullName) ??
+    parsedPaneId ??
+    firstStringField([rosterEntry], ["pane_id", "paneId"]) ??
     "";
   return {
     probeId: request.probeId,
@@ -588,9 +674,7 @@ function parseSpawnedProbeHandle(
 function checkHerdrAndPatmatReady(
   runner: LiveCommandRunner,
   cmdOpts: LiveCommandOptions,
-):
-  | { readonly ok: true; readonly roster: unknown }
-  | { readonly ok: false; readonly error: string } {
+): { readonly ok: true } | { readonly ok: false; readonly error: string } {
   const herdrStatus = runner("herdr", ["status"], cmdOpts);
   if (!herdrStatus.ok) {
     return {
@@ -612,7 +696,7 @@ function checkHerdrAndPatmatReady(
       error: "patmat who --json returned invalid JSON",
     };
   }
-  return { ok: true, roster: parsedRoster.value };
+  return { ok: true };
 }
 
 function parseAgentWaitPayload(stdout: string): {
@@ -621,11 +705,16 @@ function parseAgentWaitPayload(stdout: string): {
 } {
   const parsed = parseJsonSafe(stdout);
   if (parsed.ok && isPlainRecord(parsed.value)) {
-    const nested = isPlainRecord(parsed.value.result)
-      ? parsed.value.result
-      : undefined;
-    const rawState = firstStringField([nested, parsed.value], ["state"]);
-    const reply = firstStringField([nested, parsed.value], ["reply", "body"]);
+    const nested = walkRecordPath(parsed.value, ["result"]);
+    const agent = walkRecordPath(parsed.value, ["result", "agent"]);
+    const rawState = firstStringField(
+      [agent, nested, parsed.value],
+      ["state", "status"],
+    );
+    const reply = firstStringField(
+      [agent, nested, parsed.value],
+      ["reply", "body"],
+    );
     const mapped =
       rawState !== undefined
         ? AGENT_STATE_MAP.get(rawState.toLowerCase())
@@ -638,6 +727,35 @@ function parseAgentWaitPayload(stdout: string): {
   const normalized = stdout.trim().toLowerCase();
   const mapped = AGENT_STATE_MAP.get(normalized);
   return { state: mapped !== undefined ? mapped : "unknown" };
+}
+
+function isHerdrWaitTimedOut(result: LiveCommandResult): boolean {
+  if (result.timedOut || result.errorCode === "ETIMEDOUT") {
+    return true;
+  }
+  if (result.ok || result.exitCode === 2) {
+    return false;
+  }
+  if (result.exitCode === 124) {
+    return true;
+  }
+  return WAIT_TIMEOUT_OUTPUT_PATTERN.test(`${result.stderr}\n${result.stdout}`);
+}
+
+function buildAgentWaitArgs(
+  target: string,
+  states: readonly AgentLifecycleState[],
+  timeoutMs: number,
+): readonly string[] {
+  const untilFlags = states.flatMap((state) => ["--until", state]);
+  return [
+    "agent",
+    "wait",
+    target,
+    ...untilFlags,
+    "--timeout",
+    String(timeoutMs),
+  ];
 }
 
 function readPaneOutputSafe(
@@ -666,24 +784,19 @@ function readPaneOutputSafe(
 function runAgentStateWait(
   runner: LiveCommandRunner,
   handle: CliProbeHandle,
-  states: string,
+  states: readonly AgentLifecycleState[],
   timeoutMs: number,
   env: Readonly<Record<string, string | undefined>> | undefined,
 ): LiveCommandResult {
+  const target = isNonEmptyString(handle.paneId)
+    ? handle.paneId
+    : handle.fullName;
   return runner(
     "herdr",
-    [
-      "agent",
-      "wait",
-      handle.fullName,
-      "--states",
-      states,
-      "--timeout",
-      String(timeoutMs),
-    ],
+    buildAgentWaitArgs(target, states, timeoutMs),
     buildCommandOptions({
       ...(env !== undefined ? { env } : {}),
-      timeoutMs,
+      timeoutMs: timeoutMs + WAIT_PROCESS_GRACE_MS,
     }),
   );
 }
@@ -723,7 +836,7 @@ function spawnHerdrPatmatProbe(
   }
   return {
     ok: true,
-    handle: parseSpawnedProbeHandle(request, spawnRes.stdout, readiness.roster),
+    handle: parseSpawnedProbeHandle(request, spawnRes.stdout, runner, baseOpts),
   };
 }
 
@@ -736,11 +849,11 @@ function waitForHerdrAck(
   const waitRes = runAgentStateWait(
     runner,
     handle,
-    "working,idle,done,blocked",
+    ACK_WAIT_STATES,
     timeoutMs,
     env,
   );
-  if (waitRes.timedOut) {
+  if (isHerdrWaitTimedOut(waitRes)) {
     return { state: "unknown", timedOut: true, acked: false };
   }
   const parsed = parseAgentWaitPayload(waitRes.stdout);
@@ -765,11 +878,11 @@ function waitForHerdrReply(
   const waitRes = runAgentStateWait(
     runner,
     handle,
-    "done,idle,blocked",
+    REPLY_WAIT_STATES,
     timeoutMs,
     env,
   );
-  if (waitRes.timedOut) {
+  if (isHerdrWaitTimedOut(waitRes)) {
     return { state: "unknown", timedOut: true };
   }
   const parsed = parseAgentWaitPayload(waitRes.stdout);
@@ -952,12 +1065,82 @@ function inferRepoIdFromPrDoc(
   return undefined;
 }
 
+function splitRepoSlug(
+  repoId: string | undefined,
+): { readonly owner: string; readonly name: string } | undefined {
+  if (repoId === undefined || !isValidRepoSlug(repoId)) {
+    return undefined;
+  }
+  const slashIndex = repoId.indexOf("/");
+  return {
+    owner: repoId.slice(0, slashIndex),
+    name: repoId.slice(slashIndex + 1),
+  };
+}
+
+function extractGraphqlMergeQueueEntry(
+  rawStdout: string,
+): Record<string, unknown> | undefined {
+  const parsed = parseJsonSafe(rawStdout);
+  if (!parsed.ok) {
+    return undefined;
+  }
+  return walkRecordPath(parsed.value, [
+    "data",
+    "repository",
+    "pullRequest",
+    "mergeQueueEntry",
+  ]);
+}
+
+function fetchGhMergeQueueEntry(
+  prNumber: number,
+  doc: Record<string, unknown>,
+  runner: LiveCommandRunner,
+  repoId: string | undefined,
+  cmdOpts: LiveCommandOptions,
+): Record<string, unknown> | undefined {
+  if (isPlainRecord(doc.mergeQueueEntry)) {
+    return doc.mergeQueueEntry;
+  }
+  const rawState =
+    typeof doc.state === "string" ? doc.state.trim().toUpperCase() : "";
+  if (rawState !== "OPEN") {
+    return undefined;
+  }
+  const slug = splitRepoSlug(inferRepoIdFromPrDoc(doc, repoId));
+  if (slug === undefined) {
+    return undefined;
+  }
+  const res = runner(
+    "gh",
+    [
+      "api",
+      "graphql",
+      "-f",
+      `query=${MERGE_QUEUE_GRAPHQL_QUERY}`,
+      "-f",
+      `owner=${slug.owner}`,
+      "-f",
+      `name=${slug.name}`,
+      "-F",
+      `number=${prNumber}`,
+    ],
+    cmdOpts,
+  );
+  if (!res.ok) {
+    return undefined;
+  }
+  return extractGraphqlMergeQueueEntry(res.stdout);
+}
+
 function resolveSnapshotState(
   doc: Record<string, unknown>,
+  mergeQueueEntry: Record<string, unknown> | undefined,
 ): PullRequestSnapshot["state"] {
   const rawState =
     typeof doc.state === "string" ? doc.state.trim().toUpperCase() : "OPEN";
-  if (rawState === "OPEN" && isPlainRecord(doc.mergeQueueEntry)) {
+  if (rawState === "OPEN" && mergeQueueEntry !== undefined) {
     return "QUEUED";
   }
   return PR_SNAPSHOT_STATE_MAP.get(rawState) ?? "OPEN";
@@ -978,7 +1161,10 @@ function resolveMergeQueueEntryState(entry: Record<string, unknown>): {
   return { state: "QUEUED" };
 }
 
-function resolveMergeStatusState(doc: Record<string, unknown>): {
+function resolveMergeStatusState(
+  doc: Record<string, unknown>,
+  mergeQueueEntry: Record<string, unknown> | undefined,
+): {
   readonly state: RemotePrMergeStatus["state"];
   readonly dequeueReason?: string;
 } {
@@ -994,8 +1180,8 @@ function resolveMergeStatusState(doc: Record<string, unknown>): {
       ...(reason !== undefined ? { dequeueReason: reason } : {}),
     };
   }
-  if (isPlainRecord(doc.mergeQueueEntry)) {
-    return resolveMergeQueueEntryState(doc.mergeQueueEntry);
+  if (mergeQueueEntry !== undefined) {
+    return resolveMergeQueueEntryState(mergeQueueEntry);
   }
   return { state: rawState === "QUEUED" ? "QUEUED" : "OPEN" };
 }
@@ -1076,10 +1262,11 @@ function requirePrStringField(
 function buildRemoteMergeStatus(
   doc: Record<string, unknown>,
   prNumber: number,
+  mergeQueueEntry: Record<string, unknown> | undefined,
 ): RemotePrMergeStatus {
   const baseBranch = requirePrStringField(doc, "baseRefName", prNumber);
   const headSha = requirePrStringField(doc, "headRefOid", prNumber);
-  const resolvedState = resolveMergeStatusState(doc);
+  const resolvedState = resolveMergeStatusState(doc, mergeQueueEntry);
   const mergeCommitSha = extractMergeCommitSha(doc);
   return {
     prNumber: typeof doc.number === "number" ? doc.number : prNumber,
@@ -1106,7 +1293,17 @@ function fetchGhMergeStatus(
     repoId,
     cmdOpts,
   );
-  return doc !== undefined ? buildRemoteMergeStatus(doc, prNumber) : undefined;
+  if (doc === undefined) {
+    return undefined;
+  }
+  const mergeQueueEntry = fetchGhMergeQueueEntry(
+    prNumber,
+    doc,
+    runner,
+    repoId,
+    cmdOpts,
+  );
+  return buildRemoteMergeStatus(doc, prNumber, mergeQueueEntry);
 }
 
 async function fetchGhPullRequest(
@@ -1129,6 +1326,13 @@ async function fetchGhPullRequest(
   const headSha = requirePrStringField(doc, "headRefOid", prNumber);
   const baseBranch = requirePrStringField(doc, "baseRefName", prNumber);
   const baseRefOid = requirePrStringField(doc, "baseRefOid", prNumber);
+  const mergeQueueEntry = fetchGhMergeQueueEntry(
+    prNumber,
+    doc,
+    runner,
+    options.repoId,
+    cmdOpts,
+  );
   const branchProtection = await resolvePrBranchProtection(
     doc,
     baseBranch,
@@ -1142,7 +1346,7 @@ async function fetchGhPullRequest(
     headSha,
     baseBranch,
     baseRefOid,
-    state: resolveSnapshotState(doc),
+    state: resolveSnapshotState(doc, mergeQueueEntry),
     mergeable: doc.mergeable === "MERGEABLE" || doc.mergeable === true,
     checks: mapStatusCheckRollup(
       doc.statusCheckRollup,
