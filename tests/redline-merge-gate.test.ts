@@ -2253,7 +2253,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         },
       });
       assert.equal(stillQueuedDefaultNoSleep.status, "queued");
-      assert.deepEqual(zeroSleeps, []);
+      assert.deepEqual<number[]>(zeroSleeps, []);
 
       const stillQueuedExplicitZeroSleep = await reconcileRemoteMerge({
         runId: fixture.runId,
@@ -2268,7 +2268,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         },
       });
       assert.equal(stillQueuedExplicitZeroSleep.status, "queued");
-      assert.deepEqual(zeroSleeps, []);
+      assert.deepEqual<number[]>(zeroSleeps, []);
 
       // Once Merge Queue lands the PR -> MERGED unlocks downstream and settles pending intent!
       const landedSha = "fffffff111111122222223333333444444455555";
