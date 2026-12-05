@@ -23,8 +23,10 @@ import {
   type NativeSubagentRunner,
 } from "../src/dispatch/native-fallback.ts";
 import { loadRunLedger, openReviewRound } from "../src/ledger/ledger.ts";
+import { createSerializedVerificationLock } from "../src/orchestrator/parallel.ts";
 import {
   buildUbModeDisciplineContext,
+  mergeCumulativeChangeset,
   runSingleTicketLoop,
   type SingleTicketRemoteAdapter,
   type SingleTicketWorkspaceAdapter,
@@ -40,9 +42,12 @@ import {
 import type { FrozenRunSnapshot } from "../src/preflight/gate.ts";
 import { createRunBudgetState } from "../src/state/budget.ts";
 import {
+  bumpLeaseEpoch,
   createCheckpointStore,
   initCheckpoint,
   loadCheckpoint,
+  StaleLeaseEpochError,
+  withLeaseWrite,
 } from "../src/state/checkpoint.ts";
 import { loadIntentJournal } from "../src/state/intents.ts";
 import {
@@ -55,6 +60,21 @@ import {
   createFakePatmat,
   createTempGitRepo,
 } from "./helpers/fakes.ts";
+
+function requireDefined<T>(value: T | undefined | null, label: string): T {
+  if (value === undefined || value === null) {
+    throw new Error(`Expected ${label} to be defined`);
+  }
+  return value;
+}
+
+function parseHandleSeat(fullName: string): string {
+  return requireDefined(fullName.split(":")[2], `seatId in "${fullName}"`);
+}
+
+function parseHandleAttempt(fullName: string): number {
+  return Number(requireDefined(fullName.split(":a")[1], `attempt in "${fullName}"`));
+}
 
 function makeBaseEnv(): Record<string, string | undefined> {
   return {
@@ -615,12 +635,13 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       assert.equal(cardRes.ackSource, "patmat_card");
       assert.equal(cardRes.replyBody, '{"verdict":"PASS"}');
       assert.equal(cardRes.state, "done");
+      const firstTask = requireDefined(cardFake.receivedTasks[0], "first task");
       assert.equal(
-        cardFake.receivedTasks[0]!.subject.includes(spec.formattedTag),
+        firstTask.subject.includes(spec.formattedTag),
         true,
       );
       assert.equal(
-        cardFake.receivedTasks[0]!.body.includes(spec.formattedTag),
+        firstTask.body.includes(spec.formattedTag),
         true,
       );
     }
@@ -1246,11 +1267,11 @@ function makeRemoteAdapter(
       if (res.state === "QUEUED") {
         return { ok: true, state: "QUEUED" };
       }
-      const pr = gh.viewPr(command.prNumber)!;
+      const pr = requireDefined(gh.viewPr(command.prNumber), "merged PR");
       return {
         ok: true,
         state: "MERGED",
-        mergeCommitSha: pr.mergeCommitSha!,
+        mergeCommitSha: requireDefined(pr.mergeCommitSha, "mergeCommitSha"),
       };
     },
     getMergeStatus(prNumber) {
@@ -1310,7 +1331,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
     try {
       const runId = "run-e2e-7";
       const ticketId = "ticket-7";
-      const baseSha = repo.headSha()!;
+      const baseSha = requireDefined(repo.headSha(), "repo HEAD sha");
       const config = makeTestConfig();
       const snapshot = makeFrozenSnapshot(config, baseSha);
       const paths = resolveRunStatePaths({
@@ -1439,7 +1460,10 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             agent: handle.fullName,
             doing: `ACK ${message.formattedTag}`,
           });
-          const spec = spawnedSpecs.find((s) => s.fullName === handle.fullName)!;
+          const spec = requireDefined(
+            spawnedSpecs.find((s) => s.fullName === handle.fullName),
+            `spawn spec for ${handle.fullName}`,
+          );
           seenPrompts.push({
             role: spec.role,
             seat: spec.taskTag.seat,
@@ -1457,7 +1481,10 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           };
         },
         waitForCompletion(handle) {
-          const spec = spawnedSpecs.find((s) => s.fullName === handle.fullName)!;
+          const spec = requireDefined(
+            spawnedSpecs.find((s) => s.fullName === handle.fullName),
+            `spawn spec for ${handle.fullName}`,
+          );
           herdr.agents.setState(handle.agentId, "done");
 
           if (spec.role === "Researcher") {
@@ -1667,20 +1694,24 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
 
       // Merge Gate executed with exact Round-2 headSha (never Round-1 SHA)
       assert.equal(mergeCommands.length, 1);
-      assert.equal(mergeCommands[0]!.matchHeadCommit, round2Sha);
+      assert.equal(
+        requireDefined(mergeCommands[0], "first merge command").matchHeadCommit,
+        round2Sha,
+      );
       assert.notEqual(round1Sha, round2Sha);
 
       // Authoritative Run Ledger contains both rounds with exact SHAs
       const ledger = loadRunLedger(store);
       assert.equal(ledger.rounds.length, 2);
-      assert.equal(ledger.rounds[0]!.status, "failed");
-      assert.equal(ledger.rounds[1]!.status, "passed");
+      assert.equal(requireDefined(ledger.rounds[0], "round 1").status, "failed");
+      assert.equal(requireDefined(ledger.rounds[1], "round 2").status, "passed");
 
       // Redacted PR comments were mirrored without leaking secrets
-      const pr = gh.viewPr(result.prNumber)!;
+      const pr = requireDefined(gh.viewPr(result.prNumber), "created PR");
       assert.equal(pr.comments.length, 2);
-      assert.equal(pr.comments[0]!.includes("ghp_should_redact_12345678"), false);
-      assert.equal(pr.comments[0]!.includes("[REDACTED:"), true);
+      const firstComment = requireDefined(pr.comments[0], "first PR comment");
+      assert.equal(firstComment.includes("ghp_should_redact_12345678"), false);
+      assert.equal(firstComment.includes("[REDACTED:"), true);
 
       // Trust boundaries enforced on EVERY subagent spawn
       for (const spec of spawnedSpecs) {
@@ -1696,10 +1727,12 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       }
 
       // Round 2 Reviewer prompt carries prior regression checklist without sibling reviewer IDs
-      const round2AnthropicPrompt = seenPrompts.find(
-        (p) => p.role === "Reviewer" && p.seat === "rev-anthropic" && p.body.includes("attempt=2"),
+      const round2AnthropicPrompt = requireDefined(
+        seenPrompts.find(
+          (p) => p.role === "Reviewer" && p.seat === "rev-anthropic" && p.body.includes("attempt=2"),
+        ),
+        "round 2 rev-anthropic prompt",
       );
-      assert.ok(round2AnthropicPrompt);
       assert.equal(round2AnthropicPrompt.body.includes("def-1"), true);
       assert.equal(round2AnthropicPrompt.body.includes("rev-openai"), false);
 
@@ -1719,8 +1752,16 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       }
       const implPrompts = seenPrompts.filter((p) => p.role === "Implementer");
       assert.equal(implPrompts.length, 2);
-      assert.ok(implPrompts[0]!.subject.includes("Implement ticket-7"));
-      assert.ok(implPrompts[1]!.subject.includes("Fix round 1 for ticket-7"));
+      assert.ok(
+        requireDefined(implPrompts[0], "first impl prompt").subject.includes(
+          "Implement ticket-7",
+        ),
+      );
+      assert.ok(
+        requireDefined(implPrompts[1], "second impl prompt").subject.includes(
+          "Fix round 1 for ticket-7",
+        ),
+      );
     } finally {
       repo.cleanup();
       rmSync(stateRoot, { recursive: true, force: true });
@@ -1852,7 +1893,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       assert.equal(createdPrNumbers.length, 0);
       assert.equal(mergeCommands.length, 0);
       assert.equal(closedIssues.length, 1);
-      assert.equal(closedIssues[0]!.ticketId, ticketId);
+      assert.equal(requireDefined(closedIssues[0], "closed issue").ticketId, ticketId);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
@@ -1985,7 +2026,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
 
         const shas = ["a".repeat(40), "b".repeat(40), "c".repeat(40), "d".repeat(40)];
-        let currentSha = shas[0]!;
+        let currentSha = requireDefined(shas[0], "initial sha");
         let sawPremiseAttackPrompt = false;
 
         const transport: HerdrPatmatTransport = {
@@ -2015,8 +2056,8 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
               };
             }
             if (handle.fullName.includes(":implementer:")) {
-              const attempt = Number(handle.fullName.split(":a")[1]!);
-              currentSha = shas[attempt - 1]!;
+              const attempt = parseHandleAttempt(handle.fullName);
+              currentSha = requireDefined(shas[attempt - 1], `sha for attempt ${attempt}`);
               const needsAttack = attempt === 4;
               return {
                 completed: true,
@@ -2045,8 +2086,8 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
                 }),
               };
             }
-            const round = Number(handle.fullName.split(":a")[1]!);
-            const seatId = handle.fullName.split(":")[2]!;
+            const round = parseHandleAttempt(handle.fullName);
+            const seatId = parseHandleSeat(handle.fullName);
             if (seatId.startsWith("ver-")) {
               return {
                 completed: true,
@@ -2200,7 +2241,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
                 }),
               };
             }
-            const seatId = handle.fullName.split(":")[2]!;
+            const seatId = parseHandleSeat(handle.fullName);
             if (seatId.startsWith("ver-")) {
               return {
                 completed: true,
@@ -2399,25 +2440,31 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
   });
 
   it("validates playbook router boundary errors, corrupt route files, optional mode edge inputs, and artifact validation", () => {
+    const invalidPlaybook: Parameters<typeof getPlaybookChecklist>[0] =
+      JSON.parse('"unknown-playbook"');
     assert.throws(
-      () => getPlaybookChecklist("unknown-playbook" as never),
+      () => getPlaybookChecklist(invalidPlaybook),
       /Unknown playbook/,
     );
 
-    const unsupportedMode = evaluateOptionalModeGate({
-      mode: "bogus" as never,
-    });
+    const bogusOptionalMode: Parameters<typeof evaluateOptionalModeGate>[0] =
+      JSON.parse('{"mode":"bogus"}');
+    const unsupportedMode = evaluateOptionalModeGate(bogusOptionalMode);
     assert.equal(unsupportedMode.enabled, false);
     if (!unsupportedMode.enabled) {
       assert.deepEqual(unsupportedMode.missingRequirements, ["valid_mode"]);
     }
 
-    const noBudget = evaluateOptionalModeGate({
-      mode: "arena",
-      triggers: ["high_risk", "high_risk", "invalid" as never],
-      quantitativeMetric: "score",
-      stopCondition: "done",
-    });
+    const noBudgetRequest: Parameters<typeof evaluateOptionalModeGate>[0] =
+      JSON.parse(
+        JSON.stringify({
+          mode: "arena",
+          triggers: ["high_risk", "high_risk", "invalid"],
+          quantitativeMetric: "score",
+          stopCondition: "done",
+        }),
+      );
+    const noBudget = evaluateOptionalModeGate(noBudgetRequest);
     assert.equal(noBudget.enabled, false);
     if (!noBudget.enabled) {
       assert.deepEqual(noBudget.missingRequirements, ["budget_cap"]);
@@ -2433,15 +2480,19 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       assert.equal(blankId.ok, false);
       if (!blankId.ok) assert.equal(blankId.code, "invalid_input");
 
+      const badExplicitTicket: Parameters<typeof routeTicketPlaybook>[0]["ticket"] =
+        JSON.parse(
+          JSON.stringify({
+            ticketId: "t-bad",
+            title: "Title",
+            body: "",
+            explicitPlaybook: "nope",
+          }),
+        );
       const badExplicit = routeTicketPlaybook({
         store: env.store,
         expectedEpoch: 1,
-        ticket: {
-          ticketId: "t-bad",
-          title: "Title",
-          body: "",
-          explicitPlaybook: "nope" as never,
-        },
+        ticket: badExplicitTicket,
       });
       assert.equal(badExplicit.ok, false);
       if (!badExplicit.ok) assert.equal(badExplicit.code, "invalid_input");
@@ -2478,7 +2529,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         assert.equal(defaultFeature.decision.nonCodeInvestigation, false);
       }
 
-      const validDecision = loadPersistedPlaybookRoutes(env.store).routes["t-default"]!;
+      const validDecision = requireDefined(
+        loadPersistedPlaybookRoutes(env.store).routes["t-default"],
+        "persisted route for t-default",
+      );
       const validEnabledOptionalMode = {
         enabled: true,
         mode: "hillclimb",
@@ -2793,7 +2847,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
               };
             }
             if (handle.fullName.includes(":implementer:")) {
-              const attempt = Number(handle.fullName.split(":a")[1]!);
+              const attempt = parseHandleAttempt(handle.fullName);
               const replyBody =
                 typeof overrides.implementerReply === "function"
                   ? overrides.implementerReply(attempt)
@@ -2808,8 +2862,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                     });
               return { completed: true, timedOut: false, state: "done", replyBody };
             }
-            const round = Number(handle.fullName.split(":a")[1]!);
-            const seatId = handle.fullName.split(":")[2]!;
+            const round = parseHandleAttempt(handle.fullName);
+            const seatId = parseHandleSeat(handle.fullName);
             if (seatId.startsWith("ver-")) {
               const relEvidence = "evidence/rel-verify.log";
               if (overrides.writeRelativeEvidence) {
@@ -3423,8 +3477,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                 }),
               };
             }
-            const seatId = handle.fullName.split(":")[2]!;
-            const round = Number(handle.fullName.split(":a")[1]!);
+            const seatId = parseHandleSeat(handle.fullName);
+            const round = parseHandleAttempt(handle.fullName);
             if (seatId.startsWith("ver-")) {
               return {
                 completed: true,
@@ -3625,7 +3679,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
               };
             }
             if (handle.fullName.includes(":implementer:")) {
-              const attempt = Number(handle.fullName.split(":a")[1]!);
+              const attempt = parseHandleAttempt(handle.fullName);
               if (opts.failPrimaryImplementer && cli === "codex") {
                 return {
                   completed: false,
@@ -3656,8 +3710,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                 }),
               };
             }
-            const seatId = handle.fullName.split(":")[2]!;
-            const round = Number(handle.fullName.split(":a")[1]!);
+            const seatId = parseHandleSeat(handle.fullName);
+            const round = parseHandleAttempt(handle.fullName);
             const activeSha = round === 1 ? shaR1 : shaR2;
             if (seatId.startsWith("ver-")) {
               return {
@@ -3942,8 +3996,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                 replyBody: implementerReply ?? "{}",
               };
             }
-            const seatId = handle.fullName.split(":")[2]!;
-            const round = Number(handle.fullName.split(":a")[1]!);
+            const seatId = parseHandleSeat(handle.fullName);
+            const round = parseHandleAttempt(handle.fullName);
             if (seatId.startsWith("ver-")) {
               return {
                 completed: true,
@@ -4297,7 +4351,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
               return { completed: true, timedOut: false, state: "done", replyBody: validResearcher };
             }
             if (handle.fullName.includes(":implementer:")) {
-              const attempt = Number(handle.fullName.split(":a")[1]!);
+              const attempt = parseHandleAttempt(handle.fullName);
               return {
                 completed: true,
                 timedOut: false,
@@ -4321,8 +4375,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                 }),
               };
             }
-            const seatId = handle.fullName.split(":")[2]!;
-            const round = Number(handle.fullName.split(":a")[1]!);
+            const seatId = parseHandleSeat(handle.fullName);
+            const round = parseHandleAttempt(handle.fullName);
             if (seatId.startsWith("ver-")) {
               return {
                 completed: true,
@@ -4440,14 +4494,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             {
               seatId: "rev-1",
               primary: inheritTier,
-              secondary: baseConfig.roles.Reviewer[0]!.secondary,
+              secondary: requireDefined(baseConfig.roles.Reviewer[0], "reviewer[0]").secondary,
             },
           ],
           Verifier: [
             {
               seatId: "ver-1",
               primary: inheritTier,
-              secondary: baseConfig.roles.Verifier[0]!.secondary,
+              secondary: requireDefined(baseConfig.roles.Verifier[0], "verifier[0]").secondary,
             },
           ],
         },
@@ -4635,7 +4689,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       assert.equal(res.status, "candidate_pr_ready");
 
       // Researcher (primary inherit-parent)
-      const resSpec = spawnedSpecs.find((s) => s.role === "Researcher")!;
+      const resSpec = requireDefined(
+        spawnedSpecs.find((s) => s.role === "Researcher"),
+        "Researcher spec",
+      );
       assert.equal(resSpec.cli, "claude");
       assert.equal(resSpec.model, "claude-opus-4-6");
       assert.deepEqual(resSpec.args, [
@@ -4647,20 +4704,25 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       // Implementer attempt 1 (explicit codex/gpt-5.4 must NOT be overwritten)
       const implSpecs = spawnedSpecs.filter((s) => s.role === "Implementer");
       assert.equal(implSpecs.length, 2);
-      assert.equal(implSpecs[0]!.cli, "codex");
-      assert.equal(implSpecs[0]!.model, "gpt-5.4");
+      const implFirst = requireDefined(implSpecs[0], "impl spec 0");
+      const implSecond = requireDefined(implSpecs[1], "impl spec 1");
+      assert.equal(implFirst.cli, "codex");
+      assert.equal(implFirst.model, "gpt-5.4");
 
       // Implementer attempt 2 (secondary tier fallback inherit-parent)
-      assert.equal(implSpecs[1]!.cli, "claude");
-      assert.equal(implSpecs[1]!.model, "claude-opus-4-6");
-      assert.deepEqual(implSpecs[1]!.args, [
+      assert.equal(implSecond.cli, "claude");
+      assert.equal(implSecond.model, "claude-opus-4-6");
+      assert.deepEqual(implSecond.args, [
         "--dangerously-skip-permissions",
         "--effort",
         "xhigh",
       ]);
 
       // Reviewer (inherit-parent + read-only sandbox for resolved claude CLI, unsafe write flags stripped)
-      const revSpec = spawnedSpecs.find((s) => s.role === "Reviewer")!;
+      const revSpec = requireDefined(
+        spawnedSpecs.find((s) => s.role === "Reviewer"),
+        "Reviewer spec",
+      );
       assert.equal(revSpec.cli, "claude");
       assert.equal(revSpec.model, "claude-opus-4-6");
       assert.deepEqual(revSpec.args, [
@@ -4671,7 +4733,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       ]);
 
       // Verifier (inherit-parent)
-      const verSpec = spawnedSpecs.find((s) => s.role === "Verifier")!;
+      const verSpec = requireDefined(
+        spawnedSpecs.find((s) => s.role === "Verifier"),
+        "Verifier spec",
+      );
       assert.equal(verSpec.cli, "claude");
       assert.equal(verSpec.model, "claude-opus-4-6");
       assert.deepEqual(verSpec.args, [
@@ -4683,7 +4748,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       // Run Ledger requiredSeats recorded resolved cli & model (never literal "inherit-parent")
       const ledger = loadRunLedger(store);
       assert.deepEqual(
-        ledger.rounds[0]!.contract.requiredSeats.map((s) => ({
+        requireDefined(ledger.rounds[0], "round 0").contract.requiredSeats.map((s) => ({
           seatId: s.seatId,
           cli: s.cli,
           model: s.model,
@@ -4943,6 +5008,1879 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         nowMs: () => 2_000,
       });
       assert.equal(eligibleRes.status, "merged");
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumulative changeset, and crash safety", () => {
+  it("enforces Lease Epoch and paused/stopped checkpoint status even without budget before subagent dispatch and before closeTicketIssue/updatePullRequestHead/commentPullRequest", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-wave2-fence-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const shaR1 = "1".repeat(40);
+      const shaR2 = "2".repeat(40);
+      const config = makeTestConfig();
+
+      function setupNoBudgetRun(runId: string) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-05T06:00:00.000Z",
+        });
+        initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+        const evidenceFile = join(paths.evidenceDir, "ver.log");
+        writeFileSync(evidenceFile, "OK\n", "utf8");
+        return { paths, store, evidenceFile };
+      }
+
+      function pauseRun(store: ReturnType<typeof createCheckpointStore>, message: string) {
+        withLeaseWrite(
+          store,
+          1,
+          (current) => ({
+            ...current,
+            status: "paused",
+            pauseReason: {
+              code: "human_pause",
+              message,
+              pausedAt: "2026-12-05T06:01:00.000Z",
+            },
+          }),
+          "human-controller",
+        );
+      }
+
+      function markRunStatus(
+        store: ReturnType<typeof createCheckpointStore>,
+        status: "completed" | "failed",
+      ) {
+        withLeaseWrite(
+          store,
+          1,
+          (current) => ({ ...current, status }),
+          "coord-primary",
+        );
+      }
+
+      function makeSimpleWorkspace(runId: string): SingleTicketWorkspaceAdapter {
+        return {
+          repoDir: "/tmp/mock-fence-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: `/tmp/wt-${runId}`,
+            branchName: `ticket/${runId}`,
+            registeredWorktree: { runId, worktreePath: `/tmp/wt-${runId}` },
+          }),
+          prepareVerifierCheckout: ({ headSha }) => ({
+            cwd: `/tmp/ver-${runId}`,
+            checkoutState: {
+              checkoutSha: headSha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        };
+      }
+
+      // 1a. Paused without budget before Implementer dispatch halts cleanly without spawning Implementer
+      {
+        const runId = "run-fence-pause-nobudget";
+        const { store } = setupNoBudgetRun(runId);
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const spawnedRoles: string[] = [];
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => {
+            spawnedRoles.push(spec.role);
+            return {
+              agentId: spec.fullName,
+              fullName: spec.fullName,
+              paneId: "w1:p10",
+              creatorPaneId: spec.creatorPaneId,
+            };
+          },
+          sendTask: () => ({ askId: "ask-1" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              pauseRun(store, "Human requested pause after research");
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/p.md",
+                  interfaceDesignSummary: "summary",
+                }),
+              };
+            }
+            throw new Error(`Unexpected dispatch after pause: ${handle.fullName}`);
+          },
+        };
+
+        const res = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-pause-nobudget",
+            title: "Pause without budget",
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          workspace: makeSimpleWorkspace(runId),
+          toolProbe: { isInstalled: () => true },
+        });
+
+        assert.equal(res.status, "paused");
+        if (res.status === "paused") {
+          assert.equal(res.runStatus, "paused");
+          assert.equal(res.code, "run_paused");
+          assert.equal(res.unlockDownstream, false);
+          assert.equal(res.routeToHumanQueue, false);
+          assert.ok(res.reason.includes("Human requested pause after research"));
+        }
+        assert.deepEqual(spawnedRoles, ["Researcher"]);
+      }
+
+      // 1b. Completed / failed checkpoint without budget halts cleanly as stopped before any dispatch
+      for (const terminalStatus of ["completed", "failed"] as const) {
+        const runId = `run-fence-${terminalStatus}`;
+        const { store } = setupNoBudgetRun(runId);
+        markRunStatus(store, terminalStatus);
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        let spawns = 0;
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => {
+            spawns += 1;
+            return {
+              agentId: spec.fullName,
+              fullName: spec.fullName,
+              paneId: "w1:p11",
+              creatorPaneId: spec.creatorPaneId,
+            };
+          },
+          sendTask: () => ({ askId: "ask-1" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: () => ({ completed: true, timedOut: false, state: "done", replyBody: "{}" }),
+        };
+
+        const res = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: `t-${terminalStatus}`,
+            title: "Stopped run",
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          workspace: makeSimpleWorkspace(runId),
+          toolProbe: { isInstalled: () => true },
+        });
+
+        assert.equal(res.status, "stopped");
+        if (res.status === "stopped") {
+          assert.equal(res.runStatus, terminalStatus);
+          assert.equal(res.code, "run_not_running");
+          assert.equal(res.unlockDownstream, false);
+        }
+        assert.equal(spawns, 0);
+      }
+
+      // 1c. Stale Lease Epoch without budget throws StaleLeaseEpochError before Implementer dispatch
+      {
+        const runId = "run-fence-epoch-nobudget";
+        const { store } = setupNoBudgetRun(runId);
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const spawnedRoles: string[] = [];
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => {
+            spawnedRoles.push(spec.role);
+            return {
+              agentId: spec.fullName,
+              fullName: spec.fullName,
+              paneId: "w1:p12",
+              creatorPaneId: spec.creatorPaneId,
+            };
+          },
+          sendTask: () => ({ askId: "ask-1" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              bumpLeaseEpoch(store, {
+                nextHolderId: "coord-secondary",
+                tier: "secondary",
+                expectedCurrentEpoch: 1,
+              });
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/e.md",
+                  interfaceDesignSummary: "summary",
+                }),
+              };
+            }
+            throw new Error(`Unexpected dispatch after epoch bump: ${handle.fullName}`);
+          },
+        };
+
+        await assert.rejects(
+          () =>
+            runSingleTicketLoop({
+              snapshot: makeFrozenSnapshot(config, baseSha),
+              config,
+              store,
+              expectedEpoch: 1,
+              creatorPaneId: "w1:p1",
+              baseEnv: makeBaseEnv(),
+              ticket: {
+                ticketId: "t-epoch-nobudget",
+                title: "Epoch without budget",
+                body: "body",
+                acceptanceCriteria: ["AC1"],
+              },
+              ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+              timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+              transport,
+              remote,
+              workspace: makeSimpleWorkspace(runId),
+              toolProbe: { isInstalled: () => true },
+            }),
+          StaleLeaseEpochError,
+        );
+        assert.deepEqual(spawnedRoles, ["Researcher"]);
+      }
+
+      // 2a. Fenced closeTicketIssue: paused or stale epoch after investigation Verifier approves MUST NOT close issue
+      for (const mode of ["pause", "stale_epoch"] as const) {
+        const runId = `run-fence-close-${mode}`;
+        const { store } = setupNoBudgetRun(runId);
+        const gh = createFakeGh();
+        const { remote, closedIssues } = makeRemoteAdapter(gh, baseSha);
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p13",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-inv" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/inv.md",
+                  interfaceDesignSummary: "investigation only",
+                  hasCodeChanges: false,
+                  artifacts: [
+                    {
+                      id: "art-1",
+                      path: "docs/research/inv.md",
+                      summary: "findings",
+                      verifiableRefs: ["ref-1"],
+                    },
+                  ],
+                  evidenceMapping: { AC1: ["art-1"] },
+                }),
+              };
+            }
+            if (mode === "pause") {
+              pauseRun(store, "Paused before closing investigation issue");
+            } else {
+              bumpLeaseEpoch(store, {
+                nextHolderId: "coord-secondary",
+                tier: "secondary",
+                expectedCurrentEpoch: 1,
+              });
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({ approved: true, summary: "verified" }),
+            };
+          },
+        };
+
+        const runInv = () =>
+          runSingleTicketLoop({
+            snapshot: makeFrozenSnapshot(config, baseSha),
+            config,
+            store,
+            expectedEpoch: 1,
+            creatorPaneId: "w1:p1",
+            baseEnv: makeBaseEnv(),
+            ticket: {
+              ticketId: `t-inv-${mode}`,
+              title: "Investigation ticket",
+              body: "Research only",
+              acceptanceCriteria: ["AC1"],
+              explicitPlaybook: "investigation",
+              nonCodeInvestigation: true,
+            },
+            ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport,
+            remote,
+            workspace: makeSimpleWorkspace(runId),
+            toolProbe: { isInstalled: () => true },
+          });
+
+        if (mode === "pause") {
+          const res = await runInv();
+          assert.equal(res.status, "paused");
+          assert.equal(closedIssues.length, 0);
+        } else {
+          await assert.rejects(runInv, StaleLeaseEpochError);
+          assert.equal(closedIssues.length, 0);
+        }
+      }
+
+      // 2b. Fenced updatePullRequestHead: paused or stale epoch right before PR head update MUST NOT push update
+      for (const mode of ["pause", "stale_epoch"] as const) {
+        const runId = `run-fence-update-pr-${mode}`;
+        const { store, evidenceFile } = setupNoBudgetRun(runId);
+        const gh = createFakeGh();
+        const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
+        let updateHeadCalls = 0;
+        const guardedRemote: SingleTicketRemoteAdapter = {
+          ...baseRemote,
+          updatePullRequestHead(input) {
+            updateHeadCalls += 1;
+            return baseRemote.updatePullRequestHead(input);
+          },
+        };
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p14",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-upd" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/u.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              const isFix = handle.fullName.endsWith(":a2");
+              if (isFix) {
+                if (mode === "pause") {
+                  pauseRun(store, "Paused right before updatePullRequestHead");
+                } else {
+                  bumpLeaseEpoch(store, {
+                    nextHolderId: "coord-secondary",
+                    tier: "secondary",
+                    expectedCurrentEpoch: 1,
+                  });
+                }
+              }
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: `ticket/${runId}`,
+                  headSha: isFix ? shaR2 : shaR1,
+                  changeset: [{ status: "modified", path: "src/app.ts" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "impl", reason: "ok" }],
+                }),
+              };
+            }
+            const parts = handle.fullName.split(":");
+            const seatId = parts[2] ?? "";
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: `t-upd-${mode}`,
+                  round: 1,
+                  headSha: shaR1,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: shaR1,
+                    cleanCheckout: true,
+                    commands: [
+                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                    ],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: `t-upd-${mode}`,
+                round: 1,
+                headSha: shaR1,
+                seatId,
+                role: "Reviewer",
+                verdict: seatId === "rev-openai" ? "FAIL" : "PASS",
+                summary: seatId === "rev-openai" ? "needs fix" : "pass",
+                defects:
+                  seatId === "rev-openai"
+                    ? [
+                        {
+                          id: "d-1",
+                          gate: "spec_fit",
+                          premise: "p-1",
+                          severity: "blocking",
+                          summary: "fix required",
+                        },
+                      ]
+                    : [],
+              }),
+            };
+          },
+        };
+
+        const runFix = () =>
+          runSingleTicketLoop({
+            snapshot: makeFrozenSnapshot(config, baseSha),
+            config,
+            store,
+            expectedEpoch: 1,
+            creatorPaneId: "w1:p1",
+            baseEnv: makeBaseEnv(),
+            ticket: {
+              ticketId: `t-upd-${mode}`,
+              title: "Fenced PR head update",
+              body: "body",
+              acceptanceCriteria: ["AC1"],
+            },
+            ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport,
+            remote: guardedRemote,
+            workspace: makeSimpleWorkspace(runId),
+            toolProbe: { isInstalled: () => true },
+          });
+
+        if (mode === "pause") {
+          const res = await runFix();
+          assert.equal(res.status, "paused");
+          assert.equal(res.prCreated, true);
+          assert.equal(updateHeadCalls, 0);
+        } else {
+          await assert.rejects(runFix, StaleLeaseEpochError);
+          assert.equal(updateHeadCalls, 0);
+        }
+      }
+
+      // 2c. Fenced commentPullRequest & submitGateMerge: pausing right before PR comment or Merge Gate halts cleanly with zero remote writes
+      for (const stage of ["before_create_pr", "before_comment_pr", "before_merge"] as const) {
+        const runId = `run-fence-${stage}`;
+        const { store, evidenceFile } = setupNoBudgetRun(runId);
+        const gh = createFakeGh();
+        const { remote: baseRemote, createdPrNumbers, mergeCommands } = makeRemoteAdapter(
+          gh,
+          baseSha,
+        );
+        let commentCalls = 0;
+        const guardedRemote: SingleTicketRemoteAdapter = {
+          ...baseRemote,
+          commentPullRequest(prNumber, body) {
+            commentCalls += 1;
+            if (stage === "before_merge") {
+              pauseRun(store, "Paused right before Merge Gate");
+            }
+            return baseRemote.commentPullRequest(prNumber, body);
+          },
+        };
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p15",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-stage" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/st.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              if (stage === "before_create_pr") {
+                pauseRun(store, "Paused right before createPullRequest");
+              }
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: `ticket/${runId}`,
+                  headSha: shaR1,
+                  changeset: [{ status: "added", path: "src/st.ts" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "impl", reason: "ok" }],
+                }),
+              };
+            }
+            const seatId = parseHandleSeat(handle.fullName);
+            if (seatId.startsWith("ver-")) {
+              if (stage === "before_comment_pr") {
+                pauseRun(store, "Paused right before commentPullRequest");
+              }
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: `t-${stage}`,
+                  round: 1,
+                  headSha: shaR1,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: shaR1,
+                    cleanCheckout: true,
+                    commands: [
+                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                    ],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: `t-${stage}`,
+                round: 1,
+                headSha: shaR1,
+                seatId,
+                role: "Reviewer",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+              }),
+            };
+          },
+        };
+
+        const res = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: `t-${stage}`,
+            title: `Fenced ${stage}`,
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote: guardedRemote,
+          workspace: makeSimpleWorkspace(runId),
+          toolProbe: { isInstalled: () => true },
+        });
+
+        assert.equal(res.status, "paused");
+        if (stage === "before_create_pr") {
+          assert.equal(createdPrNumbers.length, 0);
+        }
+        if (stage === "before_comment_pr") {
+          assert.equal(commentCalls, 0);
+        }
+        assert.equal(mergeCommands.length, 0);
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("honors dynamic targetBaseBranch and targetBaseSha for worktree, PR creation, Merge Gate, reconciliation, and direct-push guard", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-wave2-dynbase-"));
+    try {
+      const startupBaseSha = "0".repeat(40);
+      const liveBaseSha = "a".repeat(40);
+      const headSha = "b".repeat(40);
+      const config = makeTestConfig();
+
+      const runId = "run-dynamic-base";
+      const paths = resolveRunStatePaths({ runId, stateRoot });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-05T06:10:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+      const evidenceFile = join(paths.evidenceDir, "dyn-ver.log");
+      writeFileSync(evidenceFile, "PASS\n", "utf8");
+
+      const gh = createFakeGh();
+      gh.advanceBase("integration/spec-42", liveBaseSha);
+      const { remote: baseRemote } = makeRemoteAdapter(gh, startupBaseSha);
+
+      const capturedPrBases: { readonly baseBranch: string; readonly baseSha: string }[] = [];
+      let worktreeBaseBranch = "";
+      const remote: SingleTicketRemoteAdapter = {
+        ...baseRemote,
+        createPullRequest(input) {
+          capturedPrBases.push({ baseBranch: input.baseBranch, baseSha: input.baseSha });
+          return baseRemote.createPullRequest(input);
+        },
+      };
+
+      const transport: HerdrPatmatTransport = {
+        spawn: (spec) => ({
+          agentId: spec.fullName,
+          fullName: spec.fullName,
+          paneId: "w1:p20",
+          creatorPaneId: spec.creatorPaneId,
+        }),
+        sendTask: () => ({ askId: "ask-dyn" }),
+        waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+        waitForCompletion: (handle) => {
+          if (handle.fullName.includes(":researcher:")) {
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                researchNotesPath: "docs/research/dyn.md",
+                interfaceDesignSummary: "dynamic base design",
+              }),
+            };
+          }
+          if (handle.fullName.includes(":implementer:")) {
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                headBranch: "ticket/t-dyn",
+                headSha,
+                changeset: [{ status: "added", path: "src/dyn.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "impl", reason: "ok" }],
+              }),
+            };
+          }
+          const seatId = handle.fullName.split(":")[2] ?? "";
+          if (seatId.startsWith("ver-")) {
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-dyn",
+                round: 1,
+                headSha,
+                seatId,
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: headSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                  ],
+                },
+              }),
+            };
+          }
+          return {
+            completed: true,
+            timedOut: false,
+            state: "done",
+            replyBody: JSON.stringify({
+              runId,
+              ticketId: "t-dyn",
+              round: 1,
+              headSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "pass",
+              defects: [],
+            }),
+          };
+        },
+      };
+
+      const res = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, startupBaseSha, { baseBranch: "main" }),
+        targetBaseBranch: "integration/spec-42",
+        targetBaseSha: liveBaseSha,
+        config,
+        store,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-dyn",
+          title: "Dynamic base ticket",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        transport,
+        remote,
+        workspace: {
+          repoDir: "/tmp/mock-dyn-repo",
+          prepareTicketWorktree: ({ baseBranch }) => {
+            worktreeBaseBranch = baseBranch;
+            return {
+              worktreePath: "/tmp/wt-dyn",
+              branchName: "ticket/t-dyn",
+              registeredWorktree: { runId, worktreePath: "/tmp/wt-dyn" },
+            };
+          },
+          prepareVerifierCheckout: ({ headSha: sha }) => ({
+            cwd: "/tmp/ver-dyn",
+            checkoutState: {
+              checkoutSha: sha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        },
+        toolProbe: { isInstalled: () => true },
+      });
+
+      assert.equal(res.status, "merged");
+      assert.equal(worktreeBaseBranch, "integration/spec-42");
+      assert.deepEqual(capturedPrBases, [
+        { baseBranch: "integration/spec-42", baseSha: liveBaseSha },
+      ]);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes Verifier runs through verificationLock across concurrent tickets and investigation closure", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-wave2-vlock-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const headSha = "c".repeat(40);
+      const config = makeTestConfig();
+      const sharedLock = createSerializedVerificationLock({ enabled: true });
+
+      async function runWithLock(runId: string, ticketId: string, delayMs: number) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-05T06:20:00.000Z",
+        });
+        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const evidenceFile = join(paths.evidenceDir, "ver.log");
+        writeFileSync(evidenceFile, "OK\n", "utf8");
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p30",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-vlock" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: async (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/vl.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: `ticket/${ticketId}`,
+                  headSha,
+                  changeset: [{ status: "added", path: `src/${ticketId}.ts` }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "impl", reason: "ok" }],
+                }),
+              };
+            }
+            const seatId = handle.fullName.split(":")[2] ?? "";
+            if (seatId.startsWith("ver-")) {
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId,
+                  round: 1,
+                  headSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: headSha,
+                    cleanCheckout: true,
+                    commands: [
+                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                    ],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId,
+                round: 1,
+                headSha,
+                seatId,
+                role: "Reviewer",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+              }),
+            };
+          },
+        };
+
+        return runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha, { serializeVerification: true }),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId,
+            title: `Ticket ${ticketId}`,
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 500 },
+          transport,
+          remote,
+          verificationLock: sharedLock,
+          workspace: {
+            repoDir: "/tmp/mock-vlock-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: `/tmp/wt-${ticketId}`,
+              branchName: `ticket/${ticketId}`,
+              registeredWorktree: { runId, worktreePath: `/tmp/wt-${ticketId}` },
+            }),
+            prepareVerifierCheckout: ({ headSha: sha }) => ({
+              cwd: `/tmp/ver-${ticketId}`,
+              checkoutState: {
+                checkoutSha: sha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+        });
+      }
+
+      const [resA, resB] = await Promise.all([
+        runWithLock("run-vlock-a", "t-vlock-a", 40),
+        runWithLock("run-vlock-b", "t-vlock-b", 40),
+      ]);
+      assert.equal(resA.status, "merged");
+      assert.equal(resB.status, "merged");
+
+      const metrics = sharedLock.getMetrics();
+      assert.equal(metrics.totalAcquisitions, 2);
+      assert.equal(metrics.maxObservedConcurrency, 1);
+      assert.ok(metrics.serializedWaitCount >= 1);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies subagent failures/timeouts via classifyAgentHealth, routes hard exhaustion to tierFallback, avoids false fallback on healthy app-log 429s, and classifies unrecovered exhaustion", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-wave2-health-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const headSha = "d".repeat(40);
+      const config = makeTestConfig();
+
+      async function runHealthScenario(
+        runId: string,
+        opts: {
+          readonly primaryMode: "quota_error" | "timeout" | "app_429_error";
+          readonly observeHealth?: Parameters<typeof runSingleTicketLoop>[0]["observeSubagentHealth"];
+          readonly enableFallback: boolean;
+        },
+      ) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-05T06:25:00.000Z",
+        });
+        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const evidenceFile = join(paths.evidenceDir, "ver-h.log");
+        writeFileSync(evidenceFile, "OK\n", "utf8");
+        const gh = createFakeGh();
+        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const observedTriggers: {
+          readonly role: string;
+          readonly healthStatus?: string;
+          readonly healthReason?: string;
+        }[] = [];
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: `${spec.fullName}|${spec.cli}`,
+            fullName: spec.fullName,
+            paneId: "w1:p40",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-health" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            const cli = handle.agentId.split("|")[1] ?? "";
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/h.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:") && cli === "codex") {
+              if (opts.primaryMode === "timeout") {
+                return { completed: false, timedOut: true, state: "unknown" };
+              }
+              if (opts.primaryMode === "quota_error") {
+                return {
+                  completed: false,
+                  timedOut: false,
+                  state: "blocked",
+                  error: "insufficient_quota: usage_limit_reached",
+                };
+              }
+              return {
+                completed: false,
+                timedOut: false,
+                state: "blocked",
+                error: "HTTP/1.1 429 Too Many Requests from mock-server",
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: `ticket/${runId}`,
+                  headSha,
+                  changeset: [{ status: "added", path: "src/h.ts" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "impl", reason: "secondary completed" }],
+                }),
+              };
+            }
+            const seatId = handle.fullName.split(":")[2] ?? "";
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: "t-health",
+                  round: 1,
+                  headSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: headSha,
+                    cleanCheckout: true,
+                    commands: [
+                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                    ],
+                  },
+                }),
+              };
+            }
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-health",
+                round: 1,
+                headSha,
+                seatId,
+                role: "Reviewer",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+              }),
+            };
+          },
+        };
+
+        const result = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-health",
+            title: "Health classification wiring",
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          ...(opts.observeHealth !== undefined
+            ? { observeSubagentHealth: opts.observeHealth }
+            : {}),
+          ...(opts.enableFallback
+            ? {
+                tierFallback: {
+                  buildMode: (trigger) => {
+                    observedTriggers.push({
+                      role: trigger.role,
+                      ...(trigger.health !== undefined
+                        ? {
+                            healthStatus: trigger.health.status,
+                            healthReason: trigger.health.reason,
+                          }
+                        : {}),
+                    });
+                    return {
+                      track: "soft",
+                      handoff: {
+                        schemaVersion: 1,
+                        mode: "soft",
+                        pointerOnly: true,
+                        runId,
+                        role: trigger.role,
+                        ticketId: "t-health",
+                        fromTier: "primary",
+                        toTier: "secondary",
+                        reason:
+                          trigger.health?.status === "hard_exhausted"
+                            ? trigger.health.message
+                            : trigger.failure.reason,
+                        progressSummary: "Handing off after health classification",
+                        nextSteps: ["Finish implementation"],
+                        artifactPointers: [],
+                        resumeTarget: { kind: "workspace", workspaceRef: trigger.cwd },
+                        createdAt: "2026-12-05T06:25:00.000Z",
+                      },
+                    };
+                  },
+                },
+              }
+            : {}),
+          workspace: {
+            repoDir: "/tmp/mock-health-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: `/tmp/wt-${runId}`,
+              branchName: `ticket/${runId}`,
+              registeredWorktree: { runId, worktreePath: `/tmp/wt-${runId}` },
+            }),
+            prepareVerifierCheckout: ({ headSha: sha }) => ({
+              cwd: `/tmp/ver-${runId}`,
+              checkoutState: {
+                checkoutSha: sha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+        });
+        return { result, observedTriggers };
+      }
+
+      // 1. Hard quota exhaustion via observeSubagentHealth routes to tierFallback with classified health
+      const hardQuota = await runHealthScenario("run-health-quota", {
+        primaryMode: "quota_error",
+        enableFallback: true,
+        observeHealth: ({ tier }) => ({
+          cli: tier.cli,
+          state: "blocked",
+          paneOutput: "Error: usage_limit_reached",
+          cliStderr: "insufficient_quota",
+          exitCode: 1,
+          elapsedSinceLastProgressMs: 50,
+          turnTimeoutMs: 200,
+        }),
+      });
+      assert.equal(hardQuota.result.status, "merged");
+      assert.equal(hardQuota.observedTriggers.length, 1);
+      assert.equal(hardQuota.observedTriggers[0]?.healthStatus, "hard_exhausted");
+      assert.equal(hardQuota.observedTriggers[0]?.healthReason, "cli_quota_exhausted");
+
+      // 2. Completion timeout without explicit observer synthesizes stalled_turn_timeout and routes to tierFallback
+      const timeoutFallback = await runHealthScenario("run-health-timeout", {
+        primaryMode: "timeout",
+        enableFallback: true,
+      });
+      assert.equal(timeoutFallback.result.status, "merged");
+      assert.equal(timeoutFallback.observedTriggers.length, 1);
+      assert.equal(timeoutFallback.observedTriggers[0]?.healthStatus, "hard_exhausted");
+      assert.equal(timeoutFallback.observedTriggers[0]?.healthReason, "stalled_turn_timeout");
+
+      // 3. Explicit observer returning healthy (app HTTP 429 test log) does NOT spuriously trigger tierFallback
+      const falseAlarm = await runHealthScenario("run-health-false-alarm", {
+        primaryMode: "app_429_error",
+        enableFallback: true,
+        observeHealth: ({ tier }) => ({
+          cli: tier.cli,
+          state: "working",
+          paneOutput: "HTTP/1.1 429 Too Many Requests [app] mock-server",
+          elapsedSinceLastProgressMs: 10,
+          turnTimeoutMs: 200,
+        }),
+      });
+      assert.equal(falseAlarm.result.status, "circuit_breaker");
+      assert.equal(falseAlarm.observedTriggers.length, 0);
+
+      // 4. Hard exhaustion without tierFallback returns structured cli_quota_exhausted code instead of opaque failure
+      const noFallback = await runHealthScenario("run-health-no-fb", {
+        primaryMode: "quota_error",
+        enableFallback: false,
+      });
+      assert.equal(noFallback.result.status, "circuit_breaker");
+      if (noFallback.result.status === "circuit_breaker") {
+        assert.equal(noFallback.result.code, "cli_quota_exhausted");
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-detects nativeFallback capability matrix via detectTransportMode + buildCapabilityMatrix when transportContext is provided without matrix", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-wave2-tc-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const headSha = "e".repeat(40);
+      const config = makeTestConfig();
+
+      async function runAutoMatrix(
+        runId: string,
+        transportContext: Parameters<typeof runSingleTicketLoop>[0]["transportContext"],
+      ) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-05T06:30:00.000Z",
+        });
+        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const evidenceFile = join(paths.evidenceDir, "tc-ver.log");
+        writeFileSync(evidenceFile, "OK\n", "utf8");
+        const gh = createFakeGh();
+        const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
+        let mergeCalled = false;
+        const remote: SingleTicketRemoteAdapter = {
+          ...baseRemote,
+          mergePullRequest: (cmd) => {
+            mergeCalled = true;
+            return baseRemote.mergePullRequest(cmd);
+          },
+        };
+        const seenHosts: string[] = [];
+        const runner: NativeSubagentRunner = {
+          invoke: (request) => {
+            seenHosts.push(request.host);
+            if (request.role === "Researcher") {
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  researchNotesPath: "docs/research/tc.md",
+                  interfaceDesignSummary: "auto matrix design",
+                }),
+              };
+            }
+            if (request.role === "Implementer") {
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  headBranch: `ticket/${runId}`,
+                  headSha,
+                  changeset: [{ status: "added", path: "src/tc.ts" }],
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: "impl", reason: "ok" }],
+                }),
+              };
+            }
+            if (request.role === "Reviewer") {
+              return {
+                ok: true,
+                output: JSON.stringify({
+                  runId,
+                  ticketId: "t-tc",
+                  round: 1,
+                  headSha,
+                  seatId: request.taskTag.seat,
+                  role: "Reviewer",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              output: JSON.stringify({
+                runId,
+                ticketId: "t-tc",
+                round: 1,
+                headSha,
+                seatId: request.taskTag.seat,
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: headSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                  ],
+                },
+              }),
+            };
+          },
+        };
+
+        const result = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "native-host",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-tc",
+            title: "Auto transport detection",
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          ...(transportContext !== undefined ? { transportContext } : {}),
+          nativeFallback: { runner },
+          remote,
+          workspace: {
+            repoDir: "/tmp/mock-tc-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: `/tmp/wt-${runId}`,
+              branchName: `ticket/${runId}`,
+              registeredWorktree: { runId, worktreePath: `/tmp/wt-${runId}` },
+            }),
+            prepareVerifierCheckout: ({ headSha: sha }) => ({
+              cwd: `/tmp/ver-${runId}`,
+              checkoutState: {
+                checkoutSha: sha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+        });
+        return { result, seenHosts, mergeCalled };
+      }
+
+      // 1. CLAUDECODE env auto-detects claude-code host and locks full_auto to candidate_pr_only
+      const claudeAuto = await runAutoMatrix("run-tc-claude", {
+        env: { CLAUDECODE: "1" },
+      });
+      assert.equal(claudeAuto.result.status, "candidate_pr_ready");
+      assert.equal(claudeAuto.mergeCalled, false);
+      assert.ok(claudeAuto.seenHosts.length >= 4);
+      assert.ok(claudeAuto.seenHosts.every((host) => host === "claude-code"));
+
+      // 2. explicitHost=cursor with full auto-merge capabilityOverrides permits full_auto merge
+      const cursorFull = await runAutoMatrix("run-tc-cursor", {
+        env: {},
+        explicitHost: "cursor",
+        capabilityOverrides: {
+          crossVendorBlindReview: true,
+          paneHardExhaustionTakeover: true,
+          independentProcessCancel: true,
+        },
+      });
+      assert.equal(cursorFull.result.status, "merged");
+      assert.equal(cursorFull.mergeCalled, true);
+      assert.ok(cursorFull.seenHosts.every((host) => host === "cursor"));
+
+      // 3. forcedMode=host-native-subagent overrides HERDR_ENV=1 via detectTransportMode
+      const forcedNative = await runAutoMatrix("run-tc-forced", {
+        env: { HERDR_ENV: "1" },
+        forcedMode: "host-native-subagent",
+        explicitHost: "claude-code",
+      });
+      assert.equal(forcedNative.result.status, "candidate_pr_ready");
+      assert.equal(forcedNative.mergeCalled, false);
+      assert.ok(forcedNative.seenHosts.every((host) => host === "claude-code"));
+
+      // 4. Omitting transportContext falls back to baseEnv auto-detection (generic host -> candidate_pr_only)
+      const baseEnvFallback = await runAutoMatrix("run-tc-baseenv", undefined);
+      assert.equal(baseEnvFallback.result.status, "candidate_pr_ready");
+      assert.equal(baseEnvFallback.mergeCalled, false);
+      assert.ok(baseEnvFallback.seenHosts.every((host) => host === "generic"));
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("retains cumulative Red Line changeset across fix rounds and supports git-derived resolveChangeset before PR head updates and Merge Gate", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-wave2-changeset-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const shaR1 = "3".repeat(40);
+      const shaR2 = "4".repeat(40);
+      const config = makeTestConfig();
+
+      async function runChangesetScenario(
+        runId: string,
+        opts: {
+          readonly round1Changeset: readonly {
+            readonly status: "added" | "modified" | "deleted" | "renamed";
+            readonly path: string;
+            readonly oldPath?: string;
+            readonly diffContent?: string;
+          }[];
+          readonly round2Changeset: readonly {
+            readonly status: "added" | "modified" | "deleted" | "renamed";
+            readonly path: string;
+            readonly oldPath?: string;
+            readonly diffContent?: string;
+          }[];
+          readonly resolveChangeset?: Parameters<typeof runSingleTicketLoop>[0]["resolveChangeset"];
+        },
+      ) {
+        const paths = resolveRunStatePaths({ runId, stateRoot });
+        ensureRunStateDirs(paths);
+        const store = createCheckpointStore({
+          paths,
+          now: () => "2026-12-05T06:35:00.000Z",
+        });
+        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const evidenceFile = join(paths.evidenceDir, "cs-ver.log");
+        writeFileSync(evidenceFile, "OK\n", "utf8");
+        const gh = createFakeGh();
+        const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
+        let updateHeadCalls = 0;
+        const remote: SingleTicketRemoteAdapter = {
+          ...baseRemote,
+          updatePullRequestHead(input) {
+            updateHeadCalls += 1;
+            return baseRemote.updatePullRequestHead(input);
+          },
+        };
+
+        const transport: HerdrPatmatTransport = {
+          spawn: (spec) => ({
+            agentId: spec.fullName,
+            fullName: spec.fullName,
+            paneId: "w1:p55",
+            creatorPaneId: spec.creatorPaneId,
+          }),
+          sendTask: () => ({ askId: "ask-cs" }),
+          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForCompletion: (handle) => {
+            if (handle.fullName.includes(":researcher:")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  researchNotesPath: "docs/research/cs.md",
+                  interfaceDesignSummary: "design",
+                }),
+              };
+            }
+            if (handle.fullName.includes(":implementer:")) {
+              const isFix = handle.fullName.endsWith(":a2");
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  headBranch: `ticket/${runId}`,
+                  headSha: isFix ? shaR2 : shaR1,
+                  changeset: isFix ? opts.round2Changeset : opts.round1Changeset,
+                  unslopCompleted: true,
+                  redundantCommentsCleaned: true,
+                  actionLog: [{ action: isFix ? "fix" : "impl", reason: "ok" }],
+                }),
+              };
+            }
+            const parts = handle.fullName.split(":");
+            const seatId = parts[2] ?? "";
+            const round = Number((parts[3] ?? "a1").slice(1));
+            const activeSha = round === 1 ? shaR1 : shaR2;
+            if (seatId.startsWith("ver-")) {
+              return {
+                completed: true,
+                timedOut: false,
+                state: "done",
+                replyBody: JSON.stringify({
+                  runId,
+                  ticketId: "t-cs",
+                  round,
+                  headSha: activeSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: activeSha,
+                    cleanCheckout: true,
+                    commands: [
+                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                    ],
+                  },
+                }),
+              };
+            }
+            const failRound1 = round === 1 && seatId === "rev-openai";
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-cs",
+                round,
+                headSha: activeSha,
+                seatId,
+                role: "Reviewer",
+                verdict: failRound1 ? "FAIL" : "PASS",
+                summary: failRound1 ? "needs fix" : "pass",
+                defects: failRound1
+                  ? [
+                      {
+                        id: "d-cs-1",
+                        gate: "spec_fit",
+                        premise: "p-cs",
+                        severity: "blocking",
+                        summary: "fix required",
+                      },
+                    ]
+                  : [],
+              }),
+            };
+          },
+        };
+
+        const result = await runSingleTicketLoop({
+          snapshot: makeFrozenSnapshot(config, baseSha),
+          config,
+          store,
+          expectedEpoch: 1,
+          creatorPaneId: "w1:p1",
+          baseEnv: makeBaseEnv(),
+          ticket: {
+            ticketId: "t-cs",
+            title: "Cumulative changeset integrity",
+            body: "body",
+            acceptanceCriteria: ["AC1"],
+          },
+          ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+          remote,
+          ...(opts.resolveChangeset !== undefined
+            ? { resolveChangeset: opts.resolveChangeset }
+            : {}),
+          workspace: {
+            repoDir: "/tmp/mock-cs-repo",
+            prepareTicketWorktree: () => ({
+              worktreePath: `/tmp/wt-${runId}`,
+              branchName: `ticket/${runId}`,
+              registeredWorktree: { runId, worktreePath: `/tmp/wt-${runId}` },
+            }),
+            prepareVerifierCheckout: ({ headSha: sha }) => ({
+              cwd: `/tmp/ver-${runId}`,
+              checkoutState: {
+                checkoutSha: sha,
+                isClean: true,
+                stagedFiles: [],
+                unstagedFiles: [],
+                untrackedFiles: [],
+                isImplementerWorktree: false,
+              },
+            }),
+            cleanupExecutor: {
+              deleteRemoteBranch: () => ({ ok: true }),
+              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+              removeWorktree: () => ({ ok: true }),
+            },
+          },
+          toolProbe: { isInstalled: () => true },
+        });
+        return { result, updateHeadCalls };
+      }
+
+      // 1. Cumulative reported diff across rounds catches split ALTER TABLE (round 1) + DROP CONSTRAINT (round 2)
+      //    BEFORE updatePullRequestHead can push!
+      const cumulativeCatch = await runChangesetScenario("run-cs-cumulative", {
+        round1Changeset: [
+          {
+            status: "modified",
+            path: "src/migrate.ts",
+            diffContent: "+ ALTER TABLE users",
+          },
+          {
+            status: "deleted",
+            path: "docs/obsolete.md",
+          },
+        ],
+        round2Changeset: [
+          {
+            status: "modified",
+            path: "src/migrate.ts",
+            diffContent: "+   DROP CONSTRAINT legacy_fk;",
+          },
+        ],
+      });
+      assert.equal(cumulativeCatch.result.status, "circuit_breaker");
+      if (cumulativeCatch.result.status === "circuit_breaker") {
+        assert.equal(cumulativeCatch.result.code, "red_line_blocked");
+      }
+      assert.equal(cumulativeCatch.updateHeadCalls, 0);
+
+      // 2. Git-derived resolveChangeset catches Red Line workflow file omitted by Implementer JSON in round 2
+      const resolverCalls: { readonly headSha: string; readonly round: number; readonly reportedCount: number }[] = [];
+      const gitDerivedCatch = await runChangesetScenario("run-cs-resolver", {
+        round1Changeset: [{ status: "added", path: "src/safe.ts" }],
+        round2Changeset: [{ status: "modified", path: "src/safe.ts" }],
+        resolveChangeset: ({ headSha, round, reported }) => {
+          resolverCalls.push({ headSha, round, reportedCount: reported.length });
+          if (round === 2) {
+            return [
+              ...reported,
+              { status: "modified", path: ".github/workflows/ci.yml" },
+            ];
+          }
+          return reported;
+        },
+      });
+      assert.equal(gitDerivedCatch.result.status, "circuit_breaker");
+      if (gitDerivedCatch.result.status === "circuit_breaker") {
+        assert.equal(gitDerivedCatch.result.code, "red_line_blocked");
+      }
+      assert.equal(gitDerivedCatch.updateHeadCalls, 0);
+      assert.deepEqual(resolverCalls, [
+        { headSha: shaR1, round: 1, reportedCount: 1 },
+        { headSha: shaR2, round: 2, reportedCount: 1 },
+      ]);
+
+      // 3. Cumulative merger retains modified/deleted/renamed entries, oldPath, diffContent, declaredCategories, and matchedCustomRules
+      const merged = mergeCumulativeChangeset(
+        [
+          {
+            status: "modified",
+            path: "src/auth/login.ts",
+            diffContent: "+ tokenCheck()",
+            declaredCategories: ["auth_permissions_secrets"],
+            matchedCustomRules: ["rule-a"],
+          },
+          {
+            status: "deleted",
+            path: "db/migrations/001.sql",
+          },
+          {
+            status: "renamed",
+            oldPath: ".github/workflows/ci.yml",
+            path: "docs/ci.txt",
+          },
+        ],
+        [
+          {
+            status: "modified",
+            path: "src/auth/login.ts",
+            diffContent: "+ tokenCheck()",
+            declaredCategories: ["breaking_external_api"],
+            matchedCustomRules: ["rule-b"],
+          },
+          {
+            status: "modified",
+            path: "src/feature.ts",
+            diffContent: "+ const ok = true;",
+          },
+        ],
+      );
+      assert.equal(merged.length, 4);
+      const authEntry = merged.find((e) => e.path === "src/auth/login.ts");
+      assert.equal(authEntry?.diffContent, "+ tokenCheck()");
+      assert.deepEqual(authEntry?.declaredCategories, [
+        "auth_permissions_secrets",
+        "breaking_external_api",
+      ]);
+      assert.deepEqual(authEntry?.matchedCustomRules, ["rule-a", "rule-b"]);
+      assert.ok(merged.some((e) => e.status === "deleted" && e.path === "db/migrations/001.sql"));
+      assert.ok(
+        merged.some(
+          (e) =>
+            e.status === "renamed" &&
+            e.oldPath === ".github/workflows/ci.yml" &&
+            e.path === "docs/ci.txt",
+        ),
+      );
+      assert.ok(merged.some((e) => e.path === "src/feature.ts"));
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("handles empty Verifier seat configuration cleanly without crashing during investigation closure", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-wave2-nover-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const baseConfig = makeTestConfig();
+      const emptyVerifierConfig: LinearModeConfig = {
+        ...baseConfig,
+        roles: {
+          ...baseConfig.roles,
+          Verifier: [],
+        },
+      };
+      const runId = "run-empty-verifier";
+      const paths = resolveRunStatePaths({ runId, stateRoot });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-05T06:40:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+      const gh = createFakeGh();
+      const { remote, closedIssues } = makeRemoteAdapter(gh, baseSha);
+
+      const transport: HerdrPatmatTransport = {
+        spawn: (spec) => ({
+          agentId: spec.fullName,
+          fullName: spec.fullName,
+          paneId: "w1:p60",
+          creatorPaneId: spec.creatorPaneId,
+        }),
+        sendTask: () => ({ askId: "ask-nover" }),
+        waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+        waitForCompletion: () => ({
+          completed: true,
+          timedOut: false,
+          state: "done",
+          replyBody: JSON.stringify({
+            researchNotesPath: "docs/research/nover.md",
+            interfaceDesignSummary: "findings",
+            hasCodeChanges: false,
+            artifacts: [
+              {
+                id: "art-1",
+                path: "docs/research/nover.md",
+                summary: "findings",
+                verifiableRefs: ["ref-1"],
+              },
+            ],
+            evidenceMapping: { AC1: ["art-1"] },
+          }),
+        }),
+      };
+
+      const res = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(emptyVerifierConfig, baseSha),
+        config: emptyVerifierConfig,
+        store,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-nover",
+          title: "Investigation without Verifier seats",
+          body: "Research only",
+          acceptanceCriteria: ["AC1"],
+          explicitPlaybook: "investigation",
+          nonCodeInvestigation: true,
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        transport,
+        remote,
+        workspace: {
+          repoDir: "/tmp/mock-nover-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: "/tmp/wt-nover",
+            branchName: "ticket/t-nover",
+            registeredWorktree: { runId, worktreePath: "/tmp/wt-nover" },
+          }),
+          prepareVerifierCheckout: ({ headSha }) => ({
+            cwd: "/tmp/ver-nover",
+            checkoutState: {
+              checkoutSha: headSha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        },
+        toolProbe: { isInstalled: () => true },
+      });
+
+      assert.equal(res.status, "circuit_breaker");
+      if (res.status === "circuit_breaker") {
+        assert.equal(res.code, "missing_verifier_seat");
+        assert.equal(res.prCreated, false);
+        assert.equal(res.routeToHumanQueue, true);
+      }
+      assert.equal(closedIssues.length, 0);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
