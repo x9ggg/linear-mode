@@ -514,6 +514,7 @@ async function submitAndReconcileFinalMerge(
     ticketId: finalTicketId,
     prNumber: finalPr.prNumber,
     expectedBaseBranch: input.plan.defaultBranch,
+    expectedHeadSha: input.integrationHeadSha,
     remote: input.remote,
     intentFence: { store: input.store, expectedEpoch: input.expectedEpoch },
     ...input.reconcileOptions,

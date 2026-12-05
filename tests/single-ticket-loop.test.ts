@@ -49,7 +49,7 @@ import {
   StaleLeaseEpochError,
   withLeaseWrite,
 } from "../src/state/checkpoint.ts";
-import { loadIntentJournal } from "../src/state/intents.ts";
+import { executeIdempotentWrite, loadIntentJournal } from "../src/state/intents.ts";
 import {
   ensureRunStateDirs,
   resolveRunStatePaths,
@@ -3685,7 +3685,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                   completed: false,
                   timedOut: false,
                   state: "blocked",
-                  error: "primary quota exhausted",
+                  error: "Error: insufficient_quota (usage_limit_reached)",
                 };
               }
               if (opts.failSecondaryImplementer && cli === "claude") {
@@ -3913,7 +3913,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       });
       assert.equal(fallbackDeclined.result.status, "circuit_breaker");
       if (fallbackDeclined.result.status === "circuit_breaker") {
-        assert.equal(fallbackDeclined.result.code, "execution_failed");
+        assert.equal(fallbackDeclined.result.code, "cli_quota_exhausted");
       }
 
       // 5. tierFallback secondary failure propagates cleanly as circuit_breaker
@@ -4598,7 +4598,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                   completed: false,
                   timedOut: false,
                   state: "blocked",
-                  error: "primary quota hit",
+                  error: "Error: insufficient_quota (usage_limit_reached)",
                 };
               }
               return {
@@ -6017,7 +6017,12 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       async function runHealthScenario(
         runId: string,
         opts: {
-          readonly primaryMode: "quota_error" | "timeout" | "app_429_error";
+          readonly primaryMode:
+            | "quota_error"
+            | "timeout"
+            | "app_429_error"
+            | "ordinary_error"
+            | "delivery_unacked";
           readonly observeHealth?: Parameters<typeof runSingleTicketLoop>[0]["observeSubagentHealth"];
           readonly enableFallback: boolean;
         },
@@ -6047,7 +6052,17 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             creatorPaneId: spec.creatorPaneId,
           }),
           sendTask: () => ({ askId: "ask-health" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
+          waitForAck: (handle, tag) => {
+            const cli = handle.agentId.split("|")[1] ?? "";
+            if (
+              opts.primaryMode === "delivery_unacked" &&
+              handle.fullName.includes(":implementer:") &&
+              cli === "codex"
+            ) {
+              return { acked: false, timedOut: true };
+            }
+            return { acked: true, source: "patmat_card", tagText: tag };
+          },
           waitForCompletion: (handle) => {
             const cli = handle.agentId.split("|")[1] ?? "";
             if (handle.fullName.includes(":researcher:")) {
@@ -6071,6 +6086,14 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
                   timedOut: false,
                   state: "blocked",
                   error: "insufficient_quota: usage_limit_reached",
+                };
+              }
+              if (opts.primaryMode === "ordinary_error") {
+                return {
+                  completed: false,
+                  timedOut: false,
+                  state: "blocked",
+                  error: "TypeError: cannot read properties of undefined in parser.ts",
                 };
               }
               return {
@@ -6281,6 +6304,49 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       if (noFallback.result.status === "circuit_breaker") {
         assert.equal(noFallback.result.code, "cli_quota_exhausted");
       }
+
+      // 5. App-log HTTP 429 WITHOUT observeSubagentHealth synthesizes healthy and MUST NOT trigger false fallback
+      const syntheticApp429 = await runHealthScenario("run-health-synth-429", {
+        primaryMode: "app_429_error",
+        enableFallback: true,
+      });
+      assert.equal(syntheticApp429.result.status, "circuit_breaker");
+      if (syntheticApp429.result.status === "circuit_breaker") {
+        assert.equal(syntheticApp429.result.code, "execution_failed");
+      }
+      assert.equal(syntheticApp429.observedTriggers.length, 0);
+
+      // 6. Ordinary execution_failed WITHOUT observeSubagentHealth synthesizes healthy and MUST NOT trigger false fallback
+      const syntheticOrdinary = await runHealthScenario("run-health-synth-err", {
+        primaryMode: "ordinary_error",
+        enableFallback: true,
+      });
+      assert.equal(syntheticOrdinary.result.status, "circuit_breaker");
+      if (syntheticOrdinary.result.status === "circuit_breaker") {
+        assert.equal(syntheticOrdinary.result.code, "execution_failed");
+      }
+      assert.equal(syntheticOrdinary.observedTriggers.length, 0);
+
+      // 7. delivery_unacked WITHOUT observeSubagentHealth (no health classification) MUST NOT trigger false fallback
+      const unackedNoFallback = await runHealthScenario("run-health-unacked", {
+        primaryMode: "delivery_unacked",
+        enableFallback: true,
+      });
+      assert.equal(unackedNoFallback.result.status, "circuit_breaker");
+      if (unackedNoFallback.result.status === "circuit_breaker") {
+        assert.equal(unackedNoFallback.result.code, "delivery_unacked");
+      }
+      assert.equal(unackedNoFallback.observedTriggers.length, 0);
+
+      // 8. Real CLI quota exhaustion WITHOUT observeSubagentHealth synthesizes hard_exhausted and triggers fallback
+      const syntheticQuota = await runHealthScenario("run-health-synth-quota", {
+        primaryMode: "quota_error",
+        enableFallback: true,
+      });
+      assert.equal(syntheticQuota.result.status, "merged");
+      assert.equal(syntheticQuota.observedTriggers.length, 1);
+      assert.equal(syntheticQuota.observedTriggers[0]?.healthStatus, "hard_exhausted");
+      assert.equal(syntheticQuota.observedTriggers[0]?.healthReason, "cli_quota_exhausted");
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
@@ -6881,6 +6947,223 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         assert.equal(res.routeToHumanQueue, true);
       }
       assert.equal(closedIssues.length, 0);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards approvedHeadSha as expectedHeadSha to reconcileRemoteMerge so pending merge_pr intent settlement scopes strictly to the approved head SHA", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-reconcile-sha-"));
+    try {
+      const baseSha = "0".repeat(40);
+      const staleSha = "9".repeat(40);
+      const approvedSha = "a".repeat(40);
+      const landedSha = "f".repeat(40);
+      const config = makeTestConfig();
+      const runId = "run-reconcile-head-sha";
+      const paths = resolveRunStatePaths({ runId, stateRoot });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-05T13:00:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+      const evidenceFile = join(paths.evidenceDir, "ver-sha.log");
+      writeFileSync(evidenceFile, "OK\n", "utf8");
+
+      // Seed an unrelated stale pending merge_pr intent on PR #1 for an older head SHA
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: {
+              kind: "merge_pr",
+              ticketId: "t-sha",
+              prNumber: 1,
+              matchHeadCommit: staleSha,
+              baseBranch: "main",
+              expectedBaseSha: baseSha,
+            },
+            executeRemote: () => {
+              throw new Error("simulated crash on stale head SHA");
+            },
+          }),
+        /simulated crash on stale head SHA/,
+      );
+
+      const gh = createFakeGh();
+      const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
+      let statusPolls = 0;
+      const remote: SingleTicketRemoteAdapter = {
+        ...baseRemote,
+        mergePullRequest: (cmd) => {
+          assert.equal(cmd.prNumber, 1);
+          assert.equal(cmd.matchHeadCommit, approvedSha);
+          return { ok: true, state: "QUEUED" };
+        },
+        getMergeStatus: (prNumber) => {
+          statusPolls += 1;
+          return {
+            prNumber,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha: approvedSha,
+            mergeCommitSha: landedSha,
+          };
+        },
+      };
+
+      const transport: HerdrPatmatTransport = {
+        spawn: (spec) => ({
+          agentId: spec.fullName,
+          fullName: spec.fullName,
+          paneId: "w1:p70",
+          creatorPaneId: spec.creatorPaneId,
+        }),
+        sendTask: () => ({ askId: "ask-sha" }),
+        waitForAck: (_h, tag) => ({
+          acked: true,
+          source: "patmat_card",
+          tagText: tag,
+        }),
+        waitForCompletion: (handle) => {
+          if (handle.fullName.includes(":researcher:")) {
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                researchNotesPath: "docs/research/sha.md",
+                interfaceDesignSummary: "design",
+              }),
+            };
+          }
+          if (handle.fullName.includes(":implementer:")) {
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                headBranch: "ticket/t-sha",
+                headSha: approvedSha,
+                changeset: [{ status: "added", path: "src/sha.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "impl", reason: "approved head" }],
+              }),
+            };
+          }
+          const seatId = parseHandleSeat(handle.fullName);
+          if (seatId.startsWith("ver-")) {
+            return {
+              completed: true,
+              timedOut: false,
+              state: "done",
+              replyBody: JSON.stringify({
+                runId,
+                ticketId: "t-sha",
+                round: 1,
+                headSha: approvedSha,
+                seatId,
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: approvedSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                  ],
+                },
+              }),
+            };
+          }
+          return {
+            completed: true,
+            timedOut: false,
+            state: "done",
+            replyBody: JSON.stringify({
+              runId,
+              ticketId: "t-sha",
+              round: 1,
+              headSha: approvedSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "pass",
+              defects: [],
+            }),
+          };
+        },
+      };
+
+      const res = await runSingleTicketLoop({
+        snapshot: makeFrozenSnapshot(config, baseSha),
+        config,
+        store,
+        expectedEpoch: 1,
+        creatorPaneId: "w1:p1",
+        baseEnv: makeBaseEnv(),
+        ticket: {
+          ticketId: "t-sha",
+          title: "Forward approvedHeadSha to reconcileRemoteMerge",
+          body: "body",
+          acceptanceCriteria: ["AC1"],
+        },
+        ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+        transport,
+        remote,
+        workspace: {
+          repoDir: "/tmp/mock-sha-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: "/tmp/wt-sha",
+            branchName: "ticket/t-sha",
+            registeredWorktree: { runId, worktreePath: "/tmp/wt-sha" },
+          }),
+          prepareVerifierCheckout: ({ headSha }) => ({
+            cwd: "/tmp/ver-sha",
+            checkoutState: {
+              checkoutSha: headSha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        },
+        toolProbe: { isInstalled: () => true },
+      });
+
+      assert.equal(res.status, "merged");
+      if (res.status === "merged") {
+        assert.equal(res.landedSha, landedSha);
+      }
+      assert.equal(statusPolls, 1);
+
+      const mergeIntents = loadIntentJournal(store).intents.filter(
+        (entry) => entry.precondition.kind === "merge_pr",
+      );
+      const staleIntent = mergeIntents.find(
+        (entry) =>
+          entry.precondition.kind === "merge_pr" &&
+          entry.precondition.matchHeadCommit === staleSha,
+      );
+      const approvedIntent = mergeIntents.find(
+        (entry) =>
+          entry.precondition.kind === "merge_pr" &&
+          entry.precondition.matchHeadCommit === approvedSha,
+      );
+      assert.equal(approvedIntent?.status, "reconciled");
+      assert.equal(staleIntent?.status, "pending");
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
