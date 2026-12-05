@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Static check, typecheck, and tests (Node 26)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Install TypeScript toolchain into temp directory
+        run: |
+          TOOL_DIR="${RUNNER_TEMP}/linear-mode-tsc"
+          mkdir -p "${TOOL_DIR}"
+          npm install --prefix "${TOOL_DIR}" --no-audit --no-fund --no-save typescript @types/node
+          echo "LINEAR_MODE_TSC_BIN=${TOOL_DIR}/node_modules/.bin/tsc" >> "${GITHUB_ENV}"
+          echo "LINEAR_MODE_TYPE_ROOTS=${TOOL_DIR}/node_modules/@types" >> "${GITHUB_ENV}"
+
+      - name: Run static checks
+        run: npm run static-check
+
+      - name: Run strict typecheck
+        run: npm run typecheck
+
+      - name: Run test suite
+        run: npm test
