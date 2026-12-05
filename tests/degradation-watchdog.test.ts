@@ -3382,6 +3382,155 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       rmSync(stateRoot, { recursive: true, force: true });
     }
   });
+
+  it("redacts secrets and local paths across all reclaimed subagent strategies and in-flight intent kinds in Coordinator takeover handoff", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-redact-"));
+    try {
+      const paths = resolveRunStatePaths({ runId: "run-wd-redact", stateRoot });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-05T07:00:00.000Z",
+      });
+      initCheckpoint(store, {
+        holderId: "coord-primary",
+        tier: "primary",
+        paneId: "w1:p1",
+      });
+
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: {
+              kind: "create_issue",
+              specId: "spec-1",
+              ticketKey: "T-1",
+              title: "Fix GH_TOKEN=ghp_SecretIssue12345",
+            },
+            executeRemote: () => {
+              throw new Error("simulated crash before commit");
+            },
+          }),
+        /simulated crash before commit/,
+      );
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: {
+              kind: "create_pr",
+              ticketId: "T-2",
+              headBranch: "feat/Users/alice/secret",
+              headSha: "1111111111111111111111111111111111111111",
+              baseBranch: "main",
+            },
+            executeRemote: () => {
+              throw new Error("simulated crash before commit");
+            },
+          }),
+        /simulated crash before commit/,
+      );
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store,
+            expectedEpoch: 1,
+            precondition: {
+              kind: "merge_pr",
+              ticketId: "T-3",
+              prNumber: 77,
+              matchHeadCommit: "2222222222222222222222222222222222222222",
+              baseBranch: "main",
+              expectedBaseSha: "3333333333333333333333333333333333333333",
+            },
+            executeRemote: () => {
+              throw new Error("simulated crash before commit");
+            },
+          }),
+        /simulated crash before commit/,
+      );
+
+      let capturedHandoff: CoordinatorTakeoverHandoff | undefined;
+      const outcome = await runCoordinatorWatchdog({
+        store,
+        maxPolls: 4,
+        secondaryHolderId: "coord-secondary",
+        secondaryPaneId: "w1:p2",
+        observeCoordinator: ({ tier, leaseEpoch }) => {
+          if (tier === "primary") {
+            return {
+              cli: "codex",
+              state: "blocked",
+              paneOutput: "",
+              cliStderr: "Error: insufficient_quota",
+              elapsedSinceLastProgressMs: 1_000,
+              turnTimeoutMs: 30_000,
+            };
+          }
+          withLeaseWrite(store, leaseEpoch, (cp) => ({ ...cp, status: "completed" }));
+          return {
+            cli: "agy",
+            state: "done",
+            paneOutput: "completed",
+            elapsedSinceLastProgressMs: 100,
+            turnTimeoutMs: 30_000,
+          };
+        },
+        listActiveSubagents: () => [
+          {
+            fullName: "impl-1",
+            paneId: "w1:p10",
+            creatorPaneId: "w1:p1",
+            workspaceDir: "/Users/alice/wt-1",
+            ticketId: "T-1",
+          },
+          {
+            fullName: "impl-2",
+            paneId: "w1:p11",
+            creatorPaneId: "w1:p1",
+            workspaceDir: "/Users/alice/wt-2",
+            ticketId: "T-2",
+          },
+        ],
+        reclaimHooks: {
+          dismissByPatmat: ({ fullName }) =>
+            fullName === "impl-1"
+              ? { ok: true }
+              : { ok: false, error: "dismiss failed with sk-secretKey123456" },
+          closePaneById: () => false,
+          isolateAndAllocateWorktree: () => ({
+            ok: true,
+            newWorkspaceDir: "/Users/alice/wt-2-isolated",
+          }),
+        },
+        spawnSecondaryCoordinator: ({ handoff }) => {
+          capturedHandoff = handoff;
+          return { ok: true, paneId: "w1:p2" };
+        },
+        notify: () => {},
+      });
+
+      assert.equal(outcome.status, "run_finished");
+      assert.ok(capturedHandoff !== undefined);
+      assert.equal(capturedHandoff.inFlightIntents.length, 3);
+      assert.deepEqual(
+        capturedHandoff.reclaimedSubagents.map((r) => r.strategy),
+        ["patmat_dismiss", "worktree_isolation_fallback"],
+      );
+      const serialized = JSON.stringify(capturedHandoff);
+      assert.equal(serialized.includes("ghp_SecretIssue12345"), false);
+      assert.equal(serialized.includes("sk-secretKey123456"), false);
+      assert.equal(serialized.includes("/Users/alice"), false);
+      assert.ok(serialized.includes("[REDACTED:ENV]"));
+      assert.ok(serialized.includes("[REDACTED:API_KEY]"));
+      assert.ok(serialized.includes("[REDACTED:PATH]"));
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 

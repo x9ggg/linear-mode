@@ -12,11 +12,7 @@ import type {
   PreflightWorktreeParentProbe,
 } from "../preflight/probe.ts";
 import type { GitCommandRunner } from "../resilience/handoff.ts";
-import {
-  isNonNegativeInteger,
-  isPlainRecord,
-  isPositiveInteger,
-} from "../state/checkpoint.ts";
+import { isPlainRecord, isPositiveInteger } from "../state/checkpoint.ts";
 
 export interface CliPreflightDeps {
   readonly repoProbe?: PreflightRepoProbe;
@@ -205,18 +201,6 @@ export function optionalNonEmptyStringField(
   return value;
 }
 
-export function expectBooleanField(
-  record: Record<string, unknown>,
-  key: string,
-  label: string,
-): boolean {
-  const value = record[key];
-  if (typeof value !== "boolean") {
-    throw new Error(`${label}.${key} must be a boolean`);
-  }
-  return value;
-}
-
 export function expectMappedEnum<T>(
   record: Record<string, unknown>,
   key: string,
@@ -261,57 +245,4 @@ export function expectPositiveIntField(
     throw new Error(`${label}.${key} must be a positive integer`);
   }
   return value;
-}
-
-export function expectNonNegativeIntField(
-  record: Record<string, unknown>,
-  key: string,
-  label: string,
-): number {
-  const value = record[key];
-  if (!isNonNegativeInteger(value)) {
-    throw new Error(`${label}.${key} must be a non-negative integer`);
-  }
-  return value;
-}
-
-export function parseRecordArray<T>(
-  record: Record<string, unknown>,
-  key: string,
-  parseEntry: (rec: Record<string, unknown>, label: string) => T,
-  label: string,
-): readonly T[] {
-  return expectArrayField(
-    record,
-    key,
-    (item, itemLabel) => parseEntry(expectRecord(item, itemLabel), itemLabel),
-    label,
-  );
-}
-
-export function pickOptionalStrings<K extends string>(
-  rec: Record<string, unknown>,
-  keys: readonly K[],
-  label: string,
-): Partial<Record<K, string>> {
-  const out: Partial<Record<K, string>> = {};
-  for (const key of keys) {
-    const val = optionalNonEmptyStringField(rec, key, label);
-    if (val !== undefined) {
-      out[key] = val;
-    }
-  }
-  return out;
-}
-
-export function parseMappedItem<T>(
-  map: ReadonlyMap<string, T>,
-): (item: unknown, label: string) => T {
-  return (item, label) => {
-    const mapped = typeof item === "string" ? map.get(item) : undefined;
-    if (mapped === undefined) {
-      throw new Error(`Invalid ${label}: "${String(item)}"`);
-    }
-    return mapped;
-  };
 }

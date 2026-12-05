@@ -2971,6 +2971,43 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.equal(mdRes.exitCode, 0);
       assert.ok(mdCap.getStdout().includes("## Prioritized Human Queue"));
 
+      // 3b. Unsafe runId fails cleanly when --state-root persistence is requested
+      const unsafeRunIdPath = join(tempDir, "unsafe-runid-digest-in.json");
+      writeFileSync(
+        unsafeRunIdPath,
+        JSON.stringify({
+          runId: "../escape",
+          specId: "s1",
+          specTitle: "t",
+          generatedAt: "2026-12-05T05:15:00.000Z",
+          integratedBaseSha: SHA_BASE,
+          specStatus: "closed_accepted",
+          automatableFrontierExhausted: true,
+          mergedPrs: [],
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [],
+        }),
+        "utf8",
+      );
+      const unsafeCap = createCapturedIo();
+      const unsafeRes = await runCli(
+        [
+          "audit-digest",
+          "--build",
+          "--input",
+          unsafeRunIdPath,
+          "--state-root",
+          stateRoot,
+        ],
+        unsafeCap.io,
+      );
+      assert.equal(unsafeRes.exitCode, 1);
+      assert.ok(unsafeCap.getStderr().includes("Failed to build Audit Digest"));
+
       // 4. Error paths: missing --input, unreadable file, schema errors
       const noInCap = createCapturedIo();
       assert.equal(

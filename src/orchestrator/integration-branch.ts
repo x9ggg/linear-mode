@@ -1,4 +1,4 @@
-import { evaluateAutoMergeEligibility } from "../dispatch/native-fallback.ts";
+import { getAutoMergeLockoutReason } from "../dispatch/native-fallback.ts";
 import type { RoleName } from "../domain/types.ts";
 import {
   type CiGateConfig,
@@ -323,20 +323,6 @@ type IntegrationAutoMergeLockout =
       readonly canCreatePr: boolean;
     };
 
-function getCapabilityMatrixLockoutReason(
-  snapshot: FrozenRunSnapshot | undefined,
-  executionMode: StartupExecutionMode | undefined,
-): string | undefined {
-  if (snapshot?.capabilityMatrix === undefined) {
-    return undefined;
-  }
-  const eligibility = evaluateAutoMergeEligibility({
-    matrix: snapshot.capabilityMatrix,
-    requestedMode: executionMode ?? "full_auto",
-  });
-  return eligibility.autoMergeLockedOut ? eligibility.reason : undefined;
-}
-
 function evaluateAutoMergePolicy(
   executionMode: StartupExecutionMode | undefined,
   authorizedWrites: readonly ExternalWriteOperation[] | undefined,
@@ -353,7 +339,10 @@ function evaluateAutoMergePolicy(
       canCreatePr,
     };
   }
-  const matrixLockout = getCapabilityMatrixLockoutReason(snapshot, executionMode);
+  const matrixLockout = getAutoMergeLockoutReason(
+    snapshot?.capabilityMatrix,
+    "full_auto",
+  );
   if (matrixLockout !== undefined) {
     return {
       allowed: false,
