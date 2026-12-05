@@ -31,6 +31,7 @@ import {
   loadIntentJournal,
   PendingIntentUnreconciledError,
   reconcilePendingIntents,
+  resolveMatchingRef,
   RunPausedError,
   type CreateIssuePrecondition,
   type CreatePrPrecondition,
@@ -1525,6 +1526,77 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
               },
             },
           }),
+        (err: unknown) => err instanceof IntentValidationError,
+      );
+
+      // Mismatched remoteRef.kind is rejected for create_pr and merge_pr as well
+      const prPreBad: CreatePrPrecondition = {
+        kind: "create_pr",
+        ticketId: "T-bad-pr",
+        headBranch: "ticket/bad-pr",
+        headSha: "sha-bad-pr",
+        baseBranch: "main",
+      };
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite<RemoteArtifactRef>({
+            store,
+            expectedEpoch: 1,
+            precondition: prPreBad,
+            executeRemote() {
+              return { kind: "create_issue", issueNumber: 12 };
+            },
+          }),
+        (err: unknown) => err instanceof IntentValidationError,
+      );
+
+      const mergePreBad: MergePrPrecondition = {
+        kind: "merge_pr",
+        ticketId: "T-bad-merge",
+        prNumber: 8,
+        matchHeadCommit: "sha-bad-merge",
+        baseBranch: "main",
+        expectedBaseSha: "sha-base",
+      };
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite<RemoteArtifactRef>({
+            store,
+            expectedEpoch: 1,
+            precondition: mergePreBad,
+            executeRemote() {
+              return { kind: "create_pr", prNumber: 8, headSha: "sha-bad-merge" };
+            },
+          }),
+        (err: unknown) => err instanceof IntentValidationError,
+      );
+
+      // Direct resolveMatchingRef narrows each valid kind and rejects mismatches
+      const matchedIssue = resolveMatchingRef(
+        "create_issue",
+        { kind: "create_issue", issueNumber: 42 },
+        paths.intentsFile,
+      );
+      assert.equal(matchedIssue.issueNumber, 42);
+      const matchedPr = resolveMatchingRef(
+        "create_pr",
+        { kind: "create_pr", prNumber: 9, headSha: "sha-9" },
+        paths.intentsFile,
+      );
+      assert.equal(matchedPr.prNumber, 9);
+      const matchedMerge = resolveMatchingRef(
+        "merge_pr",
+        { kind: "merge_pr", prNumber: 9, mergeCommitSha: "sha-m9", state: "MERGED" },
+        paths.intentsFile,
+      );
+      assert.equal(matchedMerge.mergeCommitSha, "sha-m9");
+      assert.throws(
+        () =>
+          resolveMatchingRef(
+            "create_pr",
+            { kind: "merge_pr", prNumber: 9, mergeCommitSha: "sha-m9", state: "MERGED" },
+            paths.intentsFile,
+          ),
         (err: unknown) => err instanceof IntentValidationError,
       );
     } finally {

@@ -11,7 +11,7 @@ import {
   withLeaseLock,
   writeJsonAtomic,
 } from "../state/checkpoint.ts";
-import { redactSensitiveText, redactStructuredObject } from "./redaction.ts";
+import { redactSensitiveText, redactStringList } from "./redaction.ts";
 
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
 const VALID_SEAT_ROLES = new Set<string>(["Reviewer", "Verifier"]);
@@ -1296,10 +1296,11 @@ function formatSeatLine(
   seat: RequiredSeatSpec,
   verdict: RecordedSeatVerdict | undefined,
 ): string {
+  const safeSeatId = redactSensitiveText(seat.seatId);
   if (!verdict) {
-    return `- \`${seat.seatId}\` (${seat.role}): **MISSING**`;
+    return `- \`${safeSeatId}\` (${seat.role}): **MISSING**`;
   }
-  return `- \`${seat.seatId}\` (${seat.role}): **${verdict.verdict}** — ${verdict.summary}`;
+  return `- \`${safeSeatId}\` (${seat.role}): **${verdict.verdict}** — ${redactSensitiveText(verdict.summary)}`;
 }
 
 function formatEvidenceSection(verdicts: readonly RecordedSeatVerdict[]): string[] {
@@ -1312,11 +1313,12 @@ function formatEvidenceSection(verdicts: readonly RecordedSeatVerdict[]): string
   const lines = [``, `#### Verification Evidence`];
   for (const entry of verifiers) {
     lines.push(
-      `- \`${entry.seatId}\` checkout \`${entry.evidence.checkoutSha}\` (cleanCheckout=${String(entry.evidence.cleanCheckout)})`,
+      `- \`${redactSensitiveText(entry.seatId)}\` checkout \`${redactSensitiveText(entry.evidence.checkoutSha)}\` (cleanCheckout=${String(entry.evidence.cleanCheckout)})`,
     );
     for (const cmd of entry.evidence.commands) {
+      const safeRefs = redactStringList(cmd.artifactRefs);
       lines.push(
-        `  - \`${cmd.command}\` (exitCode=${cmd.exitCode}; artifacts: ${cmd.artifactRefs.join(", ")})`,
+        `  - \`${redactSensitiveText(cmd.command)}\` (exitCode=${cmd.exitCode}; artifacts: ${safeRefs.join(", ")})`,
       );
     }
   }
@@ -1328,7 +1330,9 @@ function formatDefectSection(verdicts: readonly RecordedSeatVerdict[]): string[]
   for (const entry of verdicts) {
     for (const defect of entry.defects) {
       if (defect.severity === "blocking") {
-        lines.push(`- [${defect.gate}] (${defect.premise}): ${defect.summary}`);
+        lines.push(
+          `- [${redactSensitiveText(defect.gate)}] (${redactSensitiveText(defect.premise)}): ${redactSensitiveText(defect.summary)}`,
+        );
       }
     }
   }
@@ -1339,19 +1343,18 @@ function formatDefectSection(verdicts: readonly RecordedSeatVerdict[]): string[]
 }
 
 export function formatRedactedPrComment(round: ReviewRoundRecord): string {
-  const safeRound = redactStructuredObject(round);
-  const { contract } = safeRound;
+  const { contract } = round;
   const seatLines = contract.requiredSeats.map((seat) =>
-    formatSeatLine(seat, safeRound.verdicts[seat.seatId]),
+    formatSeatLine(seat, round.verdicts[seat.seatId]),
   );
-  const recordedVerdicts = Object.values(safeRound.verdicts);
+  const recordedVerdicts = Object.values(round.verdicts);
 
   const sections = [
     `### Linear Mode Review & Verification Mirror (Read-Only)`,
     `> Authoritative verdicts live in the local Run Ledger outside worktrees; editing or deleting this PR comment does not alter Merge Gate decisions.`,
     ``,
-    `- Run: \`${contract.runId}\` | Ticket: \`${contract.ticketId}\` | Round: \`${contract.round}\``,
-    `- Locked HEAD SHA: \`${contract.headSha}\` | Policy: \`${contract.policyVersion}\` | Status: \`${safeRound.status}\``,
+    `- Run: \`${redactSensitiveText(contract.runId)}\` | Ticket: \`${redactSensitiveText(contract.ticketId)}\` | Round: \`${contract.round}\``,
+    `- Locked HEAD SHA: \`${redactSensitiveText(contract.headSha)}\` | Policy: \`${redactSensitiveText(contract.policyVersion)}\` | Status: \`${round.status}\``,
     ``,
     `#### Required Seats`,
     ...seatLines,

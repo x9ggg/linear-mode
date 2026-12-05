@@ -1,6 +1,7 @@
 import {
   closeSync,
   existsSync,
+  fstatSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -75,6 +76,14 @@ export interface FileLockOptions {
   readonly writeLockContent?: (
     fd: number,
     serialized: string,
+    lockFile: string,
+  ) => void;
+  readonly beforeStaleReclaim?: (
+    lockFile: string,
+    staleHolder: LockMetadata,
+  ) => void;
+  readonly onReclaimLockAcquired?: (
+    reclaimFile: string,
     lockFile: string,
   ) => void;
 }
@@ -255,12 +264,30 @@ function isLockMetadata(value: unknown): value is LockMetadata {
   );
 }
 
-function readLockMetadataSafe(lockFile: string): LockMetadata | undefined {
+interface LockSnapshot {
+  readonly dev: number;
+  readonly ino: number;
+  readonly metadata: LockMetadata;
+}
+
+function readLockSnapshotSafe(lockFile: string): LockSnapshot | undefined {
+  let fd: number;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(lockFile, "utf8"));
-    return isLockMetadata(parsed) ? parsed : undefined;
+    fd = openSync(lockFile, "r");
   } catch {
     return undefined;
+  }
+  try {
+    const stats = fstatSync(fd);
+    const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
+    if (!isLockMetadata(parsed)) {
+      return undefined;
+    }
+    return { dev: stats.dev, ino: stats.ino, metadata: parsed };
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -339,41 +366,106 @@ function isPidDead(pid: number): boolean {
 }
 
 function isStaleLockHolder(
-  existing: LockMetadata | undefined,
+  existing: LockMetadata,
   localHost: string,
 ): boolean {
-  if (existing === undefined) {
-    return false;
-  }
   if (existing.stale === true) {
     return true;
   }
   return existing.hostname === localHost && isPidDead(existing.pid);
 }
 
-function openExclusiveOrThrow(lockFile: string): number {
+const LOCK_HOLDER_IDENTITY_KEYS: readonly (keyof LockMetadata)[] = [
+  "holderId",
+  "pid",
+  "hostname",
+  "acquiredAt",
+  "expectedEpoch",
+  "stale",
+];
+
+function isSameLockHolder(left: LockMetadata, right: LockMetadata): boolean {
+  return LOCK_HOLDER_IDENTITY_KEYS.every((key) => left[key] === right[key]);
+}
+
+function matchesStaleSnapshot(
+  current: LockSnapshot | undefined,
+  expected: LockSnapshot,
+  localHost: string,
+): boolean {
+  return (
+    current !== undefined &&
+    current.dev === expected.dev &&
+    current.ino === expected.ino &&
+    isSameLockHolder(current.metadata, expected.metadata) &&
+    isStaleLockHolder(current.metadata, localHost)
+  );
+}
+
+type OpenExclusiveResult =
+  | { readonly acquired: true; readonly fd: number }
+  | { readonly acquired: false; readonly snapshot: LockSnapshot | undefined };
+
+function tryOpenExclusiveLock(lockFile: string): OpenExclusiveResult {
   try {
-    return openSync(lockFile, "wx", 0o600);
+    return { acquired: true, fd: openSync(lockFile, "wx", 0o600) };
   } catch (error) {
     if (getErrorCode(error) === "EEXIST") {
-      throw new CheckpointLockError(lockFile, readLockMetadataSafe(lockFile));
+      return { acquired: false, snapshot: readLockSnapshotSafe(lockFile) };
     }
     throw error;
   }
 }
 
-function openLockFileWithRecovery(lockFile: string, localHost: string): number {
+function openExclusiveOrThrow(lockFile: string): number {
+  const attempt = tryOpenExclusiveLock(lockFile);
+  if (attempt.acquired) {
+    return attempt.fd;
+  }
+  throw new CheckpointLockError(lockFile, attempt.snapshot?.metadata);
+}
+
+function openReclaimGuard(
+  lockFile: string,
+  fallbackHolder: LockMetadata,
+): { readonly reclaimFile: string; readonly reclaimFd: number } {
+  const reclaimFile = `${lockFile}.reclaim`;
   try {
-    return openExclusiveOrThrow(lockFile);
+    const reclaimFd = openSync(reclaimFile, "wx", 0o600);
+    return { reclaimFile, reclaimFd };
   } catch (error) {
-    if (
-      !(error instanceof CheckpointLockError) ||
-      !isStaleLockHolder(error.existingHolder, localHost)
-    ) {
-      throw error;
+    if (getErrorCode(error) === "EEXIST") {
+      const current = readLockSnapshotSafe(lockFile)?.metadata ?? fallbackHolder;
+      throw new CheckpointLockError(lockFile, current);
     }
-    unlinkIfPresent(lockFile);
-    return openExclusiveOrThrow(lockFile);
+    throw error;
+  }
+}
+
+function reclaimStaleLock(
+  lockFile: string,
+  staleSnapshot: LockSnapshot,
+  metadata: LockMetadata,
+  localHost: string,
+  options: FileLockOptions,
+): void {
+  options.beforeStaleReclaim?.(lockFile, staleSnapshot.metadata);
+  const { reclaimFile, reclaimFd } = openReclaimGuard(
+    lockFile,
+    staleSnapshot.metadata,
+  );
+  try {
+    closeSync(reclaimFd);
+    options.onReclaimLockAcquired?.(reclaimFile, lockFile);
+    const verified = readLockSnapshotSafe(lockFile);
+    if (!matchesStaleSnapshot(verified, staleSnapshot, localHost)) {
+      throw new CheckpointLockError(lockFile, verified?.metadata);
+    }
+    unlinkSync(lockFile);
+    const fd = openExclusiveOrThrow(lockFile);
+    writeLockMetadata(fd, lockFile, metadata, localHost, options);
+  } finally {
+    unlinkIfPresent(reclaimFile);
   }
 }
 
@@ -413,8 +505,16 @@ function acquireExclusiveLock(
 ): void {
   mkdirSync(dirname(lockFile), { recursive: true });
   const localHost = hostname();
-  const fd = openLockFileWithRecovery(lockFile, localHost);
-  writeLockMetadata(fd, lockFile, metadata, localHost, options);
+  const attempt = tryOpenExclusiveLock(lockFile);
+  if (attempt.acquired) {
+    writeLockMetadata(attempt.fd, lockFile, metadata, localHost, options);
+    return;
+  }
+  const existing = attempt.snapshot;
+  if (existing === undefined || !isStaleLockHolder(existing.metadata, localHost)) {
+    throw new CheckpointLockError(lockFile, existing?.metadata);
+  }
+  reclaimStaleLock(lockFile, existing, metadata, localHost, options);
 }
 
 export function withFileLock<T>(

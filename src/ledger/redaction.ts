@@ -45,18 +45,21 @@ export function redactSensitiveText(text: string): string {
     .replace(POSIX_HOME_PATH_PATTERN, "[REDACTED:PATH]");
 }
 
-function redactEntryValue(key: string, value: unknown): unknown {
-  if (
-    SENSITIVE_KEY_PATTERN.test(key) &&
-    typeof value === "string" &&
-    value !== ""
-  ) {
+function redactKeyedString(key: string, value: string): string {
+  if (SENSITIVE_KEY_PATTERN.test(key) && value !== "") {
     return isCanonicalRedactedToken(value) ? value : "[REDACTED:SECRET]";
+  }
+  return redactSensitiveText(value);
+}
+
+function redactEntryValue(key: string, value: unknown): unknown {
+  if (typeof value === "string") {
+    return redactKeyedString(key, value);
   }
   return redactUnknownValue(value);
 }
 
-function redactUnknownValue(value: unknown): unknown {
+export function redactUnknownValue(value: unknown): unknown {
   if (typeof value === "string") {
     return redactSensitiveText(value);
   }
@@ -73,6 +76,23 @@ function redactUnknownValue(value: unknown): unknown {
   return value;
 }
 
+export function redactStringList(
+  values: readonly string[],
+): readonly string[] {
+  return values.map((entry) => redactSensitiveText(entry));
+}
+
+export function redactStringRecord(
+  record: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const output: Record<string, string> = {};
+  for (const [key, entryValue] of Object.entries(record)) {
+    output[key] = redactKeyedString(key, entryValue);
+  }
+  return output;
+}
+
+/** @deprecated Temporary Wave 1 shim; migrate remaining callers to typed redaction helpers and remove in Wave 2. */
 export function redactStructuredObject<T>(value: T): T;
 export function redactStructuredObject(value: unknown): unknown {
   return redactUnknownValue(value);

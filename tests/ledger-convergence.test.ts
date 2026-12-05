@@ -13,7 +13,9 @@ import {
 import { resolveRunStatePaths } from "../src/state/paths.ts";
 import {
   redactSensitiveText,
-  redactStructuredObject,
+  redactStringList,
+  redactStringRecord,
+  redactUnknownValue,
 } from "../src/ledger/redaction.ts";
 import {
   evaluateRoundLedger,
@@ -186,7 +188,7 @@ describe("Deterministic redaction filter", () => {
     assert.equal(redactSensitiveText(redacted), redacted);
   });
 
-  it("deeply redacts structured objects without mutating inputs and redacts sensitive keys", () => {
+  it("deeply redacts unknown values without mutating inputs and redacts sensitive keys", () => {
     const original = {
       summary: "Checked /Users/alice/work/app.ts with sk-live-1234567890",
       count: 2,
@@ -203,7 +205,7 @@ describe("Deterministic redaction filter", () => {
       ],
     };
 
-    const redacted = redactStructuredObject(original);
+    const redacted = redactUnknownValue(original);
 
     assert.notEqual(redacted, original);
     assert.equal(
@@ -212,23 +214,73 @@ describe("Deterministic redaction filter", () => {
     );
     assert.equal(original.credentials.apiKey, "unprefixed-secret");
 
+    assert.deepEqual(redacted, {
+      summary: "Checked [REDACTED:PATH] with [REDACTED:API_KEY]",
+      count: 2,
+      passed: true,
+      nullable: null,
+      credentials: {
+        apiKey: "[REDACTED:SECRET]",
+        password: "[REDACTED:SECRET]",
+        emptySecret: "",
+      },
+      items: [
+        "GITHUB_TOKEN=[REDACTED:ENV]",
+        {
+          note: "See [REDACTED:PATH]",
+          nestedSecret: "[REDACTED:SECRET]",
+        },
+      ],
+    });
+    assert.equal(redactUnknownValue(42), 42);
+    assert.equal(redactUnknownValue(undefined), undefined);
+    assert.deepEqual(redactUnknownValue(redacted), redacted);
+  });
+
+  it("redacts string lists and string records cleanly with typed outputs and non-mutation", () => {
+    const rawList = [
+      "Checking /Users/alice/repo/file.ts",
+      "GITHUB_TOKEN=ghp_1234567890abcdef",
+      "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+      "safe/relative/path.ts",
+    ];
+    const redactedList = redactStringList(rawList);
+    assert.notEqual(redactedList, rawList);
+    assert.equal(rawList[0], "Checking /Users/alice/repo/file.ts");
+    assert.deepEqual(redactedList, [
+      "Checking [REDACTED:PATH]",
+      "GITHUB_TOKEN=[REDACTED:ENV]",
+      "Authorization: Bearer [REDACTED:AUTH]",
+      "safe/relative/path.ts",
+    ]);
+    assert.deepEqual(redactStringList([]), []);
+    assert.deepEqual(redactStringList(redactedList), redactedList);
+
+    const rawRecord = {
+      apiKey: "unprefixed-secret",
+      password: "hunter2",
+      authorization: "Bearer raw-bearer-token-1234",
+      emptySecret: "",
+      canonicalToken: "[REDACTED:API_KEY]",
+      spoofedSecret: "[REDACTED:fake]trailing-secret",
+      note: "Checked /home/bob/work/app.ts with sk-live-1234567890",
+      safeKey: "plain-value",
+    };
+    const redactedRecord = redactStringRecord(rawRecord);
+    assert.notEqual(redactedRecord, rawRecord);
+    assert.equal(rawRecord.apiKey, "unprefixed-secret");
+    assert.equal(redactedRecord.apiKey, "[REDACTED:SECRET]");
+    assert.equal(redactedRecord.password, "[REDACTED:SECRET]");
+    assert.equal(redactedRecord.authorization, "[REDACTED:SECRET]");
+    assert.equal(redactedRecord.emptySecret, "");
+    assert.equal(redactedRecord.canonicalToken, "[REDACTED:API_KEY]");
+    assert.equal(redactedRecord.spoofedSecret, "[REDACTED:SECRET]");
     assert.equal(
-      redacted.summary,
+      redactedRecord.note,
       "Checked [REDACTED:PATH] with [REDACTED:API_KEY]",
     );
-    assert.equal(redacted.count, 2);
-    assert.equal(redacted.passed, true);
-    assert.equal(redacted.nullable, null);
-    assert.equal(redacted.credentials.apiKey, "[REDACTED:SECRET]");
-    assert.equal(redacted.credentials.password, "[REDACTED:SECRET]");
-    assert.equal(redacted.credentials.emptySecret, "");
-    assert.equal(redacted.items[0], "GITHUB_TOKEN=[REDACTED:ENV]");
-    assert.deepEqual(redacted.items[1], {
-      note: "See [REDACTED:PATH]",
-      nestedSecret: "[REDACTED:SECRET]",
-    });
-
-    assert.deepEqual(redactStructuredObject(redacted), redacted);
+    assert.equal(redactedRecord.safeKey, "plain-value");
+    assert.deepEqual(redactStringRecord(redactedRecord), redactedRecord);
   });
 
   it("blocks prefix-spoofing redaction bypasses and skips redaction only for exact canonical tokens", () => {
@@ -267,14 +319,16 @@ describe("Deterministic redaction filter", () => {
       canonicalSecret: "[REDACTED:SECRET]",
       canonicalToken: "[REDACTED:API_KEY]",
     };
-    const redactedObject = redactStructuredObject(spoofedObject);
-    assert.equal(redactedObject.apiKey, "[REDACTED:SECRET]");
-    assert.equal(redactedObject.password, "[REDACTED:SECRET]");
-    assert.equal(redactedObject.token, "[REDACTED:SECRET]");
-    assert.equal(redactedObject.secret, "[REDACTED:SECRET]");
-    assert.equal(redactedObject.canonicalSecret, "[REDACTED:SECRET]");
-    assert.equal(redactedObject.canonicalToken, "[REDACTED:API_KEY]");
-    assert.deepEqual(redactStructuredObject(redactedObject), redactedObject);
+    const redactedObject = redactUnknownValue(spoofedObject);
+    assert.deepEqual(redactedObject, {
+      apiKey: "[REDACTED:SECRET]",
+      password: "[REDACTED:SECRET]",
+      token: "[REDACTED:SECRET]",
+      secret: "[REDACTED:SECRET]",
+      canonicalSecret: "[REDACTED:SECRET]",
+      canonicalToken: "[REDACTED:API_KEY]",
+    });
+    assert.deepEqual(redactUnknownValue(redactedObject), redactedObject);
   });
 });
 

@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PlaybookKind } from "../domain/types.ts";
 import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
@@ -8,6 +7,7 @@ import {
   hasNonEmptyStrings,
   isEnumString,
   isPlainRecord,
+  readOptionalJsonFile,
   withLeaseLock,
   writeJsonAtomic,
 } from "../state/checkpoint.ts";
@@ -523,60 +523,32 @@ function isPlaybookRouteStoreDocument(
   );
 }
 
-function isEnoentError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    error.code === "ENOENT"
-  );
-}
-
-function readPlaybookRoutesText(routesPath: string): string | undefined {
-  try {
-    return readFileSync(routesPath, "utf8");
-  } catch (error) {
-    if (isEnoentError(error)) {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
-function parsePlaybookRoutesJson(content: string, routesPath: string): unknown {
-  try {
-    return JSON.parse(content) as unknown;
-  } catch (error) {
-    if (error instanceof SyntaxError) {
-      throw new PlaybookRouterValidationError(
-        routesPath,
-        "malformed JSON in playbook routes file",
-      );
-    }
-    throw error;
-  }
-}
-
 export function loadPersistedPlaybookRoutes(
   store: CheckpointStore,
 ): PlaybookRouteStoreDocument {
   const routesPath = resolveRoutesFilePath(store);
-  const content = readPlaybookRoutesText(routesPath);
-  if (content === undefined) {
+  const loaded = readOptionalJsonFile(
+    routesPath,
+    () =>
+      new PlaybookRouterValidationError(
+        routesPath,
+        "malformed JSON in playbook routes file",
+      ),
+  );
+  if (!loaded.found) {
     return {
       schemaVersion: 1,
       runId: store.paths.runId,
       routes: {},
     };
   }
-  const raw = parsePlaybookRoutesJson(content, routesPath);
-  if (!isPlaybookRouteStoreDocument(raw, store.paths.runId)) {
+  if (!isPlaybookRouteStoreDocument(loaded.value, store.paths.runId)) {
     throw new PlaybookRouterValidationError(
       routesPath,
       "playbook route store must have schemaVersion 1, matching runId, and valid routes record",
     );
   }
-  return raw;
+  return loaded.value;
 }
 
 function classifyByLabels(

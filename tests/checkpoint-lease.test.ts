@@ -7,13 +7,16 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { Worker } from "node:worker_threads";
 import {
   bumpLeaseEpoch,
   CheckpointLockError,
@@ -801,6 +804,334 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       const explicitReclaim = withFileLock(paths.lockFile, lockMeta, () => "explicit-stale-ok");
       assert.equal(explicitReclaim, "explicit-stale-ok");
       assert.equal(existsSync(paths.lockFile), false);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("prevents concurrent stale-lock reclaim TOCTOU races from unlinking a winner's live lock", async () => {
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-lock-reclaim-race",
+        stateRoot: temp.dir,
+      });
+      mkdirSync(paths.runDir, { recursive: true });
+      const localHost = hostname();
+      const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = exitedChild.pid;
+      assert.ok(deadPid !== undefined && deadPid > 0);
+
+      const staleLockPayload = {
+        holderId: "crashed-coord",
+        expectedEpoch: 1,
+        pid: deadPid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:20:00Z",
+      };
+      writeFileSync(paths.lockFile, JSON.stringify(staleLockPayload), "utf8");
+      const staleIno = statSync(paths.lockFile).ino;
+
+      const sharedBuffer = new SharedArrayBuffer(16);
+      const signal = new Int32Array(sharedBuffer);
+      const checkpointModuleUrl = new URL("../src/state/checkpoint.ts", import.meta.url).href;
+      const winnerMeta = {
+        holderId: "reclaimer-B",
+        expectedEpoch: 2,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:25:00Z",
+      };
+      const loserMeta = {
+        holderId: "reclaimer-C",
+        expectedEpoch: 2,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:25:01Z",
+      };
+
+      const workerCode = [
+        'import { parentPort, workerData } from "node:worker_threads";',
+        "const signal = new Int32Array(workerData.sharedBuffer);",
+        "const mod = await import(workerData.checkpointModuleUrl);",
+        "Atomics.wait(signal, 0, 0, 5000);",
+        "try {",
+        "  const value = mod.withFileLock(workerData.lockFile, workerData.metadata, () => {",
+        "    Atomics.store(signal, 0, 2);",
+        "    Atomics.notify(signal, 0);",
+        "    Atomics.wait(signal, 0, 2, 5000);",
+        '    return "winner-B";',
+        "  });",
+        "  parentPort?.postMessage({ ok: true, value });",
+        "} catch (error) {",
+        "  Atomics.store(signal, 0, -1);",
+        "  Atomics.notify(signal, 0);",
+        "  parentPort?.postMessage({ ok: false, message: String(error) });",
+        "}",
+      ].join("\n");
+
+      const worker = new Worker(workerCode, {
+        eval: true,
+        workerData: {
+          sharedBuffer,
+          checkpointModuleUrl,
+          lockFile: paths.lockFile,
+          metadata: winnerMeta,
+        },
+      });
+      const workerResultPromise = new Promise<{
+        readonly ok: boolean;
+        readonly value?: string;
+        readonly message?: string;
+      }>((resolvePromise, rejectPromise) => {
+        worker.once("message", (msg: { ok: boolean; value?: string; message?: string }) =>
+          resolvePromise(msg),
+        );
+        worker.once("error", rejectPromise);
+      });
+
+      let winnerIno: number | undefined;
+      let loserEntered = false;
+      try {
+        assert.throws(
+          () =>
+            withFileLock(
+              paths.lockFile,
+              loserMeta,
+              () => {
+                loserEntered = true;
+                return "loser-C";
+              },
+              {
+                beforeStaleReclaim() {
+                  Atomics.store(signal, 0, 1);
+                  Atomics.notify(signal, 0);
+                  const waitResult = Atomics.wait(signal, 0, 1, 5000);
+                  assert.notEqual(waitResult, "timed-out");
+                  assert.equal(Atomics.load(signal, 0), 2);
+                  winnerIno = statSync(paths.lockFile).ino;
+                  assert.notEqual(winnerIno, staleIno);
+                },
+              },
+            ),
+          (err: unknown) =>
+            err instanceof CheckpointLockError &&
+            err.existingHolder?.holderId === "reclaimer-B",
+        );
+
+        assert.equal(loserEntered, false);
+        assert.equal(existsSync(paths.lockFile), true);
+        assert.equal(statSync(paths.lockFile).ino, winnerIno);
+        const liveRaw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
+        assert.equal(isPlainRecord(liveRaw) && liveRaw.holderId, "reclaimer-B");
+        assert.equal(existsSync(`${paths.lockFile}.reclaim`), false);
+      } finally {
+        Atomics.store(signal, 0, 3);
+        Atomics.notify(signal, 0);
+      }
+
+      const workerResult = await workerResultPromise;
+      await worker.terminate();
+      assert.deepEqual(workerResult, { ok: true, value: "winner-B" });
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(existsSync(`${paths.lockFile}.reclaim`), false);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("fails closed on reclaim contention, vanished or replaced stale locks, and cleans up reclaim artifacts on errors", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-lock-reclaim-edges",
+        stateRoot: temp.dir,
+      });
+      mkdirSync(paths.runDir, { recursive: true });
+      const localHost = hostname();
+      const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = exitedChild.pid;
+      assert.ok(deadPid !== undefined && deadPid > 0);
+
+      const staleMeta = {
+        holderId: "crashed-coord",
+        expectedEpoch: 1,
+        pid: deadPid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:20:00Z",
+      };
+      const writerB = {
+        holderId: "writer-B",
+        expectedEpoch: 2,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:26:00Z",
+      };
+      const writerC = {
+        holderId: "writer-C",
+        expectedEpoch: 2,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:26:01Z",
+      };
+      const reclaimFile = `${paths.lockFile}.reclaim`;
+
+      // 1. Concurrent reclaimer hitting EEXIST on .reclaim fails closed while winner completes
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      let contenderEntered = false;
+      const winnerOutcome = withFileLock(
+        paths.lockFile,
+        writerB,
+        () => {
+          assert.equal(existsSync(reclaimFile), false);
+          return "winner-B-completed";
+        },
+        {
+          onReclaimLockAcquired(activeReclaimFile) {
+            assert.equal(activeReclaimFile, reclaimFile);
+            assert.equal(existsSync(reclaimFile), true);
+            assert.throws(
+              () =>
+                withFileLock(paths.lockFile, writerC, () => {
+                  contenderEntered = true;
+                  return "should-not-run";
+                }),
+              (err: unknown) =>
+                err instanceof CheckpointLockError &&
+                err.existingHolder?.holderId === "crashed-coord",
+            );
+            assert.equal(existsSync(reclaimFile), true);
+          },
+        },
+      );
+      assert.equal(winnerOutcome, "winner-B-completed");
+      assert.equal(contenderEntered, false);
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(existsSync(reclaimFile), false);
+
+      // 2. Concurrent .reclaim EEXIST when lockFile is momentarily absent falls back to stale holder
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      assert.throws(
+        () =>
+          withFileLock(paths.lockFile, writerC, () => "nope", {
+            beforeStaleReclaim() {
+              writeFileSync(reclaimFile, "", "utf8");
+              rmSync(paths.lockFile);
+            },
+          }),
+        (err: unknown) =>
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "crashed-coord",
+      );
+      assert.equal(existsSync(reclaimFile), true);
+      rmSync(reclaimFile);
+
+      // 3. Stale lock disappeared before .reclaim verification -> fail closed without creating lock
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      assert.throws(
+        () =>
+          withFileLock(paths.lockFile, writerC, () => "nope", {
+            beforeStaleReclaim() {
+              assert.equal(
+                withFileLock(paths.lockFile, writerB, () => "b-ran-and-released"),
+                "b-ran-and-released",
+              );
+              assert.equal(existsSync(paths.lockFile), false);
+            },
+          }),
+        (err: unknown) =>
+          err instanceof CheckpointLockError && err.existingHolder === undefined,
+      );
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(existsSync(reclaimFile), false);
+
+      // 4a. Stale lock overwritten in-place (same inode, different holder) -> refuse to unlink
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      assert.throws(
+        () =>
+          withFileLock(paths.lockFile, writerC, () => "nope", {
+            beforeStaleReclaim() {
+              writeFileSync(
+                paths.lockFile,
+                JSON.stringify({ ...staleMeta, holderId: "other-crashed-coord" }),
+                "utf8",
+              );
+            },
+          }),
+        (err: unknown) =>
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "other-crashed-coord",
+      );
+      assert.equal(existsSync(paths.lockFile), true);
+      assert.equal(existsSync(reclaimFile), false);
+      rmSync(paths.lockFile);
+
+      // 4b. Stale lock atomically replaced with a new inode carrying identical stale metadata -> refuse to unlink
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      assert.throws(
+        () =>
+          withFileLock(paths.lockFile, writerC, () => "nope", {
+            beforeStaleReclaim() {
+              const replacementPath = `${paths.lockFile}.replacement`;
+              writeFileSync(replacementPath, JSON.stringify(staleMeta), "utf8");
+              renameSync(replacementPath, paths.lockFile);
+            },
+          }),
+        (err: unknown) =>
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "crashed-coord",
+      );
+      assert.equal(existsSync(paths.lockFile), true);
+      assert.equal(existsSync(reclaimFile), false);
+      rmSync(paths.lockFile);
+
+      // 5. Stale lock replaced with empty/corrupt file -> refuse to unlink and fail closed
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      assert.throws(
+        () =>
+          withFileLock(paths.lockFile, writerC, () => "nope", {
+            beforeStaleReclaim() {
+              writeFileSync(paths.lockFile, "", "utf8");
+            },
+          }),
+        (err: unknown) =>
+          err instanceof CheckpointLockError && err.existingHolder === undefined,
+      );
+      assert.equal(existsSync(paths.lockFile), true);
+      assert.equal(existsSync(reclaimFile), false);
+      rmSync(paths.lockFile);
+
+      // 6. Write failure during stale-lock reclaim cleans up BOTH lockFile and .reclaim
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      assert.throws(
+        () =>
+          withFileLock(paths.lockFile, writerB, () => "nope", {
+            writeLockContent() {
+              assert.equal(existsSync(paths.lockFile), true);
+              assert.equal(existsSync(reclaimFile), true);
+              throw new Error("SIMULATED_RECLAIM_WRITE_FAILURE");
+            },
+          }),
+        /SIMULATED_RECLAIM_WRITE_FAILURE/,
+      );
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(existsSync(reclaimFile), false);
+
+      // 7. Non-EEXIST OS error opening .reclaim propagates cleanly without masking as CheckpointLockError
+      const roReclaimDir = join(temp.dir, "ro-reclaim-dir");
+      mkdirSync(roReclaimDir, { recursive: true });
+      const roLockFile = join(roReclaimDir, "checkpoint.lock");
+      writeFileSync(roLockFile, JSON.stringify(staleMeta), "utf8");
+      chmodSync(roReclaimDir, 0o500);
+      try {
+        assert.throws(
+          () => withFileLock(roLockFile, writerB, () => "nope"),
+          (err: unknown) => !(err instanceof CheckpointLockError),
+        );
+      } finally {
+        chmodSync(roReclaimDir, 0o700);
+      }
+      assert.equal(existsSync(roLockFile), true);
     } finally {
       temp.cleanup();
     }
