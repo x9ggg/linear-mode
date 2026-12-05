@@ -1278,16 +1278,20 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
     };
 
+    type ProbeFault =
+      | "spawn_throw"
+      | "spawn_reject"
+      | "spawn_hang"
+      | "ping_hang"
+      | "ping_reject_non_error"
+      | "ack_reject"
+      | "reply_reject"
+      | "cleanup_throw"
+      | "cleanup_reject"
+      | "cleanup_hang";
+
     function makeFaultyClaudeTransport(
-      fault:
-        | "spawn_throw"
-        | "spawn_reject"
-        | "ping_hang"
-        | "ping_reject_non_error"
-        | "ack_reject"
-        | "reply_reject"
-        | "cleanup_throw"
-        | "cleanup_reject",
+      fault: ProbeFault,
       cleanedUpClis: string[],
     ): CliProbeTransport {
       const base = makeReadyCliTransport();
@@ -1298,6 +1302,9 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
           }
           if (req.cli === "claude" && fault === "spawn_reject") {
             return Promise.reject(new Error("claude async spawn failure"));
+          }
+          if (req.cli === "claude" && fault === "spawn_hang") {
+            return new Promise(() => {});
           }
           return base.spawnProbe(req);
         },
@@ -1336,21 +1343,16 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
           ) {
             return Promise.reject(new Error("async cleanup failure"));
           }
+          if (handle.fullName.includes("-claude-") && fault === "cleanup_hang") {
+            return new Promise<void>(() => {});
+          }
           return base.cleanupProbe(handle);
         },
       };
     }
 
     const faultCases: readonly {
-      readonly fault:
-        | "spawn_throw"
-        | "spawn_reject"
-        | "ping_hang"
-        | "ping_reject_non_error"
-        | "ack_reject"
-        | "reply_reject"
-        | "cleanup_throw"
-        | "cleanup_reject";
+      readonly fault: ProbeFault;
       readonly expectedClaudeStatus: "spawn_failed" | "timeout_ack" | "ready";
       readonly expectedReportStatus: "degraded" | "ready";
       readonly expectClaudeCleanup: boolean;
@@ -1369,6 +1371,13 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         expectedReportStatus: "degraded",
         expectClaudeCleanup: false,
         expectedReasonPattern: /claude async spawn failure/,
+      },
+      {
+        fault: "spawn_hang",
+        expectedClaudeStatus: "spawn_failed",
+        expectedReportStatus: "degraded",
+        expectClaudeCleanup: false,
+        expectedReasonPattern: /did not complete spawn within 30ms/,
       },
       {
         fault: "ping_hang",
@@ -1407,6 +1416,13 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       },
       {
         fault: "cleanup_reject",
+        expectedClaudeStatus: "ready",
+        expectedReportStatus: "ready",
+        expectClaudeCleanup: true,
+        expectedReasonPattern: /completed spawn -> ACK -> reply/,
+      },
+      {
+        fault: "cleanup_hang",
         expectedClaudeStatus: "ready",
         expectedReportStatus: "ready",
         expectClaudeCleanup: true,

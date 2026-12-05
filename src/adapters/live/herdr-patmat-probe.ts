@@ -565,9 +565,20 @@ function cleanupHerdrProbe(
     timeoutMs: CLEANUP_TIMEOUT_MS,
   });
   const dismissRes = runner("patmat", ["dismiss", handle.fullName], cleanupOpts);
-  if (!dismissRes.ok && isNonEmptyString(handle.paneId)) {
-    runner("herdr", ["pane", "close", handle.paneId], cleanupOpts);
+  if (dismissRes.ok) {
+    return;
   }
+  const dismissSummary = `patmat dismiss "${handle.fullName}" failed: ${summarizeCommandFailure(dismissRes)}`;
+  if (!isNonEmptyString(handle.paneId)) {
+    throw new Error(`Failed to clean up preflight probe: ${dismissSummary}`);
+  }
+  const closeRes = runner("herdr", ["pane", "close", handle.paneId], cleanupOpts);
+  if (closeRes.ok) {
+    return;
+  }
+  throw new Error(
+    `Failed to clean up preflight probe: ${dismissSummary}; herdr pane close "${handle.paneId}" failed: ${summarizeCommandFailure(closeRes)}`,
+  );
 }
 
 export function createHerdrPatmatPreflightTransport(

@@ -2816,24 +2816,28 @@ const VALUE_ARG_KEYS = new Map<
   ["--live-patmat-model", "livePatmatModel"],
 ]);
 
+function isValidSmokeFlagValue(value: string | undefined): value is string {
+  return value !== undefined && value.trim() !== "" && !value.startsWith("--");
+}
+
 function applySmokeValueArg(
-  arg: string | undefined,
+  arg: string,
   next: string | undefined,
   parsed: MutableSmokeArgs,
 ): boolean {
-  if (arg === undefined || next === undefined) {
-    return false;
-  }
   const key = VALUE_ARG_KEYS.get(arg);
   if (key === undefined) {
     return false;
+  }
+  if (!isValidSmokeFlagValue(next)) {
+    throw new Error(`Missing value for flag "${arg}"`);
   }
   parsed[key] = next;
   return true;
 }
 
 function applySmokeBooleanArg(
-  arg: string | undefined,
+  arg: string,
   parsed: MutableSmokeArgs,
 ): void {
   if (arg === "--no-live-notify") {
@@ -2854,7 +2858,7 @@ export function parseSmokeArgs(argv: readonly string[]): RunSmokeOptions {
     keepTempDir: false,
   };
   for (let idx = 0; idx < argv.length; idx++) {
-    const arg = argv[idx];
+    const arg = argv[idx] ?? "";
     if (applySmokeValueArg(arg, argv[idx + 1], parsed)) {
       idx += 1;
     } else {
@@ -2879,8 +2883,16 @@ if (
   process.argv[1] !== undefined &&
   resolve(process.argv[1]) === SMOKE_SCRIPT_PATH
 ) {
-  const smokeOpts = parseSmokeArgs(process.argv.slice(2));
-  const report = await runSmokeVerification(smokeOpts);
-  process.stdout.write(`${formatSmokeReportMarkdown(report)}\n`);
-  process.exitCode = report.ok ? 0 : 1;
+  let smokeOpts: RunSmokeOptions | undefined;
+  try {
+    smokeOpts = parseSmokeArgs(process.argv.slice(2));
+  } catch (error) {
+    process.stderr.write(`${formatErrorMessage(error)}\n`);
+    process.exitCode = 1;
+  }
+  if (smokeOpts !== undefined) {
+    const report = await runSmokeVerification(smokeOpts);
+    process.stdout.write(`${formatSmokeReportMarkdown(report)}\n`);
+    process.exitCode = report.ok ? 0 : 1;
+  }
 }
