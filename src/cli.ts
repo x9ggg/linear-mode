@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
 import { type CliProbe, createLocalCliProbe } from "./adapters/cli-probe.ts";
 import { syncHostAdapters } from "./adapters/host-sync.ts";
 import {
@@ -134,6 +135,7 @@ export interface CliResult {
 
 interface ParsedFlags {
   readonly values: ReadonlyMap<string, string>;
+  readonly multiValues: ReadonlyMap<string, readonly string[]>;
   readonly booleans: ReadonlySet<string>;
 }
 
@@ -261,7 +263,7 @@ export function formatCliHelp(): string {
     "  sync-hosts     Sync deterministic host-native rules and 5-Role configs",
     "                 --config <json> --repo-root <dir> --hosts <csv> [--json]",
     "  preflight      Run zero-side-effect Preflight checks",
-    "                 --repo-id <id> --config <json> --worktree-parent <dir> --trusted-parent <dir> [--repo-dir <dir>] [--base-branch <branch>] [--ack-timeout-ms <ms>] [--reply-timeout-ms <ms>] [--json]",
+    "                 --repo-id <id> --config <json> --worktree-parent <dir> --trusted-parent <dir> [--repo-dir <dir>] [--base-branch <branch>] [--skills-dir <dir>] [--ack-timeout-ms <ms>] [--reply-timeout-ms <ms>] [--json]",
     "  merge-gate     Evaluate or execute deterministic SHA-bound Merge Gate against local checkpoint & Run Ledger",
     "                 --input <json> [--state-root <dir>] [--execute] [--repo-dir <dir>] [--repo-id <id>] [--max-polls <n>] [--poll-interval-ms <ms>] [--json]",
     "  checkpoint     Initialize, inspect, or bump Lease Epoch on a persistent Run Checkpoint",
@@ -279,6 +281,7 @@ export function formatCliHelp(): string {
 
 function parseFlags(args: readonly string[]): ParseFlagsResult {
   const values = new Map<string, string>();
+  const multiValues = new Map<string, string[]>();
   const booleans = new Set<string>();
   let idx = 0;
   while (idx < args.length) {
@@ -299,9 +302,15 @@ function parseFlags(args: readonly string[]): ParseFlagsResult {
       return { ok: false, error: `Missing value for flag "${token}"` };
     }
     values.set(token, next);
+    const list = multiValues.get(token);
+    if (list !== undefined) {
+      list.push(next);
+    } else {
+      multiValues.set(token, [next]);
+    }
     idx += 2;
   }
-  return { ok: true, parsed: { values, booleans } };
+  return { ok: true, parsed: { values, multiValues, booleans } };
 }
 
 function formatUnknownError(error: unknown): string {
@@ -562,9 +571,86 @@ function buildRemoteProbes(
   };
 }
 
+function resolveHomeDir(
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  if (isNonEmptyString(env.HOME)) {
+    return env.HOME.trim();
+  }
+  if (isNonEmptyString(env.USERPROFILE)) {
+    return env.USERPROFILE.trim();
+  }
+  const fallback = homedir();
+  return isNonEmptyString(fallback) ? fallback : undefined;
+}
+
+function resolvePreflightSkillSearchDirs(
+  flags: ParsedFlags,
+  cwd: string,
+  repoDir: string,
+  env: Readonly<Record<string, string | undefined>>,
+): readonly string[] {
+  const explicitFromFlags = (
+    flags.multiValues.get("--skills-dir") ?? []
+  ).flatMap(parseCsvList);
+  const envSkillsRaw = env.LINEAR_MODE_SKILLS_DIRS;
+  const explicitFromEnv = isNonEmptyString(envSkillsRaw)
+    ? envSkillsRaw.split(delimiter).flatMap(parseCsvList)
+    : [];
+  const home = resolveHomeDir(env);
+  const homeSkillDirs =
+    home !== undefined
+      ? [
+          join(home, ".agents", "skills"),
+          join(home, ".gemini", "config", "skills"),
+          join(home, ".claude", "skills"),
+        ]
+      : [];
+  const candidates = [
+    ...explicitFromFlags.map((dir) => resolve(cwd, dir)),
+    ...explicitFromEnv.map((dir) => resolve(cwd, dir)),
+    resolve(cwd, "skills"),
+    resolve(repoDir, "skills"),
+    ...homeSkillDirs.map((dir) => resolve(dir)),
+  ];
+  return [...new Set(candidates)];
+}
+
+function isReadPermissionError(error: unknown): boolean {
+  return (
+    isPlainRecord(error) &&
+    (error.code === "EACCES" || error.code === "EPERM")
+  );
+}
+
+function createResilientFsSkillProbe(
+  searchDirs: readonly string[],
+): PreflightSkillProbe {
+  const probes = searchDirs.map((dir) => createFsSkillProbe([dir]));
+  return {
+    async check(skillName: string) {
+      for (const probe of probes) {
+        try {
+          const result = await probe.check(skillName);
+          if (result.found) {
+            return result;
+          }
+        } catch (error) {
+          if (!isReadPermissionError(error)) {
+            throw error;
+          }
+        }
+      }
+      return { found: false };
+    },
+  };
+}
+
 function buildLocalProbes(
   cwd: string,
+  repoDir: string,
   env: Readonly<Record<string, string | undefined>>,
+  flags: ParsedFlags,
   deps: CliPreflightDeps,
   worktreeParentProbe: PreflightWorktreeParentProbe,
 ): {
@@ -580,7 +666,9 @@ function buildLocalProbes(
     skillProbe:
       deps.skillProbe !== undefined
         ? deps.skillProbe
-        : createFsSkillProbe([join(cwd, "skills")]),
+        : createResilientFsSkillProbe(
+            resolvePreflightSkillSearchDirs(flags, cwd, repoDir, env),
+          ),
     worktreeParentProbe,
   };
 }
@@ -628,7 +716,9 @@ async function handlePreflight(
   );
   const localProbes = buildLocalProbes(
     cwd,
+    parsed.args.repoDir,
     env,
+    flags,
     parsed.args.deps,
     parsed.args.worktreeParentProbe,
   );

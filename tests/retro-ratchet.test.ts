@@ -25,6 +25,7 @@ import {
   filterApplicableRatchetsForRun,
   formatRetroContextMarkdown,
   isRatchetApplicableToRun,
+  loadAuditDigestFile,
   loadRetroContext,
   saveAuditDigest,
 } from "../src/retro/retro.ts";
@@ -365,6 +366,47 @@ describe("Retro context & evidence loading (/linear-retro)", () => {
       assert.equal(corruptRes.ok, false);
       if (!corruptRes.ok) {
         assert.equal(corruptRes.code, "invalid_digest");
+        assert.ok(corruptRes.message.includes("contains invalid JSON"));
+      }
+
+      // OS I/O errors (EISDIR, EACCES) must NOT be masked as invalid_digest / invalid JSON
+      const eisdirPaths = resolveRunStatePaths({ runId: "run-eisdir", stateRoot });
+      ensureRunStateDirs(eisdirPaths);
+      const eisdirDigestPath = join(eisdirPaths.runDir, "audit-digest.json");
+      mkdirSync(eisdirDigestPath, { recursive: true });
+      const eisdirDirect = loadAuditDigestFile(eisdirDigestPath);
+      assert.equal(eisdirDirect.ok, false);
+      if (!eisdirDirect.ok) {
+        assert.equal(eisdirDirect.code, "io_error");
+        assert.equal(eisdirDirect.errorCode, "EISDIR");
+        assert.ok(eisdirDirect.message.includes("EISDIR"));
+        assert.equal(eisdirDirect.message.includes("invalid JSON"), false);
+      }
+      const eisdirRetro = loadRetroContext({ stateRoot, runId: "run-eisdir" });
+      assert.equal(eisdirRetro.ok, false);
+      if (!eisdirRetro.ok) {
+        assert.equal(eisdirRetro.code, "io_error");
+        assert.equal(eisdirRetro.errorCode, "EISDIR");
+      }
+
+      if (typeof process.getuid === "function" && process.getuid() !== 0) {
+        const eaccesPaths = resolveRunStatePaths({ runId: "run-eacces", stateRoot });
+        ensureRunStateDirs(eaccesPaths);
+        const eaccesDigestPath = join(eaccesPaths.runDir, "audit-digest.json");
+        writeFileSync(eaccesDigestPath, "{}", "utf8");
+        chmodSync(eaccesDigestPath, 0o000);
+        try {
+          const eaccesRes = loadAuditDigestFile(eaccesDigestPath);
+          assert.equal(eaccesRes.ok, false);
+          if (!eaccesRes.ok) {
+            assert.equal(eaccesRes.code, "io_error");
+            assert.equal(eaccesRes.errorCode, "EACCES");
+            assert.ok(eaccesRes.message.includes("EACCES"));
+            assert.equal(eaccesRes.message.includes("invalid JSON"), false);
+          }
+        } finally {
+          chmodSync(eaccesDigestPath, 0o600);
+        }
       }
 
       // Schema-invalid digest JSON (bad version, missing strings, missing arrays, malformed array elements)
@@ -3232,6 +3274,28 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       );
       assert.equal(adNotFound.exitCode, 1);
       assert.ok(adNotFoundCap.getStderr().includes("run_not_found"));
+
+      // CLI audit-digest and retro surface real OS io_error (EISDIR) instead of masking as invalid_digest
+      const eisdirState = join(tempDir, "eisdir-state");
+      const eisdirRunDir = join(eisdirState, "runs", "run-dir-err");
+      const eisdirFile = join(eisdirRunDir, "audit-digest.json");
+      mkdirSync(eisdirFile, { recursive: true });
+      const adIoCap = createCapturedIo();
+      const adIoRes = await runCli(
+        ["audit-digest", "--input", eisdirFile],
+        adIoCap.io,
+      );
+      assert.equal(adIoRes.exitCode, 1);
+      assert.ok(adIoCap.getStderr().includes("io_error"));
+      assert.ok(adIoCap.getStderr().includes("EISDIR"));
+      const retroIoCap = createCapturedIo();
+      const retroIoRes = await runCli(
+        ["retro", "--state-root", eisdirState, "--run-id", "run-dir-err"],
+        retroIoCap.io,
+      );
+      assert.equal(retroIoRes.exitCode, 1);
+      assert.ok(retroIoCap.getStderr().includes("io_error"));
+      assert.ok(retroIoCap.getStderr().includes("EISDIR"));
 
       // Env fallback for audit-digest & retro
       const stateRoot = join(tempDir, "env-state");

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -58,6 +59,99 @@ const SHA_BASE = "1111111111111111111111111111111111111111";
 const SHA_HEAD = "2222222222222222222222222222222222222222";
 const SHA_MERGED = "3333333333333333333333333333333333333333";
 const BIN_PATH = resolve(process.cwd(), "bin", "linear-mode.ts");
+
+const VALID_GH_PR_VIEW_FIELDS = new Set<string>([
+  "additions",
+  "assignees",
+  "author",
+  "autoMergeRequest",
+  "baseRefName",
+  "baseRefOid",
+  "body",
+  "changedFiles",
+  "closed",
+  "closedAt",
+  "closingIssuesReferences",
+  "comments",
+  "commits",
+  "createdAt",
+  "deletions",
+  "files",
+  "fullDatabaseId",
+  "headRefName",
+  "headRefOid",
+  "headRepository",
+  "headRepositoryOwner",
+  "id",
+  "isCrossRepository",
+  "isDraft",
+  "labels",
+  "latestReviews",
+  "maintainerCanModify",
+  "mergeCommit",
+  "mergeStateStatus",
+  "mergeable",
+  "mergedAt",
+  "mergedBy",
+  "milestone",
+  "number",
+  "potentialMergeCommit",
+  "projectCards",
+  "projectItems",
+  "reactionGroups",
+  "reviewDecision",
+  "reviewRequests",
+  "reviews",
+  "state",
+  "statusCheckRollup",
+  "title",
+  "updatedAt",
+  "url",
+]);
+
+function assertValidGhPrViewJsonArgs(args: readonly string[]): void {
+  const jsonFlagIdx = args.indexOf("--json");
+  assert.notEqual(jsonFlagIdx, -1, "Expected --json flag on gh pr view");
+  const rawFields = args[jsonFlagIdx + 1] ?? "";
+  const fields = rawFields.split(",").filter((f) => f !== "");
+  assert.ok(fields.length > 0, "Expected non-empty --json fields");
+  assert.equal(
+    fields.includes("mergeQueueEntry"),
+    false,
+    "gh pr view --json must never request invalid mergeQueueEntry field",
+  );
+  for (const field of fields) {
+    assert.ok(
+      VALID_GH_PR_VIEW_FIELDS.has(field),
+      `Unexpected gh pr view --json field: ${field}`,
+    );
+  }
+}
+
+function extractUntilFlagValues(args: readonly string[]): readonly string[] {
+  assert.equal(
+    args.includes("--states"),
+    false,
+    "herdr agent wait must use repeatable --until, never --states",
+  );
+  const values: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--until" && args[i + 1] !== undefined) {
+      values.push(args[i + 1]!);
+    }
+  }
+  return values;
+}
+
+function writeSkillStub(skillsRoot: string, skillName: string, version = "1.0.0"): void {
+  const dir = join(skillsRoot, skillName);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "SKILL.md"),
+    `---\nname: ${skillName}\nversion: ${version}\n---\n`,
+    "utf8",
+  );
+}
 
 function createTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -459,10 +553,13 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
         return okCmd("ask-123\n");
       }
       if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
-        const statesArg = args[4] ?? "";
-        if (statesArg.startsWith("working")) {
+        const untilStates = extractUntilFlagValues(args);
+        assert.equal(args[2], "w1:p99");
+        if (untilStates.includes("working")) {
+          assert.deepEqual(untilStates, ["working", "idle", "done", "blocked"]);
           return okCmd("working\n");
         }
+        assert.deepEqual(untilStates, ["done", "idle", "blocked"]);
         return okCmd(JSON.stringify({ result: { state: "done" } }));
       }
       if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
@@ -684,14 +781,186 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.equal(repDirect.reply, "PONG:p2");
   });
 
-  it("createGhMergeGateRemoteAdapter handles PR view, checks, branchProtection ceiling, squash merge, and MERGED/QUEUED/DEQUEUED/CLOSED/OPEN reconciliation", async () => {
+  it("resolves paneId via fresh post-spawn patmat who --json and detects herdr --until wait timeouts accurately", async () => {
+    // 1. Pre-spawn patmat who --json is empty; patmat spawn outputs plain text;
+    //    post-spawn patmat who --json locates pane_id for agent wait, pane read, and pane close.
+    const recordedCalls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
+    let whoCalls = 0;
+    const postSpawnRunner: LiveCommandRunner = (cmd, args) => {
+      recordedCalls.push({ cmd, args: [...args] });
+      if (cmd === "herdr" && args[0] === "status") {
+        return okCmd("server: running\n");
+      }
+      if (cmd === "patmat" && args[0] === "who") {
+        whoCalls += 1;
+        if (whoCalls === 1) {
+          return okCmd("[]");
+        }
+        return okCmd(
+          JSON.stringify([
+            {
+              name: "probe-live-1",
+              full_name: "linear-mode/probe-live-1",
+              pane_id: "w2:p77",
+              agent_id: "ag-77",
+            },
+          ]),
+        );
+      }
+      if (cmd === "patmat" && args[0] === "spawn") {
+        return okCmd("Spawned probe-live-1 successfully\n");
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+        const untilStates = extractUntilFlagValues(args);
+        assert.equal(args[2], "w2:p77");
+        assert.ok(args.includes("--timeout"));
+        if (untilStates.includes("working")) {
+          return okCmd(JSON.stringify({ result: { agent: { status: "blocked" } } }));
+        }
+        return okCmd(JSON.stringify({ result: { agent: { state: "done" } } }));
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+        return okCmd("Do you trust this folder?");
+      }
+      if (cmd === "patmat" && args[0] === "dismiss") {
+        return failCmd("creator mismatch");
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+        return okCmd("closed\n");
+      }
+      return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+    };
+
+    const transport = createHerdrPatmatPreflightTransport({}, postSpawnRunner);
+    const spawned = await transport.spawnProbe({
+      probeId: "probe-live-1",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: ["--full-auto"],
+      cwd: "/tmp",
+    });
+    assert.equal(spawned.ok, true);
+    if (!spawned.ok) return;
+    assert.equal(whoCalls, 2);
+    assert.equal(spawned.handle.paneId, "w2:p77");
+    assert.equal(spawned.handle.fullName, "linear-mode/probe-live-1");
+    assert.equal(spawned.handle.agentId, "ag-77");
+
+    // Blocked ACK reads trust-prompt pane output using the post-spawn paneId
+    const blockedAck = await transport.waitForAck(spawned.handle, 2500);
+    assert.equal(blockedAck.state, "blocked");
+    assert.equal(blockedAck.timedOut, false);
+    assert.equal(blockedAck.acked, false);
+    assert.ok(blockedAck.paneOutput?.includes("Do you trust"));
+    assert.ok(
+      recordedCalls.some(
+        (c) => c.cmd === "herdr" && c.args[0] === "pane" && c.args[1] === "read" && c.args[2] === "w2:p77",
+      ),
+    );
+
+    // Cleanup falls back to herdr pane close with the real post-spawn paneId
+    await transport.cleanupProbe(spawned.handle);
+    assert.ok(
+      recordedCalls.some(
+        (c) => c.cmd === "herdr" && c.args[0] === "pane" && c.args[1] === "close" && c.args[2] === "w2:p77",
+      ),
+    );
+
+    // 2. Wrapped roster object ({ agents: [...] }) and failed post-spawn who degrade cleanly
+    let wrappedWho = 0;
+    const wrappedSpawn = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr") return okCmd("ok");
+      if (cmd === "patmat" && args[0] === "who") {
+        wrappedWho += 1;
+        return okCmd(
+          wrappedWho === 1
+            ? JSON.stringify({ agents: [] })
+            : JSON.stringify({
+                agents: [{ full_name: "repo/probe-wrapped", paneId: "w4:p44" }],
+              }),
+        );
+      }
+      return okCmd("spawned plain text");
+    }).spawnProbe({
+      probeId: "probe-wrapped",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(wrappedSpawn.ok, true);
+    if (wrappedSpawn.ok) {
+      assert.equal(wrappedSpawn.handle.paneId, "w4:p44");
+      assert.equal(wrappedSpawn.handle.fullName, "repo/probe-wrapped");
+    }
+
+    let failPostWhoCount = 0;
+    const failPostWho = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr") return okCmd("ok");
+      if (cmd === "patmat" && args[0] === "who") {
+        failPostWhoCount += 1;
+        return failPostWhoCount === 1 ? okCmd("[]") : failCmd("transient who error");
+      }
+      return okCmd("spawned plain text");
+    }).spawnProbe({
+      probeId: "probe-nowho",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(failPostWho.ok, true);
+    if (failPostWho.ok) {
+      assert.equal(failPostWho.handle.paneId, "");
+    }
+
+    // 3. herdr agent wait timeout detection: JSON error code=timeout, plain text timed out, exit 124,
+    //    ETIMEDOUT errorCode, and NON-timeout exitCode 2 syntax error mentioning --timeout
+    const handle = {
+      probeId: "p-to",
+      agentId: "ag-to",
+      paneId: "w9:p1",
+      fullName: "probe-to",
+    };
+    for (const timeoutResult of [
+      failCmd(JSON.stringify({ ok: false, error: { code: "timeout", message: "deadline reached" } }), {
+        exitCode: 1,
+      }),
+      failCmd("Error: wait timed out after 500ms", { exitCode: 1 }),
+      failCmd("", { stdout: "request time out", exitCode: 1 }),
+      failCmd("", { exitCode: 124 }),
+      failCmd("", { errorCode: "ETIMEDOUT", exitCode: 1 }),
+    ]) {
+      const t = createHerdrPatmatPreflightTransport({}, () => timeoutResult);
+      const ackRes = await t.waitForAck(handle, 500);
+      assert.equal(ackRes.timedOut, true);
+      assert.equal(ackRes.acked, false);
+      const replyRes = await t.waitForReply(handle, 500);
+      assert.equal(replyRes.timedOut, true);
+    }
+
+    const syntaxErrTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "agent") {
+        return failCmd("error: invalid value 'abc' for '--timeout <MS>'", { exitCode: 2 });
+      }
+      return failCmd("no pane");
+    });
+    const syntaxAck = await syntaxErrTransport.waitForAck(handle, 500);
+    assert.equal(syntaxAck.timedOut, false);
+    assert.equal(syntaxAck.acked, false);
+  });
+
+  it("createGhMergeGateRemoteAdapter uses valid gh pr view --json fields, GraphQL mergeQueueEntry lookup, and MERGED/QUEUED/DEQUEUED/CLOSED/OPEN reconciliation", async () => {
     let prMerged = false;
     let mergeBehavior: "merged" | "queued_stdout" | "queued_status" | "fail" | "no_sha" =
       "merged";
     let statusOverride: Record<string, unknown> | undefined;
+    let graphqlQueueEntry: Record<string, unknown> | null | "fail" | "bad_json" = null;
+    let graphqlCalls = 0;
 
     const runner: LiveCommandRunner = (cmd, args) => {
       if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+        assertValidGhPrViewJsonArgs(args);
         const prNum = Number(args[2]);
         if (prNum === 404) {
           return failCmd("Could not resolve to a PullRequest with the number of 404.");
@@ -719,8 +988,7 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
             state: prMerged ? "MERGED" : "OPEN",
             mergeable: "MERGEABLE",
             mergeCommit: prMerged ? { oid: SHA_MERGED } : null,
-            mergeQueueEntry:
-              mergeBehavior === "queued_status" ? { state: "QUEUED" } : null,
+            reviewDecision: "",
             statusCheckRollup: [
               {
                 name: "ci/test",
@@ -744,6 +1012,33 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
         );
       }
       if (cmd === "gh" && args[0] === "api") {
+        if (args[1] === "graphql") {
+          graphqlCalls += 1;
+          assert.ok(args.includes("owner=acme"));
+          assert.ok(args.includes("name=repo"));
+          assert.ok(args.some((a) => a.includes("mergeQueueEntry")));
+          if (graphqlQueueEntry === "fail") {
+            return failCmd("GraphQL endpoint unavailable");
+          }
+          if (graphqlQueueEntry === "bad_json") {
+            return okCmd("{not-json");
+          }
+          const entry =
+            mergeBehavior === "queued_status"
+              ? { state: "QUEUED", position: 1 }
+              : graphqlQueueEntry;
+          return okCmd(
+            JSON.stringify({
+              data: {
+                repository: {
+                  pullRequest: {
+                    mergeQueueEntry: entry,
+                  },
+                },
+              },
+            }),
+          );
+        }
         if (args[1] === "repos/acme/repo/branches/main/protection") {
           return okCmd(
             JSON.stringify({
@@ -896,17 +1191,37 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     });
     assert.equal(noShaMerge.ok, false);
 
-    // getMergeStatus transitions: DEQUEUED via mergeQueueEntry, DEQUEUED via state, CLOSED, OPEN
+    // getMergeStatus transitions: DEQUEUED via GraphQL mergeQueueEntry, DEQUEUED via state, CLOSED, OPEN, graceful GraphQL degradation
+    mergeBehavior = "merged";
+    statusOverride = {
+      number: 42,
+      url: "https://github.com/acme/repo/pull/42",
+      state: "OPEN",
+      baseRefName: "main",
+      headRefOid: SHA_HEAD,
+    };
+    graphqlQueueEntry = { state: "UNMERGEABLE", position: 1 };
+    const dequeuedMq = await adapter.getMergeStatus(42);
+    assert.equal(dequeuedMq?.state, "DEQUEUED");
+    assert.equal(dequeuedMq?.dequeueReason, "Merge Queue entry state: UNMERGEABLE");
+
+    // GraphQL failure or malformed JSON degrades gracefully to OPEN
+    graphqlQueueEntry = "fail";
+    assert.equal((await adapter.getMergeStatus(42))?.state, "OPEN");
+    graphqlQueueEntry = "bad_json";
+    assert.equal((await adapter.getMergeStatus(42))?.state, "OPEN");
+    graphqlQueueEntry = null;
+
+    // Missing both repoId and PR url skips GraphQL lookup gracefully
+    const graphqlBeforeNoRepo = graphqlCalls;
     statusOverride = {
       number: 42,
       state: "OPEN",
       baseRefName: "main",
       headRefOid: SHA_HEAD,
-      mergeQueueEntry: { state: "UNMERGEABLE", reason: "CI failed in queue" },
     };
-    const dequeuedMq = await adapter.getMergeStatus(42);
-    assert.equal(dequeuedMq?.state, "DEQUEUED");
-    assert.equal(dequeuedMq?.dequeueReason, "CI failed in queue");
+    assert.equal((await adapter.getMergeStatus(42))?.state, "OPEN");
+    assert.equal(graphqlCalls, graphqlBeforeNoRepo);
 
     statusOverride = {
       number: 42,
@@ -919,16 +1234,20 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.equal(dequeuedDirect?.state, "DEQUEUED");
     assert.equal(dequeuedDirect?.dequeueReason, "Manually dequeued");
 
+    const graphqlBeforeClosed = graphqlCalls;
     statusOverride = {
       number: 42,
+      url: "https://github.com/acme/repo/pull/42",
       state: "CLOSED",
       baseRefName: "main",
       headRefOid: SHA_HEAD,
     };
     assert.equal((await adapter.getMergeStatus(42))?.state, "CLOSED");
+    assert.equal(graphqlCalls, graphqlBeforeClosed);
 
     statusOverride = {
       number: 42,
+      url: "https://github.com/acme/repo/pull/42",
       state: "OPEN",
       baseRefName: "main",
       headRefOid: SHA_HEAD,
@@ -1087,7 +1406,8 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           return okCmd("ask-1");
         }
         if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
-          const isAck = (args[4] ?? "").startsWith("working");
+          const untilStates = extractUntilFlagValues(args);
+          const isAck = untilStates.includes("working");
           return okCmd(
             JSON.stringify({
               state: isAck ? "working" : "done",
@@ -1204,6 +1524,247 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.equal(authReport.status, "blocked");
       assert.ok(
         authReport.findings.some((f) => f.code === "missing_credential"),
+      );
+    } finally {
+      gitRepo.cleanup();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers composed skills from standard user skill directories (~/.agents/skills, ~/.gemini/config/skills, ~/.claude/skills) and --skills-dir / LINEAR_MODE_SKILLS_DIRS", async () => {
+    const tempDir = createTempDir("linear-cli-preflight-skills-");
+    const gitRepo = createTempGitRepo({ defaultBranch: "main" });
+    try {
+      const emptyCwd = join(tempDir, "repo-without-copied-skills");
+      const worktreeParent = join(tempDir, "worktrees");
+      const fakeHome = join(tempDir, "home");
+      mkdirSync(emptyCwd, { recursive: true });
+      mkdirSync(worktreeParent, { recursive: true });
+      mkdirSync(fakeHome, { recursive: true });
+
+      const configPath = join(tempDir, "config.json");
+      saveConfigIdempotent(
+        configPath,
+        buildDefaultConfigFromClis([
+          {
+            cli: "codex",
+            path: "/usr/bin/codex",
+            vendor: "openai",
+            defaultModel: "gpt-5.4",
+          },
+        ]),
+      );
+
+      let pingToken = "";
+      const liveRunner: LiveCommandRunner = (cmd, args, opts) => {
+        if (cmd === "gh" && args[0] === "api") {
+          return failCmd("gh: Branch not protected (HTTP 404)");
+        }
+        if (cmd === "herdr" && args[0] === "status") {
+          return okCmd("running");
+        }
+        if (cmd === "patmat" && args[0] === "who") {
+          return okCmd("[]");
+        }
+        if (cmd === "patmat" && args[0] === "spawn") {
+          return okCmd(
+            JSON.stringify({ full_name: "preflight-0-codex", pane_id: "w1:p1" }),
+          );
+        }
+        if (cmd === "patmat" && args[0] === "ask") {
+          const match = /PONG:[^\s]+/.exec(opts?.input ?? "");
+          pingToken = match !== null ? match[0] : "";
+          return okCmd("ask-1");
+        }
+        if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+          const isAck = extractUntilFlagValues(args).includes("working");
+          return okCmd(
+            JSON.stringify({
+              state: isAck ? "working" : "done",
+              ...(isAck ? {} : { reply: pingToken }),
+            }),
+          );
+        }
+        if (cmd === "patmat" && args[0] === "dismiss") {
+          return okCmd("dismissed");
+        }
+        return okCmd("");
+      };
+
+      const basePreflightArgs = [
+        "preflight",
+        "--repo-dir",
+        gitRepo.workDir,
+        "--repo-id",
+        "acme/app",
+        "--config",
+        configPath,
+        "--worktree-parent",
+        worktreeParent,
+        "--trusted-parent",
+        worktreeParent,
+        "--json",
+      ];
+
+      // 1. Empty cwd/skills + empty HOME -> 6 missing_skill blockers
+      const missingCap = createCapturedIo({
+        cwd: emptyCwd,
+        env: { GH_TOKEN: "ghp_skilltest1234567890", HOME: fakeHome },
+        liveCommandRunner: liveRunner,
+      });
+      const missingRes = await runCli(basePreflightArgs, missingCap.io);
+      assert.equal(missingRes.exitCode, 1);
+      const missingReport = JSON.parse(missingCap.getStdout()) as {
+        status: string;
+        findings: readonly { code: string }[];
+      };
+      assert.equal(missingReport.status, "blocked");
+      assert.equal(
+        missingReport.findings.filter((f) => f.code === "missing_skill").length,
+        6,
+      );
+
+      // 2. Populating standard user dirs under HOME resolves all 6 upstream skills without repo copies
+      writeSkillStub(join(fakeHome, ".agents", "skills"), "grill-with-docs", "1.1.0");
+      writeSkillStub(join(fakeHome, ".agents", "skills"), "to-spec", "1.2.0");
+      writeSkillStub(join(fakeHome, ".agents", "skills"), "tdd", "1.3.0");
+      writeSkillStub(join(fakeHome, ".agents", "skills"), "pat-mat", "1.4.0");
+      writeSkillStub(join(fakeHome, ".gemini", "config", "skills"), "ub-mode", "2.0.0");
+      writeSkillStub(join(fakeHome, ".claude", "skills"), "handoff", "3.0.0");
+
+      const homeCap = createCapturedIo({
+        cwd: emptyCwd,
+        env: { GH_TOKEN: "ghp_skilltest1234567890", HOME: fakeHome },
+        liveCommandRunner: liveRunner,
+      });
+      const homeRes = await runCli(basePreflightArgs, homeCap.io);
+      assert.equal(homeRes.exitCode, 0);
+      const homeReport = JSON.parse(homeCap.getStdout()) as {
+        status: string;
+        verifiedSkills: readonly { name: string; version: string; path?: string }[];
+      };
+      assert.equal(homeReport.status, "ready");
+      assert.equal(homeReport.verifiedSkills.length, 6);
+      assert.ok(
+        homeReport.verifiedSkills.some(
+          (s) => s.name === "ub-mode" && s.path?.includes(".gemini"),
+        ),
+      );
+      assert.ok(
+        homeReport.verifiedSkills.some(
+          (s) => s.name === "handoff" && s.path?.includes(".claude"),
+        ),
+      );
+
+      // 3. Explicit --skills-dir (repeated + CSV) overrides default dirs and works with empty HOME
+      const customA = join(tempDir, "custom-a");
+      const customB = join(tempDir, "custom-b");
+      const customC = join(tempDir, "custom-c");
+      const emptyHome = join(tempDir, "empty-home");
+      mkdirSync(emptyHome, { recursive: true });
+      writeSkillStub(customA, "grill-with-docs", "9.0.0");
+      writeSkillStub(customA, "to-spec", "9.0.0");
+      writeSkillStub(customB, "tdd", "9.0.0");
+      writeSkillStub(customB, "ub-mode", "9.0.0");
+      writeSkillStub(customC, "handoff", "9.0.0");
+      writeSkillStub(customC, "pat-mat", "9.0.0");
+
+      const flagCap = createCapturedIo({
+        cwd: emptyCwd,
+        env: { GH_TOKEN: "ghp_skilltest1234567890", HOME: emptyHome },
+        liveCommandRunner: liveRunner,
+      });
+      const flagRes = await runCli(
+        [
+          ...basePreflightArgs,
+          "--skills-dir",
+          `${customA},${customB}`,
+          "--skills-dir",
+          customC,
+        ],
+        flagCap.io,
+      );
+      assert.equal(flagRes.exitCode, 0);
+      const flagReport = JSON.parse(flagCap.getStdout()) as {
+        status: string;
+        verifiedSkills: readonly { name: string; version: string }[];
+      };
+      assert.equal(flagReport.status, "ready");
+      assert.ok(flagReport.verifiedSkills.every((s) => s.version === "9.0.0"));
+
+      // 4. LINEAR_MODE_SKILLS_DIRS env + EACCES skip in earlier search dir falls through cleanly
+      const restrictedDir = join(tempDir, "restricted-skills");
+      writeSkillStub(restrictedDir, "tdd", "0.0.0");
+      const restrictedSkillFile = join(restrictedDir, "tdd", "SKILL.md");
+      if (typeof process.getuid === "function" && process.getuid() !== 0) {
+        chmodSync(restrictedSkillFile, 0o000);
+      }
+      try {
+        const envCap = createCapturedIo({
+          cwd: emptyCwd,
+          env: {
+            GH_TOKEN: "ghp_skilltest1234567890",
+            USERPROFILE: emptyHome,
+            LINEAR_MODE_SKILLS_DIRS: `${restrictedDir},${customA},${customB},${customC}`,
+          },
+          liveCommandRunner: liveRunner,
+        });
+        const envRes = await runCli(basePreflightArgs, envCap.io);
+        assert.equal(envRes.exitCode, 0);
+        const envReport = JSON.parse(envCap.getStdout()) as {
+          status: string;
+          verifiedSkills: readonly { name: string; version: string }[];
+        };
+        assert.equal(envReport.status, "ready");
+        if (typeof process.getuid === "function" && process.getuid() !== 0) {
+          const tddSkill = envReport.verifiedSkills.find((s) => s.name === "tdd");
+          assert.equal(tddSkill?.version, "9.0.0");
+        }
+      } finally {
+        chmodSync(restrictedSkillFile, 0o600);
+      }
+
+      // 5. Non-permission I/O error (SKILL.md is a directory -> EISDIR) is not swallowed
+      const eisdirSkillsDir = join(tempDir, "eisdir-skills");
+      mkdirSync(join(eisdirSkillsDir, "grill-with-docs", "SKILL.md"), {
+        recursive: true,
+      });
+      const eisdirCap = createCapturedIo({
+        cwd: emptyCwd,
+        env: { GH_TOKEN: "ghp_skilltest1234567890", HOME: emptyHome },
+        liveCommandRunner: liveRunner,
+      });
+      await assert.rejects(
+        () =>
+          runCli(
+            [...basePreflightArgs, "--skills-dir", eisdirSkillsDir],
+            eisdirCap.io,
+          ),
+        (err: unknown) =>
+          typeof err === "object" &&
+          err !== null &&
+          "code" in err &&
+          err.code === "EISDIR",
+      );
+
+      // 6. Injected preflightDeps.skillProbe remains intact and bypasses FS search dirs
+      const injectedCap = createCapturedIo({
+        cwd: emptyCwd,
+        env: { GH_TOKEN: "ghp_skilltest1234567890", HOME: emptyHome },
+        liveCommandRunner: liveRunner,
+        preflightDeps: {
+          skillProbe: { check: () => ({ found: true, version: "injected-1.0" }) },
+        },
+      });
+      const injectedRes = await runCli(basePreflightArgs, injectedCap.io);
+      assert.equal(injectedRes.exitCode, 0);
+      const injectedReport = JSON.parse(injectedCap.getStdout()) as {
+        status: string;
+        verifiedSkills: readonly { version: string }[];
+      };
+      assert.equal(injectedReport.status, "ready");
+      assert.ok(
+        injectedReport.verifiedSkills.every((s) => s.version === "injected-1.0"),
       );
     } finally {
       gitRepo.cleanup();
@@ -2147,29 +2708,47 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
   });
 
   it("reconciles live adapter merge result cleanly through reconcileRemoteMerge", async () => {
-    let poll = 0;
-    const runner: LiveCommandRunner = () => {
-      poll += 1;
-      if (poll === 1) {
+    let viewPoll = 0;
+    const runner: LiveCommandRunner = (cmd, args) => {
+      if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+        assertValidGhPrViewJsonArgs(args);
+        viewPoll += 1;
+        if (viewPoll === 1) {
+          return okCmd(
+            JSON.stringify({
+              number: 99,
+              url: "https://github.com/acme/repo/pull/99",
+              state: "OPEN",
+              baseRefName: "main",
+              headRefOid: SHA_HEAD,
+            }),
+          );
+        }
         return okCmd(
           JSON.stringify({
             number: 99,
-            state: "OPEN",
+            url: "https://github.com/acme/repo/pull/99",
+            state: "MERGED",
             baseRefName: "main",
             headRefOid: SHA_HEAD,
-            mergeQueueEntry: { state: "QUEUED" },
+            mergeCommit: { oid: SHA_MERGED },
           }),
         );
       }
-      return okCmd(
-        JSON.stringify({
-          number: 99,
-          state: "MERGED",
-          baseRefName: "main",
-          headRefOid: SHA_HEAD,
-          mergeCommit: { oid: SHA_MERGED },
-        }),
-      );
+      if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+        return okCmd(
+          JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  mergeQueueEntry: { state: "QUEUED", position: 1 },
+                },
+              },
+            },
+          }),
+        );
+      }
+      return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
     };
     const remote = createGhMergeGateRemoteAdapter("/tmp/repo", runner);
     const rec = await reconcileRemoteMerge({
