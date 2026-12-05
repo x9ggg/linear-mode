@@ -79,6 +79,7 @@ export class RedLineValidationError extends Error {
 interface NormalizedChangesetFile {
   readonly status: FileChangeStatus;
   readonly path: string;
+  readonly oldPath?: string;
   readonly touchedPaths: readonly string[];
   readonly diffContent: string;
   readonly declaredCategories: readonly RedLineCategory[];
@@ -144,14 +145,47 @@ const CATEGORY_CLASSIFIERS: readonly CategoryClassifierRule[] = [
   },
 ];
 
+export const RED_LINE_CATEGORIES: readonly RedLineCategory[] =
+  CATEGORY_CLASSIFIERS.map((rule) => rule.category);
+
 const GLOB_TOKEN_PATTERN = /\*\*\/|\*\*|\*|\?|[.+^${}()|[\]\\]/g;
 
+function appendPathSegment(
+  segments: string[],
+  segment: string,
+  rawPath: string,
+): void {
+  if (segment === "" || segment === ".") {
+    return;
+  }
+  if (segment === "..") {
+    if (segments.length === 0) {
+      throw new RedLineValidationError(
+        `Path "${rawPath}" escapes above repository root`,
+      );
+    }
+    segments.pop();
+    return;
+  }
+  segments.push(segment);
+}
+
 export function normalizeRepoPath(rawPath: string): string {
-  return rawPath
+  const cleaned = rawPath
     .trim()
     .replaceAll("\\", "/")
-    .replace(/^(?:\.\/|\/)+/, "")
     .replace(/\/{2,}/g, "/");
+  const hasTrailingSlash = cleaned.endsWith("/");
+  const segments: string[] = [];
+
+  for (const segment of cleaned.split("/")) {
+    appendPathSegment(segments, segment, rawPath);
+  }
+
+  if (segments.length === 0) {
+    return "";
+  }
+  return hasTrailingSlash ? `${segments.join("/")}/` : segments.join("/");
 }
 
 function globTokenToRegex(token: string): string {
@@ -172,26 +206,41 @@ export function matchGlobPath(pattern: string, filePath: string): boolean {
   return new RegExp(`^${regexBody}$`).test(normalizedFile);
 }
 
+function resolveRenamedOldPath(
+  file: ChangesetFile,
+  normalizedPath: string,
+): string | undefined {
+  if (file.status !== "renamed") {
+    return undefined;
+  }
+  if (!isNonEmptyString(file.oldPath)) {
+    throw new RedLineValidationError(
+      `Renamed file "${normalizedPath}" must specify a non-empty oldPath`,
+    );
+  }
+  const normalizedOldPath = normalizeRepoPath(file.oldPath);
+  if (!isNonEmptyString(normalizedOldPath)) {
+    throw new RedLineValidationError(
+      `Renamed file "${normalizedPath}" must specify a non-empty oldPath`,
+    );
+  }
+  return normalizedOldPath;
+}
+
 function normalizeChangesetFile(file: ChangesetFile): NormalizedChangesetFile {
   const path = normalizeRepoPath(file.path);
   if (!isNonEmptyString(path)) {
     throw new RedLineValidationError("ChangesetFile.path must be a non-empty path");
   }
-  const touchedPaths: string[] = [];
-  if (file.status === "renamed") {
-    if (!isNonEmptyString(file.oldPath)) {
-      throw new RedLineValidationError(
-        `Renamed file "${path}" must specify a non-empty oldPath`,
-      );
-    }
-    touchedPaths.push(normalizeRepoPath(file.oldPath));
-  }
+  const oldPath = resolveRenamedOldPath(file, path);
+  const touchedPaths: string[] = oldPath !== undefined ? [oldPath] : [];
   if (!touchedPaths.includes(path)) {
     touchedPaths.push(path);
   }
   return {
     status: file.status,
     path,
+    ...(oldPath !== undefined ? { oldPath } : {}),
     touchedPaths,
     diffContent: file.diffContent !== undefined ? file.diffContent : "",
     declaredCategories:
@@ -290,20 +339,38 @@ interface CategoryMatch {
   readonly reason: string;
 }
 
+function matchDeletedPathRule(
+  file: NormalizedChangesetFile,
+  deletedPathPattern: RegExp | undefined,
+): string | undefined {
+  if (deletedPathPattern === undefined) {
+    return undefined;
+  }
+  if (file.status === "deleted" && deletedPathPattern.test(file.path)) {
+    return file.path;
+  }
+  if (
+    file.status === "renamed" &&
+    file.oldPath !== undefined &&
+    deletedPathPattern.test(file.oldPath)
+  ) {
+    return file.oldPath;
+  }
+  return undefined;
+}
+
 function matchPathRule(
   file: NormalizedChangesetFile,
   rule: CategoryClassifierRule,
 ): string | undefined {
-  if (rule.pathPattern !== undefined) {
-    const hit = file.touchedPaths.find((p) => rule.pathPattern!.test(p));
+  const { pathPattern } = rule;
+  if (pathPattern !== undefined) {
+    const hit = file.touchedPaths.find((p) => pathPattern.test(p));
     if (hit !== undefined) {
       return hit;
     }
   }
-  if (file.status === "deleted" && rule.deletedPathPattern?.test(file.path)) {
-    return file.path;
-  }
-  return undefined;
+  return matchDeletedPathRule(file, rule.deletedPathPattern);
 }
 
 function matchContentRule(

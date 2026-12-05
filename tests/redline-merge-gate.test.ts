@@ -23,6 +23,7 @@ import {
   type ChangesetFile,
   evaluateRedLines,
   matchGlobPath,
+  normalizeRepoPath,
   RedLineValidationError,
 } from "../src/gate/redline.ts";
 import {
@@ -33,9 +34,11 @@ import {
 } from "../src/ledger/ledger.ts";
 import {
   bumpLeaseEpoch,
+  CheckpointLockError,
   type CheckpointStore,
   createCheckpointStore,
   initCheckpoint,
+  withFileLock,
   withLeaseWrite,
 } from "../src/state/checkpoint.ts";
 import {
@@ -533,6 +536,145 @@ describe("Two-layer Red Line evaluator", () => {
       RedLineValidationError,
     );
   });
+
+  it("normalizes '..' and '/./' segments lexically, blocks repo-root escapes, and enforces deletedPathPattern on renames", () => {
+    assert.equal(
+      normalizeRepoPath("docs/../.github/workflows/deploy.yml"),
+      ".github/workflows/deploy.yml",
+    );
+    assert.equal(normalizeRepoPath("a/./b//./c"), "a/b/c");
+    assert.equal(normalizeRepoPath("a\\..\\secrets\\"), "secrets/");
+    assert.equal(normalizeRepoPath("a/.."), "");
+    assert.throws(() => normalizeRepoPath("../.github/workflows/deploy.yml"), RedLineValidationError);
+    assert.throws(() => normalizeRepoPath("a/../../etc/passwd"), RedLineValidationError);
+
+    const policy: RedLinePolicy = {
+      ...DEFAULT_RED_LINE_POLICY,
+      absoluteProtectedPaths: ["infra/prod/**", "secrets/"],
+    };
+
+    // Path traversal segments cannot bypass Layer 1 workflow/auth rules
+    const workflowTraversal = evaluateRedLines({
+      checkpoint: "pre_merge",
+      policy,
+      changeset: [
+        {
+          status: "modified",
+          path: "docs/../.github/workflows/deploy.yml",
+          diffContent: "+      - run: echo hi\n",
+        },
+        {
+          status: "modified",
+          path: "src/./auth/./policy.ts",
+          diffContent: "+export const p = 1;\n",
+        },
+      ],
+    });
+    assert.equal(workflowTraversal.allowed, false);
+    assert.equal(workflowTraversal.action, "circuit_breaker");
+    assert.ok(
+      workflowTraversal.blockingFindings.some(
+        (f) =>
+          f.layer === "layer_1_high_risk" &&
+          f.category === "production_deploy_pipeline" &&
+          f.matchedPath === ".github/workflows/deploy.yml",
+      ),
+    );
+    assert.ok(
+      workflowTraversal.blockingFindings.some(
+        (f) =>
+          f.layer === "layer_1_high_risk" &&
+          f.category === "auth_permissions_secrets" &&
+          f.matchedPath === "src/auth/policy.ts",
+      ),
+    );
+
+    // Path traversal segments cannot bypass Layer 2 absoluteProtectedPaths
+    const layer2Traversal = evaluateRedLines({
+      checkpoint: "pre_merge",
+      policy,
+      changeset: [
+        {
+          status: "modified",
+          path: "docs/../infra/./prod/main.tf",
+        },
+      ],
+    });
+    assert.equal(layer2Traversal.allowed, false);
+    assert.equal(layer2Traversal.action, "route_to_human_queue");
+    assert.ok(
+      layer2Traversal.blockingFindings.some(
+        (f) =>
+          f.layer === "layer_2_absolute_human" &&
+          f.matchedPath === "infra/prod/main.tf",
+      ),
+    );
+
+    // Escaping above repository root fails closed with RedLineValidationError
+    assert.throws(
+      () =>
+        evaluateRedLines({
+          checkpoint: "pre_merge",
+          policy,
+          changeset: [{ status: "modified", path: "../../etc/passwd" }],
+        }),
+      RedLineValidationError,
+    );
+    assert.throws(
+      () =>
+        evaluateRedLines({
+          checkpoint: "pre_merge",
+          policy,
+          changeset: [{ status: "renamed", oldPath: "a/..", path: "src/ok.ts" }],
+        }),
+      RedLineValidationError,
+    );
+
+    // Renaming a migration or public API schema cannot bypass deletedPathPattern
+    const renameMigration = evaluateRedLines({
+      checkpoint: "pre_merge",
+      policy: DEFAULT_RED_LINE_POLICY,
+      changeset: [
+        {
+          status: "renamed",
+          oldPath: "prisma/migrations/001_init.sql",
+          path: "docs/archived_init.txt",
+        },
+      ],
+    });
+    assert.equal(renameMigration.allowed, false);
+    assert.equal(renameMigration.action, "circuit_breaker");
+    assert.ok(
+      renameMigration.blockingFindings.some(
+        (f) =>
+          f.layer === "layer_1_high_risk" &&
+          f.category === "destructive_db_migration" &&
+          f.matchedPath === "prisma/migrations/001_init.sql",
+      ),
+    );
+
+    const renameApiSchema = evaluateRedLines({
+      checkpoint: "pre_merge",
+      policy: DEFAULT_RED_LINE_POLICY,
+      changeset: [
+        {
+          status: "renamed",
+          oldPath: "docs/../api/./openapi.yaml",
+          path: "notes/retired-spec.txt",
+        },
+      ],
+    });
+    assert.equal(renameApiSchema.allowed, false);
+    assert.equal(renameApiSchema.action, "circuit_breaker");
+    assert.ok(
+      renameApiSchema.blockingFindings.some(
+        (f) =>
+          f.layer === "layer_1_high_risk" &&
+          f.category === "breaking_external_api" &&
+          f.matchedPath === "api/openapi.yaml",
+      ),
+    );
+  });
 });
 
 interface MergeGateFixture {
@@ -789,21 +931,54 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
     }
   });
 
-  it("deterministically rejects every fault-injection condition and never trusts PR comments or self-approvals", () => {
+  it("deterministically rejects every fault-injection condition and never trusts PR comments or self-approvals", async () => {
     const fixture = createPassingMergeGateFixture();
+    const incompleteLedgerFixture = createPassingMergeGateFixture({
+      skipVerifierVerdict: true,
+    });
     const gh = createFakeGh();
     try {
-      // Simulate PR comments / approvals trying to forge PASS while ledger is incomplete
+      // Simulate PR comments / approvals trying to forge PASS while local Run Ledger is incomplete
       const fakePr = gh.createPr({
         title: "Ticket #6",
         body: "PR body",
         headBranch: "ticket/6",
-        headSha: fixture.headSha,
+        headSha: incompleteLedgerFixture.headSha,
         baseBranch: "main",
-        baseSha: fixture.baseSha,
+        baseSha: incompleteLedgerFixture.baseSha,
       });
+      gh.setCheckRuns(fakePr.number, [
+        { name: "ci/test", conclusion: "success", trustedSource: true },
+        { name: "ci/lint", conclusion: "success", trustedSource: true },
+      ]);
       gh.commentPr(fakePr.number, "LGTM PASS rev-codex rev-claude ver-1");
       fakePr.approvals = 2;
+
+      const forgedRemote = createRemoteAdapterFromFakeGh(gh);
+      const forgedSnapshot = await forgedRemote.adapter.getPullRequest(fakePr.number);
+      assert.ok(forgedSnapshot !== undefined);
+      const forgedEval = evaluateMergeGate({
+        ...incompleteLedgerFixture.baseInput,
+        pr: forgedSnapshot,
+      });
+      assert.equal(forgedEval.allowed, false);
+      if (!forgedEval.allowed) {
+        assert.equal(forgedEval.code, "ledger_missing_seat");
+      }
+      const forgedExec = await executeMergeGate({
+        store: incompleteLedgerFixture.store,
+        expectedEpoch: 1,
+        prNumber: fakePr.number,
+        candidate: incompleteLedgerFixture.baseInput.candidate,
+        ci: incompleteLedgerFixture.baseInput.ci,
+        redLine: incompleteLedgerFixture.baseInput.redLine,
+        remote: forgedRemote.adapter,
+      });
+      assert.equal(forgedExec.status, "rejected");
+      if (forgedExec.status === "rejected") {
+        assert.equal(forgedExec.code, "ledger_missing_seat");
+      }
+      assert.equal(forgedRemote.mergeCommands.length, 0);
 
       // 1. Run ID mismatch
       const runMismatch = evaluateMergeGate({
@@ -972,6 +1147,7 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
       if (!staleEpoch.allowed) assert.equal(staleEpoch.code, "stale_lease_epoch");
     } finally {
       fixture.cleanup();
+      incompleteLedgerFixture.cleanup();
     }
   });
 
@@ -1004,20 +1180,36 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
 
       // Tamper stored PASS verdict on disk to add a blocking defect (contradictory!)
       const ledgerPath = tamperedFixture.store.paths.ledgerFile;
-      const rawLedger = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-        rounds: Array<{
-          status: string;
-          verdicts: Record<string, { defects: unknown[] }>;
-        }>;
+      const loadedLedger = loadRunLedger(tamperedFixture.store);
+      const firstRound = loadedLedger.rounds[0];
+      assert.ok(firstRound !== undefined);
+      const codexVerdict = firstRound.verdicts["rev-codex"];
+      assert.ok(codexVerdict !== undefined);
+      const contradictoryLedger = {
+        ...loadedLedger,
+        rounds: [
+          {
+            ...firstRound,
+            verdicts: {
+              ...firstRound.verdicts,
+              "rev-codex": {
+                ...codexVerdict,
+                defects: [
+                  ...codexVerdict.defects,
+                  {
+                    id: "tampered",
+                    gate: "security",
+                    premise: "bypass",
+                    severity: "blocking" as const,
+                    summary: "Contradictory blocking defect on PASS",
+                  },
+                ],
+              },
+            },
+          },
+        ],
       };
-      rawLedger.rounds[0]!.verdicts["rev-codex"]!.defects.push({
-        id: "tampered",
-        gate: "security",
-        premise: "bypass",
-        severity: "blocking",
-        summary: "Contradictory blocking defect on PASS",
-      });
-      writeFileSync(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
+      writeFileSync(ledgerPath, JSON.stringify(contradictoryLedger, null, 2), "utf8");
       const contradictoryRes = evaluateMergeGate(tamperedFixture.baseInput);
       assert.equal(contradictoryRes.allowed, false);
       if (!contradictoryRes.allowed) {
@@ -1025,9 +1217,11 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
       }
 
       // Restore clean defects but tamper round status to "open" -> rejected as ledger_seat_failed
-      rawLedger.rounds[0]!.verdicts["rev-codex"]!.defects = [];
-      rawLedger.rounds[0]!.status = "open";
-      writeFileSync(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
+      const openStatusLedger = {
+        ...loadedLedger,
+        rounds: [{ ...firstRound, status: "open" as const }],
+      };
+      writeFileSync(ledgerPath, JSON.stringify(openStatusLedger, null, 2), "utf8");
       const tamperedStatusRes = evaluateMergeGate(tamperedFixture.baseInput);
       assert.equal(tamperedStatusRes.allowed, false);
       if (!tamperedStatusRes.allowed) {
@@ -1072,17 +1266,32 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
 
       // Tamper Verifier evidence to drop artifactRefs -> ciMode: "none" MUST reject!
       const ledgerPath = fixture.store.paths.ledgerFile;
-      const rawLedger = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-        rounds: Array<{
-          contract: { requiredSeats: Array<{ seatId: string }> };
-          verdicts: Record<
-            string,
-            { evidence?: { commands: Array<{ artifactRefs: string[] }> } }
-          >;
-        }>;
+      const loadedLedger = loadRunLedger(fixture.store);
+      const firstRound = loadedLedger.rounds[0];
+      assert.ok(firstRound !== undefined);
+      const verifierVerdict = firstRound.verdicts["ver-1"];
+      assert.ok(verifierVerdict !== undefined && verifierVerdict.role === "Verifier");
+      const firstCommand = verifierVerdict.evidence.commands[0];
+      assert.ok(firstCommand !== undefined);
+      const missingArtifactsLedger = {
+        ...loadedLedger,
+        rounds: [
+          {
+            ...firstRound,
+            verdicts: {
+              ...firstRound.verdicts,
+              "ver-1": {
+                ...verifierVerdict,
+                evidence: {
+                  ...verifierVerdict.evidence,
+                  commands: [{ ...firstCommand, artifactRefs: [] }],
+                },
+              },
+            },
+          },
+        ],
       };
-      rawLedger.rounds[0]!.verdicts["ver-1"]!.evidence!.commands[0]!.artifactRefs = [];
-      writeFileSync(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
+      writeFileSync(ledgerPath, JSON.stringify(missingArtifactsLedger, null, 2), "utf8");
 
       const missingArtifactRefs = evaluateMergeGate({
         ...fixture.baseInput,
@@ -1095,12 +1304,23 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
       }
 
       // Tamper ledger to remove Verifier seat -> ciMode: "none" MUST reject missing Verifier evidence!
-      rawLedger.rounds[0]!.contract.requiredSeats =
-        rawLedger.rounds[0]!.contract.requiredSeats.filter(
-          (seat) => seat.seatId !== "ver-1",
-        );
-      delete rawLedger.rounds[0]!.verdicts["ver-1"];
-      writeFileSync(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
+      const { "ver-1": _removedVerifier, ...nonVerifierVerdicts } = firstRound.verdicts;
+      const noVerifierLedger = {
+        ...loadedLedger,
+        rounds: [
+          {
+            ...firstRound,
+            contract: {
+              ...firstRound.contract,
+              requiredSeats: firstRound.contract.requiredSeats.filter(
+                (seat) => seat.seatId !== "ver-1",
+              ),
+            },
+            verdicts: nonVerifierVerdicts,
+          },
+        ],
+      };
+      writeFileSync(ledgerPath, JSON.stringify(noVerifierLedger, null, 2), "utf8");
 
       const noVerifier = evaluateMergeGate({
         ...fixture.baseInput,
@@ -1111,6 +1331,160 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
       if (!noVerifier.allowed) {
         assert.equal(noVerifier.code, "no_ci_verifier_evidence_missing");
       }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("guards checkpoint verification under withLeaseLock against concurrent lease/pause transitions", async () => {
+    const fixture = createPassingMergeGateFixture();
+    try {
+      withFileLock(
+        fixture.store.paths.lockFile,
+        {
+          holderId: "watchdog-takeover",
+          expectedEpoch: 1,
+          pid: process.pid,
+          acquiredAt: "2026-12-04T14:00:10Z",
+        },
+        () => {
+          assert.throws(
+            () => evaluateMergeGate(fixture.baseInput),
+            CheckpointLockError,
+          );
+        },
+      );
+
+      // Once lock is released, stale epoch with mismatched runId reports run_id_mismatch
+      bumpLeaseEpoch(fixture.store, {
+        nextHolderId: "coord-secondary",
+        tier: "secondary",
+        status: "running",
+      });
+      const mismatchAndStale = evaluateMergeGate({
+        ...fixture.baseInput,
+        candidate: { ...fixture.baseInput.candidate, runId: "other-run" },
+      });
+      assert.equal(mismatchAndStale.allowed, false);
+      if (!mismatchAndStale.allowed) {
+        assert.equal(mismatchAndStale.code, "run_id_mismatch");
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("enforces ADR-0002 protected-branch external approval ceiling and routes verified PRs to Human Queue", async () => {
+    const fixture = createPassingMergeGateFixture();
+    const gh = createFakeGh();
+    try {
+      // Required external approvals without dedicated approver bot -> halt before merge & route to Human Queue
+      const haltedImplicitNoBot = evaluateMergeGate({
+        ...fixture.baseInput,
+        pr: {
+          ...fixture.baseInput.pr,
+          branchProtection: { requiredApprovingReviewCount: 1 },
+        },
+      });
+      assert.equal(haltedImplicitNoBot.allowed, false);
+      if (!haltedImplicitNoBot.allowed) {
+        assert.equal(haltedImplicitNoBot.code, "external_approval_required");
+        assert.equal(haltedImplicitNoBot.routeToHumanQueue, true);
+      }
+
+      const haltedExplicitNoBot = evaluateMergeGate({
+        ...fixture.baseInput,
+        pr: {
+          ...fixture.baseInput.pr,
+          branchProtection: {
+            requiredApprovingReviewCount: 2,
+            hasDedicatedApproverBot: false,
+          },
+        },
+      });
+      assert.equal(haltedExplicitNoBot.allowed, false);
+      if (!haltedExplicitNoBot.allowed) {
+        assert.equal(haltedExplicitNoBot.code, "external_approval_required");
+        assert.equal(haltedExplicitNoBot.routeToHumanQueue, true);
+      }
+
+      // Dedicated approver bot/GitHub App configured -> allowed
+      const withDedicatedBot = evaluateMergeGate({
+        ...fixture.baseInput,
+        pr: {
+          ...fixture.baseInput.pr,
+          branchProtection: {
+            requiredApprovingReviewCount: 2,
+            hasDedicatedApproverBot: true,
+          },
+        },
+      });
+      assert.equal(withDedicatedBot.allowed, true);
+
+      // Zero or omitted required external approvals -> allowed
+      const zeroApprovals = evaluateMergeGate({
+        ...fixture.baseInput,
+        pr: {
+          ...fixture.baseInput.pr,
+          branchProtection: { requiredApprovingReviewCount: 0 },
+        },
+      });
+      assert.equal(zeroApprovals.allowed, true);
+
+      const omittedApprovals = evaluateMergeGate({
+        ...fixture.baseInput,
+        pr: {
+          ...fixture.baseInput.pr,
+          branchProtection: {},
+        },
+      });
+      assert.equal(omittedApprovals.allowed, true);
+
+      // executeMergeGate halts before any remote merge call when branchProtection requires external approval
+      const pr = gh.createPr({
+        title: "Ticket #6 protected branch",
+        body: "body",
+        headBranch: "ticket/6",
+        headSha: fixture.headSha,
+        baseBranch: "main",
+        baseSha: fixture.baseSha,
+      });
+      gh.setCheckRuns(pr.number, [
+        { name: "ci/test", conclusion: "success", trustedSource: true },
+        { name: "ci/lint", conclusion: "success", trustedSource: true },
+      ]);
+      const baseRemote = createRemoteAdapterFromFakeGh(gh);
+      const protectedRemote: MergeGateRemoteAdapter = {
+        ...baseRemote.adapter,
+        async getPullRequest(prNumber) {
+          const snapshot = await baseRemote.adapter.getPullRequest(prNumber);
+          if (snapshot === undefined) {
+            return undefined;
+          }
+          return {
+            ...snapshot,
+            branchProtection: {
+              requiredApprovingReviewCount: 1,
+              hasDedicatedApproverBot: false,
+            },
+          };
+        },
+      };
+      const execHalted = await executeMergeGate({
+        store: fixture.store,
+        expectedEpoch: 1,
+        prNumber: pr.number,
+        candidate: fixture.baseInput.candidate,
+        ci: fixture.baseInput.ci,
+        redLine: fixture.baseInput.redLine,
+        remote: protectedRemote,
+      });
+      assert.equal(execHalted.status, "rejected");
+      if (execHalted.status === "rejected") {
+        assert.equal(execHalted.code, "external_approval_required");
+        assert.equal(execHalted.gate?.routeToHumanQueue, true);
+      }
+      assert.equal(baseRemote.mergeCommands.length, 0);
     } finally {
       fixture.cleanup();
     }
@@ -1165,11 +1539,14 @@ function createRemoteAdapterFromFakeGh(
       if (res.state === "QUEUED") {
         return { ok: true, state: "QUEUED" };
       }
-      const pr = gh.viewPr(command.prNumber)!;
+      const pr = gh.viewPr(command.prNumber);
+      if (pr === undefined || pr.mergeCommitSha === undefined) {
+        return { ok: false, error: "missing mergeCommitSha after fake merge" };
+      }
       return {
         ok: true,
         state: "MERGED",
-        mergeCommitSha: pr.mergeCommitSha!,
+        mergeCommitSha: pr.mergeCommitSha,
       };
     },
     getMergeStatus(prNumber) {
@@ -1347,8 +1724,8 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         assert.equal(first.safeToCleanup, false);
       }
       assert.equal(remote.mergeCommands.length, 1);
-      assert.equal(remote.mergeCommands[0]!.method, "squash");
-      assert.equal(remote.mergeCommands[0]!.matchHeadCommit, fixture.headSha);
+      assert.equal(remote.mergeCommands[0]?.method, "squash");
+      assert.equal(remote.mergeCommands[0]?.matchHeadCommit, fixture.headSha);
 
       // Repeating executeMergeGate reuses settled intent with ZERO duplicate remote merge call!
       const repeat = await executeMergeGate({
@@ -1380,11 +1757,12 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       assert.equal(reconciled.status, "merged");
       if (reconciled.status === "merged") {
         assert.equal(reconciled.baseBranch, "main");
-        assert.equal(reconciled.landedSha, `merged-${pr.number}-${fixture.headSha}`);
+        assert.match(reconciled.landedSha, /^[0-9a-f]{40}$/);
+        assert.equal(reconciled.landedSha, gh.viewPr(pr.number)?.mergeCommitSha);
         assert.equal(reconciled.unlockDownstream, true);
         assert.equal(reconciled.safeToCleanup, true);
       }
-      assert.equal(loadIntentJournal(fixture.store).intents[0]!.status, "committed");
+      assert.equal(loadIntentJournal(fixture.store).intents[0]?.status, "committed");
     } finally {
       fixture.cleanup();
     }
@@ -1451,7 +1829,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       });
       assert.equal(reconciled.status, "merged");
       const journal = loadIntentJournal(fixture.store);
-      assert.equal(journal.intents[0]!.status, "reconciled");
+      assert.equal(journal.intents[0]?.status, "reconciled");
 
       // Re-invoking executeMergeGate after "reconciled" status reuses intent cleanly with ZERO duplicate merge!
       const reusedAfterReconcile = await executeMergeGate({
@@ -1504,11 +1882,298 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         assert.equal(failed.status, "merge_failed");
         assert.equal(failed.unlockDownstream, false);
         assert.equal(failed.safeToCleanup, false);
+        // Deterministic pre-merge rejection confirmed PR remained OPEN -> intent aborted so retry succeeds!
+        assert.equal(loadIntentJournal(fixture2.store).intents[0]?.status, "aborted");
+
+        gh2.setBranchProtection("main", {
+          requiredApprovals: 0,
+          allowSquashMerge: true,
+          requireMergeQueue: false,
+          requiredChecks: [],
+        });
+        const retriedAfterRejection = await executeMergeGate({
+          store: fixture2.store,
+          expectedEpoch: 1,
+          prNumber: pr2.number,
+          candidate: fixture2.baseInput.candidate,
+          ci: fixture2.baseInput.ci,
+          redLine: fixture2.baseInput.redLine,
+          remote: remote2.adapter,
+        });
+        assert.equal(retriedAfterRejection.status, "merge_submitted");
       } finally {
         fixture2.cleanup();
       }
     } finally {
       fixture.cleanup();
+    }
+  });
+
+  it("reconciles MERGED rejection, preserves pending on ambiguous/QUEUED rejection, settles OPEN reconcile, scopes by expectedHeadSha, and rejects invalid mergeCommitSha", async () => {
+    const validLandedSha = "abcdef1234567890abcdef1234567890abcdef12";
+
+    // 1. mergePullRequest returns { ok: false } after remote actually MERGED matching SHA -> reconciled!
+    const mergedAfterErrFixture = createPassingMergeGateFixture();
+    try {
+      const remoteMergedAfterErr: MergeGateRemoteAdapter = {
+        getPullRequest: () => mergedAfterErrFixture.baseInput.pr,
+        mergePullRequest: () => ({ ok: false, error: "HTTP 502 after merge" }),
+        getMergeStatus: () => ({
+          prNumber: 42,
+          state: "MERGED",
+          baseBranch: "main",
+          headSha: mergedAfterErrFixture.headSha,
+          mergeCommitSha: validLandedSha,
+        }),
+      };
+      const recovered = await executeMergeGate({
+        store: mergedAfterErrFixture.store,
+        expectedEpoch: 1,
+        prNumber: 42,
+        candidate: mergedAfterErrFixture.baseInput.candidate,
+        ci: mergedAfterErrFixture.baseInput.ci,
+        redLine: mergedAfterErrFixture.baseInput.redLine,
+        remote: remoteMergedAfterErr,
+      });
+      assert.equal(recovered.status, "merge_submitted");
+      if (recovered.status === "merge_submitted") {
+        assert.equal(recovered.intentOutcome, "reused");
+        assert.equal(recovered.mergeCommitSha, validLandedSha);
+      }
+      assert.equal(loadIntentJournal(mergedAfterErrFixture.store).intents[0]?.status, "reconciled");
+    } finally {
+      mergedAfterErrFixture.cleanup();
+    }
+
+    // 2. mergePullRequest returns { ok: false } and remote MERGED a DIFFERENT headSha -> our intent is aborted
+    const diffHeadFixture = createPassingMergeGateFixture();
+    try {
+      const remoteDiffHead: MergeGateRemoteAdapter = {
+        getPullRequest: () => diffHeadFixture.baseInput.pr,
+        mergePullRequest: () => ({ ok: false, error: "Head SHA mismatch" }),
+        getMergeStatus: () => ({
+          prNumber: 42,
+          state: "MERGED",
+          baseBranch: "main",
+          headSha: "9999999999999999999999999999999999999999",
+          mergeCommitSha: validLandedSha,
+        }),
+      };
+      const diffHeadRes = await executeMergeGate({
+        store: diffHeadFixture.store,
+        expectedEpoch: 1,
+        prNumber: 42,
+        candidate: diffHeadFixture.baseInput.candidate,
+        ci: diffHeadFixture.baseInput.ci,
+        redLine: diffHeadFixture.baseInput.redLine,
+        remote: remoteDiffHead,
+      });
+      assert.equal(diffHeadRes.status, "merge_failed");
+      assert.equal(loadIntentJournal(diffHeadFixture.store).intents[0]?.status, "aborted");
+    } finally {
+      diffHeadFixture.cleanup();
+    }
+
+    // 3. Ambiguous getMergeStatus (throws, undefined, QUEUED, or MERGED with invalid SHA) -> leaves intent "pending"!
+    const ambiguousCases: ReadonlyArray<{
+      readonly label: string;
+      readonly getMergeStatus: MergeGateRemoteAdapter["getMergeStatus"];
+    }> = [
+      {
+        label: "getMergeStatus throws network error",
+        getMergeStatus: () => {
+          throw new Error("ECONNRESET");
+        },
+      },
+      {
+        label: "getMergeStatus returns undefined",
+        getMergeStatus: () => undefined,
+      },
+      {
+        label: "getMergeStatus returns QUEUED",
+        getMergeStatus: () => ({
+          prNumber: 42,
+          state: "QUEUED",
+          baseBranch: "main",
+          headSha: "1111111aaaaaaa2222222bbbbbbb3333333ccccc",
+        }),
+      },
+      {
+        label: "getMergeStatus returns MERGED with invalid non-hex mergeCommitSha",
+        getMergeStatus: () => ({
+          prNumber: 42,
+          state: "MERGED",
+          baseBranch: "main",
+          headSha: "1111111aaaaaaa2222222bbbbbbb3333333ccccc",
+          mergeCommitSha: "not-a-git-sha",
+        }),
+      },
+    ];
+    for (const testCase of ambiguousCases) {
+      const ambFixture = createPassingMergeGateFixture();
+      try {
+        const ambRemote: MergeGateRemoteAdapter = {
+          getPullRequest: () => ambFixture.baseInput.pr,
+          mergePullRequest: () => ({ ok: false, error: "ambiguous 504 timeout" }),
+          getMergeStatus: testCase.getMergeStatus,
+        };
+        const failed = await executeMergeGate({
+          store: ambFixture.store,
+          expectedEpoch: 1,
+          prNumber: 42,
+          candidate: ambFixture.baseInput.candidate,
+          ci: ambFixture.baseInput.ci,
+          redLine: ambFixture.baseInput.redLine,
+          remote: ambRemote,
+        });
+        assert.equal(failed.status, "merge_failed", testCase.label);
+        assert.equal(
+          loadIntentJournal(ambFixture.store).intents[0]?.status,
+          "pending",
+          testCase.label,
+        );
+      } finally {
+        ambFixture.cleanup();
+      }
+    }
+
+    // 4. OPEN reconciliation settles pending intent as aborted so retry is unblocked
+    const openReconcileFixture = createPassingMergeGateFixture();
+    try {
+      const openFailRemote: MergeGateRemoteAdapter = {
+        getPullRequest: () => openReconcileFixture.baseInput.pr,
+        mergePullRequest: () => ({ ok: false, error: "transient 504" }),
+        getMergeStatus: () => undefined,
+      };
+      const firstFail = await executeMergeGate({
+        store: openReconcileFixture.store,
+        expectedEpoch: 1,
+        prNumber: 42,
+        candidate: openReconcileFixture.baseInput.candidate,
+        ci: openReconcileFixture.baseInput.ci,
+        redLine: openReconcileFixture.baseInput.redLine,
+        remote: openFailRemote,
+      });
+      assert.equal(firstFail.status, "merge_failed");
+      assert.equal(loadIntentJournal(openReconcileFixture.store).intents[0]?.status, "pending");
+
+      const stillOpen = await reconcileRemoteMerge({
+        runId: openReconcileFixture.runId,
+        ticketId: openReconcileFixture.ticketId,
+        prNumber: 42,
+        expectedBaseBranch: "main",
+        expectedHeadSha: openReconcileFixture.headSha,
+        remote: {
+          getMergeStatus: () => ({
+            prNumber: 42,
+            state: "OPEN",
+            baseBranch: "main",
+            headSha: openReconcileFixture.headSha,
+          }),
+        },
+        intentFence: { store: openReconcileFixture.store, expectedEpoch: 1 },
+        maxPolls: 1,
+      });
+      assert.equal(stillOpen.status, "not_merged");
+      assert.equal(loadIntentJournal(openReconcileFixture.store).intents[0]?.status, "aborted");
+    } finally {
+      openReconcileFixture.cleanup();
+    }
+
+    // 5. Invalid mergeCommitSha (non-hex / malformed) is rejected by reconcileRemoteMerge
+    const shaFixture = createPassingMergeGateFixture();
+    try {
+      for (const badSha of ["not-a-git-sha", "12345", "zzzzzzz", "merged-42-abc1234"]) {
+        const res = await reconcileRemoteMerge({
+          runId: shaFixture.runId,
+          ticketId: shaFixture.ticketId,
+          prNumber: 42,
+          expectedBaseBranch: "main",
+          expectedHeadSha: shaFixture.headSha,
+          remote: {
+            getMergeStatus: () => ({
+              prNumber: 42,
+              state: "MERGED",
+              baseBranch: "main",
+              headSha: shaFixture.headSha,
+              mergeCommitSha: badSha,
+            }),
+          },
+        });
+        assert.equal(res.status, "missing_landed_sha", `Expected rejection for bad SHA "${badSha}"`);
+        assert.equal(res.unlockDownstream, false);
+        assert.equal(res.safeToCleanup, false);
+      }
+
+      // 6. expectedHeadSha scopes pending merge settlement so stale intents for another SHA are NOT mis-settled
+      const oldSha = "0000000111111122222223333333444444455555";
+      const newSha = shaFixture.headSha;
+      const oldPre = {
+        kind: "merge_pr" as const,
+        ticketId: shaFixture.ticketId,
+        prNumber: 42,
+        matchHeadCommit: oldSha,
+        baseBranch: "main",
+        expectedBaseSha: shaFixture.baseSha,
+      };
+      const newPre = {
+        kind: "merge_pr" as const,
+        ticketId: shaFixture.ticketId,
+        prNumber: 42,
+        matchHeadCommit: newSha,
+        baseBranch: "main",
+        expectedBaseSha: shaFixture.baseSha,
+      };
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store: shaFixture.store,
+            expectedEpoch: 1,
+            precondition: oldPre,
+            executeRemote() {
+              throw new Error("IN_FLIGHT_OLD_SHA");
+            },
+          }),
+        /IN_FLIGHT_OLD_SHA/,
+      );
+      await assert.rejects(
+        () =>
+          executeIdempotentWrite({
+            store: shaFixture.store,
+            expectedEpoch: 1,
+            precondition: newPre,
+            executeRemote() {
+              throw new Error("IN_FLIGHT_NEW_SHA");
+            },
+          }),
+        /IN_FLIGHT_NEW_SHA/,
+      );
+
+      const scopedReconcile = await reconcileRemoteMerge({
+        runId: shaFixture.runId,
+        ticketId: shaFixture.ticketId,
+        prNumber: 42,
+        expectedBaseBranch: "main",
+        expectedHeadSha: newSha,
+        remote: {
+          getMergeStatus: () => ({
+            prNumber: 42,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha: newSha,
+            mergeCommitSha: validLandedSha,
+          }),
+        },
+        intentFence: { store: shaFixture.store, expectedEpoch: 1 },
+      });
+      assert.equal(scopedReconcile.status, "merged");
+      const statusMap = new Map(
+        loadIntentJournal(shaFixture.store).intents.map((i) => [i.idempotencyKey, i.status]),
+      );
+      assert.equal(statusMap.get(buildIdempotencyKey(shaFixture.runId, newPre)), "reconciled");
+      assert.equal(statusMap.get(buildIdempotencyKey(shaFixture.runId, oldPre)), "pending");
+    } finally {
+      shaFixture.cleanup();
     }
   });
 
@@ -1550,7 +2215,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       assert.equal(execRes.unlockDownstream, false);
       assert.equal(execRes.safeToCleanup, false);
       // Pending intent stays pending while QUEUED (never falsely committed as MERGED!)
-      assert.equal(loadIntentJournal(fixture.store).intents[0]!.status, "pending");
+      assert.equal(loadIntentJournal(fixture.store).intents[0]?.status, "pending");
 
       // While still QUEUED, reconcileRemoteMerge waits & MUST NOT unlock downstream or allow cleanup!
       const sleeps: number[] = [];
@@ -1572,7 +2237,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       assert.equal(stillQueued.safeToCleanup, false);
       assert.equal(stillQueued.polls, 2);
       assert.deepEqual(sleeps, [1]);
-      assert.equal(loadIntentJournal(fixture.store).intents[0]!.status, "pending");
+      assert.equal(loadIntentJournal(fixture.store).intents[0]?.status, "pending");
 
       // With pollIntervalMs omitted (default 0) or explicit 0, sleep is NOT called between polls
       const zeroSleeps: number[] = [];
@@ -1622,7 +2287,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         assert.equal(merged.unlockDownstream, true);
         assert.equal(merged.safeToCleanup, true);
       }
-      assert.equal(loadIntentJournal(fixture.store).intents[0]!.status, "reconciled");
+      assert.equal(loadIntentJournal(fixture.store).intents[0]?.status, "reconciled");
 
       // DEQUEUED ejects PR -> aborts pending intent (so clean retry can proceed later), NEVER unlocks downstream!
       const dequeueFixture = createPassingMergeGateFixture();
@@ -1679,7 +2344,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           intentFence: { store: dequeueFixture.store, expectedEpoch: 1 },
         });
         assert.equal(
-          loadIntentJournal(dequeueFixture.store).intents[0]!.status,
+          loadIntentJournal(dequeueFixture.store).intents[0]?.status,
           "pending",
         );
 
@@ -1713,9 +2378,11 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         assert.equal(dequeued.unlockDownstream, false);
         assert.equal(dequeued.safeToCleanup, false);
         assert.equal(dequeued.polls, 2);
-        assert.match(dequeued.reason, /Merge queue CI check failed/);
+        if (dequeued.status === "dequeued") {
+          assert.match(dequeued.reason, /Merge queue CI check failed/);
+        }
         assert.equal(
-          loadIntentJournal(dequeueFixture.store).intents[0]!.status,
+          loadIntentJournal(dequeueFixture.store).intents[0]?.status,
           "aborted",
         );
 
@@ -1792,7 +2459,9 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           remote: defaultDequeueRemote.adapter,
         });
         assert.equal(defaultDequeued.status, "dequeued");
-        assert.match(defaultDequeued.reason, /dequeued from Merge Queue/);
+        if (defaultDequeued.status === "dequeued") {
+          assert.match(defaultDequeued.reason, /dequeued from Merge Queue/);
+        }
 
         const closedRemoteWithFence = createRemoteAdapterFromFakeGh(ghClosed, {
           statusSequence: [
@@ -1814,7 +2483,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         });
         assert.equal(closedWithFence.status, "closed_unmerged");
         assert.equal(
-          loadIntentJournal(closedFixture.store).intents[0]!.status,
+          loadIntentJournal(closedFixture.store).intents[0]?.status,
           "aborted",
         );
       } finally {
@@ -1958,6 +2627,9 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         remote: remote.adapter,
       });
       assert.equal(queuedPr1.status, "queued");
+      if (queuedPr1.status !== "queued") {
+        return;
+      }
 
       // Record unrelated in-flight pending intents for PR #2 (merge_pr) and Ticket #2 (create_pr)
       const unrelatedMergePre = {
@@ -2333,7 +3005,7 @@ describe("Separate retryable post-merge cleanup & external artifact preservation
       // Verify external Run Ledger and raw evidence are directly readable post-cleanup
       const ledgerAfterCleanup = loadRunLedger(fixture.store);
       assert.equal(ledgerAfterCleanup.rounds.length, 1);
-      assert.equal(ledgerAfterCleanup.rounds[0]!.status, "passed");
+      assert.equal(ledgerAfterCleanup.rounds[0]?.status, "passed");
       assert.equal(
         readFileSync(evidenceFile, "utf8"),
         "PASS: 78 tests passed on clean checkout\n",
@@ -2414,6 +3086,10 @@ describe("Merge Gate CLI payload boundary validation (isMergeGateCliPayload)", (
             source: "github-actions",
           },
         ],
+        branchProtection: {
+          requiredApprovingReviewCount: 1,
+          hasDedicatedApproverBot: true,
+        },
       },
       ci: {
         mode: "required_checks",
@@ -2486,6 +3162,21 @@ describe("Merge Gate CLI payload boundary validation (isMergeGateCliPayload)", (
       ["missing pr.headBranch", { ...validBase, pr: { ...validBase.pr, headBranch: "" } }],
       ["invalid pr.state", { ...validBase, pr: { ...validBase.pr, state: "DRAFT" } }],
       ["non-boolean pr.mergeable", { ...validBase, pr: { ...validBase.pr, mergeable: "yes" } }],
+      ["non-object pr.branchProtection", { ...validBase, pr: { ...validBase.pr, branchProtection: "strict" } }],
+      [
+        "negative pr.branchProtection.requiredApprovingReviewCount",
+        {
+          ...validBase,
+          pr: { ...validBase.pr, branchProtection: { requiredApprovingReviewCount: -1 } },
+        },
+      ],
+      [
+        "non-boolean pr.branchProtection.hasDedicatedApproverBot",
+        {
+          ...validBase,
+          pr: { ...validBase.pr, branchProtection: { hasDedicatedApproverBot: "yes" } },
+        },
+      ],
       ["non-object check item", { ...validBase, pr: { ...validBase.pr, checks: [null] } }],
       [
         "empty check name",
