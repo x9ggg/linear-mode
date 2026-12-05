@@ -60,6 +60,8 @@ import {
   type FrozenRunSnapshot,
 } from "../src/preflight/gate.ts";
 import {
+  type CliProbeHandle,
+  type CliProbeTransport,
   createEnvCredentialProbe,
   createFsSkillProbe,
   createFsWorktreeParentProbe,
@@ -95,6 +97,8 @@ export interface SmokeCommandResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly timedOut?: boolean;
+  readonly errorCode?: string;
 }
 
 export type SmokeCommandRunner = (
@@ -116,6 +120,7 @@ export interface RunSmokeOptions {
   readonly liveNotify?: boolean;
   readonly requireLiveHerdr?: boolean;
   readonly livePatmatCli?: string;
+  readonly livePatmatModel?: string;
   readonly keepTempDir?: boolean;
 }
 
@@ -242,15 +247,7 @@ const LINEAR_MODE_BIN_PATH = resolve(
 
 export function createExecSmokeRunner(): SmokeCommandRunner {
   const liveRunner = createSpawnLiveRunner(10_000);
-  return (command, args, options = {}) => {
-    const res = liveRunner(command, args, options);
-    return {
-      ok: res.ok,
-      exitCode: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-    };
-  };
+  return (command, args, options = {}) => liveRunner(command, args, options);
 }
 
 function runGit(cwd: string, args: readonly string[]): string {
@@ -875,13 +872,42 @@ function adaptSmokeRunnerToLive(runner: SmokeCommandRunner): LiveCommandRunner {
       exitCode: res.exitCode,
       stdout: res.stdout,
       stderr: res.stderr,
-      timedOut: false,
+      timedOut: res.timedOut === true,
+      ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
     };
   };
 }
 
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isExpectedProbeReply(
+  reply: { readonly timedOut: boolean; readonly reply?: string },
+  expectedToken: string,
+): boolean {
+  return (
+    !reply.timedOut &&
+    reply.reply !== undefined &&
+    reply.reply.includes(expectedToken)
+  );
+}
+
+async function cleanupLiveProbeSafe(
+  transport: CliProbeTransport,
+  handle: CliProbeHandle,
+): Promise<{ readonly dismissed: boolean; readonly error?: string }> {
+  try {
+    await transport.cleanupProbe(handle);
+    return { dismissed: true };
+  } catch (error) {
+    return { dismissed: false, error: formatErrorMessage(error) };
+  }
+}
+
 async function runLivePatmatTransportExercise(params: {
   readonly cli: string;
+  readonly model?: string;
   readonly workDir: string;
   readonly runId: string;
   readonly runner: SmokeCommandRunner;
@@ -893,10 +919,11 @@ async function runLivePatmatTransportExercise(params: {
   );
   const probeId = `smoke-live-${params.runId}`;
   const expectedToken = `PONG:${probeId}`;
+  const model = isNonEmptyString(params.model) ? params.model.trim() : "auto";
   const spawned = await transport.spawnProbe({
     probeId,
     cli: params.cli,
-    model: "auto",
+    model,
     afkArgs: [],
     cwd: params.workDir,
   });
@@ -915,25 +942,25 @@ async function runLivePatmatTransportExercise(params: {
   let askSent = false;
   let ackVerified = false;
   let replyVerified = false;
-  let dismissed = false;
   let detail = "";
+  let cleanup: { readonly dismissed: boolean; readonly error?: string } = {
+    dismissed: false,
+  };
   try {
     await transport.sendProbePing(spawned.handle, expectedToken);
     askSent = true;
     const ack = await transport.waitForAck(spawned.handle, 15_000);
     ackVerified = ack.acked === true && !ack.timedOut;
     const reply = await transport.waitForReply(spawned.handle, 25_000);
-    replyVerified =
-      !reply.timedOut &&
-      reply.reply !== undefined &&
-      reply.reply.includes(expectedToken);
+    replyVerified = isExpectedProbeReply(reply, expectedToken);
     detail = `cli=${params.cli}, askSent=${String(askSent)}, ackVerified=${String(ackVerified)}, replyVerified=${String(replyVerified)}`;
   } catch (error) {
-    detail = error instanceof Error ? error.message : String(error);
+    detail = formatErrorMessage(error);
   } finally {
-    await transport.cleanupProbe(spawned.handle);
-    dismissed = true;
+    cleanup = await cleanupLiveProbeSafe(transport, spawned.handle);
   }
+  const cleanupSuffix =
+    cleanup.error !== undefined ? `, cleanupError=${cleanup.error}` : "";
   return {
     mode: "live_cli",
     cli: params.cli,
@@ -941,8 +968,8 @@ async function runLivePatmatTransportExercise(params: {
     askSent,
     ackVerified,
     replyVerified,
-    dismissed,
-    detail: `${detail}, dismissed=${String(dismissed)}`,
+    dismissed: cleanup.dismissed,
+    detail: `${detail}, dismissed=${String(cleanup.dismissed)}${cleanupSuffix}`,
   };
 }
 
@@ -2010,6 +2037,34 @@ function areLiveExercisesReady(
   ].every(Boolean);
 }
 
+function formatOptionalDetail(
+  exercise: { readonly detail: string } | undefined,
+  fallback: string,
+): string {
+  return exercise !== undefined ? exercise.detail : fallback;
+}
+
+function evaluateOfflineHerdrStage(
+  cliProbes: HerdrPatmatProbeSummary,
+  liveTransportExercise: PatmatLiveTransportExercise | undefined,
+): SmokeStageCheck {
+  if (
+    liveTransportExercise !== undefined &&
+    liveTransportExercise.mode === "live_cli"
+  ) {
+    return {
+      stage: "herdr_patmat_live",
+      ok: isTransportExerciseReady(liveTransportExercise),
+      detail: `live_cli requested with requireLiveHerdr=false; patmatTransport=${liveTransportExercise.detail}`,
+    };
+  }
+  return {
+    stage: "herdr_patmat_live",
+    ok: true,
+    detail: `offline/mock mode (requireLiveHerdr=false); herdrAvailable=${String(cliProbes.herdrAvailable)}, patmatAvailable=${String(cliProbes.patmatAvailable)}`,
+  };
+}
+
 function evaluateLiveHerdrStage(params: {
   readonly requireLiveHerdr: boolean;
   readonly inHerdrEnv: boolean;
@@ -2021,11 +2076,10 @@ function evaluateLiveHerdrStage(params: {
   readonly notificationSent: boolean;
 }): SmokeStageCheck {
   if (!params.requireLiveHerdr) {
-    return {
-      stage: "herdr_patmat_live",
-      ok: true,
-      detail: `offline/mock mode (requireLiveHerdr=false); herdrAvailable=${String(params.cliProbes.herdrAvailable)}, patmatAvailable=${String(params.cliProbes.patmatAvailable)}`,
-    };
+    return evaluateOfflineHerdrStage(
+      params.cliProbes,
+      params.liveTransportExercise,
+    );
   }
   const exercisesOk = areLiveExercisesReady(
     params.inHerdrEnv,
@@ -2037,17 +2091,22 @@ function evaluateLiveHerdrStage(params: {
   const liveOk = [
     params.cliProbes.herdrAvailable,
     params.cliProbes.patmatAvailable,
+    params.cliProbes.patmatDoctorOk,
     exercisesOk,
     notifyOk,
   ].every(Boolean);
-  const tabDetail =
-    params.liveTabExercise?.detail ??
-    "skipped (requires HERDR_ENV=1 and available herdr)";
-  const cardDetail =
-    params.liveCardExercise?.detail ??
-    "skipped (requires HERDR_ENV=1 and available patmat)";
-  const transportDetail =
-    params.liveTransportExercise?.detail ?? "not executed";
+  const tabDetail = formatOptionalDetail(
+    params.liveTabExercise,
+    "skipped (requires HERDR_ENV=1 and available herdr)",
+  );
+  const cardDetail = formatOptionalDetail(
+    params.liveCardExercise,
+    "skipped (requires HERDR_ENV=1 and available patmat)",
+  );
+  const transportDetail = formatOptionalDetail(
+    params.liveTransportExercise,
+    "not executed",
+  );
   return {
     stage: "herdr_patmat_live",
     ok: liveOk,
@@ -2235,6 +2294,26 @@ function formatReportHeaderLines(
   ];
 }
 
+function formatLiveTransportLines(
+  exercise: PatmatLiveTransportExercise | undefined,
+): readonly string[] {
+  if (exercise === undefined || exercise.mode !== "live_cli") {
+    return [];
+  }
+  return [
+    `- Live \`patmat\` transport round-trip: [${exercise.mode}] ${exercise.detail}.`,
+  ];
+}
+
+function formatControlledTransportLine(
+  exercise: PatmatLiveTransportExercise | undefined,
+): string {
+  if (exercise !== undefined && exercise.mode === "real_adapter_zero_quota") {
+    return `- Preflight \`patmat\` transport verification (zero LLM quota spend): [${exercise.mode}] ${exercise.detail}.`;
+  }
+  return "- Preflight CLI connectivity probe ran through the real `createHerdrPatmatPreflightTransport` adapter against a local Herdr 0.9.5 command responder (zero LLM quota spend; pass `--live-patmat-cli <cli>` to execute live `patmat spawn -> ask -> reply -> dismiss` against a real coding agent CLI).";
+}
+
 export function formatSmokeReportMarkdown(
   report: SmokeVerificationReport,
 ): string {
@@ -2264,16 +2343,12 @@ export function formatSmokeReportMarkdown(
         (ex) =>
           `patmat card (marker=${ex.marker}, posted=${String(ex.cardPosted)}) -> patmat who --json (verified=${String(ex.verifiedInWho)}, priorCardRestored=${String(ex.priorCardRestored)})`,
       )}.`,
-      `- \`patmat\` transport round-trip: ${formatOptionalExercise(
-        report.patmatProbe.liveTransportExercise,
-        "patmat transport probe not executed",
-        (ex) => `[${ex.mode}] ${ex.detail}`,
-      )}.`,
+      ...formatLiveTransportLines(report.patmatProbe.liveTransportExercise),
       `- Real Herdr notification: \`herdr notification show\` (sent=${String(report.herdrProbe.notificationSent)}).`,
       "",
       "## Controlled Local Executors (Zero LLM Quota Spend / Zero Remote GitHub Writes)",
       "",
-      "- Preflight CLI connectivity probe ran through the real `createHerdrPatmatPreflightTransport` adapter against a local Herdr 0.9.5 command responder by default (zero LLM quota spend; pass `--live-patmat-cli <cli>` to execute live `patmat spawn -> ask -> reply -> dismiss` against a real coding agent CLI).",
+      formatControlledTransportLine(report.patmatProbe.liveTransportExercise),
       "- Role executors for Researcher, Implementer, blind Reviewers, and clean-checkout Verifier ran deterministically inside the real `HerdrPatmatTransport` / `runSingleTicketLoop` pipeline (executing real Git commits and real Node `greet()` assertions with zero LLM quota spend).",
       "- PR snapshot and squash-merge remote adapter (`createGitBackedSingleTicketRemote`) executed against the local bare `origin.git` repository (zero remote GitHub writes).",
       "",
@@ -2497,9 +2572,65 @@ function resolveSmokeRuntimeConfig(options: RunSmokeOptions) {
     liveNotify: options.liveNotify !== false,
     requireLiveHerdr: options.requireLiveHerdr ?? options.runner === undefined,
     livePatmatCli: options.livePatmatCli,
+    livePatmatModel: options.livePatmatModel,
     inHerdrEnv: env.HERDR_ENV === "1",
     keepTempDir: options.keepTempDir === true,
   };
+}
+
+function collectLivePatmatBlockers(
+  cfg: ReturnType<typeof resolveSmokeRuntimeConfig>,
+  cliProbes: HerdrPatmatProbeSummary,
+): readonly string[] {
+  const blockers: string[] = [];
+  if (!cfg.requireLiveHerdr) {
+    blockers.push("requireLiveHerdr=false");
+  }
+  if (!cfg.inHerdrEnv) {
+    blockers.push("HERDR_ENV!==1");
+  }
+  if (!cliProbes.herdrAvailable) {
+    blockers.push("herdr unavailable");
+  }
+  if (!cliProbes.patmatAvailable) {
+    blockers.push("patmat unavailable");
+  }
+  return blockers;
+}
+
+async function resolveLiveTransportExercise(params: {
+  readonly cfg: ReturnType<typeof resolveSmokeRuntimeConfig>;
+  readonly cliProbes: HerdrPatmatProbeSummary;
+  readonly preflightExercise: PatmatLiveTransportExercise;
+  readonly workDir: string;
+  readonly runId: string;
+}): Promise<PatmatLiveTransportExercise> {
+  if (params.cfg.livePatmatCli === undefined) {
+    return params.preflightExercise;
+  }
+  const blockers = collectLivePatmatBlockers(params.cfg, params.cliProbes);
+  if (blockers.length > 0) {
+    return {
+      mode: "live_cli",
+      cli: params.cfg.livePatmatCli,
+      spawned: false,
+      askSent: false,
+      ackVerified: false,
+      replyVerified: false,
+      dismissed: false,
+      detail: `live patmat CLI "${params.cfg.livePatmatCli}" could not run: ${blockers.join(", ")}`,
+    };
+  }
+  return runLivePatmatTransportExercise({
+    cli: params.cfg.livePatmatCli,
+    ...(params.cfg.livePatmatModel !== undefined
+      ? { model: params.cfg.livePatmatModel }
+      : {}),
+    workDir: params.workDir,
+    runId: params.runId,
+    runner: params.cfg.runner,
+    env: params.cfg.env,
+  });
 }
 
 function maybeRunLiveTabExercise(
@@ -2563,20 +2694,13 @@ export async function runSmokeVerification(
       worktreeParentDir,
       baseSha,
     );
-    const liveTransportExercise =
-      cfg.livePatmatCli !== undefined &&
-      cfg.requireLiveHerdr &&
-      cfg.inHerdrEnv &&
-      cliProbes.herdrAvailable &&
-      cliProbes.patmatAvailable
-        ? await runLivePatmatTransportExercise({
-            cli: cfg.livePatmatCli,
-            workDir,
-            runId,
-            runner: cfg.runner,
-            env: cfg.env,
-          })
-        : preflight.transportExercise;
+    const liveTransportExercise = await resolveLiveTransportExercise({
+      cfg,
+      cliProbes,
+      preflightExercise: preflight.transportExercise,
+      workDir,
+      runId,
+    });
     const startupGate = runStartupGateStage(
       specId,
       preflight.config,
@@ -2679,7 +2803,33 @@ interface MutableSmokeArgs {
   liveNotify: boolean;
   requireLiveHerdr: boolean;
   livePatmatCli?: string;
+  livePatmatModel?: string;
   keepTempDir: boolean;
+}
+
+const VALUE_ARG_KEYS = new Map<
+  string,
+  "outputDir" | "livePatmatCli" | "livePatmatModel"
+>([
+  ["--output-dir", "outputDir"],
+  ["--live-patmat-cli", "livePatmatCli"],
+  ["--live-patmat-model", "livePatmatModel"],
+]);
+
+function applySmokeValueArg(
+  arg: string | undefined,
+  next: string | undefined,
+  parsed: MutableSmokeArgs,
+): boolean {
+  if (arg === undefined || next === undefined) {
+    return false;
+  }
+  const key = VALUE_ARG_KEYS.get(arg);
+  if (key === undefined) {
+    return false;
+  }
+  parsed[key] = next;
+  return true;
 }
 
 function applySmokeBooleanArg(
@@ -2705,12 +2855,7 @@ export function parseSmokeArgs(argv: readonly string[]): RunSmokeOptions {
   };
   for (let idx = 0; idx < argv.length; idx++) {
     const arg = argv[idx];
-    const next = argv[idx + 1];
-    if (arg === "--output-dir" && next !== undefined) {
-      parsed.outputDir = next;
-      idx += 1;
-    } else if (arg === "--live-patmat-cli" && next !== undefined) {
-      parsed.livePatmatCli = next;
+    if (applySmokeValueArg(arg, argv[idx + 1], parsed)) {
       idx += 1;
     } else {
       applySmokeBooleanArg(arg, parsed);
@@ -2720,6 +2865,9 @@ export function parseSmokeArgs(argv: readonly string[]): RunSmokeOptions {
     ...(parsed.outputDir !== undefined ? { outputDir: parsed.outputDir } : {}),
     ...(parsed.livePatmatCli !== undefined
       ? { livePatmatCli: parsed.livePatmatCli }
+      : {}),
+    ...(parsed.livePatmatModel !== undefined
+      ? { livePatmatModel: parsed.livePatmatModel }
       : {}),
     liveNotify: parsed.liveNotify,
     requireLiveHerdr: parsed.requireLiveHerdr,
