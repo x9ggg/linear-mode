@@ -18,9 +18,7 @@ import type {
   SingleRoleName,
   ValidationIssue,
 } from "../domain/types.ts";
-import { isPlainRecord } from "../state/checkpoint.ts";
-
-export { isPlainRecord };
+import { isPlainRecord } from "../domain/guards.ts";
 
 const SINGLE_ROLES: readonly SingleRoleName[] = [
   "Coordinator",
