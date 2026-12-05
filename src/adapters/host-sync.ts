@@ -6,6 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { parseConfig, serializeCanonicalJson } from "../config/schema.ts";
 import {
   type AfkArgs,
   type HostAdapterFile,
@@ -18,9 +19,10 @@ import {
   type SyncedHostFile,
   type SyncHostAdaptersResult,
 } from "../domain/types.ts";
-import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
+import { isNonEmptyString } from "../ledger/ledger.ts";
 
 export {
+  serializeCanonicalJson,
   SUPPORTED_HOSTS,
   type HostAdapterFile,
   type HostArtifactFormat,
@@ -58,31 +60,6 @@ interface HostArtifactSpec {
 const SUPPORTED_HOST_MAP: ReadonlyMap<string, SupportedHost> = new Map(
   SUPPORTED_HOSTS.map((host) => [host, host]),
 );
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function canonicalizeJsonValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeJsonValue(item));
-  }
-  if (isPlainObject(value)) {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const entry = value[key];
-      if (entry !== undefined) {
-        sorted[key] = canonicalizeJsonValue(entry);
-      }
-    }
-    return sorted;
-  }
-  return value;
-}
-
-export function serializeCanonicalJson(value: unknown): string {
-  return `${JSON.stringify(canonicalizeJsonValue(value), null, 2)}\n`;
-}
 
 const HOST_ARTIFACT_SPECS: Readonly<Record<SupportedHost, HostArtifactSpec>> = {
   "claude-code": {
@@ -132,105 +109,15 @@ function normalizeTargetHosts(hosts: readonly string[]): readonly SupportedHost[
   return SUPPORTED_HOSTS.filter((host) => selected.has(host));
 }
 
-function isValidAfkArgs(value: unknown): boolean {
-  return (
-    value === "auto" ||
-    value === "inherit-parent" ||
-    (Array.isArray(value) && value.every((item) => isNonEmptyString(item)))
-  );
-}
-
-function isValidTier(value: unknown): boolean {
-  return (
-    isPlainObject(value) &&
-    isNonEmptyString(value.cli) &&
-    isNonEmptyString(value.model) &&
-    isNonEmptyString(value.reasoningBudget) &&
-    isValidAfkArgs(value.afkArgs)
-  );
-}
-
-function isValidRolePair(value: unknown): boolean {
-  return (
-    isPlainObject(value) &&
-    isValidTier(value.primary) &&
-    isValidTier(value.secondary)
-  );
-}
-
-function isValidPanelSeats(value: unknown): boolean {
-  return (
-    Array.isArray(value) &&
-    value.length > 0 &&
-    value.every(
-      (seat) =>
-        isPlainObject(seat) &&
-        isNonEmptyString(seat.seatId) &&
-        isValidRolePair(seat),
-    )
-  );
-}
-
-function isValidRoles(value: unknown): boolean {
-  return (
-    isPlainObject(value) &&
-    isValidRolePair(value.Coordinator) &&
-    isValidRolePair(value.Researcher) &&
-    isValidRolePair(value.Implementer) &&
-    isValidPanelSeats(value.Reviewer) &&
-    isValidPanelSeats(value.Verifier)
-  );
-}
-
-function isValidRedLine(value: unknown): boolean {
-  return (
-    isPlainObject(value) &&
-    isPlainObject(value.categoryRules) &&
-    Array.isArray(value.absoluteProtectedPaths) &&
-    value.absoluteProtectedPaths.every((entry) => isNonEmptyString(entry)) &&
-    isPlainObject(value.customRules) &&
-    typeof value.blockWorkflowChanges === "boolean"
-  );
-}
-
-function isValidExecution(value: unknown): boolean {
-  if (value === undefined) {
-    return true;
-  }
-  if (!isPlainObject(value)) {
-    return false;
-  }
-  const validMax =
-    value.maxParallelTickets === undefined ||
-    isPositiveSafeInt(value.maxParallelTickets);
-  const validSerialize =
-    value.serializeVerification === undefined ||
-    typeof value.serializeVerification === "boolean";
-  return validMax && validSerialize;
-}
-
-function isValidConfigMetadata(raw: Record<string, unknown>): boolean {
-  return (
-    isPlainObject(raw.modelAliases) &&
-    isPlainObject(raw.cliDefaultModels) &&
-    isValidExecution(raw.execution)
-  );
-}
-
 function validateConfigInput(config: LinearModeConfig): LinearModeConfig {
-  const raw: unknown = config;
-  if (
-    !isPlainObject(raw) ||
-    raw.schemaVersion !== 1 ||
-    !isValidRoles(raw.roles) ||
-    !isValidRedLine(raw.redLine) ||
-    !isValidConfigMetadata(raw)
-  ) {
-    throw new HostSyncValidationError(
-      "Invalid Linear Mode config: expected schemaVersion 1 with valid roles, redLine, model maps, and optional execution settings",
-    );
+  const parsed = parseConfig(config);
+  if (!parsed.ok) {
+    const details = parsed.errors
+      .map((issue) => `${issue.path}: ${issue.message}`)
+      .join("; ");
+    throw new HostSyncValidationError(`Invalid Linear Mode config: ${details}`);
   }
-  return config;
+  return parsed.value;
 }
 
 function formatAfkArgs(afkArgs: AfkArgs): string {

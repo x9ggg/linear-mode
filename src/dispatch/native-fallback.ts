@@ -25,6 +25,7 @@ export const NATIVE_HOST_KINDS = [
   "generic",
 ] as const;
 export type NativeHostKind = (typeof NATIVE_HOST_KINDS)[number];
+export type FallbackHostKind = NativeHostKind;
 
 export const CAPABILITY_KEYS = [
   "crossVendorBlindReview",
@@ -81,9 +82,18 @@ export interface TransportCapabilityMatrix {
   readonly worktreeIsolation: boolean;
 }
 
+export type CapabilityOverrides = Readonly<Partial<TransportCapabilityMatrix>>;
+
+export interface TransportCapabilityContext {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly forcedMode?: TransportMode;
+  readonly explicitHost?: FallbackHostKind;
+  readonly capabilityOverrides?: CapabilityOverrides;
+}
+
 export interface BuildCapabilityMatrixInput {
   readonly transport: TransportModeDetection;
-  readonly overrides?: Readonly<Partial<TransportCapabilityMatrix>>;
+  readonly overrides?: CapabilityOverrides;
 }
 
 interface CapabilityMatrixDeclarationBase {
@@ -457,6 +467,28 @@ export function buildCapabilityMatrix(
   };
 }
 
+export function resolveCapabilityMatrixFromContext(
+  context: TransportCapabilityContext,
+  fallbackEnv?: Readonly<Record<string, string | undefined>>,
+): CapabilityMatrixDeclaration {
+  const env = context.env ?? fallbackEnv ?? {};
+  const transport = detectTransportMode({
+    env,
+    ...(context.forcedMode !== undefined
+      ? { forcedMode: context.forcedMode }
+      : {}),
+    ...(context.explicitHost !== undefined
+      ? { explicitHost: context.explicitHost }
+      : {}),
+  });
+  return buildCapabilityMatrix({
+    transport,
+    ...(context.capabilityOverrides !== undefined
+      ? { overrides: context.capabilityOverrides }
+      : {}),
+  });
+}
+
 export function evaluateAutoMergeEligibility(
   input: EvaluateAutoMergeEligibilityInput,
 ): AutoMergeEligibilityDecision {
@@ -488,6 +520,20 @@ export function evaluateAutoMergeEligibility(
         ? "All unattended auto-merge prerequisites are verified; full_auto landing is permitted."
         : "All auto-merge prerequisites are verified, but candidate_pr_only was explicitly requested.",
   };
+}
+
+export function getAutoMergeLockoutReason(
+  matrix: CapabilityMatrixDeclaration | undefined,
+  requestedMode: RequestedLandingMode,
+): string | undefined {
+  if (matrix === undefined) {
+    return undefined;
+  }
+  const eligibility = evaluateAutoMergeEligibility({
+    matrix,
+    requestedMode,
+  });
+  return eligibility.autoMergeLockedOut ? eligibility.reason : undefined;
 }
 
 function assertCandidatePrInput(pr: VerifiedCandidatePrInput): void {
