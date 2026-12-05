@@ -98,25 +98,24 @@ function requirePreflightStrings(
   return { ok: true, repoId, configPath, worktreeParentDir };
 }
 
-function parsePreflightArgs(
+function validatePreflightFlags(
   flags: ParsedFlags,
-  io: CliIo,
+  deps: CliPreflightDeps,
 ):
-  | { readonly ok: true; readonly args: PreflightParsedArgs }
+  | {
+      readonly ok: true;
+      readonly repoId: string;
+      readonly configPath: string;
+      readonly worktreeParentDir: string;
+      readonly worktreeParentProbe: PreflightWorktreeParentProbe;
+      readonly ackTimeoutMs: number;
+      readonly replyTimeoutMs: number;
+    }
   | { readonly ok: false; readonly error: string } {
   const req = requirePreflightStrings(flags);
   if (!req.ok) {
     return req;
   }
-  const parsedConfig = loadConfigFile(req.configPath);
-  if (!parsedConfig.ok) {
-    return {
-      ok: false,
-      error: `Invalid config file "${req.configPath}": ${JSON.stringify(parsedConfig.errors)}`,
-    };
-  }
-  const deps: CliPreflightDeps =
-    io.preflightDeps !== undefined ? io.preflightDeps : {};
   const worktreeProbe = resolveWorktreeParentProbe(flags, deps);
   if (!worktreeProbe.ok) {
     return worktreeProbe;
@@ -128,6 +127,36 @@ function parsePreflightArgs(
   );
   if (!timeouts.ok) {
     return timeouts;
+  }
+  return {
+    ok: true,
+    repoId: req.repoId,
+    configPath: req.configPath,
+    worktreeParentDir: req.worktreeParentDir,
+    worktreeParentProbe: worktreeProbe.probe,
+    ackTimeoutMs: timeouts.first,
+    replyTimeoutMs: timeouts.second,
+  };
+}
+
+function parsePreflightArgs(
+  flags: ParsedFlags,
+  io: CliIo,
+):
+  | { readonly ok: true; readonly args: PreflightParsedArgs }
+  | { readonly ok: false; readonly error: string } {
+  const deps: CliPreflightDeps =
+    io.preflightDeps !== undefined ? io.preflightDeps : {};
+  const validated = validatePreflightFlags(flags, deps);
+  if (!validated.ok) {
+    return validated;
+  }
+  const parsedConfig = loadConfigFile(validated.configPath);
+  if (!parsedConfig.ok) {
+    return {
+      ok: false,
+      error: `Invalid config file "${validated.configPath}": ${JSON.stringify(parsedConfig.errors)}`,
+    };
   }
   const cliTransport =
     deps.cliTransport !== undefined
@@ -141,14 +170,14 @@ function parsePreflightArgs(
   return {
     ok: true,
     args: {
-      repoId: req.repoId,
+      repoId: validated.repoId,
       config: parsedConfig.value,
-      worktreeParentDir: req.worktreeParentDir,
-      worktreeParentProbe: worktreeProbe.probe,
+      worktreeParentDir: validated.worktreeParentDir,
+      worktreeParentProbe: validated.worktreeParentProbe,
       repoDir: repoDirFlag !== undefined ? repoDirFlag : resolveCwd(io),
       baseBranch: baseBranchFlag !== undefined ? baseBranchFlag : "main",
-      ackTimeoutMs: timeouts.first,
-      replyTimeoutMs: timeouts.second,
+      ackTimeoutMs: validated.ackTimeoutMs,
+      replyTimeoutMs: validated.replyTimeoutMs,
       deps,
       cliTransport,
     },

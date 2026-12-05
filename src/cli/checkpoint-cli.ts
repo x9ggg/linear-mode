@@ -67,15 +67,52 @@ function formatCheckpointOutput(cp: RunCheckpoint, asJson: boolean): string {
   return `Checkpoint: run=${cp.runId} status=${cp.status} epoch=${cp.leaseEpoch} holder=${cp.coordinator.holderId} (${cp.coordinator.tier})`;
 }
 
-function executeCheckpointAction(
-  action: CheckpointAction,
-  store: CheckpointStore,
+type CheckpointCommand =
+  | { readonly action: "inspect" }
+  | {
+      readonly action: "init";
+      readonly holderId: string;
+      readonly tier: ModelTierLevel;
+    }
+  | {
+      readonly action: "bump-epoch";
+      readonly holderId: string;
+      readonly tier: ModelTierLevel;
+      readonly expectedCurrentEpoch?: number;
+    };
+
+function parseBumpEpochCommand(
+  holderId: string,
+  tier: ModelTierLevel,
   flags: ParsedFlags,
 ):
-  | { readonly ok: true; readonly checkpoint: RunCheckpoint }
+  | { readonly ok: true; readonly command: CheckpointCommand }
+  | { readonly ok: false; readonly error: string } {
+  const epochRes = parseOptionalExpectedEpoch(flags);
+  if (!epochRes.ok) {
+    return epochRes;
+  }
+  return {
+    ok: true,
+    command: {
+      action: "bump-epoch",
+      holderId,
+      tier,
+      ...(epochRes.expectedCurrentEpoch !== undefined
+        ? { expectedCurrentEpoch: epochRes.expectedCurrentEpoch }
+        : {}),
+    },
+  };
+}
+
+function parseCheckpointCommand(
+  action: CheckpointAction,
+  flags: ParsedFlags,
+):
+  | { readonly ok: true; readonly command: CheckpointCommand }
   | { readonly ok: false; readonly error: string } {
   if (action === "inspect") {
-    return { ok: true, checkpoint: loadCheckpoint(store) };
+    return { ok: true, command: { action: "inspect" } };
   }
   const holderId = flags.values.get("--holder");
   if (!isNonEmptyString(holderId)) {
@@ -94,26 +131,45 @@ function executeCheckpointAction(
   if (action === "init") {
     return {
       ok: true,
-      checkpoint: initCheckpoint(store, { holderId, tier: tierRes.tier }),
+      command: { action: "init", holderId, tier: tierRes.tier },
     };
   }
-  const epochRes = parseOptionalExpectedEpoch(flags);
-  if (!epochRes.ok) {
-    return epochRes;
-  }
-  return {
-    ok: true,
-    checkpoint: bumpLeaseEpoch(store, {
-      nextHolderId: holderId,
-      tier: tierRes.tier,
-      ...(epochRes.expectedCurrentEpoch !== undefined
-        ? { expectedCurrentEpoch: epochRes.expectedCurrentEpoch }
-        : {}),
-    }),
-  };
+  return parseBumpEpochCommand(holderId, tierRes.tier, flags);
 }
 
-export function handleCheckpoint(flags: ParsedFlags, io: CliIo): CliResult {
+function executeCheckpointCommand(
+  command: CheckpointCommand,
+  store: CheckpointStore,
+): RunCheckpoint {
+  if (command.action === "inspect") {
+    return loadCheckpoint(store);
+  }
+  if (command.action === "init") {
+    return initCheckpoint(store, {
+      holderId: command.holderId,
+      tier: command.tier,
+    });
+  }
+  return bumpLeaseEpoch(store, {
+    nextHolderId: command.holderId,
+    tier: command.tier,
+    ...(command.expectedCurrentEpoch !== undefined
+      ? { expectedCurrentEpoch: command.expectedCurrentEpoch }
+      : {}),
+  });
+}
+
+function requireCheckpointHeader(
+  flags: ParsedFlags,
+  io: CliIo,
+):
+  | {
+      readonly ok: true;
+      readonly stateRoot: string;
+      readonly runId: string;
+      readonly action: CheckpointAction;
+    }
+  | { readonly ok: false; readonly error: string } {
   const stateRoot = resolveStateRootFlag(flags, io);
   const runId = flags.values.get("--run-id");
   const actionRaw = flags.values.get("--action");
@@ -124,25 +180,41 @@ export function handleCheckpoint(flags: ParsedFlags, io: CliIo): CliResult {
     !isNonEmptyString(runId) ||
     action === undefined
   ) {
-    io.stderr(
-      "checkpoint requires --state-root <dir> (or LINEAR_MODE_STATE_DIR), --run-id <id>, and --action init|inspect|bump-epoch\n",
-    );
+    return {
+      ok: false,
+      error:
+        "checkpoint requires --state-root <dir> (or LINEAR_MODE_STATE_DIR), --run-id <id>, and --action init|inspect|bump-epoch",
+    };
+  }
+  return { ok: true, stateRoot, runId, action };
+}
+
+export function handleCheckpoint(flags: ParsedFlags, io: CliIo): CliResult {
+  const header = requireCheckpointHeader(flags, io);
+  if (!header.ok) {
+    io.stderr(`${header.error}\n`);
+    return { exitCode: 1, command: "checkpoint" };
+  }
+  const commandRes = parseCheckpointCommand(header.action, flags);
+  if (!commandRes.ok) {
+    io.stderr(`${commandRes.error}\n`);
     return { exitCode: 1, command: "checkpoint" };
   }
   try {
-    const paths = resolveRunStatePaths({ runId, stateRoot });
+    const paths = resolveRunStatePaths({
+      runId: header.runId,
+      stateRoot: header.stateRoot,
+    });
     const store = createCheckpointStore({ paths });
-    const result = executeCheckpointAction(action, store, flags);
-    if (!result.ok) {
-      io.stderr(`${result.error}\n`);
-      return { exitCode: 1, command: "checkpoint" };
-    }
+    const checkpoint = executeCheckpointCommand(commandRes.command, store);
     io.stdout(
-      `${formatCheckpointOutput(result.checkpoint, flags.booleans.has("--json"))}\n`,
+      `${formatCheckpointOutput(checkpoint, flags.booleans.has("--json"))}\n`,
     );
     return { exitCode: 0, command: "checkpoint" };
   } catch (error) {
-    io.stderr(`Checkpoint ${action} failed: ${formatUnknownError(error)}\n`);
+    io.stderr(
+      `Checkpoint ${header.action} failed: ${formatUnknownError(error)}\n`,
+    );
     return { exitCode: 1, command: "checkpoint" };
   }
 }
