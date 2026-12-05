@@ -30,7 +30,7 @@ import {
   type LiveCommandResult,
   type LiveCommandRunner,
 } from "../src/adapters/live-cli.ts";
-import { type CliIo, runCli } from "../src/cli.ts";
+import { type CliIo, formatCliHelp, runCli } from "../src/cli.ts";
 import {
   buildDefaultConfigFromClis,
   DEFAULT_RED_LINE_POLICY,
@@ -50,10 +50,11 @@ import {
 import {
   createCheckpointStore,
   initCheckpoint,
+  isPlainRecord,
 } from "../src/state/checkpoint.ts";
 import { executeIdempotentWrite } from "../src/state/intents.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
-import { createTempGitRepo } from "./helpers/fakes.ts";
+import { createFakeCliProbe, createTempGitRepo } from "./helpers/fakes.ts";
 
 const SHA_BASE = "1111111111111111111111111111111111111111";
 const SHA_HEAD = "2222222222222222222222222222222222222222";
@@ -136,11 +137,91 @@ function extractUntilFlagValues(args: readonly string[]): readonly string[] {
   );
   const values: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "--until" && args[i + 1] !== undefined) {
-      values.push(args[i + 1]!);
+    const next = args[i + 1];
+    if (args[i] === "--until" && next !== undefined) {
+      values.push(next);
     }
   }
   return values;
+}
+
+function parseJsonRecord(raw: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw);
+  if (!isPlainRecord(parsed)) {
+    throw new Error("Expected JSON object");
+  }
+  return parsed;
+}
+
+function getRecordField(
+  record: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> {
+  const value = record[key];
+  if (!isPlainRecord(value)) {
+    throw new Error(`Expected object property "${key}"`);
+  }
+  return value;
+}
+
+function getRecordArrayField(
+  record: Record<string, unknown>,
+  key: string,
+): readonly Record<string, unknown>[] {
+  const value = record[key];
+  if (!Array.isArray(value)) {
+    throw new Error(`Expected array property "${key}"`);
+  }
+  const items: Record<string, unknown>[] = [];
+  for (const entry of value) {
+    if (!isPlainRecord(entry)) {
+      throw new Error(`Expected object item in "${key}"`);
+    }
+    items.push(entry);
+  }
+  return items;
+}
+
+function getStringArrayField(
+  record: Record<string, unknown>,
+  key: string,
+): readonly string[] {
+  const value = record[key];
+  if (!Array.isArray(value)) {
+    throw new Error(`Expected array property "${key}"`);
+  }
+  const items: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      throw new Error(`Expected string item in "${key}"`);
+    }
+    items.push(entry);
+  }
+  return items;
+}
+
+function getStringField(record: Record<string, unknown>, key: string): string {
+  const value = record[key];
+  if (typeof value !== "string") {
+    throw new Error(`Expected string property "${key}"`);
+  }
+  return value;
+}
+
+function getNumberField(record: Record<string, unknown>, key: string): number {
+  const value = record[key];
+  if (typeof value !== "number") {
+    throw new Error(`Expected number property "${key}"`);
+  }
+  return value;
+}
+
+function getBooleanField(record: Record<string, unknown>, key: string): boolean {
+  const value = record[key];
+  if (typeof value !== "boolean") {
+    throw new Error(`Expected boolean property "${key}"`);
+  }
+  return value;
 }
 
 function writeSkillStub(skillsRoot: string, skillName: string, version = "1.0.0"): void {
@@ -388,6 +469,15 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
       if (endpoint === "repos/acme/unprotected/branches/main/protection") {
         return failCmd("gh: Branch not protected (HTTP 404)");
       }
+      if (endpoint === "repos/acme/unprotected") {
+        return okCmd(JSON.stringify({ allow_squash_merge: true }));
+      }
+      if (endpoint === "repos/acme/unprotected-nosquash/branches/main/protection") {
+        return failCmd("gh: Branch not protected (HTTP 404)");
+      }
+      if (endpoint === "repos/acme/unprotected-nosquash") {
+        return okCmd(JSON.stringify({ allow_squash_merge: false }));
+      }
       if (endpoint === "repos/acme/unauth/branches/main/protection") {
         return failCmd("gh: Bad credentials (HTTP 401)");
       }
@@ -411,6 +501,12 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
       }
       if (endpoint === "repos/acme/repo-500") {
         return failCmd("HTTP 500 internal error");
+      }
+      if (endpoint === "repos/acme/repo-bad-json/branches/main/protection") {
+        return failCmd("gh: Branch not protected (HTTP 404)");
+      }
+      if (endpoint === "repos/acme/repo-bad-json") {
+        return okCmd("{not-json");
       }
       if (endpoint === "repos/acme/repo-no-bool/branches/main/protection") {
         return okCmd(JSON.stringify({}));
@@ -444,24 +540,61 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.equal(inlinePolicy?.requiredApprovals, 0);
     assert.equal(calls.length - inlineCountBefore, 1);
 
-    // Non-auth repo error / missing boolean falls back cleanly to allowSquashMerge: true
-    const fallback500 = await createGhBranchProtectionProbe(
-      "acme/repo-500",
-      runner,
-    ).getBranchProtection("acme/repo-500", "main");
-    assert.equal(fallback500?.allowSquashMerge, true);
-    const fallbackNoBool = await createGhBranchProtectionProbe(
-      "acme/repo-no-bool",
-      runner,
-    ).getBranchProtection("acme/repo-no-bool", "main");
-    assert.equal(fallbackNoBool?.allowSquashMerge, true);
-
-    // 404 unprotected returns undefined gracefully
+    // Unprotected 404 STILL queries repos/<repo> to inspect allow_squash_merge
     const unprotected = await createGhBranchProtectionProbe(
       "acme/unprotected",
       runner,
     ).getBranchProtection("acme/unprotected", "main");
-    assert.equal(unprotected, undefined);
+    assert.deepEqual(unprotected, {
+      requiredApprovals: 0,
+      allowSquashMerge: true,
+    });
+
+    const unprotectedNoSquash = await createGhBranchProtectionProbe(
+      "acme/unprotected-nosquash",
+      runner,
+      { hasDedicatedApprovalBot: true },
+    ).getBranchProtection("acme/unprotected-nosquash", "main");
+    assert.deepEqual(unprotectedNoSquash, {
+      requiredApprovals: 0,
+      allowSquashMerge: false,
+      hasDedicatedApprovalBot: true,
+    });
+
+    // Non-auth repo error, invalid JSON, and missing boolean allow_squash_merge MUST fail closed!
+    assert.throws(
+      () =>
+        createGhBranchProtectionProbe("acme/repo-500", runner).getBranchProtection(
+          "acme/repo-500",
+          "main",
+        ),
+      (err: unknown) =>
+        err instanceof GhBranchProtectionError &&
+        err.code === "command_failed" &&
+        err.finding.code === "remote_unreachable",
+    );
+    assert.throws(
+      () =>
+        createGhBranchProtectionProbe("acme/repo-bad-json", runner).getBranchProtection(
+          "acme/repo-bad-json",
+          "main",
+        ),
+      (err: unknown) =>
+        err instanceof GhBranchProtectionError &&
+        err.code === "invalid_response" &&
+        err.finding.code === "remote_unreachable",
+    );
+    assert.throws(
+      () =>
+        createGhBranchProtectionProbe("acme/repo-no-bool", runner).getBranchProtection(
+          "acme/repo-no-bool",
+          "main",
+        ),
+      (err: unknown) =>
+        err instanceof GhBranchProtectionError &&
+        err.code === "invalid_response" &&
+        err.finding.code === "remote_unreachable",
+    );
 
     // 401, 403, not-logged-in, and repo-endpoint 403 throw structured GhBranchProtectionError("auth_failed")
     for (const [slug, expectedStatus] of [
@@ -556,14 +689,16 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
         const untilStates = extractUntilFlagValues(args);
         assert.equal(args[2], "w1:p99");
         if (untilStates.includes("working")) {
-          assert.deepEqual(untilStates, ["working", "idle", "done", "blocked"]);
+          assert.deepEqual(untilStates, ["working", "done", "blocked"]);
           return okCmd("working\n");
         }
         assert.deepEqual(untilStates, ["done", "idle", "blocked"]);
         return okCmd(JSON.stringify({ result: { state: "done" } }));
       }
       if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
-        return okCmd(`Agent output:\n${lastPingToken}\n`);
+        return okCmd(
+          `[pat&mat from=coord subject="preflight-probe preflight-0-codex"]\nReply verbatim with ${lastPingToken} and perform zero file edits.\nAgent output:\n${lastPingToken}\n`,
+        );
       }
       if (cmd === "patmat" && args[0] === "dismiss") {
         return failCmd("creator pane mismatch");
@@ -779,6 +914,178 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     const repDirect = await jsonReplyTransport.waitForReply(dummyHandle, 200);
     assert.equal(repDirect.state, "done");
     assert.equal(repDirect.reply, "PONG:p2");
+
+    // (a) Failed patmat ask surfaces immediately instead of being silently ignored
+    const askFailTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "patmat" && args[0] === "ask") {
+        return failCmd("peer unreachable (GH_TOKEN=ghp_secret1234567890)");
+      }
+      return okCmd("ok");
+    });
+    assert.throws(
+      () => askFailTransport.sendProbePing(dummyHandle, "PONG:p2"),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("patmat ask failed") &&
+        !err.message.includes("ghp_secret1234567890"),
+    );
+
+    // (b) Idle pane with no ACK NEVER satisfies waitForAck (ACK_WAIT_STATES excludes "idle" and rejects idle/unknown)
+    let ackWaitSawIdle = false;
+    const idleNoAckTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+        ackWaitSawIdle = extractUntilFlagValues(args).includes("idle");
+        return okCmd(JSON.stringify({ state: "idle" }));
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+        return okCmd("$ \n");
+      }
+      return okCmd("");
+    });
+    const idleAck = await idleNoAckTransport.waitForAck(dummyHandle, 200);
+    assert.equal(ackWaitSawIdle, false);
+    assert.equal(idleAck.state, "idle");
+    assert.equal(idleAck.acked, false);
+    assert.equal(idleAck.timedOut, false);
+
+    // (c) Pane scrollback echoing only the injected prompt instruction (single-line or wrapped) MUST NOT pass waitForReply or runPreflight
+    for (const echoedScrollback of [
+      "Reply verbatim with PONG:p2 and perform zero file edits.\n",
+      `[pat&mat from=coord subject="preflight-probe p2"]\n> Reply verbatim with PONG:p2 and perform zero file edits.\n`,
+      "\u001b[32m> Reply verbatim with\nPONG:p2\nand perform zero file edits.\u001b[0m\n",
+      "Welcome to agent\n$ \n",
+    ]) {
+      const echoTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+        if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+          return okCmd(JSON.stringify({ state: "idle" }));
+        }
+        if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+          return okCmd(echoedScrollback);
+        }
+        return okCmd("");
+      });
+      const echoReply = await echoTransport.waitForReply(dummyHandle, 200);
+      assert.equal(echoReply.state, "idle");
+      assert.equal(echoReply.reply, undefined);
+    }
+
+    // Spoofed structured reply echoing only the prompt instruction is stripped; non-terminal state "working" rejected
+    const spoofedStructured = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "agent") {
+        return okCmd(
+          JSON.stringify({
+            state: "done",
+            reply: "Reply verbatim with PONG:p2 and perform zero file edits.",
+          }),
+        );
+      }
+      return okCmd("");
+    }).waitForReply(dummyHandle, 200);
+    assert.equal(spoofedStructured.reply, undefined);
+
+    const nonTerminalReply = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "agent") {
+        return okCmd(JSON.stringify({ state: "working" }));
+      }
+      return okCmd("");
+    }).waitForReply(dummyHandle, 200);
+    assert.equal(nonTerminalReply.state, "unknown");
+    assert.equal(nonTerminalReply.reply, undefined);
+
+    // End-to-end runPreflight rejects prompt-echo-only scrollback as invalid_reply AND surfaces patmat ask failures with cleanup
+    const wtDir2 = createTempDir("linear-hp-spoof-");
+    try {
+      let spoofToken = "";
+      const spoofRunner: LiveCommandRunner = (cmd, args, opts) => {
+        if (cmd === "herdr" && args[0] === "status") return okCmd("running");
+        if (cmd === "patmat" && args[0] === "who") return okCmd("[]");
+        if (cmd === "patmat" && args[0] === "spawn") {
+          return okCmd(JSON.stringify({ full_name: "preflight-0-codex", pane_id: "w8:p8" }));
+        }
+        if (cmd === "patmat" && args[0] === "ask") {
+          const match = /PONG:[^\s]+/.exec(opts?.input ?? "");
+          spoofToken = match !== null ? match[0] : "";
+          return okCmd("ask-ok");
+        }
+        if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+          const untilStates = extractUntilFlagValues(args);
+          return okCmd(
+            JSON.stringify({ state: untilStates.includes("working") ? "working" : "idle" }),
+          );
+        }
+        if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+          return okCmd(`Reply verbatim with ${spoofToken} and perform zero file edits.\n`);
+        }
+        if (cmd === "patmat" && args[0] === "dismiss") return okCmd("ok");
+        return okCmd("");
+      };
+      const spoofReport = await runPreflight({
+        repoId: "acme/app",
+        baseBranch: "main",
+        config,
+        worktreeParentDir: wtDir2,
+        timeouts: { ackTimeoutMs: 2000, replyTimeoutMs: 2000 },
+        repoProbe: {
+          inspectRemote: () => ({
+            ok: true,
+            isEmpty: false,
+            branches: ["main"],
+            baseBranchSha: SHA_BASE,
+          }),
+        },
+        branchProtectionProbe: { getBranchProtection: () => undefined },
+        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
+        skillProbe: { check: () => ({ found: true, version: "1.0" }) },
+        worktreeParentProbe: createFsWorktreeParentProbe([wtDir2]),
+        cliTransport: createHerdrPatmatPreflightTransport({}, spoofRunner),
+      });
+      assert.equal(spoofReport.status, "blocked");
+      assert.ok(spoofReport.cliProbes.every((p) => p.status === "invalid_reply"));
+
+      let cleanedUpAfterAskFail = false;
+      const askFailPreflightRunner: LiveCommandRunner = (cmd, args) => {
+        if (cmd === "herdr" && args[0] === "status") return okCmd("running");
+        if (cmd === "patmat" && args[0] === "who") return okCmd("[]");
+        if (cmd === "patmat" && args[0] === "spawn") {
+          return okCmd(JSON.stringify({ full_name: "preflight-0-codex", pane_id: "w8:p9" }));
+        }
+        if (cmd === "patmat" && args[0] === "ask") {
+          return failCmd("ask delivery refused");
+        }
+        if (cmd === "patmat" && args[0] === "dismiss") {
+          cleanedUpAfterAskFail = true;
+          return okCmd("dismissed");
+        }
+        return okCmd("");
+      };
+      await assert.rejects(
+        () =>
+          runPreflight({
+            repoId: "acme/app",
+            baseBranch: "main",
+            config,
+            worktreeParentDir: wtDir2,
+            timeouts: { ackTimeoutMs: 2000, replyTimeoutMs: 2000 },
+            repoProbe: {
+              inspectRemote: () => ({
+                ok: true,
+                isEmpty: false,
+                branches: ["main"],
+                baseBranchSha: SHA_BASE,
+              }),
+            },
+            branchProtectionProbe: { getBranchProtection: () => undefined },
+            credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
+            skillProbe: { check: () => ({ found: true, version: "1.0" }) },
+            worktreeParentProbe: createFsWorktreeParentProbe([wtDir2]),
+            cliTransport: createHerdrPatmatPreflightTransport({}, askFailPreflightRunner),
+          }),
+        /patmat ask failed/,
+      );
+      assert.equal(cleanedUpAfterAskFail, true);
+    } finally {
+      rmSync(wtDir2, { recursive: true, force: true });
+    }
   });
 
   it("resolves paneId via fresh post-spawn patmat who --json and detects herdr --until wait timeouts accurately", async () => {
@@ -955,7 +1262,14 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     let mergeBehavior: "merged" | "queued_stdout" | "queued_status" | "fail" | "no_sha" =
       "merged";
     let statusOverride: Record<string, unknown> | undefined;
-    let graphqlQueueEntry: Record<string, unknown> | null | "fail" | "bad_json" = null;
+    let graphqlQueueEntry:
+      | Record<string, unknown>
+      | null
+      | "fail"
+      | "bad_json"
+      | "gql_errors"
+      | "missing_pr"
+      | "bad_entry" = null;
     let graphqlCalls = 0;
 
     const runner: LiveCommandRunner = (cmd, args) => {
@@ -1022,6 +1336,25 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
           }
           if (graphqlQueueEntry === "bad_json") {
             return okCmd("{not-json");
+          }
+          if (graphqlQueueEntry === "gql_errors") {
+            return okCmd(JSON.stringify({ errors: [{ message: "rate limited" }] }));
+          }
+          if (graphqlQueueEntry === "missing_pr") {
+            return okCmd(JSON.stringify({ data: { repository: {} } }));
+          }
+          if (graphqlQueueEntry === "bad_entry") {
+            return okCmd(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      mergeQueueEntry: "not-an-object",
+                    },
+                  },
+                },
+              }),
+            );
           }
           const entry =
             mergeBehavior === "queued_status"
@@ -1205,11 +1538,20 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.equal(dequeuedMq?.state, "DEQUEUED");
     assert.equal(dequeuedMq?.dequeueReason, "Merge Queue entry state: UNMERGEABLE");
 
-    // GraphQL failure or malformed JSON degrades gracefully to OPEN
-    graphqlQueueEntry = "fail";
-    assert.equal((await adapter.getMergeStatus(42))?.state, "OPEN");
-    graphqlQueueEntry = "bad_json";
-    assert.equal((await adapter.getMergeStatus(42))?.state, "OPEN");
+    // GraphQL failure, invalid JSON, GraphQL errors, missing pullRequest, or malformed entry MUST fail closed (throw!)
+    for (const mode of [
+      "fail",
+      "bad_json",
+      "gql_errors",
+      "missing_pr",
+      "bad_entry",
+    ] as const) {
+      graphqlQueueEntry = mode;
+      await assert.rejects(
+        async () => await adapter.getMergeStatus(42),
+        /gh api graphql/,
+      );
+    }
     graphqlQueueEntry = null;
 
     // Missing both repoId and PR url skips GraphQL lookup gracefully
@@ -1254,7 +1596,7 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     };
     assert.equal((await adapter.getMergeStatus(42))?.state, "OPEN");
 
-    // Injected branchProtectionProbe with dedicated bot
+    // Injected branchProtectionProbe with dedicated bot & omitted trustedCheckSources fails closed (all checks untrusted!)
     const botAdapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
       repoId: "acme/repo",
       hasDedicatedApproverBot: true,
@@ -1268,7 +1610,84 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     statusOverride = undefined;
     mergeBehavior = "merged";
     const botSnap = await botAdapter.getPullRequest(42);
-    assert.equal(botSnap?.branchProtection?.hasDedicatedApproverBot, true);
+    if (botSnap === undefined) {
+      throw new Error("Expected PullRequestSnapshot for botAdapter PR #42");
+    }
+    assert.equal(botSnap.branchProtection?.hasDedicatedApproverBot, true);
+    assert.ok(botSnap.checks.length > 0);
+    assert.ok(botSnap.checks.every((check) => check.trustedSource === false));
+
+    // Injected branchProtectionProbe returning undefined -> branchProtection omitted; PR without url/repoId skips probe
+    const undefProbeAdapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
+      repoId: "acme/repo",
+      branchProtectionProbe: {
+        getBranchProtection: () => undefined,
+      },
+    });
+    const undefBpSnap = await undefProbeAdapter.getPullRequest(42);
+    assert.equal(undefBpSnap?.branchProtection, undefined);
+
+    statusOverride = {
+      number: 42,
+      headRefName: "feat/t-1",
+      headRefOid: SHA_HEAD,
+      baseRefName: "main",
+      baseRefOid: SHA_BASE,
+      state: "OPEN",
+      mergeable: true,
+      statusCheckRollup: [],
+    };
+    const noRepoBpSnap = await createGhMergeGateRemoteAdapter(
+      "/tmp/repo",
+      runner,
+    ).getPullRequest(42);
+    assert.equal(noRepoBpSnap?.branchProtection, undefined);
+    statusOverride = undefined;
+
+    // Empty trustedCheckSources also fails closed and causes executeMergeGate to reject with ci_untrusted_source
+    const emptyTrustAdapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
+      repoId: "acme/repo",
+      trustedCheckSources: [],
+      branchProtectionProbe: {
+        getBranchProtection: () => ({
+          requiredApprovals: 0,
+          allowSquashMerge: true,
+        }),
+      },
+    });
+    const trustStateRoot = createTempDir("linear-gh-untrusted-");
+    try {
+      const { store } = seedPassingRunLedger({
+        stateRoot: trustStateRoot,
+        runId: "run-gh-untrusted",
+        headSha: SHA_HEAD,
+      });
+      const untrustedBlocked = await executeMergeGate({
+        store,
+        expectedEpoch: 1,
+        prNumber: 42,
+        candidate: {
+          runId: "run-gh-untrusted",
+          ticketId: "T-1",
+          round: 1,
+          expectedHeadSha: SHA_HEAD,
+          expectedBaseBranch: "main",
+          expectedBaseRefOid: SHA_BASE,
+        },
+        ci: { mode: "required_checks", requiredChecks: ["ci/test"] },
+        redLine: {
+          policy: DEFAULT_RED_LINE_POLICY,
+          changeset: [{ path: "src/app.ts", status: "modified" }],
+        },
+        remote: emptyTrustAdapter,
+      });
+      assert.equal(untrustedBlocked.status, "rejected");
+      if (untrustedBlocked.status === "rejected") {
+        assert.equal(untrustedBlocked.code, "ci_untrusted_source");
+      }
+    } finally {
+      rmSync(trustStateRoot, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1290,12 +1709,9 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         cap.io,
       );
       assert.equal(res.exitCode, 0);
-      const parsed = JSON.parse(cap.getStdout()) as {
-        runId: string;
-        leaseEpoch: number;
-      };
-      assert.equal(parsed.runId, "run-env-fix");
-      assert.equal(parsed.leaseEpoch, 1);
+      const parsed = parseJsonRecord(cap.getStdout());
+      assert.equal(getStringField(parsed, "runId"), "run-env-fix");
+      assert.equal(getNumberField(parsed, "leaseEpoch"), 1);
 
       // Real bin/linear-mode.ts subprocess honors LINEAR_MODE_STATE_DIR without --state-root
       const binOut = execFileSync(
@@ -1314,12 +1730,9 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           env: { ...process.env, LINEAR_MODE_STATE_DIR: stateRoot },
         },
       );
-      const binParsed = JSON.parse(binOut) as {
-        runId: string;
-        leaseEpoch: number;
-      };
-      assert.equal(binParsed.runId, "run-env-fix");
-      assert.equal(binParsed.leaseEpoch, 1);
+      const binParsed = parseJsonRecord(binOut);
+      assert.equal(getStringField(binParsed, "runId"), "run-env-fix");
+      assert.equal(getNumberField(binParsed, "leaseEpoch"), 1);
     } finally {
       if (prevEnv === undefined) {
         delete process.env.LINEAR_MODE_STATE_DIR;
@@ -1368,10 +1781,24 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       );
 
       let pingToken = "";
-      let bpMode: "unprotected" | "approvals" | "auth_error" = "unprotected";
+      let bpMode:
+        | "unprotected"
+        | "unprotected_no_squash"
+        | "approvals"
+        | "auth_error" = "unprotected";
       const fakeLiveRunner: LiveCommandRunner = (cmd, args, opts) => {
         if (cmd === "gh" && args[0] === "api") {
+          const endpoint = args[1] ?? "";
           if (bpMode === "unprotected") {
+            if (endpoint === "repos/acme/app") {
+              return okCmd(JSON.stringify({ allow_squash_merge: true }));
+            }
+            return failCmd("gh: Branch not protected (HTTP 404)");
+          }
+          if (bpMode === "unprotected_no_squash") {
+            if (endpoint === "repos/acme/app") {
+              return okCmd(JSON.stringify({ allow_squash_merge: false }));
+            }
             return failCmd("gh: Branch not protected (HTTP 404)");
           }
           if (bpMode === "approvals") {
@@ -1445,12 +1872,44 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         readyCap.io,
       );
       assert.equal(readyRes.exitCode, 0);
-      const readyReport = JSON.parse(readyCap.getStdout()) as {
-        status: string;
-        canRunFullAuto: boolean;
-      };
-      assert.equal(readyReport.status, "ready");
-      assert.equal(readyReport.canRunFullAuto, true);
+      const readyReport = parseJsonRecord(readyCap.getStdout());
+      assert.equal(getStringField(readyReport, "status"), "ready");
+      assert.equal(getBooleanField(readyReport, "canRunFullAuto"), true);
+
+      // 1b. Unprotected branch with allow_squash_merge: false -> degraded (branch_protection_squash_disabled)
+      bpMode = "unprotected_no_squash";
+      const noSquashCap = createCapturedIo({
+        cwd: tempDir,
+        env: { GH_TOKEN: "ghp_livepreflighttoken123456" },
+        liveCommandRunner: fakeLiveRunner,
+      });
+      const noSquashRes = await runCli(
+        [
+          "preflight",
+          "--repo-dir",
+          gitRepo.workDir,
+          "--repo-id",
+          "acme/app",
+          "--config",
+          configPath,
+          "--worktree-parent",
+          worktreeParent,
+          "--trusted-parent",
+          worktreeParent,
+          "--json",
+        ],
+        noSquashCap.io,
+      );
+      assert.equal(noSquashRes.exitCode, 0);
+      const noSquashReport = parseJsonRecord(noSquashCap.getStdout());
+      assert.equal(getStringField(noSquashReport, "status"), "degraded");
+      assert.equal(getBooleanField(noSquashReport, "canRunFullAuto"), false);
+      assert.equal(getBooleanField(noSquashReport, "canRunCandidatePrOnly"), true);
+      assert.ok(
+        getRecordArrayField(noSquashReport, "findings").some(
+          (f) => getStringField(f, "code") === "branch_protection_squash_disabled",
+        ),
+      );
 
       // 2. Protected branch requiring external approvals -> degraded (candidate-PR-only)
       bpMode = "approvals";
@@ -1477,18 +1936,15 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         degCap.io,
       );
       assert.equal(degRes.exitCode, 0);
-      const degReport = JSON.parse(degCap.getStdout()) as {
-        status: string;
-        canRunFullAuto: boolean;
-        canRunCandidatePrOnly: boolean;
-        findings: readonly { code: string }[];
-      };
-      assert.equal(degReport.status, "degraded");
-      assert.equal(degReport.canRunFullAuto, false);
-      assert.equal(degReport.canRunCandidatePrOnly, true);
+      const degReport = parseJsonRecord(degCap.getStdout());
+      assert.equal(getStringField(degReport, "status"), "degraded");
+      assert.equal(getBooleanField(degReport, "canRunFullAuto"), false);
+      assert.equal(getBooleanField(degReport, "canRunCandidatePrOnly"), true);
       assert.ok(
-        degReport.findings.some(
-          (f) => f.code === "branch_protection_requires_external_approval",
+        getRecordArrayField(degReport, "findings").some(
+          (f) =>
+            getStringField(f, "code") ===
+            "branch_protection_requires_external_approval",
         ),
       );
 
@@ -1517,13 +1973,12 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         authCap.io,
       );
       assert.equal(authRes.exitCode, 1);
-      const authReport = JSON.parse(authCap.getStdout()) as {
-        status: string;
-        findings: readonly { code: string }[];
-      };
-      assert.equal(authReport.status, "blocked");
+      const authReport = parseJsonRecord(authCap.getStdout());
+      assert.equal(getStringField(authReport, "status"), "blocked");
       assert.ok(
-        authReport.findings.some((f) => f.code === "missing_credential"),
+        getRecordArrayField(authReport, "findings").some(
+          (f) => getStringField(f, "code") === "missing_credential",
+        ),
       );
     } finally {
       gitRepo.cleanup();
@@ -1558,6 +2013,9 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       let pingToken = "";
       const liveRunner: LiveCommandRunner = (cmd, args, opts) => {
         if (cmd === "gh" && args[0] === "api") {
+          if (args[1] === "repos/acme/app") {
+            return okCmd(JSON.stringify({ allow_squash_merge: true }));
+          }
           return failCmd("gh: Branch not protected (HTTP 404)");
         }
         if (cmd === "herdr" && args[0] === "status") {
@@ -1614,13 +2072,12 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       });
       const missingRes = await runCli(basePreflightArgs, missingCap.io);
       assert.equal(missingRes.exitCode, 1);
-      const missingReport = JSON.parse(missingCap.getStdout()) as {
-        status: string;
-        findings: readonly { code: string }[];
-      };
-      assert.equal(missingReport.status, "blocked");
+      const missingReport = parseJsonRecord(missingCap.getStdout());
+      assert.equal(getStringField(missingReport, "status"), "blocked");
       assert.equal(
-        missingReport.findings.filter((f) => f.code === "missing_skill").length,
+        getRecordArrayField(missingReport, "findings").filter(
+          (f) => getStringField(f, "code") === "missing_skill",
+        ).length,
         6,
       );
 
@@ -1639,20 +2096,24 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       });
       const homeRes = await runCli(basePreflightArgs, homeCap.io);
       assert.equal(homeRes.exitCode, 0);
-      const homeReport = JSON.parse(homeCap.getStdout()) as {
-        status: string;
-        verifiedSkills: readonly { name: string; version: string; path?: string }[];
-      };
-      assert.equal(homeReport.status, "ready");
-      assert.equal(homeReport.verifiedSkills.length, 6);
+      const homeReport = parseJsonRecord(homeCap.getStdout());
+      const homeSkills = getRecordArrayField(homeReport, "verifiedSkills");
+      assert.equal(getStringField(homeReport, "status"), "ready");
+      assert.equal(homeSkills.length, 6);
       assert.ok(
-        homeReport.verifiedSkills.some(
-          (s) => s.name === "ub-mode" && s.path?.includes(".gemini"),
+        homeSkills.some(
+          (s) =>
+            getStringField(s, "name") === "ub-mode" &&
+            typeof s.path === "string" &&
+            s.path.includes(".gemini"),
         ),
       );
       assert.ok(
-        homeReport.verifiedSkills.some(
-          (s) => s.name === "handoff" && s.path?.includes(".claude"),
+        homeSkills.some(
+          (s) =>
+            getStringField(s, "name") === "handoff" &&
+            typeof s.path === "string" &&
+            s.path.includes(".claude"),
         ),
       );
 
@@ -1685,12 +2146,13 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         flagCap.io,
       );
       assert.equal(flagRes.exitCode, 0);
-      const flagReport = JSON.parse(flagCap.getStdout()) as {
-        status: string;
-        verifiedSkills: readonly { name: string; version: string }[];
-      };
-      assert.equal(flagReport.status, "ready");
-      assert.ok(flagReport.verifiedSkills.every((s) => s.version === "9.0.0"));
+      const flagReport = parseJsonRecord(flagCap.getStdout());
+      assert.equal(getStringField(flagReport, "status"), "ready");
+      assert.ok(
+        getRecordArrayField(flagReport, "verifiedSkills").every(
+          (s) => getStringField(s, "version") === "9.0.0",
+        ),
+      );
 
       // 4. LINEAR_MODE_SKILLS_DIRS env + EACCES skip in earlier search dir falls through cleanly
       const restrictedDir = join(tempDir, "restricted-skills");
@@ -1711,14 +2173,16 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         });
         const envRes = await runCli(basePreflightArgs, envCap.io);
         assert.equal(envRes.exitCode, 0);
-        const envReport = JSON.parse(envCap.getStdout()) as {
-          status: string;
-          verifiedSkills: readonly { name: string; version: string }[];
-        };
-        assert.equal(envReport.status, "ready");
+        const envReport = parseJsonRecord(envCap.getStdout());
+        assert.equal(getStringField(envReport, "status"), "ready");
         if (typeof process.getuid === "function" && process.getuid() !== 0) {
-          const tddSkill = envReport.verifiedSkills.find((s) => s.name === "tdd");
-          assert.equal(tddSkill?.version, "9.0.0");
+          const tddSkill = getRecordArrayField(envReport, "verifiedSkills").find(
+            (s) => getStringField(s, "name") === "tdd",
+          );
+          if (tddSkill === undefined) {
+            throw new Error("Expected verified tdd skill");
+          }
+          assert.equal(getStringField(tddSkill, "version"), "9.0.0");
         }
       } finally {
         chmodSync(restrictedSkillFile, 0o600);
@@ -1758,13 +2222,12 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       });
       const injectedRes = await runCli(basePreflightArgs, injectedCap.io);
       assert.equal(injectedRes.exitCode, 0);
-      const injectedReport = JSON.parse(injectedCap.getStdout()) as {
-        status: string;
-        verifiedSkills: readonly { version: string }[];
-      };
-      assert.equal(injectedReport.status, "ready");
+      const injectedReport = parseJsonRecord(injectedCap.getStdout());
+      assert.equal(getStringField(injectedReport, "status"), "ready");
       assert.ok(
-        injectedReport.verifiedSkills.every((s) => s.version === "injected-1.0"),
+        getRecordArrayField(injectedReport, "verifiedSkills").every(
+          (s) => getStringField(s, "version") === "injected-1.0",
+        ),
       );
     } finally {
       gitRepo.cleanup();
@@ -1825,11 +2288,33 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
               state: mergedFlag ? "MERGED" : "OPEN",
               mergeable: "MERGEABLE",
               mergeCommit: mergedFlag ? { oid: SHA_MERGED } : null,
-              statusCheckRollup: [{ name: "ci/test", conclusion: "SUCCESS" }],
+              statusCheckRollup: [
+                {
+                  name: "ci/test",
+                  conclusion: "SUCCESS",
+                  app: { slug: "github-actions" },
+                },
+              ],
             }),
           );
         }
         if (cmd === "gh" && args[0] === "api") {
+          if (args[1] === "graphql") {
+            return okCmd(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      mergeQueueEntry: null,
+                    },
+                  },
+                },
+              }),
+            );
+          }
+          if (args[1] === "repos/acme/repo") {
+            return okCmd(JSON.stringify({ allow_squash_merge: true }));
+          }
           return failCmd("HTTP 404");
         }
         if (cmd === "gh" && args[0] === "pr" && args[1] === "merge") {
@@ -1838,6 +2323,56 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         }
         return failCmd("unexpected");
       };
+
+      // 2a. Fail-closed: omitting --trusted-check-sources AND payload.trustedCheckSources rejects with ci_untrusted_source
+      const noTrustCap = createCapturedIo({
+        cwd: tempDir,
+        liveCommandRunner: ghRunner,
+      });
+      const noTrustRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          payloadPath,
+          "--state-root",
+          stateRoot,
+          "--repo-id",
+          "acme/repo",
+          "--execute",
+          "--json",
+        ],
+        noTrustCap.io,
+      );
+      assert.equal(noTrustRes.exitCode, 1);
+      const noTrustJson = parseJsonRecord(noTrustCap.getStdout());
+      const noTrustExec = getRecordField(noTrustJson, "execution");
+      assert.equal(getStringField(noTrustExec, "status"), "rejected");
+      assert.equal(getStringField(noTrustExec, "code"), "ci_untrusted_source");
+
+      // 2b. Empty --trusted-check-sources fails closed with exitCode 1
+      const emptyTrustFlagCap = createCapturedIo({
+        cwd: tempDir,
+        liveCommandRunner: ghRunner,
+      });
+      const emptyTrustFlagRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          payloadPath,
+          "--state-root",
+          stateRoot,
+          "--repo-id",
+          "acme/repo",
+          "--trusted-check-sources",
+          " , ",
+          "--execute",
+        ],
+        emptyTrustFlagCap.io,
+      );
+      assert.equal(emptyTrustFlagRes.exitCode, 1);
+      assert.ok(emptyTrustFlagCap.getStderr().includes("--trusted-check-sources"));
+
+      // 2c. Explicit --trusted-check-sources github-actions allows merge & reconciliation
       const execCap = createCapturedIo({
         cwd: tempDir,
         liveCommandRunner: ghRunner,
@@ -1851,21 +2386,64 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           stateRoot,
           "--repo-id",
           "acme/repo",
+          "--trusted-check-sources",
+          "github-actions",
           "--execute",
           "--json",
         ],
         execCap.io,
       );
       assert.equal(execRes.exitCode, 0);
-      const execJson = JSON.parse(execCap.getStdout()) as {
-        mode: string;
-        execution: { status: string };
-        reconciliation: { status: string; landedSha: string };
-      };
-      assert.equal(execJson.mode, "execute");
-      assert.equal(execJson.execution.status, "merge_submitted");
-      assert.equal(execJson.reconciliation.status, "merged");
-      assert.equal(execJson.reconciliation.landedSha, SHA_MERGED);
+      const execJson = parseJsonRecord(execCap.getStdout());
+      assert.equal(getStringField(execJson, "mode"), "execute");
+      assert.equal(
+        getStringField(getRecordField(execJson, "execution"), "status"),
+        "merge_submitted",
+      );
+      const execRec = getRecordField(execJson, "reconciliation");
+      assert.equal(getStringField(execRec, "status"), "merged");
+      assert.equal(getStringField(execRec, "landedSha"), SHA_MERGED);
+
+      // 2d. Payload trustedCheckSources also works cleanly without CLI flag
+      seedPassingRunLedger({
+        stateRoot,
+        runId: "run-mg-payload-trust",
+        headSha: SHA_HEAD,
+      });
+      const payloadTrustPath = join(tempDir, "mg-payload-trust.json");
+      writeFileSync(
+        payloadTrustPath,
+        JSON.stringify({
+          ...buildValidMergeGatePayload("run-mg-payload-trust", 42),
+          trustedCheckSources: ["github-actions"],
+        }),
+        "utf8",
+      );
+      mergedFlag = false;
+      const payloadTrustCap = createCapturedIo({
+        cwd: tempDir,
+        liveCommandRunner: ghRunner,
+      });
+      const payloadTrustRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          payloadTrustPath,
+          "--state-root",
+          stateRoot,
+          "--repo-id",
+          "acme/repo",
+          "--execute",
+          "--json",
+        ],
+        payloadTrustCap.io,
+      );
+      assert.equal(payloadTrustRes.exitCode, 0);
+      const payloadTrustJson = parseJsonRecord(payloadTrustCap.getStdout());
+      assert.equal(
+        getStringField(getRecordField(payloadTrustJson, "reconciliation"), "status"),
+        "merged",
+      );
 
       // Text output on idempotent repeat (already committed intent -> reused -> reconcile merged)
       const repeatCap = createCapturedIo({
@@ -1879,6 +2457,8 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           payloadPath,
           "--state-root",
           stateRoot,
+          "--trusted-check-sources",
+          "github-actions",
           "--execute",
         ],
         repeatCap.io,
@@ -2058,14 +2638,10 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       );
       assert.equal(softRes.exitCode, 0);
       assert.ok(!softCap.getStdout().includes("ghp_supersecret123456"));
-      const softPkg = JSON.parse(softCap.getStdout()) as {
-        mode: string;
-        pointerOnly: boolean;
-        reason: string;
-      };
-      assert.equal(softPkg.mode, "soft");
-      assert.equal(softPkg.pointerOnly, true);
-      assert.ok(softPkg.reason.includes("[REDACTED:"));
+      const softPkg = parseJsonRecord(softCap.getStdout());
+      assert.equal(getStringField(softPkg, "mode"), "soft");
+      assert.equal(getBooleanField(softPkg, "pointerOnly"), true);
+      assert.ok(getStringField(softPkg, "reason").includes("[REDACTED:"));
 
       // Soft handoff with checkpoint resumeTarget
       const softCkptPath = join(tempDir, "soft-ckpt.json");
@@ -2141,17 +2717,17 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       );
       assert.equal(hardRes.exitCode, 0);
       assert.ok(!hardCap.getStdout().includes("secret_abc1234567890"));
-      const hardPkg = JSON.parse(hardCap.getStdout()) as {
-        mode: string;
-        previousWriterIsolated: boolean;
-        workspaceState: { hasUncommittedChanges: boolean; untrackedFiles: string[] };
-        inFlightIntents: unknown[];
-      };
-      assert.equal(hardPkg.mode, "hard_takeover");
-      assert.equal(hardPkg.previousWriterIsolated, true);
-      assert.equal(hardPkg.workspaceState.hasUncommittedChanges, true);
-      assert.ok(hardPkg.workspaceState.untrackedFiles.includes("untracked-note.txt"));
-      assert.equal(hardPkg.inFlightIntents.length, 1);
+      const hardPkg = parseJsonRecord(hardCap.getStdout());
+      assert.equal(getStringField(hardPkg, "mode"), "hard_takeover");
+      assert.equal(getBooleanField(hardPkg, "previousWriterIsolated"), true);
+      const wsState = getRecordField(hardPkg, "workspaceState");
+      assert.equal(getBooleanField(wsState, "hasUncommittedChanges"), true);
+      assert.ok(
+        getStringArrayField(wsState, "untrackedFiles").includes(
+          "untracked-note.txt",
+        ),
+      );
+      assert.equal(getRecordArrayField(hardPkg, "inFlightIntents").length, 1);
 
       // Minimal hard takeover payload (omits optional fromTier/toTier/nextSteps/artifactPointers, uses payload.workspaceDir)
       const minimalHardPath = join(tempDir, "hard-minimal.json");
@@ -2360,14 +2936,18 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       );
       assert.equal(jsonRes.exitCode, 0);
       assert.ok(!jsonCap.getStdout().includes("ghp_leakedsecret123456"));
-      const built = JSON.parse(jsonCap.getStdout()) as {
-        schemaVersion: number;
-        humanQueue: readonly { itemId: string }[];
-      };
-      assert.equal(built.schemaVersion, 1);
+      const built = parseJsonRecord(jsonCap.getStdout());
+      assert.equal(getNumberField(built, "schemaVersion"), 1);
       // Human Queue sorted by blockingImpact descending
-      assert.equal(built.humanQueue[0]?.itemId, "T-high");
-      assert.equal(built.humanQueue[1]?.itemId, "T-low");
+      const humanQueue = getRecordArrayField(built, "humanQueue");
+      assert.equal(
+        humanQueue[0] !== undefined ? getStringField(humanQueue[0], "itemId") : "",
+        "T-high",
+      );
+      assert.equal(
+        humanQueue[1] !== undefined ? getStringField(humanQueue[1], "itemId") : "",
+        "T-low",
+      );
 
       const persistedPath = join(stateRoot, "runs", "run-build-1", "audit-digest.json");
       assert.equal(existsSync(persistedPath), true);
@@ -2566,6 +3146,340 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         );
         assert.equal(badRes.exitCode, 1);
         assert.ok(badCap.getStderr().includes("Failed to build Audit Digest"));
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("wires setup --hosts --repo-root host sync and retro --remote-pr-evidence / --fetch-remote-pr cleanly", async () => {
+    const tempDir = createTempDir("linear-cli-setup-retro-");
+    try {
+      // Help text documents the new flags
+      const helpText = formatCliHelp();
+      assert.ok(helpText.includes("--hosts <csv> --repo-root <dir>"));
+      assert.ok(helpText.includes("--trusted-check-sources <csv>"));
+      assert.ok(helpText.includes("--remote-pr-evidence <json>"));
+      assert.ok(helpText.includes("--fetch-remote-pr"));
+
+      // 1. setup --hosts + --repo-root forwards targetHosts & repoRoot into runSetupLinearMode
+      const repoRoot = join(tempDir, "host-sync-repo");
+      mkdirSync(repoRoot, { recursive: true });
+      const fakeProbe = createFakeCliProbe({
+        codex: { path: "/usr/bin/codex", version: "1.0.0" },
+        claude: { path: "/usr/bin/claude", version: "1.0.0" },
+      });
+
+      const setupJsonCap = createCapturedIo({ cliProbe: fakeProbe });
+      const setupJsonRes = await runCli(
+        [
+          "setup",
+          "--hosts",
+          "claude-code,cursor",
+          "--repo-root",
+          repoRoot,
+          "--json",
+        ],
+        setupJsonCap.io,
+      );
+      assert.equal(setupJsonRes.exitCode, 0);
+      const setupOut = parseJsonRecord(setupJsonCap.getStdout());
+      assert.equal(getBooleanField(setupOut, "ok"), true);
+      const hostSync = getRecordField(setupOut, "hostSync");
+      assert.deepEqual(getStringArrayField(hostSync, "hosts"), [
+        "claude-code",
+        "cursor",
+      ]);
+      assert.equal(getBooleanField(hostSync, "changed"), true);
+      assert.ok(getRecordArrayField(hostSync, "files").length >= 2);
+
+      // Text output on idempotent second run shows Host sync summary with changed: false
+      const setupTextCap = createCapturedIo({ cliProbe: fakeProbe });
+      const setupTextRes = await runCli(
+        ["setup", "--hosts", "claude-code,cursor", "--repo-root", repoRoot],
+        setupTextCap.io,
+      );
+      assert.equal(setupTextRes.exitCode, 0);
+      assert.ok(setupTextCap.getStdout().includes("Host sync:"));
+      assert.ok(setupTextCap.getStdout().includes("changed: false"));
+
+      // Incomplete / invalid --hosts & --repo-root pairs are rejected explicitly
+      for (const badSetupArgs of [
+        ["setup", "--hosts", "claude-code"],
+        ["setup", "--repo-root", repoRoot],
+        ["setup", "--hosts", " , ", "--repo-root", repoRoot],
+      ]) {
+        const badCap = createCapturedIo({ cliProbe: fakeProbe });
+        const badRes = await runCli(badSetupArgs, badCap.io);
+        assert.equal(badRes.exitCode, 1);
+        assert.ok(badCap.getStderr().includes("--hosts"));
+      }
+
+      // 2. retro --remote-pr-evidence & --fetch-remote-pr
+      const stateRoot = join(tempDir, "retro-state");
+      const digestInPath = join(tempDir, "retro-digest-in.json");
+      writeFileSync(
+        digestInPath,
+        JSON.stringify({
+          runId: "run-retro-remote",
+          specId: "spec-retro-remote",
+          specTitle: "Retro Remote PR Evidence",
+          generatedAt: "2026-12-05T06:00:00.000Z",
+          integratedBaseSha: SHA_MERGED,
+          specStatus: "open_awaiting_human",
+          automatableFrontierExhausted: true,
+          mergedPrs: [
+            {
+              ticketId: "T-1",
+              title: "Land PR 77",
+              prNumber: 77,
+              landedSha: SHA_MERGED,
+              reviewVerdict: "PASS",
+              verificationVerdict: "PASS",
+            },
+            {
+              ticketId: "T-2",
+              title: "Land PR 78",
+              prNumber: 78,
+              landedSha: SHA_HEAD,
+              reviewVerdict: "PASS",
+              verificationVerdict: "PASS",
+            },
+          ],
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [],
+        }),
+        "utf8",
+      );
+      const buildCap = createCapturedIo();
+      const buildRes = await runCli(
+        [
+          "audit-digest",
+          "--build",
+          "--input",
+          digestInPath,
+          "--state-root",
+          stateRoot,
+        ],
+        buildCap.io,
+      );
+      assert.equal(buildRes.exitCode, 0);
+
+      // 2a. --remote-pr-evidence JSON file (with secret redaction)
+      const remoteEvPath = join(tempDir, "remote-evidence.json");
+      writeFileSync(
+        remoteEvPath,
+        JSON.stringify([
+          {
+            prNumber: 77,
+            ref: "pr#77/review-thread-1",
+            summary: "Approved after fixing GH_TOKEN=ghp_retrosecret1234567890",
+          },
+          {
+            ref: "issue#10/note",
+            summary: "Follow-up tracked cleanly",
+          },
+        ]),
+        "utf8",
+      );
+      const retroFileCap = createCapturedIo();
+      const retroFileRes = await runCli(
+        [
+          "retro",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-retro-remote",
+          "--remote-pr-evidence",
+          remoteEvPath,
+          "--json",
+        ],
+        retroFileCap.io,
+      );
+      assert.equal(retroFileRes.exitCode, 0);
+      assert.ok(!retroFileCap.getStdout().includes("ghp_retrosecret1234567890"));
+      const retroFileJson = parseJsonRecord(retroFileCap.getStdout());
+      const fileRemoteEntries = getRecordArrayField(
+        retroFileJson,
+        "remoteEvidence",
+      );
+      assert.equal(fileRemoteEntries.length, 2);
+      assert.equal(
+        fileRemoteEntries[0] !== undefined
+          ? getNumberField(fileRemoteEntries[0], "prNumber")
+          : 0,
+        77,
+      );
+      assert.ok(
+        fileRemoteEntries[0] !== undefined &&
+          getStringField(fileRemoteEntries[0], "summary").includes("[REDACTED:"),
+      );
+
+      // 2b. --fetch-remote-pr fetches live PR status via createGhMergeGateRemoteAdapter (and combines with file evidence)
+      let failGhRetro = false;
+      const retroGhRunner: LiveCommandRunner = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+          if (failGhRetro) {
+            return failCmd("gh rate limited");
+          }
+          if (args[2] === "77") {
+            return okCmd(
+              JSON.stringify({
+                number: 77,
+                url: "https://github.com/acme/repo/pull/77",
+                state: "MERGED",
+                baseRefName: "main",
+                headRefOid: SHA_HEAD,
+                mergeCommit: { oid: SHA_MERGED },
+              }),
+            );
+          }
+          return failCmd("Could not resolve to a PullRequest with the number of 78.");
+        }
+        return failCmd("unexpected");
+      };
+      const retroFetchCap = createCapturedIo({
+        cwd: tempDir,
+        liveCommandRunner: retroGhRunner,
+      });
+      const retroFetchRes = await runCli(
+        [
+          "retro",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-retro-remote",
+          "--remote-pr-evidence",
+          remoteEvPath,
+          "--fetch-remote-pr",
+          "--repo-id",
+          "acme/repo",
+          "--json",
+        ],
+        retroFetchCap.io,
+      );
+      assert.equal(retroFetchRes.exitCode, 0);
+      const retroFetchJson = parseJsonRecord(retroFetchCap.getStdout());
+      const combinedEntries = getRecordArrayField(
+        retroFetchJson,
+        "remoteEvidence",
+      );
+      assert.equal(combinedEntries.length, 4);
+      assert.ok(
+        combinedEntries.some(
+          (entry) =>
+            getStringField(entry, "ref") === `pr#77@${SHA_MERGED}` &&
+            getStringField(entry, "summary").includes("state=MERGED"),
+        ),
+      );
+      assert.ok(
+        combinedEntries.some(
+          (entry) =>
+            getStringField(entry, "ref") === "pr#78" &&
+            getStringField(entry, "summary").includes("not found"),
+        ),
+      );
+
+      // 2c. --fetch-remote-pr via injected mergeGateRemote (Markdown mode) and gh failure path
+      const retroMdCap = createCapturedIo({
+        mergeGateRemote: {
+          getPullRequest: () => undefined,
+          mergePullRequest: () => ({ ok: false, error: "unused" }),
+          getMergeStatus: (num) => ({
+            prNumber: num,
+            state: "OPEN",
+            baseBranch: "main",
+            headSha: SHA_HEAD,
+          }),
+        },
+      });
+      const retroMdRes = await runCli(
+        [
+          "retro",
+          "--state-root",
+          stateRoot,
+          "--spec-id",
+          "spec-retro-remote",
+          "--fetch-remote-pr",
+        ],
+        retroMdCap.io,
+      );
+      assert.equal(retroMdRes.exitCode, 0);
+      assert.ok(retroMdCap.getStdout().includes("## Remote Evidence Summary"));
+      assert.ok(retroMdCap.getStdout().includes("PR #77"));
+
+      failGhRetro = true;
+      const retroFetchFailCap = createCapturedIo({
+        cwd: tempDir,
+        liveCommandRunner: retroGhRunner,
+      });
+      const retroFetchFailRes = await runCli(
+        [
+          "retro",
+          "--state-root",
+          stateRoot,
+          "--run-id",
+          "run-retro-remote",
+          "--fetch-remote-pr",
+          "--repo-id",
+          "acme/repo",
+        ],
+        retroFetchFailCap.io,
+      );
+      assert.equal(retroFetchFailRes.exitCode, 1);
+      assert.ok(
+        retroFetchFailCap.getStderr().includes("Retro remote PR fetch failed"),
+      );
+
+      // 2d. Invalid --remote-pr-evidence inputs fail closed cleanly
+      const missingEvCap = createCapturedIo();
+      assert.equal(
+        (
+          await runCli(
+            [
+              "retro",
+              "--state-root",
+              stateRoot,
+              "--run-id",
+              "run-retro-remote",
+              "--remote-pr-evidence",
+              join(tempDir, "missing-ev.json"),
+            ],
+            missingEvCap.io,
+          )
+        ).exitCode,
+        1,
+      );
+      for (const badEvidence of [
+        { not: "array" },
+        ["not-an-object"],
+        [{ ref: "", summary: "ok" }],
+        [{ ref: "pr#1", summary: "" }],
+        [{ prNumber: 0, ref: "pr#1", summary: "ok" }],
+      ]) {
+        const badEvPath = join(tempDir, "bad-ev.json");
+        writeFileSync(badEvPath, JSON.stringify(badEvidence), "utf8");
+        const badEvCap = createCapturedIo();
+        const badEvRes = await runCli(
+          [
+            "retro",
+            "--state-root",
+            stateRoot,
+            "--run-id",
+            "run-retro-remote",
+            "--remote-pr-evidence",
+            badEvPath,
+          ],
+          badEvCap.io,
+        );
+        assert.equal(badEvRes.exitCode, 1);
+        assert.ok(
+          badEvCap.getStderr().includes("Invalid remote PR evidence"),
+        );
       }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });

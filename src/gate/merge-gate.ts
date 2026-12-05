@@ -1100,6 +1100,7 @@ export type ReconcileRemoteMergeFailureStatus =
   | "closed_unmerged"
   | "not_merged"
   | "base_branch_mismatch"
+  | "head_sha_mismatch"
   | "missing_landed_sha"
   | "pr_not_found";
 
@@ -1197,6 +1198,17 @@ async function evaluateMergedRemoteStatus(
       input,
       "base_branch_mismatch",
       `PR #${input.prNumber} merged into "${remoteStatus.baseBranch}" instead of expected "${input.expectedBaseBranch}"`,
+      polls,
+    );
+  }
+  if (
+    input.expectedHeadSha !== undefined &&
+    remoteStatus.headSha !== input.expectedHeadSha
+  ) {
+    return buildNonMergedReconciliation(
+      input,
+      "head_sha_mismatch",
+      `PR #${input.prNumber} merged head SHA "${remoteStatus.headSha}" instead of expected "${input.expectedHeadSha}"`,
       polls,
     );
   }
@@ -1670,6 +1682,7 @@ export interface MergeGateCliPayload {
   readonly ci: CiGateConfig;
   readonly redLine: MergeGateRedLineInput;
   readonly circuitBreakers?: readonly CircuitBreakerSignal[];
+  readonly trustedCheckSources?: readonly string[];
 }
 
 const PR_STATE_SET = new Set<string>(["OPEN", "QUEUED", "MERGED", "CLOSED"]);
@@ -1892,6 +1905,7 @@ export function isMergeGateCliPayload(raw: unknown): raw is MergeGateCliPayload 
       raw.circuitBreakers,
       (entry) =>
         Array.isArray(entry) && entry.every(isCircuitBreakerSignalShape),
-    )
+    ) &&
+    isOptionalValue(raw.trustedCheckSources, isStringArrayOfNonEmptyStrings)
   );
 }
