@@ -5,6 +5,7 @@ import {
   runSetupLinearMode,
   type RunSetupOptions,
 } from "../config/setup.ts";
+import { SUPPORTED_HOSTS, type SupportedHost } from "../domain/types.ts";
 import { isNonEmptyString } from "../ledger/ledger.ts";
 import {
   type CliIo,
@@ -27,10 +28,38 @@ function loadOptionalOverride(
   return readJsonArgFile(overridePath, io);
 }
 
+const SUPPORTED_HOST_MAP: ReadonlyMap<string, SupportedHost> = new Map(
+  SUPPORTED_HOSTS.map((host) => [host, host]),
+);
+
+function parseSupportedHostsFlag(
+  hostsRaw: string,
+  emptyError: string,
+):
+  | { readonly ok: true; readonly hosts: readonly SupportedHost[] }
+  | { readonly ok: false; readonly error: string } {
+  const rawHosts = parseCsvList(hostsRaw);
+  if (rawHosts.length === 0) {
+    return { ok: false, error: emptyError };
+  }
+  const hosts: SupportedHost[] = [];
+  for (const rawHost of rawHosts) {
+    const matched = SUPPORTED_HOST_MAP.get(rawHost.toLowerCase());
+    if (matched === undefined) {
+      return {
+        ok: false,
+        error: `Invalid --hosts target "${rawHost}". Supported hosts: ${SUPPORTED_HOSTS.join(", ")}`,
+      };
+    }
+    hosts.push(matched);
+  }
+  return { ok: true, hosts };
+}
+
 function resolveSetupHostSyncFlags(flags: ParsedFlags):
   | {
       readonly ok: true;
-      readonly targetHosts?: readonly string[];
+      readonly targetHosts?: readonly SupportedHost[];
       readonly repoRoot?: string;
     }
   | { readonly ok: false; readonly error: string } {
@@ -45,15 +74,21 @@ function resolveSetupHostSyncFlags(flags: ParsedFlags):
       error: "setup host sync requires both --hosts <csv> and --repo-root <dir>",
     };
   }
-  const targetHosts = parseCsvList(hostsRaw);
-  if (targetHosts.length === 0 || !isNonEmptyString(repoRoot)) {
+  if (!isNonEmptyString(repoRoot)) {
     return {
       ok: false,
       error:
         "setup --hosts must list at least one host and --repo-root must be non-empty",
     };
   }
-  return { ok: true, targetHosts, repoRoot };
+  const hostsRes = parseSupportedHostsFlag(
+    hostsRaw,
+    "setup --hosts must list at least one host and --repo-root must be non-empty",
+  );
+  if (!hostsRes.ok) {
+    return hostsRes;
+  }
+  return { ok: true, targetHosts: hostsRes.hosts, repoRoot };
 }
 
 function formatSetupTextOutput(
@@ -108,14 +143,14 @@ export async function handleSetup(
   flags: ParsedFlags,
   io: CliIo,
 ): Promise<CliResult> {
-  const override = loadOptionalOverride(flags.values.get("--override"), io);
-  if (!override.ok) {
-    io.stderr(`${override.error}\n`);
-    return { exitCode: 1, command: "setup" };
-  }
   const hostSyncFlags = resolveSetupHostSyncFlags(flags);
   if (!hostSyncFlags.ok) {
     io.stderr(`${hostSyncFlags.error}\n`);
+    return { exitCode: 1, command: "setup" };
+  }
+  const override = loadOptionalOverride(flags.values.get("--override"), io);
+  if (!override.ok) {
+    io.stderr(`${override.error}\n`);
     return { exitCode: 1, command: "setup" };
   }
 
@@ -141,7 +176,14 @@ export async function handleSetup(
   return { exitCode: 0, command: "setup" };
 }
 
-export function handleSyncHosts(flags: ParsedFlags, io: CliIo): CliResult {
+function parseSyncHostsArgs(flags: ParsedFlags):
+  | {
+      readonly ok: true;
+      readonly configPath: string;
+      readonly repoRoot: string;
+      readonly hosts: readonly SupportedHost[];
+    }
+  | { readonly ok: false; readonly error: string } {
   const configPath = flags.values.get("--config");
   const repoRoot = flags.values.get("--repo-root");
   const hostsRaw = flags.values.get("--hosts");
@@ -150,23 +192,40 @@ export function handleSyncHosts(flags: ParsedFlags, io: CliIo): CliResult {
     !isNonEmptyString(repoRoot) ||
     !isNonEmptyString(hostsRaw)
   ) {
-    io.stderr(
-      "Missing required flags for sync-hosts: --config, --repo-root, and --hosts are required\n",
-    );
+    return {
+      ok: false,
+      error:
+        "Missing required flags for sync-hosts: --config, --repo-root, and --hosts are required",
+    };
+  }
+  const hostsRes = parseSupportedHostsFlag(
+    hostsRaw,
+    `sync-hosts --hosts must list at least one supported host (${SUPPORTED_HOSTS.join(", ")})`,
+  );
+  if (!hostsRes.ok) {
+    return { ok: false, error: `Host sync failed: ${hostsRes.error}` };
+  }
+  return { ok: true, configPath, repoRoot, hosts: hostsRes.hosts };
+}
+
+export function handleSyncHosts(flags: ParsedFlags, io: CliIo): CliResult {
+  const parsedArgs = parseSyncHostsArgs(flags);
+  if (!parsedArgs.ok) {
+    io.stderr(`${parsedArgs.error}\n`);
     return { exitCode: 1, command: "sync-hosts" };
   }
-  const parsedConfig = loadConfigFile(configPath);
+  const parsedConfig = loadConfigFile(parsedArgs.configPath);
   if (!parsedConfig.ok) {
     io.stderr(
-      `Invalid config file "${configPath}": ${JSON.stringify(parsedConfig.errors)}\n`,
+      `Invalid config file "${parsedArgs.configPath}": ${JSON.stringify(parsedConfig.errors)}\n`,
     );
     return { exitCode: 1, command: "sync-hosts" };
   }
   try {
     const result = syncHostAdapters({
-      repoRoot,
+      repoRoot: parsedArgs.repoRoot,
       config: parsedConfig.value,
-      hosts: parseCsvList(hostsRaw),
+      hosts: parsedArgs.hosts,
     });
     const output = flags.booleans.has("--json")
       ? JSON.stringify(result, null, 2)
