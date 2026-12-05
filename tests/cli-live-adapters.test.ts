@@ -1257,6 +1257,111 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.equal(syntaxAck.acked, false);
   });
 
+  it("resolves post-spawn pane_id from patmat who --json entry.tokens (short and name) when top-level name is omitted", async () => {
+    let shortWhoCalls = 0;
+    const tokensShortSpawn = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr") return okCmd("ok");
+      if (cmd === "patmat" && args[0] === "who") {
+        shortWhoCalls += 1;
+        return okCmd(
+          shortWhoCalls === 1
+            ? "[]"
+            : JSON.stringify([
+                {
+                  pane_id: "w8:p0",
+                  focused: true,
+                  tokens: null,
+                },
+                {
+                  agent: "agy",
+                  agent_status: "working",
+                  cwd: "/tmp/linear-mode",
+                  focused: true,
+                  pane_id: "w8:p1",
+                  tab_id: "w8:t1",
+                  terminal_id: "term_coord",
+                  tokens: {
+                    doing: "coordinating",
+                    name: "linear-mode",
+                    role: "coordinator",
+                    short: "lm-coord",
+                  },
+                  workspace_id: "w8",
+                },
+                {
+                  agent: "codex",
+                  agent_status: "working",
+                  cwd: "/tmp",
+                  focused: false,
+                  pane_id: "w8:p12",
+                  tab_id: "w8:t3",
+                  terminal_id: "term_probe_short",
+                  tokens: {
+                    name: "linear-mode",
+                    role: "preflight-probe",
+                    short: "probe-tok-short",
+                  },
+                  workspace_id: "w8",
+                },
+              ]),
+        );
+      }
+      return okCmd("Spawned probe-tok-short\n");
+    }).spawnProbe({
+      probeId: "probe-tok-short",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(tokensShortSpawn.ok, true);
+    if (tokensShortSpawn.ok) {
+      assert.equal(tokensShortSpawn.handle.paneId, "w8:p12");
+      assert.equal(tokensShortSpawn.handle.fullName, "probe-tok-short");
+      assert.equal(tokensShortSpawn.handle.agentId, "probe-tok-short");
+    }
+
+    let nameWhoCalls = 0;
+    const tokensNameSpawn = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr") return okCmd("ok");
+      if (cmd === "patmat" && args[0] === "who") {
+        nameWhoCalls += 1;
+        return okCmd(
+          nameWhoCalls === 1
+            ? "[]"
+            : JSON.stringify([
+                {
+                  agent: "codex",
+                  agent_status: "working",
+                  cwd: "/tmp",
+                  focused: false,
+                  pane_id: "w8:p13",
+                  tab_id: "w8:t4",
+                  terminal_id: "term_probe_name",
+                  tokens: {
+                    name: "linear-mode/probe-tok-name",
+                    role: "preflight-probe",
+                  },
+                  workspace_id: "w8",
+                },
+              ]),
+        );
+      }
+      return okCmd("Spawned probe-tok-name\n");
+    }).spawnProbe({
+      probeId: "probe-tok-name",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(tokensNameSpawn.ok, true);
+    if (tokensNameSpawn.ok) {
+      assert.equal(tokensNameSpawn.handle.paneId, "w8:p13");
+      assert.equal(tokensNameSpawn.handle.fullName, "probe-tok-name");
+    }
+  });
+
   it("createGhMergeGateRemoteAdapter uses valid gh pr view --json fields, GraphQL mergeQueueEntry lookup, and MERGED/QUEUED/DEQUEUED/CLOSED/OPEN reconciliation", async () => {
     let prMerged = false;
     let mergeBehavior: "merged" | "queued_stdout" | "queued_status" | "fail" | "no_sha" =

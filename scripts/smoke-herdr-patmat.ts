@@ -188,7 +188,7 @@ interface HerdrPatmatProbeSummary {
 interface PatmatCardSnapshot {
   readonly name: string;
   readonly role: string;
-  readonly doing: string;
+  readonly doing?: string;
 }
 
 interface SmokeVerifierOutcome {
@@ -470,31 +470,71 @@ function parseJsonArrayRecords(
   }
 }
 
+function pickFirstNonEmpty(values: readonly unknown[]): string | undefined {
+  for (const value of values) {
+    if (isNonEmptyString(value)) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function getPatmatEntryTokens(
+  entry: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  return isPlainRecord(entry.tokens) ? entry.tokens : undefined;
+}
+
 function toPatmatCardSnapshot(
   entry: Record<string, unknown>,
 ): PatmatCardSnapshot | undefined {
-  const { name, role, doing } = entry;
-  return [name, role, doing].every(isNonEmptyString)
-    ? { name: String(name), role: String(role), doing: String(doing) }
-    : undefined;
+  const tokens = getPatmatEntryTokens(entry);
+  const name = pickFirstNonEmpty([tokens?.short, tokens?.name, entry.name]);
+  const role = pickFirstNonEmpty([tokens?.role, entry.role]);
+  if (name === undefined || role === undefined) {
+    return undefined;
+  }
+  const doing = pickFirstNonEmpty([tokens?.doing, entry.doing]);
+  return doing !== undefined ? { name, role, doing } : { name, role };
+}
+
+function findEntryById(
+  entries: readonly Record<string, unknown>[],
+  envValue: string | undefined,
+  keys: readonly string[],
+): Record<string, unknown> | undefined {
+  if (!isNonEmptyString(envValue)) {
+    return undefined;
+  }
+  return entries.find((item) => keys.some((key) => item[key] === envValue));
 }
 
 function findPriorPatmatCard(
   whoStdout: string,
-  paneId: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
 ): PatmatCardSnapshot | undefined {
-  if (!isNonEmptyString(paneId)) {
-    return undefined;
-  }
-  const entry = parseJsonArrayRecords(whoStdout).find(
-    (item) => item.pane_id === paneId || item.pane === paneId,
-  );
+  const entries = parseJsonArrayRecords(whoStdout);
+  const entry =
+    findEntryById(entries, env.HERDR_PANE_ID, ["pane_id", "pane"]) ??
+    findEntryById(entries, env.HC_TERMINAL_ID, ["terminal_id"]) ??
+    entries.find((item) => item.focused === true);
   return entry !== undefined ? toPatmatCardSnapshot(entry) : undefined;
 }
 
+function entryHasCardMarker(
+  entry: Record<string, unknown>,
+  marker: string,
+): boolean {
+  const tokenDoing = getPatmatEntryTokens(entry)?.doing;
+  if (isNonEmptyString(tokenDoing) && tokenDoing.includes(marker)) {
+    return true;
+  }
+  return isNonEmptyString(entry.doing) && entry.doing.includes(marker);
+}
+
 function hasCardMarkerInWho(whoStdout: string, marker: string): boolean {
-  return parseJsonArrayRecords(whoStdout).some(
-    (entry) => isNonEmptyString(entry.doing) && entry.doing.includes(marker),
+  return parseJsonArrayRecords(whoStdout).some((entry) =>
+    entryHasCardMarker(entry, marker),
   );
 }
 
@@ -505,15 +545,15 @@ function restorePriorPatmatCard(
   if (prior === undefined) {
     return false;
   }
-  return runner("patmat", [
+  const args = [
     "card",
     "--name",
     prior.name,
     "--role",
     prior.role,
-    "--doing",
-    prior.doing,
-  ]).ok;
+    ...(prior.doing !== undefined ? ["--doing", prior.doing] : []),
+  ];
+  return runner("patmat", args).ok;
 }
 
 function runLivePatmatCardExercise(
@@ -523,7 +563,7 @@ function runLivePatmatCardExercise(
   env: Readonly<Record<string, string | undefined>>,
 ): PatmatLiveCardExercise {
   const marker = `smoke-verify:${runId}`;
-  const prior = findPriorPatmatCard(initialWhoStdout, env.HERDR_PANE_ID);
+  const prior = findPriorPatmatCard(initialWhoStdout, env);
   let cardPosted = false;
   let verifiedInWho = false;
   let priorCardRestored = false;
