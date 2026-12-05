@@ -1,0 +1,2189 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, it } from "node:test";
+import {
+  createExecSmokeRunner,
+  formatSmokeReportMarkdown,
+  parseHerdrTabCreateIds,
+  parseSmokeArgs,
+  runSmokeVerification,
+  type SmokeCommandRunner,
+} from "../scripts/smoke-herdr-patmat.ts";
+import {
+  createGhBranchProtectionProbe,
+  createGhMergeGateRemoteAdapter,
+  createHerdrPatmatPreflightTransport,
+  createSpawnLiveRunner,
+  GhBranchProtectionError,
+  type LiveCommandOptions,
+  type LiveCommandResult,
+  type LiveCommandRunner,
+} from "../src/adapters/live-cli.ts";
+import { type CliIo, runCli } from "../src/cli.ts";
+import {
+  buildDefaultConfigFromClis,
+  DEFAULT_RED_LINE_POLICY,
+  saveConfigIdempotent,
+} from "../src/config/setup.ts";
+import {
+  executeMergeGate,
+  type MergeGateRemoteAdapter,
+  reconcileRemoteMerge,
+} from "../src/gate/merge-gate.ts";
+import { openReviewRound, recordSeatVerdict } from "../src/ledger/ledger.ts";
+import {
+  createEnvCredentialProbe,
+  createFsWorktreeParentProbe,
+  runPreflight,
+} from "../src/preflight/probe.ts";
+import {
+  createCheckpointStore,
+  initCheckpoint,
+} from "../src/state/checkpoint.ts";
+import { executeIdempotentWrite } from "../src/state/intents.ts";
+import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
+import { createTempGitRepo } from "./helpers/fakes.ts";
+
+const SHA_BASE = "1111111111111111111111111111111111111111";
+const SHA_HEAD = "2222222222222222222222222222222222222222";
+const SHA_MERGED = "3333333333333333333333333333333333333333";
+const BIN_PATH = resolve(process.cwd(), "bin", "linear-mode.ts");
+
+function createTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function createCapturedIo(overrides: Partial<CliIo> = {}) {
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+  const io: CliIo = {
+    stdout: (text) => stdoutChunks.push(text),
+    stderr: (text) => stderrChunks.push(text),
+    ...overrides,
+  };
+  return {
+    io,
+    getStdout: () => stdoutChunks.join(""),
+    getStderr: () => stderrChunks.join(""),
+  };
+}
+
+function okCmd(stdout: string, stderr = ""): LiveCommandResult {
+  return { ok: true, exitCode: 0, stdout, stderr, timedOut: false };
+}
+
+function failCmd(
+  stderr: string,
+  options: {
+    readonly exitCode?: number;
+    readonly stdout?: string;
+    readonly timedOut?: boolean;
+    readonly errorCode?: string;
+  } = {},
+): LiveCommandResult {
+  return {
+    ok: false,
+    exitCode: options.exitCode !== undefined ? options.exitCode : 1,
+    stdout: options.stdout !== undefined ? options.stdout : "",
+    stderr,
+    timedOut: options.timedOut === true,
+    ...(options.errorCode !== undefined ? { errorCode: options.errorCode } : {}),
+  };
+}
+
+function seedPassingRunLedger(params: {
+  readonly stateRoot: string;
+  readonly runId: string;
+  readonly headSha: string;
+}) {
+  const paths = resolveRunStatePaths({
+    runId: params.runId,
+    stateRoot: params.stateRoot,
+  });
+  ensureRunStateDirs(paths);
+  const store = createCheckpointStore({
+    paths,
+    now: () => "2026-12-05T05:00:00.000Z",
+  });
+  initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+  openReviewRound({
+    store,
+    expectedEpoch: 1,
+    runId: params.runId,
+    ticketId: "T-1",
+    round: 1,
+    headSha: params.headSha,
+    requiredSeats: [
+      { seatId: "reviewer-1", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
+      {
+        seatId: "verifier-1",
+        role: "Verifier",
+        cli: "claude",
+        model: "claude-opus-4-6",
+      },
+    ],
+    policyVersion: "snap-live-1",
+  });
+  recordSeatVerdict({
+    store,
+    expectedEpoch: 1,
+    verdict: {
+      runId: params.runId,
+      ticketId: "T-1",
+      round: 1,
+      headSha: params.headSha,
+      seatId: "reviewer-1",
+      role: "Reviewer",
+      verdict: "PASS",
+      summary: "Diff looks clean.",
+      defects: [],
+    },
+  });
+  const evidenceFile = join(paths.evidenceDir, "t1-verify.log");
+  writeFileSync(evidenceFile, "all green\n", "utf8");
+  recordSeatVerdict({
+    store,
+    expectedEpoch: 1,
+    verdict: {
+      runId: params.runId,
+      ticketId: "T-1",
+      round: 1,
+      headSha: params.headSha,
+      seatId: "verifier-1",
+      role: "Verifier",
+      verdict: "PASS",
+      summary: "Verified clean checkout.",
+      defects: [],
+      evidence: {
+        checkoutSha: params.headSha,
+        cleanCheckout: true,
+        commands: [
+          {
+            command: "npm test",
+            exitCode: 0,
+            artifactRefs: [evidenceFile],
+          },
+        ],
+      },
+    },
+  });
+  return { paths, store };
+}
+
+function buildValidMergeGatePayload(runId: string, prNumber = 42) {
+  return {
+    expectedEpoch: 1,
+    candidate: {
+      runId,
+      ticketId: "T-1",
+      round: 1,
+      expectedHeadSha: SHA_HEAD,
+      expectedBaseBranch: "main",
+      expectedBaseRefOid: SHA_BASE,
+    },
+    pr: {
+      prNumber,
+      headBranch: "feat/t-1",
+      headSha: SHA_HEAD,
+      baseBranch: "main",
+      baseRefOid: SHA_BASE,
+      state: "OPEN" as const,
+      mergeable: true,
+      checks: [
+        { name: "ci/test", conclusion: "success" as const, trustedSource: true },
+      ],
+    },
+    ci: { mode: "required_checks" as const, requiredChecks: ["ci/test"] },
+    redLine: {
+      policy: DEFAULT_RED_LINE_POLICY,
+      changeset: [{ path: "src/app.ts", status: "modified" as const }],
+    },
+  };
+}
+
+describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)", () => {
+  it("runs spawnSync with bounded timeouts, env/cwd/stdin forwarding, exit errors, ENOENT, and ETIMEDOUT", () => {
+    const runner = createSpawnLiveRunner(5000);
+    const tempDir = createTempDir("linear-live-spawn-");
+    try {
+      const okRes = runner(
+        process.execPath,
+        [
+          "-e",
+          "const fs = require('node:fs'); process.stdout.write(process.env.DEMO_TAG + ':' + fs.readFileSync(0,'utf8').trim());",
+        ],
+        {
+          cwd: tempDir,
+          env: { ...process.env, DEMO_TAG: "live-ok" },
+          input: "stdin-body\n",
+          timeoutMs: 3000,
+        },
+      );
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.exitCode, 0);
+      assert.equal(okRes.stdout, "live-ok:stdin-body");
+      assert.equal(okRes.timedOut, false);
+
+      const failRes = runner(process.execPath, [
+        "-e",
+        "process.stderr.write('boom-err'); process.exit(3);",
+      ]);
+      assert.equal(failRes.ok, false);
+      assert.equal(failRes.exitCode, 3);
+      assert.equal(failRes.stderr, "boom-err");
+      assert.equal(failRes.timedOut, false);
+
+      const missingRes = runner(join(tempDir, "nonexistent-linear-mode-binary-xyz"), [
+        "--help",
+      ]);
+      assert.equal(missingRes.ok, false);
+      assert.equal(missingRes.errorCode, "ENOENT");
+      assert.equal(missingRes.timedOut, false);
+
+      const timeoutRes = runner(
+        process.execPath,
+        ["-e", "setTimeout(() => {}, 5000);"],
+        { timeoutMs: 50 },
+      );
+      assert.equal(timeoutRes.ok, false);
+      assert.equal(timeoutRes.timedOut, true);
+      assert.equal(timeoutRes.errorCode, "ETIMEDOUT");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("createGhBranchProtectionProbe inspects approvals, checks, merge queue, allow_squash_merge, 404 unprotected, and structured auth/command errors", async () => {
+    const calls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
+    const runner: LiveCommandRunner = (cmd, args) => {
+      calls.push({ cmd, args: [...args] });
+      const endpoint = args[1] ?? "";
+      if (endpoint === "repos/acme/app/branches/release%2Fv1/protection") {
+        return okCmd(
+          JSON.stringify({
+            required_pull_request_reviews: { required_approving_review_count: 2 },
+            required_status_checks: {
+              checks: [{ context: "ci/build" }, { context: "ci/test" }],
+              contexts: ["ci/test", "lint"],
+            },
+            merge_queue: { enabled: true },
+          }),
+        );
+      }
+      if (endpoint === "repos/acme/app") {
+        return okCmd(JSON.stringify({ allow_squash_merge: false }));
+      }
+      if (endpoint === "repos/acme/inline/branches/main/protection") {
+        return okCmd(
+          JSON.stringify({
+            allow_squash_merge: true,
+            required_pull_request_reviews: { required_approving_review_count: 0 },
+          }),
+        );
+      }
+      if (endpoint === "repos/acme/unprotected/branches/main/protection") {
+        return failCmd("gh: Branch not protected (HTTP 404)");
+      }
+      if (endpoint === "repos/acme/unauth/branches/main/protection") {
+        return failCmd("gh: Bad credentials (HTTP 401)");
+      }
+      if (endpoint === "repos/acme/forbidden/branches/main/protection") {
+        return failCmd("gh: Resource not accessible by integration (HTTP 403)");
+      }
+      if (endpoint === "repos/acme/notlogged/branches/main/protection") {
+        return failCmd("To get started with GitHub CLI, please run: gh auth login");
+      }
+      if (endpoint === "repos/acme/badjson/branches/main/protection") {
+        return okCmd("not-json");
+      }
+      if (endpoint === "repos/acme/repo-auth-fail/branches/main/protection") {
+        return okCmd(JSON.stringify({ required_pull_request_reviews: {} }));
+      }
+      if (endpoint === "repos/acme/repo-auth-fail") {
+        return failCmd("HTTP 403 forbidden");
+      }
+      if (endpoint === "repos/acme/repo-500/branches/main/protection") {
+        return okCmd(JSON.stringify({ required_pull_request_reviews: {} }));
+      }
+      if (endpoint === "repos/acme/repo-500") {
+        return failCmd("HTTP 500 internal error");
+      }
+      if (endpoint === "repos/acme/repo-no-bool/branches/main/protection") {
+        return okCmd(JSON.stringify({}));
+      }
+      if (endpoint === "repos/acme/repo-no-bool") {
+        return okCmd(JSON.stringify({ name: "repo-no-bool" }));
+      }
+      return failCmd("", { exitCode: 1, timedOut: true });
+    };
+
+    const protectedProbe = createGhBranchProtectionProbe("acme/app", runner, {
+      hasDedicatedApprovalBot: false,
+      timeoutMs: 3000,
+    });
+    const policy = await protectedProbe.getBranchProtection("", "release/v1");
+    assert.deepEqual(policy, {
+      requiredApprovals: 2,
+      allowSquashMerge: false,
+      requireMergeQueue: true,
+      requiredChecks: ["ci/build", "ci/test", "lint"],
+      hasDedicatedApprovalBot: false,
+    });
+
+    // Inline allow_squash_merge skips extra repo endpoint call
+    const inlineCountBefore = calls.length;
+    const inlinePolicy = await createGhBranchProtectionProbe(
+      "acme/inline",
+      runner,
+    ).getBranchProtection("acme/inline", "main");
+    assert.equal(inlinePolicy?.allowSquashMerge, true);
+    assert.equal(inlinePolicy?.requiredApprovals, 0);
+    assert.equal(calls.length - inlineCountBefore, 1);
+
+    // Non-auth repo error / missing boolean falls back cleanly to allowSquashMerge: true
+    const fallback500 = await createGhBranchProtectionProbe(
+      "acme/repo-500",
+      runner,
+    ).getBranchProtection("acme/repo-500", "main");
+    assert.equal(fallback500?.allowSquashMerge, true);
+    const fallbackNoBool = await createGhBranchProtectionProbe(
+      "acme/repo-no-bool",
+      runner,
+    ).getBranchProtection("acme/repo-no-bool", "main");
+    assert.equal(fallbackNoBool?.allowSquashMerge, true);
+
+    // 404 unprotected returns undefined gracefully
+    const unprotected = await createGhBranchProtectionProbe(
+      "acme/unprotected",
+      runner,
+    ).getBranchProtection("acme/unprotected", "main");
+    assert.equal(unprotected, undefined);
+
+    // 401, 403, not-logged-in, and repo-endpoint 403 throw structured GhBranchProtectionError("auth_failed")
+    for (const [slug, expectedStatus] of [
+      ["acme/unauth", 401],
+      ["acme/forbidden", 403],
+      ["acme/notlogged", undefined],
+      ["acme/repo-auth-fail", 403],
+    ] as const) {
+      assert.throws(
+        () =>
+          createGhBranchProtectionProbe(slug, runner).getBranchProtection(
+            slug,
+            "main",
+          ),
+        (err: unknown) => {
+          if (!(err instanceof GhBranchProtectionError)) {
+            return false;
+          }
+          assert.equal(err.code, "auth_failed");
+          assert.equal(err.statusCode, expectedStatus);
+          assert.equal(err.finding.code, "missing_credential");
+          assert.equal(err.finding.severity, "blocking");
+          return true;
+        },
+      );
+    }
+
+    // Invalid JSON -> invalid_response; timeout -> command_failed; invalid repo slug -> invalid_repo_id
+    assert.throws(
+      () =>
+        createGhBranchProtectionProbe("acme/badjson", runner).getBranchProtection(
+          "acme/badjson",
+          "main",
+        ),
+      (err: unknown) =>
+        err instanceof GhBranchProtectionError && err.code === "invalid_response",
+    );
+    assert.throws(
+      () =>
+        createGhBranchProtectionProbe("acme/timeout", runner).getBranchProtection(
+          "acme/timeout",
+          "main",
+        ),
+      (err: unknown) =>
+        err instanceof GhBranchProtectionError &&
+        err.code === "command_failed" &&
+        err.finding.code === "remote_unreachable",
+    );
+    assert.throws(
+      () =>
+        createGhBranchProtectionProbe("bad..repo/x", runner).getBranchProtection(
+          "bad..repo/x",
+          "main",
+        ),
+      (err: unknown) =>
+        err instanceof GhBranchProtectionError && err.code === "invalid_repo_id",
+    );
+  });
+
+  it("createHerdrPatmatPreflightTransport performs spawn -> ask -> ACK -> reply -> cleanup and handles failures, trust prompts, and timeouts", async () => {
+    const calls: {
+      readonly cmd: string;
+      readonly args: readonly string[];
+      readonly input?: string;
+    }[] = [];
+    let lastPingToken = "";
+    const happyRunner: LiveCommandRunner = (cmd, args, opts?: LiveCommandOptions) => {
+      calls.push({
+        cmd,
+        args: [...args],
+        ...(opts?.input !== undefined ? { input: opts.input } : {}),
+      });
+      if (cmd === "herdr" && args[0] === "status") {
+        return okCmd("server: running\n");
+      }
+      if (cmd === "patmat" && args[0] === "who") {
+        return okCmd(
+          JSON.stringify([
+            { full_name: "preflight-0-codex", pane_id: "w1:p99" },
+          ]),
+        );
+      }
+      if (cmd === "patmat" && args[0] === "spawn") {
+        return okCmd(JSON.stringify({ result: { full_name: "preflight-0-codex" } }));
+      }
+      if (cmd === "patmat" && args[0] === "ask") {
+        const match = /PONG:[^\s]+/.exec(opts?.input ?? "");
+        lastPingToken = match !== null ? match[0] : "";
+        return okCmd("ask-123\n");
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+        const statesArg = args[4] ?? "";
+        if (statesArg.startsWith("working")) {
+          return okCmd("working\n");
+        }
+        return okCmd(JSON.stringify({ result: { state: "done" } }));
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+        return okCmd(`Agent output:\n${lastPingToken}\n`);
+      }
+      if (cmd === "patmat" && args[0] === "dismiss") {
+        return failCmd("creator pane mismatch");
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+        return okCmd("closed\n");
+      }
+      return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+    };
+
+    const transport = createHerdrPatmatPreflightTransport(
+      { env: { HERDR_ENV: "1" }, defaultTimeoutMs: 4000 },
+      happyRunner,
+    );
+    const config = buildDefaultConfigFromClis([
+      {
+        cli: "codex",
+        path: "/usr/bin/codex",
+        vendor: "openai",
+        defaultModel: "gpt-5.4",
+      },
+    ]);
+    const worktreeDir = createTempDir("linear-hp-wt-");
+    try {
+      const report = await runPreflight({
+        repoId: "acme/app",
+        baseBranch: "main",
+        config,
+        worktreeParentDir: worktreeDir,
+        timeouts: { ackTimeoutMs: 2000, replyTimeoutMs: 2000 },
+        repoProbe: {
+          inspectRemote: () => ({
+            ok: true,
+            isEmpty: false,
+            branches: ["main"],
+            baseBranchSha: SHA_BASE,
+          }),
+        },
+        branchProtectionProbe: { getBranchProtection: () => undefined },
+        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
+        skillProbe: { check: () => ({ found: true, version: "1.0" }) },
+        worktreeParentProbe: createFsWorktreeParentProbe([worktreeDir]),
+        cliTransport: transport,
+      });
+      assert.equal(report.status, "ready");
+      assert.ok(report.cliProbes.length >= 1);
+      assert.ok(report.cliProbes.every((probe) => probe.status === "ready"));
+      // Fallback pane close ran when patmat dismiss failed
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.cmd === "herdr" &&
+            c.args[0] === "pane" &&
+            c.args[1] === "close" &&
+            c.args[2] === "w1:p99",
+        ),
+      );
+    } finally {
+      rmSync(worktreeDir, { recursive: true, force: true });
+    }
+
+    // Failure modes: herdr absent, patmat absent, bad roster JSON, spawn failed
+    const noHerdr = await createHerdrPatmatPreflightTransport({}, () =>
+      failCmd("herdr not found"),
+    ).spawnProbe({
+      probeId: "p1",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(noHerdr.ok, false);
+    if (!noHerdr.ok) {
+      assert.ok(noHerdr.error.includes("herdr unavailable"));
+    }
+
+    const noPatmat = await createHerdrPatmatPreflightTransport({}, (cmd) =>
+      cmd === "herdr" ? okCmd("ok") : failCmd("patmat missing"),
+    ).spawnProbe({
+      probeId: "p1",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(noPatmat.ok, false);
+    if (!noPatmat.ok) {
+      assert.ok(noPatmat.error.includes("patmat unavailable"));
+    }
+
+    const badWho = await createHerdrPatmatPreflightTransport({}, (cmd, args) =>
+      cmd === "herdr"
+        ? okCmd("ok")
+        : args[0] === "who"
+          ? okCmd("{bad")
+          : failCmd("nope"),
+    ).spawnProbe({
+      probeId: "p1",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(badWho.ok, false);
+    if (!badWho.ok) {
+      assert.ok(badWho.error.includes("invalid JSON"));
+    }
+
+    const spawnFail = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr") return okCmd("ok");
+      if (args[0] === "who") return okCmd("[]");
+      return failCmd("spawn error");
+    }).spawnProbe({
+      probeId: "p1",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(spawnFail.ok, false);
+    if (!spawnFail.ok) {
+      assert.ok(spawnFail.error.includes("patmat spawn failed"));
+    }
+
+    // Spawn with non-JSON text output and non-array / non-matching roster covers fallback handle parsing
+    const textSpawnRes = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr") return okCmd("ok");
+      if (args[0] === "who") return okCmd(JSON.stringify(["bad-entry", { full_name: "other", pane_id: "w0:p0" }]));
+      return okCmd("spawned-ok");
+    }).spawnProbe({
+      probeId: "p-text",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(textSpawnRes.ok, true);
+    if (textSpawnRes.ok) {
+      assert.equal(textSpawnRes.handle.fullName, "p-text");
+      assert.equal(textSpawnRes.handle.paneId, "");
+    }
+
+    const objWhoSpawnRes = await createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr") return okCmd("ok");
+      if (args[0] === "who") return okCmd(JSON.stringify({ agents: [] }));
+      return okCmd(JSON.stringify({ name: "custom-probe", agentId: "ag-custom", paneId: "w3:p3" }));
+    }).spawnProbe({
+      probeId: "p-obj",
+      cli: "codex",
+      model: "gpt-5.4",
+      afkArgs: [],
+      cwd: "/tmp",
+    });
+    assert.equal(objWhoSpawnRes.ok, true);
+    if (objWhoSpawnRes.ok) {
+      assert.equal(objWhoSpawnRes.handle.paneId, "w3:p3");
+    }
+
+    // ACK/Reply timeouts, trust prompt block, and non-ok waits
+    const dummyHandle = {
+      probeId: "p2",
+      agentId: "ag-2",
+      paneId: "w2:p2",
+      fullName: "probe-2",
+    };
+    const timeoutTransport = createHerdrPatmatPreflightTransport({}, () =>
+      failCmd("", { timedOut: true }),
+    );
+    const ackTo = await timeoutTransport.waitForAck(dummyHandle, 100);
+    assert.equal(ackTo.timedOut, true);
+    assert.equal(ackTo.acked, false);
+    const repTo = await timeoutTransport.waitForReply(dummyHandle, 100);
+    assert.equal(repTo.timedOut, true);
+
+    const trustTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "agent") {
+        return okCmd(JSON.stringify({ state: "blocked" }));
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+        return okCmd("Do you trust this folder?");
+      }
+      return failCmd("err");
+    });
+    const ackBlocked = await trustTransport.waitForAck(dummyHandle, 200);
+    assert.equal(ackBlocked.state, "blocked");
+    assert.equal(ackBlocked.acked, false);
+    assert.ok(ackBlocked.paneOutput?.includes("Do you trust"));
+    const repBlocked = await trustTransport.waitForReply(dummyHandle, 200);
+    assert.equal(repBlocked.state, "blocked");
+
+    const errWaitTransport = createHerdrPatmatPreflightTransport({}, () =>
+      failCmd("wait crashed"),
+    );
+    const ackErr = await errWaitTransport.waitForAck(
+      { ...dummyHandle, paneId: "" },
+      200,
+    );
+    assert.equal(ackErr.state, "unknown");
+    assert.equal(ackErr.acked, false);
+    const repErr = await errWaitTransport.waitForReply(
+      { ...dummyHandle, paneId: "" },
+      200,
+    );
+    assert.equal(repErr.state, "unknown");
+
+    // Reply direct JSON body overrides pane read
+    const jsonReplyTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "agent") {
+        return okCmd(JSON.stringify({ state: "done", reply: "PONG:p2" }));
+      }
+      return okCmd("");
+    });
+    const repDirect = await jsonReplyTransport.waitForReply(dummyHandle, 200);
+    assert.equal(repDirect.state, "done");
+    assert.equal(repDirect.reply, "PONG:p2");
+  });
+
+  it("createGhMergeGateRemoteAdapter handles PR view, checks, branchProtection ceiling, squash merge, and MERGED/QUEUED/DEQUEUED/CLOSED/OPEN reconciliation", async () => {
+    let prMerged = false;
+    let mergeBehavior: "merged" | "queued_stdout" | "queued_status" | "fail" | "no_sha" =
+      "merged";
+    let statusOverride: Record<string, unknown> | undefined;
+
+    const runner: LiveCommandRunner = (cmd, args) => {
+      if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+        const prNum = Number(args[2]);
+        if (prNum === 404) {
+          return failCmd("Could not resolve to a PullRequest with the number of 404.");
+        }
+        if (prNum === 500) {
+          return failCmd("gh server failure");
+        }
+        if (prNum === 501) {
+          return okCmd("not-json");
+        }
+        if (prNum === 502) {
+          return okCmd(JSON.stringify({ number: 502 }));
+        }
+        if (statusOverride !== undefined) {
+          return okCmd(JSON.stringify(statusOverride));
+        }
+        return okCmd(
+          JSON.stringify({
+            number: prNum,
+            url: `https://github.com/acme/repo/pull/${prNum}`,
+            headRefName: "feat/t-1",
+            headRefOid: SHA_HEAD,
+            baseRefName: "main",
+            baseRefOid: SHA_BASE,
+            state: prMerged ? "MERGED" : "OPEN",
+            mergeable: "MERGEABLE",
+            mergeCommit: prMerged ? { oid: SHA_MERGED } : null,
+            mergeQueueEntry:
+              mergeBehavior === "queued_status" ? { state: "QUEUED" } : null,
+            statusCheckRollup: [
+              {
+                name: "ci/test",
+                conclusion: "SUCCESS",
+                app: { slug: "github-actions" },
+              },
+              {
+                context: "legacy/check",
+                state: "PENDING",
+                targetUrl: "https://ci.example/1",
+              },
+              {
+                name: "weird/check",
+                conclusion: "UNRECOGNIZED",
+                trustedSource: false,
+              },
+              "ignore-non-record",
+              { conclusion: "SUCCESS" },
+            ],
+          }),
+        );
+      }
+      if (cmd === "gh" && args[0] === "api") {
+        if (args[1] === "repos/acme/repo/branches/main/protection") {
+          return okCmd(
+            JSON.stringify({
+              allow_squash_merge: true,
+              required_pull_request_reviews: { required_approving_review_count: 1 },
+            }),
+          );
+        }
+        return failCmd("HTTP 404");
+      }
+      if (cmd === "gh" && args[0] === "pr" && args[1] === "merge") {
+        assert.ok(args.includes("--squash"));
+        assert.ok(args.includes("--match-head-commit"));
+        assert.ok(args.includes(SHA_HEAD));
+        if (mergeBehavior === "fail") {
+          return failCmd("Head branch was modified");
+        }
+        if (mergeBehavior === "queued_stdout") {
+          return okCmd("Pull request #42 has been added to the merge queue\n");
+        }
+        if (mergeBehavior === "queued_status") {
+          return okCmd("ok\n");
+        }
+        if (mergeBehavior === "no_sha") {
+          return okCmd("ok\n");
+        }
+        prMerged = true;
+        return okCmd("Merged pull request #42\n");
+      }
+      return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+    };
+
+    const adapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
+      trustedCheckSources: ["github-actions"],
+    });
+
+    // getPullRequest parses checks, trusted sources, and branchProtection external approval ceiling
+    const snapshot = await adapter.getPullRequest(42);
+    if (snapshot === undefined) {
+      throw new Error("Expected PullRequestSnapshot for PR #42");
+    }
+    assert.equal(snapshot.prNumber, 42);
+    assert.equal(snapshot.state, "OPEN");
+    assert.equal(snapshot.mergeable, true);
+    assert.equal(snapshot.checks.length, 3);
+    assert.equal(snapshot.checks[0]?.conclusion, "success");
+    assert.equal(snapshot.checks[0]?.trustedSource, true);
+    assert.equal(snapshot.checks[1]?.conclusion, "pending");
+    assert.equal(snapshot.checks[1]?.trustedSource, false);
+    assert.equal(snapshot.checks[2]?.conclusion, "failure");
+    assert.equal(snapshot.checks[2]?.trustedSource, false);
+    assert.equal(snapshot.branchProtection?.requiredApprovingReviewCount, 1);
+
+    // 404 -> undefined; errors -> throw
+    assert.equal(await adapter.getPullRequest(404), undefined);
+    assert.equal(await adapter.getMergeStatus(404), undefined);
+    await assert.rejects(() => Promise.resolve(adapter.getPullRequest(500)));
+    await assert.rejects(() => Promise.resolve(adapter.getPullRequest(501)));
+    await assert.rejects(() => Promise.resolve(adapter.getPullRequest(502)));
+
+    // ADR-0002 external-approval rejection blocks executeMergeGate before invoking gh pr merge
+    const stateRoot = createTempDir("linear-gh-mg-");
+    try {
+      const { store } = seedPassingRunLedger({
+        stateRoot,
+        runId: "run-gh-1",
+        headSha: SHA_HEAD,
+      });
+      const blocked = await executeMergeGate({
+        store,
+        expectedEpoch: 1,
+        prNumber: 42,
+        candidate: {
+          runId: "run-gh-1",
+          ticketId: "T-1",
+          round: 1,
+          expectedHeadSha: SHA_HEAD,
+          expectedBaseBranch: "main",
+          expectedBaseRefOid: SHA_BASE,
+        },
+        ci: { mode: "required_checks", requiredChecks: ["ci/test"] },
+        redLine: {
+          policy: DEFAULT_RED_LINE_POLICY,
+          changeset: [{ path: "src/app.ts", status: "modified" }],
+        },
+        remote: adapter,
+      });
+      assert.equal(blocked.status, "rejected");
+      if (blocked.status === "rejected") {
+        assert.equal(blocked.code, "external_approval_required");
+        assert.equal(blocked.gate?.routeToHumanQueue, true);
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+
+    // mergePullRequest: MERGED, QUEUED (stdout & status), fail, and missing SHA
+    const mergedRes = await adapter.mergePullRequest({
+      prNumber: 42,
+      method: "squash",
+      matchHeadCommit: SHA_HEAD,
+      idempotencyKey: "k1",
+    });
+    assert.deepEqual(mergedRes, {
+      ok: true,
+      state: "MERGED",
+      mergeCommitSha: SHA_MERGED,
+    });
+
+    prMerged = false;
+    mergeBehavior = "queued_stdout";
+    assert.deepEqual(
+      await adapter.mergePullRequest({
+        prNumber: 42,
+        method: "squash",
+        matchHeadCommit: SHA_HEAD,
+        idempotencyKey: "k2",
+      }),
+      { ok: true, state: "QUEUED" },
+    );
+
+    mergeBehavior = "queued_status";
+    const queuedSnap = await adapter.getPullRequest(42);
+    assert.equal(queuedSnap?.state, "QUEUED");
+    assert.deepEqual(
+      await adapter.mergePullRequest({
+        prNumber: 42,
+        method: "squash",
+        matchHeadCommit: SHA_HEAD,
+        idempotencyKey: "k3",
+      }),
+      { ok: true, state: "QUEUED" },
+    );
+
+    mergeBehavior = "fail";
+    const failedMerge = await adapter.mergePullRequest({
+      prNumber: 42,
+      method: "squash",
+      matchHeadCommit: SHA_HEAD,
+      idempotencyKey: "k4",
+    });
+    assert.equal(failedMerge.ok, false);
+
+    mergeBehavior = "no_sha";
+    const noShaMerge = await adapter.mergePullRequest({
+      prNumber: 42,
+      method: "squash",
+      matchHeadCommit: SHA_HEAD,
+      idempotencyKey: "k5",
+    });
+    assert.equal(noShaMerge.ok, false);
+
+    // getMergeStatus transitions: DEQUEUED via mergeQueueEntry, DEQUEUED via state, CLOSED, OPEN
+    statusOverride = {
+      number: 42,
+      state: "OPEN",
+      baseRefName: "main",
+      headRefOid: SHA_HEAD,
+      mergeQueueEntry: { state: "UNMERGEABLE", reason: "CI failed in queue" },
+    };
+    const dequeuedMq = await adapter.getMergeStatus(42);
+    assert.equal(dequeuedMq?.state, "DEQUEUED");
+    assert.equal(dequeuedMq?.dequeueReason, "CI failed in queue");
+
+    statusOverride = {
+      number: 42,
+      state: "DEQUEUED",
+      baseRefName: "main",
+      headRefOid: SHA_HEAD,
+      dequeueReason: "Manually dequeued",
+    };
+    const dequeuedDirect = await adapter.getMergeStatus(42);
+    assert.equal(dequeuedDirect?.state, "DEQUEUED");
+    assert.equal(dequeuedDirect?.dequeueReason, "Manually dequeued");
+
+    statusOverride = {
+      number: 42,
+      state: "CLOSED",
+      baseRefName: "main",
+      headRefOid: SHA_HEAD,
+    };
+    assert.equal((await adapter.getMergeStatus(42))?.state, "CLOSED");
+
+    statusOverride = {
+      number: 42,
+      state: "OPEN",
+      baseRefName: "main",
+      headRefOid: SHA_HEAD,
+    };
+    assert.equal((await adapter.getMergeStatus(42))?.state, "OPEN");
+
+    // Injected branchProtectionProbe with dedicated bot
+    const botAdapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
+      repoId: "acme/repo",
+      hasDedicatedApproverBot: true,
+      branchProtectionProbe: {
+        getBranchProtection: () => ({
+          requiredApprovals: 1,
+          allowSquashMerge: true,
+        }),
+      },
+    });
+    statusOverride = undefined;
+    mergeBehavior = "merged";
+    const botSnap = await botAdapter.getPullRequest(42);
+    assert.equal(botSnap?.branchProtection?.hasDedicatedApproverBot, true);
+  });
+});
+
+describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts & bin/linear-mode.ts)", () => {
+  it("honors process.env.LINEAR_MODE_STATE_DIR in both runCli (without io.env) and real node bin/linear-mode.ts", async () => {
+    const stateRoot = createTempDir("linear-env-dir-");
+    const prevEnv = process.env.LINEAR_MODE_STATE_DIR;
+    try {
+      seedPassingRunLedger({
+        stateRoot,
+        runId: "run-env-fix",
+        headSha: SHA_HEAD,
+      });
+
+      process.env.LINEAR_MODE_STATE_DIR = stateRoot;
+      const cap = createCapturedIo();
+      const res = await runCli(
+        ["checkpoint", "--run-id", "run-env-fix", "--action", "inspect", "--json"],
+        cap.io,
+      );
+      assert.equal(res.exitCode, 0);
+      const parsed = JSON.parse(cap.getStdout()) as {
+        runId: string;
+        leaseEpoch: number;
+      };
+      assert.equal(parsed.runId, "run-env-fix");
+      assert.equal(parsed.leaseEpoch, 1);
+
+      // Real bin/linear-mode.ts subprocess honors LINEAR_MODE_STATE_DIR without --state-root
+      const binOut = execFileSync(
+        process.execPath,
+        [
+          BIN_PATH,
+          "checkpoint",
+          "--run-id",
+          "run-env-fix",
+          "--action",
+          "inspect",
+          "--json",
+        ],
+        {
+          encoding: "utf8",
+          env: { ...process.env, LINEAR_MODE_STATE_DIR: stateRoot },
+        },
+      );
+      const binParsed = JSON.parse(binOut) as {
+        runId: string;
+        leaseEpoch: number;
+      };
+      assert.equal(binParsed.runId, "run-env-fix");
+      assert.equal(binParsed.leaseEpoch, 1);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.LINEAR_MODE_STATE_DIR;
+      } else {
+        process.env.LINEAR_MODE_STATE_DIR = prevEnv;
+      }
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("wires live gh branch-protection and Herdr+patmat adapters as defaults in preflight when io.preflightDeps is omitted", async () => {
+    const tempDir = createTempDir("linear-cli-preflight-live-");
+    const gitRepo = createTempGitRepo({ defaultBranch: "main" });
+    try {
+      const worktreeParent = join(tempDir, "worktrees");
+      const skillsDir = join(tempDir, "skills");
+      mkdirSync(worktreeParent, { recursive: true });
+      for (const skill of [
+        "grill-with-docs",
+        "to-spec",
+        "tdd",
+        "ub-mode",
+        "handoff",
+        "pat-mat",
+      ]) {
+        const dir = join(skillsDir, skill);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(
+          join(dir, "SKILL.md"),
+          `---\nname: ${skill}\nversion: 1.0.0\n---\n`,
+          "utf8",
+        );
+      }
+
+      const configPath = join(tempDir, "config.json");
+      saveConfigIdempotent(
+        configPath,
+        buildDefaultConfigFromClis([
+          {
+            cli: "codex",
+            path: "/usr/bin/codex",
+            vendor: "openai",
+            defaultModel: "gpt-5.4",
+          },
+        ]),
+      );
+
+      let pingToken = "";
+      let bpMode: "unprotected" | "approvals" | "auth_error" = "unprotected";
+      const fakeLiveRunner: LiveCommandRunner = (cmd, args, opts) => {
+        if (cmd === "gh" && args[0] === "api") {
+          if (bpMode === "unprotected") {
+            return failCmd("gh: Branch not protected (HTTP 404)");
+          }
+          if (bpMode === "approvals") {
+            return okCmd(
+              JSON.stringify({
+                allow_squash_merge: true,
+                required_pull_request_reviews: {
+                  required_approving_review_count: 1,
+                },
+              }),
+            );
+          }
+          return failCmd("gh: Bad credentials (HTTP 401)");
+        }
+        if (cmd === "herdr" && args[0] === "status") {
+          return okCmd("running");
+        }
+        if (cmd === "patmat" && args[0] === "who") {
+          return okCmd("[]");
+        }
+        if (cmd === "patmat" && args[0] === "spawn") {
+          return okCmd(
+            JSON.stringify({
+              full_name: "preflight-0-codex",
+              pane_id: "w1:p1",
+            }),
+          );
+        }
+        if (cmd === "patmat" && args[0] === "ask") {
+          const match = /PONG:[^\s]+/.exec(opts?.input ?? "");
+          pingToken = match !== null ? match[0] : "";
+          return okCmd("ask-1");
+        }
+        if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+          const isAck = (args[4] ?? "").startsWith("working");
+          return okCmd(
+            JSON.stringify({
+              state: isAck ? "working" : "done",
+              ...(isAck ? {} : { reply: pingToken }),
+            }),
+          );
+        }
+        if (cmd === "patmat" && args[0] === "dismiss") {
+          return okCmd("dismissed");
+        }
+        return okCmd("");
+      };
+
+      // 1. Ready path with zero injected preflightDeps
+      const readyCap = createCapturedIo({
+        cwd: tempDir,
+        env: { GH_TOKEN: "ghp_livepreflighttoken123456" },
+        liveCommandRunner: fakeLiveRunner,
+      });
+      const readyRes = await runCli(
+        [
+          "preflight",
+          "--repo-dir",
+          gitRepo.workDir,
+          "--repo-id",
+          "acme/app",
+          "--config",
+          configPath,
+          "--worktree-parent",
+          worktreeParent,
+          "--trusted-parent",
+          worktreeParent,
+          "--json",
+        ],
+        readyCap.io,
+      );
+      assert.equal(readyRes.exitCode, 0);
+      const readyReport = JSON.parse(readyCap.getStdout()) as {
+        status: string;
+        canRunFullAuto: boolean;
+      };
+      assert.equal(readyReport.status, "ready");
+      assert.equal(readyReport.canRunFullAuto, true);
+
+      // 2. Protected branch requiring external approvals -> degraded (candidate-PR-only)
+      bpMode = "approvals";
+      const degCap = createCapturedIo({
+        cwd: tempDir,
+        env: { GH_TOKEN: "ghp_livepreflighttoken123456" },
+        liveCommandRunner: fakeLiveRunner,
+      });
+      const degRes = await runCli(
+        [
+          "preflight",
+          "--repo-dir",
+          gitRepo.workDir,
+          "--repo-id",
+          "acme/app",
+          "--config",
+          configPath,
+          "--worktree-parent",
+          worktreeParent,
+          "--trusted-parent",
+          worktreeParent,
+          "--json",
+        ],
+        degCap.io,
+      );
+      assert.equal(degRes.exitCode, 0);
+      const degReport = JSON.parse(degCap.getStdout()) as {
+        status: string;
+        canRunFullAuto: boolean;
+        canRunCandidatePrOnly: boolean;
+        findings: readonly { code: string }[];
+      };
+      assert.equal(degReport.status, "degraded");
+      assert.equal(degReport.canRunFullAuto, false);
+      assert.equal(degReport.canRunCandidatePrOnly, true);
+      assert.ok(
+        degReport.findings.some(
+          (f) => f.code === "branch_protection_requires_external_approval",
+        ),
+      );
+
+      // 3. Auth failure on gh api -> merged structured blocking finding -> blocked (exit 1)
+      bpMode = "auth_error";
+      const authCap = createCapturedIo({
+        cwd: tempDir,
+        env: { GH_TOKEN: "ghp_expiredtoken123456789" },
+        liveCommandRunner: fakeLiveRunner,
+      });
+      const authRes = await runCli(
+        [
+          "preflight",
+          "--repo-dir",
+          gitRepo.workDir,
+          "--repo-id",
+          "acme/app",
+          "--config",
+          configPath,
+          "--worktree-parent",
+          worktreeParent,
+          "--trusted-parent",
+          worktreeParent,
+          "--json",
+        ],
+        authCap.io,
+      );
+      assert.equal(authRes.exitCode, 1);
+      const authReport = JSON.parse(authCap.getStdout()) as {
+        status: string;
+        findings: readonly { code: string }[];
+      };
+      assert.equal(authReport.status, "blocked");
+      assert.ok(
+        authReport.findings.some((f) => f.code === "missing_credential"),
+      );
+    } finally {
+      gitRepo.cleanup();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports merge-gate --execute with executeMergeGate + reconcileRemoteMerge via injected remote or default live gh adapter", async () => {
+    const tempDir = createTempDir("linear-cli-mg-exec-");
+    try {
+      const stateRoot = join(tempDir, "state");
+      seedPassingRunLedger({
+        stateRoot,
+        runId: "run-mg-exec",
+        headSha: SHA_HEAD,
+      });
+      const payloadPath = join(tempDir, "mg.json");
+      writeFileSync(
+        payloadPath,
+        JSON.stringify(buildValidMergeGatePayload("run-mg-exec", 42)),
+        "utf8",
+      );
+
+      // 1. Default evaluation-only mode does NOT invoke mergeGateRemote
+      let remoteTouched = false;
+      const evalCap = createCapturedIo({
+        mergeGateRemote: {
+          getPullRequest: () => {
+            remoteTouched = true;
+            return undefined;
+          },
+          mergePullRequest: () => {
+            remoteTouched = true;
+            return { ok: false, error: "should not run" };
+          },
+          getMergeStatus: () => undefined,
+        },
+      });
+      const evalRes = await runCli(
+        ["merge-gate", "--input", payloadPath, "--state-root", stateRoot],
+        evalCap.io,
+      );
+      assert.equal(evalRes.exitCode, 0);
+      assert.equal(remoteTouched, false);
+
+      // 2. --execute via default createGhMergeGateRemoteAdapter (driven by liveCommandRunner)
+      let mergedFlag = false;
+      const ghRunner: LiveCommandRunner = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+          return okCmd(
+            JSON.stringify({
+              number: 42,
+              url: "https://github.com/acme/repo/pull/42",
+              headRefName: "feat/t-1",
+              headRefOid: SHA_HEAD,
+              baseRefName: "main",
+              baseRefOid: SHA_BASE,
+              state: mergedFlag ? "MERGED" : "OPEN",
+              mergeable: "MERGEABLE",
+              mergeCommit: mergedFlag ? { oid: SHA_MERGED } : null,
+              statusCheckRollup: [{ name: "ci/test", conclusion: "SUCCESS" }],
+            }),
+          );
+        }
+        if (cmd === "gh" && args[0] === "api") {
+          return failCmd("HTTP 404");
+        }
+        if (cmd === "gh" && args[0] === "pr" && args[1] === "merge") {
+          mergedFlag = true;
+          return okCmd("Merged\n");
+        }
+        return failCmd("unexpected");
+      };
+      const execCap = createCapturedIo({
+        cwd: tempDir,
+        liveCommandRunner: ghRunner,
+      });
+      const execRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          payloadPath,
+          "--state-root",
+          stateRoot,
+          "--repo-id",
+          "acme/repo",
+          "--execute",
+          "--json",
+        ],
+        execCap.io,
+      );
+      assert.equal(execRes.exitCode, 0);
+      const execJson = JSON.parse(execCap.getStdout()) as {
+        mode: string;
+        execution: { status: string };
+        reconciliation: { status: string; landedSha: string };
+      };
+      assert.equal(execJson.mode, "execute");
+      assert.equal(execJson.execution.status, "merge_submitted");
+      assert.equal(execJson.reconciliation.status, "merged");
+      assert.equal(execJson.reconciliation.landedSha, SHA_MERGED);
+
+      // Text output on idempotent repeat (already committed intent -> reused -> reconcile merged)
+      const repeatCap = createCapturedIo({
+        cwd: tempDir,
+        liveCommandRunner: ghRunner,
+      });
+      const repeatRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          payloadPath,
+          "--state-root",
+          stateRoot,
+          "--execute",
+        ],
+        repeatCap.io,
+      );
+      assert.equal(repeatRes.exitCode, 0);
+      assert.ok(repeatCap.getStdout().includes("EXECUTED & MERGED"));
+
+      // 3. --execute queued -> reconciles queued -> exitCode 1
+      seedPassingRunLedger({
+        stateRoot,
+        runId: "run-mg-queued",
+        headSha: SHA_HEAD,
+      });
+      const queuedPath = join(tempDir, "mg-queued.json");
+      writeFileSync(
+        queuedPath,
+        JSON.stringify(buildValidMergeGatePayload("run-mg-queued", 43)),
+        "utf8",
+      );
+      const queuedRemote: MergeGateRemoteAdapter = {
+        getPullRequest: () => ({
+          prNumber: 43,
+          headBranch: "feat/t-1",
+          headSha: SHA_HEAD,
+          baseBranch: "main",
+          baseRefOid: SHA_BASE,
+          state: "OPEN",
+          mergeable: true,
+          checks: [{ name: "ci/test", conclusion: "success", trustedSource: true }],
+        }),
+        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
+        getMergeStatus: () => ({
+          prNumber: 43,
+          state: "QUEUED",
+          baseBranch: "main",
+          headSha: SHA_HEAD,
+        }),
+      };
+      const queuedCap = createCapturedIo({ mergeGateRemote: queuedRemote });
+      const queuedRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          queuedPath,
+          "--state-root",
+          stateRoot,
+          "--execute",
+          "--max-polls",
+          "2",
+        ],
+        queuedCap.io,
+      );
+      assert.equal(queuedRes.exitCode, 1);
+      assert.ok(queuedCap.getStdout().includes("reconcile queued"));
+
+      // 4. --execute on existing pending intent reconciles pr_not_found -> exitCode 1
+      const missingRemote: MergeGateRemoteAdapter = {
+        getPullRequest: () => undefined,
+        mergePullRequest: () => ({ ok: false, error: "unused" }),
+        getMergeStatus: () => undefined,
+      };
+      const pendingRejCap = createCapturedIo({ mergeGateRemote: missingRemote });
+      const pendingRejRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          queuedPath,
+          "--state-root",
+          stateRoot,
+          "--execute",
+        ],
+        pendingRejCap.io,
+      );
+      assert.equal(pendingRejRes.exitCode, 1);
+      assert.ok(
+        pendingRejCap
+          .getStdout()
+          .includes("EXECUTE unreconciled_pending_intent -> reconcile pr_not_found"),
+      );
+
+      // 5. --execute rejected cleanly (fresh run, PR not found) -> skips reconcile, exitCode 1
+      seedPassingRunLedger({
+        stateRoot,
+        runId: "run-mg-missing",
+        headSha: SHA_HEAD,
+      });
+      const missingPath = join(tempDir, "mg-missing.json");
+      writeFileSync(
+        missingPath,
+        JSON.stringify(buildValidMergeGatePayload("run-mg-missing", 44)),
+        "utf8",
+      );
+      const rejCap = createCapturedIo({ mergeGateRemote: missingRemote });
+      const rejRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          missingPath,
+          "--state-root",
+          stateRoot,
+          "--execute",
+        ],
+        rejCap.io,
+      );
+      assert.equal(rejRes.exitCode, 1);
+      assert.ok(rejCap.getStdout().includes("EXECUTE rejected"));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports health --synthesize-handoff for soft and hard_takeover modes with redaction and boundary validation", async () => {
+    const tempDir = createTempDir("linear-cli-handoff-");
+    const gitRepo = createTempGitRepo({ defaultBranch: "main" });
+    try {
+      const stateRoot = join(tempDir, "state");
+      const { store } = seedPassingRunLedger({
+        stateRoot,
+        runId: "run-ho-1",
+        headSha: SHA_HEAD,
+      });
+
+      // Record a pending intent to verify hard takeover captures inFlightIntents
+      await assert.rejects(() =>
+        executeIdempotentWrite({
+          store,
+          expectedEpoch: 1,
+          holderId: "coord-primary",
+          precondition: {
+            kind: "merge_pr",
+            ticketId: "T-1",
+            prNumber: 9,
+            matchHeadCommit: SHA_HEAD,
+            baseBranch: "main",
+            expectedBaseSha: SHA_BASE,
+          },
+          executeRemote: () => {
+            throw new Error("simulated crash");
+          },
+        }),
+      );
+
+      // Dirty the temp git workspace
+      writeFileSync(join(gitRepo.workDir, "untracked-note.txt"), "wip\n", "utf8");
+
+      // 1. Soft handoff mode
+      const softInputPath = join(tempDir, "soft-handoff.json");
+      writeFileSync(
+        softInputPath,
+        JSON.stringify({
+          mode: "soft",
+          runId: "run-ho-1",
+          role: "Implementer",
+          ticketId: "T-1",
+          fromTier: "primary",
+          toTier: "secondary",
+          reason: "Approaching context window with GH_TOKEN=ghp_supersecret123456",
+          progressSummary: "Tests pass locally; ready for final cleanup",
+          nextSteps: ["Run npm test", "Open PR"],
+          artifactPointers: [
+            { kind: "worktree", label: "impl-wt", ref: gitRepo.workDir },
+          ],
+          resumeTarget: {
+            kind: "workspace",
+            workspaceRef: gitRepo.workDir,
+            branch: "main",
+            headSha: null,
+          },
+          createdAt: "2026-12-05T05:10:00.000Z",
+        }),
+        "utf8",
+      );
+      const softCap = createCapturedIo();
+      const softRes = await runCli(
+        ["health", "--input", softInputPath, "--synthesize-handoff"],
+        softCap.io,
+      );
+      assert.equal(softRes.exitCode, 0);
+      assert.ok(!softCap.getStdout().includes("ghp_supersecret123456"));
+      const softPkg = JSON.parse(softCap.getStdout()) as {
+        mode: string;
+        pointerOnly: boolean;
+        reason: string;
+      };
+      assert.equal(softPkg.mode, "soft");
+      assert.equal(softPkg.pointerOnly, true);
+      assert.ok(softPkg.reason.includes("[REDACTED:"));
+
+      // Soft handoff with checkpoint resumeTarget
+      const softCkptPath = join(tempDir, "soft-ckpt.json");
+      writeFileSync(
+        softCkptPath,
+        JSON.stringify({
+          mode: "soft",
+          runId: "run-ho-1",
+          role: "Coordinator",
+          fromTier: "primary",
+          toTier: "secondary",
+          reason: "Soft quota warning",
+          progressSummary: "Dispatched T-1",
+          nextSteps: ["Resume scheduling"],
+          artifactPointers: [
+            { kind: "checkpoint", label: "ckpt", ref: "state/checkpoint.json" },
+          ],
+          resumeTarget: {
+            kind: "checkpoint",
+            checkpointRef: "state/checkpoint.json",
+            leaseEpoch: 2,
+          },
+        }),
+        "utf8",
+      );
+      const softCkptCap = createCapturedIo();
+      const softCkptRes = await runCli(
+        ["health", "--input", softCkptPath, "--synthesize-handoff"],
+        softCkptCap.io,
+      );
+      assert.equal(softCkptRes.exitCode, 0);
+
+      // 2. Hard takeover handoff mode (default mode) with --state-root & --workspace-dir
+      const hardInputPath = join(tempDir, "hard-handoff.json");
+      writeFileSync(
+        hardInputPath,
+        JSON.stringify({
+          runId: "run-ho-1",
+          role: "Implementer",
+          ticketId: "T-1",
+          baseRef: "main",
+          fromTier: "primary",
+          toTier: "secondary",
+          reason: "CLI quota exhausted with Bearer secret_abc1234567890",
+          progressSummary: "Hard takeover after exhaustion",
+          nextSteps: ["Reconcile pending merge intent"],
+          artifactPointers: [
+            { kind: "ledger", label: "ledger", ref: "state/ledger.json" },
+          ],
+          writerIsolation: {
+            method: "pane_close_fallback",
+            targetRef: "w1:p9",
+            isolatedAt: "2026-12-05T05:11:00.000Z",
+            workspaceDir: gitRepo.workDir,
+          },
+          createdAt: "2026-12-05T05:12:00.000Z",
+        }),
+        "utf8",
+      );
+      const hardCap = createCapturedIo();
+      const hardRes = await runCli(
+        [
+          "health",
+          "--input",
+          hardInputPath,
+          "--synthesize-handoff",
+          "--state-root",
+          stateRoot,
+          "--workspace-dir",
+          gitRepo.workDir,
+        ],
+        hardCap.io,
+      );
+      assert.equal(hardRes.exitCode, 0);
+      assert.ok(!hardCap.getStdout().includes("secret_abc1234567890"));
+      const hardPkg = JSON.parse(hardCap.getStdout()) as {
+        mode: string;
+        previousWriterIsolated: boolean;
+        workspaceState: { hasUncommittedChanges: boolean; untrackedFiles: string[] };
+        inFlightIntents: unknown[];
+      };
+      assert.equal(hardPkg.mode, "hard_takeover");
+      assert.equal(hardPkg.previousWriterIsolated, true);
+      assert.equal(hardPkg.workspaceState.hasUncommittedChanges, true);
+      assert.ok(hardPkg.workspaceState.untrackedFiles.includes("untracked-note.txt"));
+      assert.equal(hardPkg.inFlightIntents.length, 1);
+
+      // Minimal hard takeover payload (omits optional fromTier/toTier/nextSteps/artifactPointers, uses payload.workspaceDir)
+      const minimalHardPath = join(tempDir, "hard-minimal.json");
+      writeFileSync(
+        minimalHardPath,
+        JSON.stringify({
+          runId: "run-ho-1",
+          role: "Implementer",
+          workspaceDir: gitRepo.workDir,
+          reason: "Minimal hard takeover",
+          writerIsolation: {
+            method: "patmat_dismiss",
+            targetRef: "impl-1",
+            isolatedAt: "2026-12-05T05:13:00.000Z",
+          },
+        }),
+        "utf8",
+      );
+      const minHardCap = createCapturedIo({
+        env: { LINEAR_MODE_STATE_DIR: stateRoot },
+      });
+      const minHardRes = await runCli(
+        ["health", "--input", minimalHardPath, "--synthesize-handoff"],
+        minHardCap.io,
+      );
+      assert.equal(minHardRes.exitCode, 0);
+
+      // 3. Validation errors: bad mode, missing state/workspace, invalid resumeTarget kind, non-object
+      for (const badDoc of [
+        "not-an-object",
+        { mode: "bogus" },
+        { runId: "run-ho-1", role: "Implementer", reason: "x", writerIsolation: { method: "patmat_dismiss", targetRef: "p1", isolatedAt: "t" } },
+        {
+          mode: "soft",
+          runId: "run-ho-1",
+          role: "Implementer",
+          fromTier: "primary",
+          toTier: "secondary",
+          reason: "x",
+          progressSummary: "p",
+          nextSteps: [],
+          artifactPointers: [],
+          resumeTarget: { kind: "unknown" },
+        },
+        {
+          mode: "soft",
+          runId: "run-ho-1",
+          role: "Implementer",
+          fromTier: "primary",
+          toTier: "secondary",
+          reason: "x",
+          progressSummary: "p",
+          nextSteps: [123],
+          artifactPointers: [],
+          resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+        },
+      ]) {
+        const badPath = join(tempDir, "bad-ho.json");
+        writeFileSync(badPath, JSON.stringify(badDoc), "utf8");
+        const badCap = createCapturedIo({ env: {} });
+        const badRes = await runCli(
+          ["health", "--input", badPath, "--synthesize-handoff"],
+          badCap.io,
+        );
+        assert.equal(badRes.exitCode, 1);
+        assert.ok(badCap.getStderr().includes("Failed to synthesize Handoff"));
+      }
+    } finally {
+      gitRepo.cleanup();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports audit-digest --build with redaction, impact sorting, optional atomic persistence, and strict schema validation", async () => {
+    const tempDir = createTempDir("linear-cli-digest-build-");
+    try {
+      const stateRoot = join(tempDir, "state");
+      const buildInputPath = join(tempDir, "digest-build-input.json");
+      writeFileSync(
+        buildInputPath,
+        JSON.stringify({
+          runId: "run-build-1",
+          specId: "spec-build-1",
+          specTitle: "Build CLI Audit Digest",
+          generatedAt: "2026-12-05T05:15:00.000Z",
+          integratedBaseSha: SHA_MERGED,
+          specStatus: "open_awaiting_human",
+          automatableFrontierExhausted: true,
+          mergedPrs: [
+            {
+              ticketId: "T-1",
+              title: "Add live CLI adapters",
+              prNumber: 77,
+              landedSha: SHA_MERGED,
+              reviewVerdict: "PASS",
+              verificationVerdict: "PASS",
+            },
+          ],
+          closedInvestigations: [
+            {
+              ticketId: "INV-1",
+              title: "Transport spike",
+              verifiedArtifactIds: ["art-1"],
+              summary: "Verified Herdr transport",
+            },
+          ],
+          verdictSummaries: [
+            {
+              ticketId: "T-1",
+              prNumber: 77,
+              status: "merged",
+              reviewSummary: "All seats PASS with GH_TOKEN=ghp_leakedsecret123456",
+              verificationSummary: "Clean checkout PASS",
+            },
+          ],
+          tradeoffs: [
+            {
+              ticketId: "T-1",
+              topic: "Runner",
+              decision: "Use spawnSync with bounded timeout",
+              rationale: "Zero external dependencies",
+            },
+          ],
+          residualRisks: [
+            {
+              ticketId: "T-1",
+              severity: "low",
+              summary: "Requires gh CLI",
+              mitigation: "Checked in preflight",
+            },
+          ],
+          evidenceIssues: [
+            {
+              ticketId: "T-1",
+              evidenceRef: "pr-77",
+              status: "stale",
+              reason: "Refreshed",
+            },
+          ],
+          circuitBreakers: [
+            {
+              scope: "cli_capability",
+              code: "cli_blocked",
+              reason: "Missing claude",
+              cli: "claude",
+            },
+          ],
+          humanQueue: [
+            {
+              itemId: "T-low",
+              title: "Minor check",
+              category: "inherent_human",
+              reason: "DNS",
+              blockingImpact: 1,
+              blockedTicketIds: [],
+              recoveryEntryPoint: "Run DNS update",
+            },
+            {
+              itemId: "T-high",
+              title: "Major blocker",
+              category: "circuit_breaker",
+              reason: "External approval",
+              blockingImpact: 5,
+              blockedTicketIds: ["T-2", "T-3"],
+              recoveryEntryPoint: "Approve PR #78",
+            },
+          ],
+          specAcceptance: {
+            integratedBaseSha: SHA_MERGED,
+            passed: true,
+            verifiedCriteriaCount: 3,
+            verifiedAt: "2026-12-05T05:14:00.000Z",
+          },
+          degradation: {
+            degraded: true,
+            transportMode: "host-native-subagent",
+            host: "claude-code",
+            effectiveLandingMode: "candidate_pr_only",
+            autoMergeRefused: true,
+            missingCapabilities: ["crossVendorBlindReview"],
+            missingAutoMergePrerequisites: ["crossVendorBlindReview"],
+            humanQueueRoutingReason: "No Herdr",
+            candidatePrsRouted: [
+              { ticketId: "T-2", prNumber: 78, headSha: SHA_HEAD },
+            ],
+            notes: ["Native fallback active"],
+            markdown: "## Transport Mode & Degradation Summary",
+          },
+        }),
+        "utf8",
+      );
+
+      // 1. Build + persist atomically with --state-root and --json
+      const jsonCap = createCapturedIo();
+      const jsonRes = await runCli(
+        [
+          "audit-digest",
+          "--build",
+          "--input",
+          buildInputPath,
+          "--state-root",
+          stateRoot,
+          "--json",
+        ],
+        jsonCap.io,
+      );
+      assert.equal(jsonRes.exitCode, 0);
+      assert.ok(!jsonCap.getStdout().includes("ghp_leakedsecret123456"));
+      const built = JSON.parse(jsonCap.getStdout()) as {
+        schemaVersion: number;
+        humanQueue: readonly { itemId: string }[];
+      };
+      assert.equal(built.schemaVersion, 1);
+      // Human Queue sorted by blockingImpact descending
+      assert.equal(built.humanQueue[0]?.itemId, "T-high");
+      assert.equal(built.humanQueue[1]?.itemId, "T-low");
+
+      const persistedPath = join(stateRoot, "runs", "run-build-1", "audit-digest.json");
+      assert.equal(existsSync(persistedPath), true);
+
+      // 2. Subsequent audit-digest load reads the atomically persisted digest cleanly
+      const readBackCap = createCapturedIo();
+      const readBackRes = await runCli(
+        ["audit-digest", "--state-root", stateRoot, "--run-id", "run-build-1"],
+        readBackCap.io,
+      );
+      assert.equal(readBackRes.exitCode, 0);
+      assert.ok(readBackCap.getStdout().includes("# Audit Digest — spec-build-1"));
+      assert.ok(readBackCap.getStdout().includes("PR #77"));
+
+      // 3. Build Markdown without --state-root (does not write to disk)
+      const mdCap = createCapturedIo({ env: {} });
+      const mdRes = await runCli(
+        ["audit-digest", "--build", "--input", buildInputPath],
+        mdCap.io,
+      );
+      assert.equal(mdRes.exitCode, 0);
+      assert.ok(mdCap.getStdout().includes("## Prioritized Human Queue"));
+
+      // 4. Error paths: missing --input, unreadable file, schema errors
+      const noInCap = createCapturedIo();
+      assert.equal(
+        (await runCli(["audit-digest", "--build"], noInCap.io)).exitCode,
+        1,
+      );
+      assert.ok(noInCap.getStderr().includes("--build requires --input"));
+
+      const missingCap = createCapturedIo();
+      assert.equal(
+        (
+          await runCli(
+            ["audit-digest", "--build", "--input", join(tempDir, "missing.json")],
+            missingCap.io,
+          )
+        ).exitCode,
+        1,
+      );
+
+      for (const badDoc of [
+        { runId: "" },
+        {
+          runId: "r1",
+          specId: "s1",
+          specTitle: "t",
+          generatedAt: "g",
+          integratedBaseSha: SHA_BASE,
+          specStatus: "invalid",
+          automatableFrontierExhausted: true,
+          mergedPrs: [],
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [],
+        },
+        {
+          runId: "r1",
+          specId: "s1",
+          specTitle: "t",
+          generatedAt: "g",
+          integratedBaseSha: SHA_BASE,
+          specStatus: "closed_accepted",
+          automatableFrontierExhausted: "not-bool",
+          mergedPrs: [],
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [],
+        },
+        {
+          runId: "r1",
+          specId: "s1",
+          specTitle: "t",
+          generatedAt: "g",
+          integratedBaseSha: SHA_BASE,
+          specStatus: "closed_accepted",
+          automatableFrontierExhausted: true,
+          mergedPrs: "not-array",
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [],
+        },
+        {
+          runId: "r1",
+          specId: "s1",
+          specTitle: "t",
+          generatedAt: "g",
+          integratedBaseSha: SHA_BASE,
+          specStatus: "closed_accepted",
+          automatableFrontierExhausted: true,
+          mergedPrs: [
+            {
+              ticketId: "T-1",
+              title: "x",
+              prNumber: 0,
+              landedSha: SHA_BASE,
+              reviewVerdict: "PASS",
+              verificationVerdict: "PASS",
+            },
+          ],
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [],
+        },
+        {
+          runId: "r1",
+          specId: "s1",
+          specTitle: "t",
+          generatedAt: "g",
+          integratedBaseSha: SHA_BASE,
+          specStatus: "closed_accepted",
+          automatableFrontierExhausted: true,
+          mergedPrs: [],
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [{ severity: "low", summary: "s", ticketId: "" }],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [],
+        },
+        {
+          runId: "r1",
+          specId: "s1",
+          specTitle: "t",
+          generatedAt: "g",
+          integratedBaseSha: SHA_BASE,
+          specStatus: "closed_accepted",
+          automatableFrontierExhausted: true,
+          mergedPrs: [],
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [
+            {
+              itemId: "q1",
+              title: "t",
+              category: "run_halted",
+              reason: "r",
+              blockingImpact: -1,
+              blockedTicketIds: [],
+              recoveryEntryPoint: "go",
+            },
+          ],
+        },
+        {
+          runId: "r1",
+          specId: "s1",
+          specTitle: "t",
+          generatedAt: "g",
+          integratedBaseSha: SHA_BASE,
+          specStatus: "closed_accepted",
+          automatableFrontierExhausted: true,
+          mergedPrs: [],
+          verdictSummaries: [],
+          tradeoffs: [],
+          residualRisks: [],
+          evidenceIssues: [],
+          circuitBreakers: [],
+          humanQueue: [],
+          degradation: {
+            degraded: true,
+            transportMode: "host-native-subagent",
+            host: "claude-code",
+            effectiveLandingMode: "candidate_pr_only",
+            autoMergeRefused: true,
+            missingCapabilities: ["unknownCap"],
+            missingAutoMergePrerequisites: [],
+            humanQueueRoutingReason: "r",
+            candidatePrsRouted: [],
+            notes: [],
+            markdown: "m",
+          },
+        },
+      ]) {
+        const badPath = join(tempDir, "bad-digest-in.json");
+        writeFileSync(badPath, JSON.stringify(badDoc), "utf8");
+        const badCap = createCapturedIo();
+        const badRes = await runCli(
+          ["audit-digest", "--build", "--input", badPath],
+          badCap.io,
+        );
+        assert.equal(badRes.exitCode, 1);
+        assert.ok(badCap.getStderr().includes("Failed to build Audit Digest"));
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (scripts/smoke-herdr-patmat.ts)", () => {
+  it("parses smoke CLI flags, Herdr tab/pane JSON shapes, and runs createExecSmokeRunner cleanly", () => {
+    assert.deepEqual(parseSmokeArgs([]), {
+      liveNotify: true,
+      requireLiveHerdr: true,
+      keepTempDir: false,
+    });
+    assert.deepEqual(
+      parseSmokeArgs([
+        "--output-dir",
+        "/tmp/smoke-out",
+        "--no-live-notify",
+        "--allow-offline",
+        "--keep-temp",
+      ]),
+      {
+        outputDir: "/tmp/smoke-out",
+        liveNotify: false,
+        requireLiveHerdr: false,
+        keepTempDir: true,
+      },
+    );
+    assert.equal(
+      parseSmokeArgs(["--allow-offline", "--require-live-herdr"]).requireLiveHerdr,
+      true,
+    );
+
+    assert.deepEqual(
+      parseHerdrTabCreateIds(
+        JSON.stringify({
+          result: { tab: { tab_id: "t1" }, root_pane: { pane_id: "p1" } },
+        }),
+      ),
+      { tabId: "t1", paneId: "p1" },
+    );
+    assert.deepEqual(
+      parseHerdrTabCreateIds(
+        JSON.stringify({ tab: { tab_id: "t2" }, pane: { pane_id: "p2" } }),
+      ),
+      { tabId: "t2", paneId: "p2" },
+    );
+    assert.deepEqual(parseHerdrTabCreateIds("not-json"), {});
+
+    const execRunner = createExecSmokeRunner();
+    const okExec = execRunner(process.execPath, [
+      "-e",
+      "process.stdout.write('smoke-runner-ok')",
+    ]);
+    assert.equal(okExec.ok, true);
+    assert.equal(okExec.stdout, "smoke-runner-ok");
+
+    const badExec = execRunner(process.execPath, ["-e", "process.exit(2)"]);
+    assert.equal(badExec.ok, false);
+    assert.equal(badExec.exitCode, 2);
+  });
+
+  it("exercises all 5 real node bin/linear-mode.ts subcommands in runSmokeVerification and reports live vs controlled boundaries", async () => {
+    const offlineRunner: SmokeCommandRunner = () => ({
+      ok: false,
+      exitCode: 1,
+      stdout: "",
+      stderr: "offline",
+    });
+    const report = await runSmokeVerification({
+      runner: offlineRunner,
+      requireLiveHerdr: false,
+      liveNotify: false,
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.cliExercise?.executed, true);
+    assert.equal(report.cliExercise?.allPassed, true);
+    assert.deepEqual(
+      report.cliExercise?.results.map((r) => r.subcommand),
+      ["checkpoint inspect", "health", "merge-gate", "audit-digest", "retro"],
+    );
+    assert.ok(report.cliExercise?.results.every((r) => r.ok));
+    const cliStage = report.stages.find((s) => s.stage === "cli_subcommands");
+    assert.equal(cliStage?.ok, true);
+
+    const md = formatSmokeReportMarkdown(report);
+    assert.ok(md.includes("## Real Live Actions Executed"));
+    assert.ok(md.includes("node bin/linear-mode.ts"));
+    assert.ok(md.includes("LINEAR_MODE_STATE_DIR"));
+    assert.ok(md.includes("## Controlled Local Executors"));
+
+    // Failing / invalid-JSON cliRunner surfaces cleanly in cli_subcommands stage
+    let callIdx = 0;
+    const brokenCliRunner: SmokeCommandRunner = () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: "cli failed" };
+      }
+      if (callIdx === 2) {
+        return { ok: true, exitCode: 0, stdout: "not-json", stderr: "" };
+      }
+      return { ok: true, exitCode: 0, stdout: "{}", stderr: "" };
+    };
+    const failedCliReport = await runSmokeVerification({
+      runner: offlineRunner,
+      cliRunner: brokenCliRunner,
+      requireLiveHerdr: false,
+      liveNotify: false,
+    });
+    assert.equal(failedCliReport.ok, false);
+    assert.equal(failedCliReport.cliExercise?.allPassed, false);
+    const failedCliStage = failedCliReport.stages.find(
+      (s) => s.stage === "cli_subcommands",
+    );
+    assert.equal(failedCliStage?.ok, false);
+
+    // Failing herdr tab create inside HERDR_ENV=1 covers tab-create failure branch cleanly
+    const failedTabCreateReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: (cmd, args) => {
+        if (cmd === "herdr" && (args[0] === "--version" || args[0] === "status")) {
+          return { ok: true, exitCode: 0, stdout: "herdr 1.0.0\n", stderr: "" };
+        }
+        if (cmd === "patmat" && args[0] === "who") {
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: "tab create failed" };
+      },
+    });
+    assert.equal(failedTabCreateReport.ok, false);
+    assert.equal(failedTabCreateReport.herdrProbe.liveTabExercise?.tabClosed, false);
+
+    // Format report without cliExercise covers fallback line cleanly
+    const { cliExercise: _omitted, ...reportWithoutCli } = report;
+    const fallbackMd = formatSmokeReportMarkdown(reportWithoutCli);
+    assert.ok(fallbackMd.includes("not executed"));
+  });
+
+  it("reconciles live adapter merge result cleanly through reconcileRemoteMerge", async () => {
+    let poll = 0;
+    const runner: LiveCommandRunner = () => {
+      poll += 1;
+      if (poll === 1) {
+        return okCmd(
+          JSON.stringify({
+            number: 99,
+            state: "OPEN",
+            baseRefName: "main",
+            headRefOid: SHA_HEAD,
+            mergeQueueEntry: { state: "QUEUED" },
+          }),
+        );
+      }
+      return okCmd(
+        JSON.stringify({
+          number: 99,
+          state: "MERGED",
+          baseRefName: "main",
+          headRefOid: SHA_HEAD,
+          mergeCommit: { oid: SHA_MERGED },
+        }),
+      );
+    };
+    const remote = createGhMergeGateRemoteAdapter("/tmp/repo", runner);
+    const rec = await reconcileRemoteMerge({
+      runId: "run-rec-1",
+      ticketId: "T-1",
+      prNumber: 99,
+      expectedBaseBranch: "main",
+      remote,
+      maxPolls: 3,
+    });
+    assert.equal(rec.status, "merged");
+    if (rec.status === "merged") {
+      assert.equal(rec.landedSha, SHA_MERGED);
+      assert.equal(rec.polls, 2);
+    }
+  });
+});
