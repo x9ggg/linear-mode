@@ -7,7 +7,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type AuditDigest, parseAuditDigest } from "../audit/digest.ts";
+import {
+  type AuditDigest,
+  parseAuditDigest,
+  redactAuditDigest,
+} from "../audit/digest.ts";
 import {
   isNonEmptyString,
   isPositiveSafeInt,
@@ -16,10 +20,7 @@ import {
   type RecordedSeatVerdict,
   type ReviewRoundRecord,
 } from "../ledger/ledger.ts";
-import {
-  redactSensitiveText,
-  redactStructuredObject,
-} from "../ledger/redaction.ts";
+import { redactSensitiveText } from "../ledger/redaction.ts";
 import {
   AGENT_READY_LABEL,
   formatTicketTypeMarker,
@@ -297,7 +298,7 @@ export function saveAuditDigest(
   digest: AuditDigest,
 ): string {
   const filePath = getAuditDigestPath(paths);
-  writeJsonAtomic(filePath, redactStructuredObject(digest));
+  writeJsonAtomic(filePath, redactAuditDigest(digest));
   return filePath;
 }
 
@@ -387,7 +388,7 @@ export function loadAuditDigestFile(
       message: `Audit Digest file at "${filePath}" does not match schemaVersion 1: ${validated.message}`,
     };
   }
-  return { ok: true, digest: redactStructuredObject(validated.value) };
+  return { ok: true, digest: redactAuditDigest(validated.value) };
 }
 
 type ResolvedDigestCandidate =
@@ -500,15 +501,16 @@ function summarizeSeatVerdict(
     (defect) => defect.severity === "blocking",
   ).length;
   return {
-    seatId: verdict.seatId,
+    seatId: redactSensitiveText(verdict.seatId),
     role: verdict.role,
     verdict: verdict.verdict,
-    summary: verdict.summary,
+    summary: redactSensitiveText(verdict.summary),
     blockingDefectCount,
     ...(verdict.role === "Verifier"
       ? {
           verifiedCommands: verdict.evidence.commands.map(
-            (cmd) => `${cmd.command} (exit=${cmd.exitCode})`,
+            (cmd) =>
+              `${redactSensitiveText(cmd.command)} (exit=${cmd.exitCode})`,
           ),
         }
       : {}),
@@ -522,16 +524,23 @@ function loadRedactedLedgerEvidence(
     return [];
   }
   const ledger = loadRunLedger(createCheckpointStore({ paths }));
-  return ledger.rounds.map((roundRecord: ReviewRoundRecord) => {
-    const safeRound = redactStructuredObject(roundRecord);
-    return {
-      ticketId: safeRound.contract.ticketId,
-      round: safeRound.contract.round,
-      headSha: safeRound.contract.headSha,
-      status: safeRound.status,
-      seatVerdicts: Object.values(safeRound.verdicts).map(summarizeSeatVerdict),
-    };
-  });
+  return ledger.rounds.map((roundRecord: ReviewRoundRecord) => ({
+    ticketId: redactSensitiveText(roundRecord.contract.ticketId),
+    round: roundRecord.contract.round,
+    headSha: redactSensitiveText(roundRecord.contract.headSha),
+    status: roundRecord.status,
+    seatVerdicts: Object.values(roundRecord.verdicts).map(summarizeSeatVerdict),
+  }));
+}
+
+function redactRemoteEvidenceEntry(
+  entry: RetroRemoteEvidenceEntry,
+): RetroRemoteEvidenceEntry {
+  return {
+    ...(entry.prNumber !== undefined ? { prNumber: entry.prNumber } : {}),
+    ref: redactSensitiveText(entry.ref),
+    summary: redactSensitiveText(entry.summary),
+  };
 }
 
 function listLocalEvidenceFiles(paths: RunStatePaths): readonly string[] {
@@ -643,9 +652,10 @@ export function loadRetroContext(
       digest: resolved.digest,
       ledgerEvidence: loadRedactedLedgerEvidence(resolved.paths),
       localEvidenceFiles: listLocalEvidenceFiles(resolved.paths),
-      remoteEvidence: redactStructuredObject(
-        input.remoteEvidence !== undefined ? [...input.remoteEvidence] : [],
-      ),
+      remoteEvidence:
+        input.remoteEvidence !== undefined
+          ? input.remoteEvidence.map(redactRemoteEvidenceEntry)
+          : [],
       inspectionChecklist: buildInspectionChecklist(resolved.digest),
     },
   };

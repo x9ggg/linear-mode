@@ -1,7 +1,7 @@
 import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
 import {
+  optionalRedactedField,
   redactSensitiveText,
-  redactStructuredObject,
 } from "../ledger/redaction.ts";
 import {
   bumpLeaseEpoch,
@@ -14,6 +14,7 @@ import {
 import {
   collectInFlightPendingIntents,
   type InFlightIntentSummary,
+  redactInFlightIntentSummary,
 } from "./handoff.ts";
 import {
   type AgentHealthClassification,
@@ -355,6 +356,51 @@ async function reclaimAllActiveSubagents(
   return results;
 }
 
+function redactReclaimedSuccessResult(
+  entry: Extract<ReclaimOrphanedSubagentResult, { readonly reclaimed: true }>,
+): ReclaimOrphanedSubagentResult {
+  const base = {
+    reclaimed: true as const,
+    fullName: redactSensitiveText(entry.fullName),
+    paneId: redactSensitiveText(entry.paneId),
+    workspaceDir: redactSensitiveText(entry.workspaceDir),
+  };
+  if (entry.strategy === "patmat_dismiss") {
+    return { ...base, strategy: "patmat_dismiss", isolatedOldWorkspace: false };
+  }
+  if (entry.strategy === "pane_close_fallback") {
+    return {
+      ...base,
+      strategy: "pane_close_fallback",
+      isolatedOldWorkspace: false,
+      ...optionalRedactedField("patmatError", entry.patmatError),
+    };
+  }
+  return {
+    ...base,
+    strategy: "worktree_isolation_fallback",
+    previousWorkspaceDir: redactSensitiveText(entry.previousWorkspaceDir),
+    isolatedOldWorkspace: true,
+    ...optionalRedactedField("patmatError", entry.patmatError),
+  };
+}
+
+function redactReclaimResult(
+  entry: ReclaimOrphanedSubagentResult,
+): ReclaimOrphanedSubagentResult {
+  if (entry.reclaimed) {
+    return redactReclaimedSuccessResult(entry);
+  }
+  return {
+    reclaimed: false,
+    strategy: "failed",
+    fullName: redactSensitiveText(entry.fullName),
+    paneId: redactSensitiveText(entry.paneId),
+    reason: redactSensitiveText(entry.reason),
+    ...optionalRedactedField("patmatError", entry.patmatError),
+  };
+}
+
 function buildCoordinatorTakeoverHandoff(
   store: CheckpointStore,
   previousLeaseEpoch: number,
@@ -362,24 +408,25 @@ function buildCoordinatorTakeoverHandoff(
   reason: string,
   reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[],
 ): CoordinatorTakeoverHandoff {
-  const draft: CoordinatorTakeoverHandoff = {
+  return {
     schemaVersion: 1,
     mode: "hard_takeover",
     pointerOnly: true,
-    runId: store.paths.runId,
+    runId: redactSensitiveText(store.paths.runId),
     role: "Coordinator",
     fromTier: "primary",
     toTier: "secondary",
     previousLeaseEpoch,
     leaseEpoch,
-    reason,
-    checkpointRef: store.paths.checkpointFile,
-    intentJournalRef: store.paths.intentsFile,
-    inFlightIntents: collectInFlightPendingIntents(store),
-    reclaimedSubagents,
-    createdAt: store.now(),
+    reason: redactSensitiveText(reason),
+    checkpointRef: redactSensitiveText(store.paths.checkpointFile),
+    intentJournalRef: redactSensitiveText(store.paths.intentsFile),
+    inFlightIntents: collectInFlightPendingIntents(store).map(
+      redactInFlightIntentSummary,
+    ),
+    reclaimedSubagents: reclaimedSubagents.map(redactReclaimResult),
+    createdAt: redactSensitiveText(store.now()),
   };
-  return redactStructuredObject(draft);
 }
 
 async function pauseAndNotifyOnce(
@@ -408,11 +455,13 @@ async function pauseAndNotifyOnce(
     },
   });
 
-  const notification: WatchdogNotification = redactStructuredObject({
-    title: `Linear Mode paused (${paused.runId})`,
-    body: `Run paused (${reason}): ${safeDetail}. Recoverable Run Checkpoint saved at epoch ${paused.leaseEpoch}.`,
+  const notification: WatchdogNotification = {
+    title: redactSensitiveText(`Linear Mode paused (${paused.runId})`),
+    body: redactSensitiveText(
+      `Run paused (${reason}): ${safeDetail}. Recoverable Run Checkpoint saved at epoch ${paused.leaseEpoch}.`,
+    ),
     sound: "request",
-  });
+  };
 
   const alreadyNotified = paused.metadata.watchdogNotificationSent === true;
   if (!alreadyNotified) {

@@ -12,6 +12,9 @@ import {
 } from "../src/state/checkpoint.ts";
 import { resolveRunStatePaths } from "../src/state/paths.ts";
 import {
+  optionalRedactedField,
+  optionalRedactedObject,
+  redactNullableText,
   redactSensitiveText,
   redactStringList,
   redactStringRecord,
@@ -281,6 +284,30 @@ describe("Deterministic redaction filter", () => {
     );
     assert.equal(redactedRecord.safeKey, "plain-value");
     assert.deepEqual(redactStringRecord(redactedRecord), redactedRecord);
+
+    // Typed nullable and optional field/object helpers omit undefined keys cleanly
+    assert.equal(redactNullableText(null), null);
+    assert.equal(
+      redactNullableText("token ghp_1234567890abcdef at /Users/alice/app"),
+      "token [REDACTED:TOKEN] at [REDACTED:PATH]",
+    );
+    assert.deepEqual(optionalRedactedField("ticketId", undefined), {});
+    assert.deepEqual(
+      optionalRedactedField("ticketId", "T-1 /Users/alice/work"),
+      { ticketId: "T-1 [REDACTED:PATH]" },
+    );
+    assert.deepEqual(
+      optionalRedactedObject("nested", undefined, (item: { readonly v: string }) => item),
+      {},
+    );
+    assert.deepEqual(
+      optionalRedactedObject(
+        "nested",
+        { v: "GH_TOKEN=ghp_1234567890abcdef" },
+        (item) => ({ v: redactSensitiveText(item.v) }),
+      ),
+      { nested: { v: "GH_TOKEN=[REDACTED:ENV]" } },
+    );
   });
 
   it("blocks prefix-spoofing redaction bypasses and skips redaction only for exact canonical tokens", () => {

@@ -92,8 +92,29 @@ export function redactStringRecord(
   return output;
 }
 
-/** @deprecated Temporary Wave 1 shim; migrate remaining callers to typed redaction helpers and remove in Wave 2. */
-export function redactStructuredObject<T>(value: T): T;
-export function redactStructuredObject(value: unknown): unknown {
-  return redactUnknownValue(value);
+export function redactNullableText(value: string | null): string | null {
+  return value !== null ? redactSensitiveText(value) : null;
+}
+
+export function optionalRedactedField<K extends string>(
+  key: K,
+  value: string | undefined,
+): Partial<Record<K, string>> {
+  const result: Partial<Record<K, string>> = {};
+  if (value !== undefined) {
+    result[key] = redactSensitiveText(value);
+  }
+  return result;
+}
+
+export function optionalRedactedObject<K extends string, T>(
+  key: K,
+  value: T | undefined,
+  redact: (item: T) => T,
+): Partial<Record<K, T>> {
+  const result: Partial<Record<K, T>> = {};
+  if (value !== undefined) {
+    result[key] = redact(value);
+  }
+  return result;
 }

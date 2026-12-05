@@ -14,8 +14,10 @@ import {
 } from "../dispatch/herdr-patmat.ts";
 import { isNonEmptyString } from "../ledger/ledger.ts";
 import {
+  optionalRedactedField,
+  redactNullableText,
   redactSensitiveText,
-  redactStructuredObject,
+  redactStringList,
 } from "../ledger/redaction.ts";
 import {
   type BudgetBlockCode,
@@ -484,6 +486,152 @@ function validateHandoffCore(input: {
   validateArtifactPointers(input.artifactPointers);
 }
 
+function redactArtifactPointer(
+  pointer: HandoffArtifactPointer,
+): HandoffArtifactPointer {
+  return {
+    kind: pointer.kind,
+    label: redactSensitiveText(pointer.label),
+    ref: redactSensitiveText(pointer.ref),
+  };
+}
+
+function redactResumeTarget(target: HandoffResumeTarget): HandoffResumeTarget {
+  if (target.kind === "checkpoint") {
+    return {
+      kind: "checkpoint",
+      checkpointRef: redactSensitiveText(target.checkpointRef),
+      leaseEpoch: target.leaseEpoch,
+    };
+  }
+  return {
+    kind: "workspace",
+    workspaceRef: redactSensitiveText(target.workspaceRef),
+    ...optionalRedactedField("branch", target.branch),
+    ...(target.headSha !== undefined
+      ? { headSha: redactNullableText(target.headSha) }
+      : {}),
+    ...(target.hasUncommittedChanges !== undefined
+      ? { hasUncommittedChanges: target.hasUncommittedChanges }
+      : {}),
+  };
+}
+
+function redactWorkspaceGitState(state: WorkspaceGitState): WorkspaceGitState {
+  return {
+    headSha: redactNullableText(state.headSha),
+    branch: redactNullableText(state.branch),
+    baseRef: redactNullableText(state.baseRef),
+    baseSha: redactNullableText(state.baseSha),
+    stagedFiles: redactStringList(state.stagedFiles),
+    unstagedFiles: redactStringList(state.unstagedFiles),
+    untrackedFiles: redactStringList(state.untrackedFiles),
+    untrackedDirectories: redactStringList(state.untrackedDirectories),
+    hasUncommittedChanges: state.hasUncommittedChanges,
+  };
+}
+
+function redactIntentPrecondition(
+  precondition: IntentPrecondition,
+): IntentPrecondition {
+  if (precondition.kind === "create_issue") {
+    return {
+      kind: "create_issue",
+      specId: redactSensitiveText(precondition.specId),
+      ticketKey: redactSensitiveText(precondition.ticketKey),
+      title: redactSensitiveText(precondition.title),
+    };
+  }
+  if (precondition.kind === "create_pr") {
+    return {
+      kind: "create_pr",
+      ticketId: redactSensitiveText(precondition.ticketId),
+      headBranch: redactSensitiveText(precondition.headBranch),
+      headSha: redactSensitiveText(precondition.headSha),
+      baseBranch: redactSensitiveText(precondition.baseBranch),
+    };
+  }
+  return {
+    kind: "merge_pr",
+    ticketId: redactSensitiveText(precondition.ticketId),
+    prNumber: precondition.prNumber,
+    matchHeadCommit: redactSensitiveText(precondition.matchHeadCommit),
+    baseBranch: redactSensitiveText(precondition.baseBranch),
+    expectedBaseSha: redactSensitiveText(precondition.expectedBaseSha),
+  };
+}
+
+export function redactInFlightIntentSummary(
+  intent: InFlightIntentSummary,
+): InFlightIntentSummary {
+  return {
+    idempotencyKey: redactSensitiveText(intent.idempotencyKey),
+    kind: intent.kind,
+    leaseEpoch: intent.leaseEpoch,
+    precondition: redactIntentPrecondition(intent.precondition),
+    createdAt: redactSensitiveText(intent.createdAt),
+  };
+}
+
+function redactWriterIsolationEvidence(
+  evidence: WriterIsolationEvidence,
+): WriterIsolationEvidence {
+  return {
+    method: evidence.method,
+    targetRef: redactSensitiveText(evidence.targetRef),
+    isolatedAt: redactSensitiveText(evidence.isolatedAt),
+    ...optionalRedactedField("workspaceDir", evidence.workspaceDir),
+    ...optionalRedactedField(
+      "isolatedWorkspaceDir",
+      evidence.isolatedWorkspaceDir,
+    ),
+  };
+}
+
+function redactHandoffBase(handoff: HandoffPackageBase): HandoffPackageBase {
+  return {
+    schemaVersion: 1,
+    pointerOnly: true,
+    runId: redactSensitiveText(handoff.runId),
+    role: handoff.role,
+    ...optionalRedactedField("ticketId", handoff.ticketId),
+    fromTier: handoff.fromTier,
+    toTier: handoff.toTier,
+    reason: redactSensitiveText(handoff.reason),
+    progressSummary: redactSensitiveText(handoff.progressSummary),
+    nextSteps: redactStringList(handoff.nextSteps),
+    artifactPointers: handoff.artifactPointers.map(redactArtifactPointer),
+    resumeTarget: redactResumeTarget(handoff.resumeTarget),
+    createdAt: redactSensitiveText(handoff.createdAt),
+  };
+}
+
+function redactSoftHandoff(handoff: SoftHandoffPackage): SoftHandoffPackage {
+  return {
+    ...redactHandoffBase(handoff),
+    mode: "soft",
+  };
+}
+
+function redactHardTakeoverHandoff(
+  handoff: HardTakeoverHandoffPackage,
+): HardTakeoverHandoffPackage {
+  return {
+    ...redactHandoffBase(handoff),
+    mode: "hard_takeover",
+    workspaceState: redactWorkspaceGitState(handoff.workspaceState),
+    inFlightIntents: handoff.inFlightIntents.map(redactInFlightIntentSummary),
+    previousWriterIsolated: true,
+    writerIsolation: redactWriterIsolationEvidence(handoff.writerIsolation),
+  };
+}
+
+function redactHandoffPackage(handoff: HandoffPackage): HandoffPackage {
+  return handoff.mode === "soft"
+    ? redactSoftHandoff(handoff)
+    : redactHardTakeoverHandoff(handoff);
+}
+
 export function createSoftHandoff(
   input: CreateSoftHandoffInput,
 ): SoftHandoffPackage {
@@ -505,7 +653,7 @@ export function createSoftHandoff(
     createdAt:
       input.createdAt !== undefined ? input.createdAt : new Date().toISOString(),
   };
-  return redactStructuredObject(draft);
+  return redactSoftHandoff(draft);
 }
 
 export function collectInFlightPendingIntents(
@@ -695,11 +843,11 @@ export function synthesizeHardTakeoverHandoff(
     createdAt: defaults.createdAt,
   };
 
-  return redactStructuredObject(draft);
+  return redactHardTakeoverHandoff(draft);
 }
 
 export function formatHandoffPrompt(handoff: HandoffPackage): string {
-  const safeHandoff = redactStructuredObject(handoff);
+  const safeHandoff = redactHandoffPackage(handoff);
   const ticketSegment = safeHandoff.ticketId
     ? ` | Ticket: ${safeHandoff.ticketId}`
     : "";
@@ -744,7 +892,7 @@ async function prepareFallbackHandoff(
     }
     return {
       ok: true,
-      handoff: redactStructuredObject(options.mode.handoff),
+      handoff: redactSoftHandoff(options.mode.handoff),
       workspaceDir: options.workspaceDir,
     };
   }

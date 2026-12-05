@@ -2,12 +2,16 @@ import {
   type AuditDigest,
   formatAuditDigestMarkdown,
   type HumanQueueItem,
+  redactAuditDigest,
+  redactDegradedAuditSection,
+  redactHumanQueueItem,
+  redactRoutedCandidatePr,
 } from "../audit/digest.ts";
 import type { RoleName } from "../domain/types.ts";
 import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
 import {
   redactSensitiveText,
-  redactStructuredObject,
+  redactStringList,
 } from "../ledger/redaction.ts";
 import {
   buildRoleEnv,
@@ -572,7 +576,7 @@ export function routeCandidatePrForFallback(
     input.pr.blockedTicketIds !== undefined
       ? [...input.pr.blockedTicketIds]
       : [];
-  const humanQueueItem: HumanQueueItem = redactStructuredObject({
+  const humanQueueItem: HumanQueueItem = redactHumanQueueItem({
     itemId: input.pr.ticketId,
     title: input.pr.title,
     category: eligibility.autoMergeLockedOut
@@ -618,7 +622,7 @@ async function invokeNativeRunnerWithDeadline(
   | { readonly kind: "output"; readonly value: NativeSubagentRunOutput }
   | { readonly kind: "error"; readonly message: string }
 > {
-  let timer!: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<{
     readonly kind: "output";
     readonly value: NativeSubagentRunOutput;
@@ -803,10 +807,11 @@ export function buildDegradedAuditSection(
 ): DegradedAuditSection {
   const candidatePrsRouted =
     input.candidatePrsRoutedToHumanQueue !== undefined
-      ? [...input.candidatePrsRoutedToHumanQueue]
+      ? input.candidatePrsRoutedToHumanQueue.map(redactRoutedCandidatePr)
       : [];
-  const notes = input.notes !== undefined ? [...input.notes] : [];
-  const base: Omit<DegradedAuditSection, "markdown"> = redactStructuredObject({
+  const notes =
+    input.notes !== undefined ? redactStringList(input.notes) : [];
+  const base: Omit<DegradedAuditSection, "markdown"> = {
     degraded: input.matrix.degraded,
     transportMode: input.matrix.transportMode,
     host: input.matrix.host,
@@ -814,10 +819,10 @@ export function buildDegradedAuditSection(
     autoMergeRefused: input.eligibility.autoMergeLockedOut,
     missingCapabilities: [...input.matrix.missingCapabilities],
     missingAutoMergePrerequisites: [...input.eligibility.missingPrerequisites],
-    humanQueueRoutingReason: input.eligibility.reason,
+    humanQueueRoutingReason: redactSensitiveText(input.eligibility.reason),
     candidatePrsRouted,
     notes,
-  });
+  };
 
   return {
     ...base,
@@ -829,14 +834,15 @@ export function attachDegradationToAuditDigest(
   digest: AuditDigest,
   degradation: DegradedAuditSection,
 ): AuditDigestWithDegradation {
-  const redactedDigest = redactStructuredObject(digest);
+  const redactedDigest = redactAuditDigest(digest);
+  const redactedDegradation = redactDegradedAuditSection(degradation);
   const baseMarkdown = formatAuditDigestMarkdown(redactedDigest);
   const combinedMarkdown = redactSensitiveText(
-    `${baseMarkdown}\n\n${degradation.markdown}`,
+    `${baseMarkdown}\n\n${redactedDegradation.markdown}`,
   );
   return {
     digest: redactedDigest,
-    degradation,
+    degradation: redactedDegradation,
     markdown: combinedMarkdown,
   };
 }

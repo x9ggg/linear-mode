@@ -7,15 +7,12 @@ import {
   type HerdrPatmatTransport,
 } from "../dispatch/herdr-patmat.ts";
 import {
-  buildCapabilityMatrix,
   type CapabilityMatrixDeclaration,
-  detectTransportMode,
   dispatchNativeSubagent,
   evaluateAutoMergeEligibility,
-  type NativeHostKind,
   type NativeSubagentRunner,
-  type TransportCapabilityMatrix,
-  type TransportMode,
+  resolveCapabilityMatrixFromContext,
+  type TransportCapabilityContext,
 } from "../dispatch/native-fallback.ts";
 import type {
   LinearModeConfig,
@@ -319,12 +316,7 @@ export interface SubagentTierFallbackHandler {
   ) => SubagentFallbackMode | Promise<SubagentFallbackMode>;
 }
 
-export interface SingleTicketTransportContext {
-  readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly forcedMode?: TransportMode;
-  readonly explicitHost?: NativeHostKind;
-  readonly capabilityOverrides?: Readonly<Partial<TransportCapabilityMatrix>>;
-}
+export type SingleTicketTransportContext = TransportCapabilityContext;
 
 export interface SingleTicketNativeFallbackOptions {
   readonly matrix?: CapabilityMatrixDeclaration;
@@ -545,38 +537,6 @@ export function buildUbModeDisciplineContext(options: {
   };
 }
 
-function detectTransportFromContext(
-  baseEnv: Readonly<Record<string, string | undefined>>,
-  transportContext: SingleTicketTransportContext,
-) {
-  const env =
-    transportContext.env !== undefined ? transportContext.env : baseEnv;
-  return detectTransportMode({
-    env,
-    ...(transportContext.forcedMode !== undefined
-      ? { forcedMode: transportContext.forcedMode }
-      : {}),
-    ...(transportContext.explicitHost !== undefined
-      ? { explicitHost: transportContext.explicitHost }
-      : {}),
-  });
-}
-
-function buildAutoCapabilityMatrix(
-  baseEnv: Readonly<Record<string, string | undefined>>,
-  transportContext: SingleTicketTransportContext | undefined,
-): CapabilityMatrixDeclaration {
-  const tc: SingleTicketTransportContext =
-    transportContext !== undefined ? transportContext : {};
-  const detected = detectTransportFromContext(baseEnv, tc);
-  return buildCapabilityMatrix({
-    transport: detected,
-    ...(tc.capabilityOverrides !== undefined
-      ? { overrides: tc.capabilityOverrides }
-      : {}),
-  });
-}
-
 function resolveNativeCapabilityMatrix(
   options: RunSingleTicketLoopOptions,
 ): CapabilityMatrixDeclaration | undefined {
@@ -595,7 +555,10 @@ function resolveNativeCapabilityMatrix(
   ) {
     return options.snapshot.capabilityMatrix;
   }
-  return buildAutoCapabilityMatrix(options.baseEnv, transportContext);
+  return resolveCapabilityMatrixFromContext(
+    transportContext ?? {},
+    options.baseEnv,
+  );
 }
 
 function createLoopContext(options: RunSingleTicketLoopOptions): LoopContext {
