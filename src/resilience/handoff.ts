@@ -19,6 +19,7 @@ import {
 } from "../ledger/redaction.ts";
 import {
   type BudgetBlockCode,
+  canDispatchSubagent,
   recordSubagentSpawn,
   switchModelTier,
 } from "../state/budget.ts";
@@ -27,6 +28,8 @@ import {
   type CheckpointStore,
   type ModelTierLevel,
   type RunCheckpoint,
+  type RunStatus,
+  withLeaseLock,
   withLeaseWrite,
 } from "../state/checkpoint.ts";
 import {
@@ -232,6 +235,13 @@ export type SubagentFallbackResult =
     }
   | {
       readonly ok: false;
+      readonly status: "run_not_running";
+      readonly runStatus: Exclude<RunStatus, "running">;
+      readonly reason: string;
+      readonly checkpoint: RunCheckpoint;
+    }
+  | {
+      readonly ok: false;
       readonly status: "writer_isolation_failed";
       readonly reason: string;
     }
@@ -240,7 +250,7 @@ export type SubagentFallbackResult =
       readonly status: "budget_exceeded";
       readonly code: BudgetBlockCode;
       readonly reason: string;
-      readonly handoff: HandoffPackage;
+      readonly handoff?: HandoffPackage;
       readonly checkpoint: RunCheckpoint;
     }
   | {
@@ -363,11 +373,15 @@ function parsePorcelainStatusZ(raw: string): StatusBuckets {
       pendingRename = undefined;
       continue;
     }
-    if (entry === "") {
+    const indexStatus = entry[0];
+    const worktreeStatus = entry[1];
+    if (
+      indexStatus === undefined ||
+      worktreeStatus === undefined ||
+      entry[2] !== " "
+    ) {
       continue;
     }
-    const indexStatus = entry[0]!;
-    const worktreeStatus = entry[1]!;
     const filePath = entry.slice(3);
     if (indexStatus === "R" || indexStatus === "C") {
       pendingRename = { indexStatus, worktreeStatus, dest: filePath };
@@ -668,7 +682,7 @@ async function prepareFallbackHandoff(
     runId: options.runId,
     role: options.role,
     ticketId: options.ticketId,
-    workspaceDir: effectiveWorkspaceDir,
+    workspaceDir: options.workspaceDir,
     baseRef: options.baseRef,
     reason: options.mode.exhaustionReason,
     progressSummary: options.mode.progressSummary,
@@ -683,25 +697,110 @@ async function prepareFallbackHandoff(
 
 type BudgetFallbackDecision =
   | {
-      readonly allowed: true;
+      readonly status: "allowed";
       readonly nextCheckpoint: RunCheckpoint;
       readonly codeFixRoundsPreserved: number;
     }
   | {
-      readonly allowed: false;
+      readonly status: "run_not_running";
+      readonly runStatus: Exclude<RunStatus, "running">;
+      readonly nextCheckpoint: RunCheckpoint;
+    }
+  | {
+      readonly status: "budget_exceeded";
       readonly code: BudgetBlockCode;
       readonly message: string;
       readonly nextCheckpoint: RunCheckpoint;
     };
+
+type FallbackFencePrecheck =
+  | { readonly status: "ok" }
+  | {
+      readonly status: "run_not_running";
+      readonly runStatus: Exclude<RunStatus, "running">;
+      readonly checkpoint: RunCheckpoint;
+    }
+  | {
+      readonly status: "budget_exceeded";
+      readonly code: BudgetBlockCode;
+      readonly message: string;
+    };
+
+type TierSwitchCommitResult =
+  | {
+      readonly status: "allowed";
+      readonly checkpoint: RunCheckpoint;
+      readonly codeFixRoundsPreserved: number;
+    }
+  | {
+      readonly status: "run_not_running";
+      readonly runStatus: Exclude<RunStatus, "running">;
+      readonly checkpoint: RunCheckpoint;
+    }
+  | {
+      readonly status: "budget_exceeded";
+      readonly blockCode: BudgetBlockCode;
+      readonly blockMessage: string;
+      readonly checkpoint: RunCheckpoint;
+    };
+
+function buildRunNotRunningFailure(
+  options: ExecuteSubagentTierFallbackOptions,
+  runStatus: Exclude<RunStatus, "running">,
+  checkpoint: RunCheckpoint,
+): Extract<SubagentFallbackResult, { readonly status: "run_not_running" }> {
+  return {
+    ok: false,
+    status: "run_not_running",
+    runStatus,
+    reason: `Cannot execute ${options.role} tier fallback while run "${options.runId}" is "${runStatus}"`,
+    checkpoint,
+  };
+}
+
+function evaluateFallbackPrecheck(
+  current: RunCheckpoint,
+  options: ExecuteSubagentTierFallbackOptions,
+): FallbackFencePrecheck {
+  if (current.status !== "running") {
+    return {
+      status: "run_not_running",
+      runStatus: current.status,
+      checkpoint: current,
+    };
+  }
+  if (current.budget === undefined) {
+    return { status: "ok" };
+  }
+  const check = canDispatchSubagent(current.budget, {
+    ticketId: options.ticketId,
+    nowMs: options.nowMs,
+  });
+  if (!check.allowed) {
+    return {
+      status: "budget_exceeded",
+      code: check.code,
+      message: check.message,
+    };
+  }
+  return { status: "ok" };
+}
 
 function applyBudgetFallbackStep(
   current: RunCheckpoint,
   options: ExecuteSubagentTierFallbackOptions,
   reason: string,
 ): BudgetFallbackDecision {
+  if (current.status !== "running") {
+    return {
+      status: "run_not_running",
+      runStatus: current.status,
+      nextCheckpoint: current,
+    };
+  }
   if (!current.budget) {
     return {
-      allowed: true,
+      status: "allowed",
       nextCheckpoint: current,
       codeFixRoundsPreserved: 0,
     };
@@ -715,7 +814,7 @@ function applyBudgetFallbackStep(
   });
   if (!spawnOutcome.allowed) {
     return {
-      allowed: false,
+      status: "budget_exceeded",
       code: spawnOutcome.code,
       message: spawnOutcome.message,
       nextCheckpoint: {
@@ -735,62 +834,113 @@ function applyBudgetFallbackStep(
     nowMs: options.nowMs,
     nowIso,
   });
+  const ticketBudget = switchedBudget.tickets[options.ticketId];
   return {
-    allowed: true,
+    status: "allowed",
     nextCheckpoint: {
       ...current,
       budget: switchedBudget,
     },
     codeFixRoundsPreserved:
-      switchedBudget.tickets[options.ticketId]!.codeFixRounds,
+      ticketBudget !== undefined ? ticketBudget.codeFixRounds : 0,
   };
 }
 
 function recordTierSwitchInCheckpoint(
   options: ExecuteSubagentTierFallbackOptions,
   reason: string,
-):
-  | {
-      readonly allowed: true;
-      readonly checkpoint: RunCheckpoint;
-      readonly codeFixRoundsPreserved: number;
-    }
-  | {
-      readonly allowed: false;
-      readonly blockCode: BudgetBlockCode;
-      readonly blockMessage: string;
-      readonly checkpoint: RunCheckpoint;
-    } {
-  let decision!: BudgetFallbackDecision;
+): TierSwitchCommitResult {
+  const box: { decision?: BudgetFallbackDecision } = {};
 
   const checkpoint = withLeaseWrite(
     options.store,
     options.expectedEpoch,
     (current) => {
-      decision = applyBudgetFallbackStep(current, options, reason);
-      return decision.nextCheckpoint;
+      const evaluated = applyBudgetFallbackStep(current, options, reason);
+      box.decision = evaluated;
+      return evaluated.nextCheckpoint;
     },
     `fallback-${options.role.toLowerCase()}`,
   );
 
-  if (!decision.allowed) {
+  const decision = box.decision;
+  if (decision === undefined || decision.status === "run_not_running") {
     return {
-      allowed: false,
+      status: "run_not_running",
+      runStatus: decision !== undefined ? decision.runStatus : "paused",
+      checkpoint,
+    };
+  }
+  if (decision.status === "budget_exceeded") {
+    return {
+      status: "budget_exceeded",
       blockCode: decision.code,
       blockMessage: decision.message,
       checkpoint,
     };
   }
   return {
-    allowed: true,
+    status: "allowed",
     checkpoint,
     codeFixRoundsPreserved: decision.codeFixRoundsPreserved,
   };
 }
 
+function mapBlockedCommit(
+  options: ExecuteSubagentTierFallbackOptions,
+  commit: Exclude<TierSwitchCommitResult, { readonly status: "allowed" }>,
+  handoff?: HandoffPackage,
+): Extract<SubagentFallbackResult, { readonly ok: false }> {
+  if (commit.status === "run_not_running") {
+    return buildRunNotRunningFailure(
+      options,
+      commit.runStatus,
+      commit.checkpoint,
+    );
+  }
+  return {
+    ok: false,
+    status: "budget_exceeded",
+    code: commit.blockCode,
+    reason: commit.blockMessage,
+    ...(handoff !== undefined ? { handoff } : {}),
+    checkpoint: commit.checkpoint,
+  };
+}
+
+function precheckFallbackGate(
+  options: ExecuteSubagentTierFallbackOptions,
+): Extract<SubagentFallbackResult, { readonly ok: false }> | undefined {
+  const precheck = withLeaseLock(
+    options.store,
+    options.expectedEpoch,
+    (current) => evaluateFallbackPrecheck(current, options),
+    `fallback-precheck-${options.role.toLowerCase()}`,
+  );
+  if (precheck.status === "ok") {
+    return undefined;
+  }
+  if (precheck.status === "run_not_running") {
+    return buildRunNotRunningFailure(
+      options,
+      precheck.runStatus,
+      precheck.checkpoint,
+    );
+  }
+  const committed = recordTierSwitchInCheckpoint(options, precheck.message);
+  return committed.status === "allowed"
+    ? undefined
+    : mapBlockedCommit(options, committed);
+}
+
 export async function executeSubagentTierFallback(
   options: ExecuteSubagentTierFallbackOptions,
 ): Promise<SubagentFallbackResult> {
+  const precheckFailure = precheckFallbackGate(options);
+  if (precheckFailure !== undefined) {
+    return precheckFailure;
+  }
+
   const prepared = await prepareFallbackHandoff(options);
   if (!prepared.ok) {
     return {
@@ -804,15 +954,8 @@ export async function executeSubagentTierFallback(
     options,
     prepared.handoff.reason,
   );
-  if (!budgetUpdate.allowed) {
-    return {
-      ok: false,
-      status: "budget_exceeded",
-      code: budgetUpdate.blockCode,
-      reason: budgetUpdate.blockMessage,
-      handoff: prepared.handoff,
-      checkpoint: budgetUpdate.checkpoint,
-    };
+  if (budgetUpdate.status !== "allowed") {
+    return mapBlockedCommit(options, budgetUpdate, prepared.handoff);
   }
 
   const spawnSpec = buildRoleSpawnSpec({
@@ -872,15 +1015,12 @@ export async function executeSubagentTierFallback(
 export async function executeCoordinatorSoftHandoff(
   options: ExecuteCoordinatorSoftHandoffOptions,
 ): Promise<CoordinatorSoftHandoffResult> {
-  const checkpoint = bumpLeaseEpoch(options.store, {
-    nextHolderId: options.nextHolderId,
-    tier: "secondary",
-    ...(options.nextPaneId !== undefined ? { paneId: options.nextPaneId } : {}),
-    expectedCurrentEpoch: options.expectedCurrentEpoch,
-  });
+  if (!isNonEmptyString(options.nextHolderId)) {
+    throw new HandoffValidationError("nextHolderId must be a non-empty string");
+  }
 
   const handoff = createSoftHandoff({
-    runId: checkpoint.runId,
+    runId: options.store.paths.runId,
     role: "Coordinator",
     fromTier: "primary",
     toTier: "secondary",
@@ -898,9 +1038,16 @@ export async function executeCoordinatorSoftHandoff(
     resumeTarget: {
       kind: "checkpoint",
       checkpointRef: options.store.paths.checkpointFile,
-      leaseEpoch: checkpoint.leaseEpoch,
+      leaseEpoch: options.expectedCurrentEpoch + 1,
     },
     createdAt: options.store.now(),
+  });
+
+  const checkpoint = bumpLeaseEpoch(options.store, {
+    nextHolderId: options.nextHolderId,
+    tier: "secondary",
+    ...(options.nextPaneId !== undefined ? { paneId: options.nextPaneId } : {}),
+    expectedCurrentEpoch: options.expectedCurrentEpoch,
   });
 
   const secondaryHandle = await options.spawnSecondaryCoordinator({

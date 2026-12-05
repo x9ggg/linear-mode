@@ -282,7 +282,6 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       "read-only",
     ]);
     assert.deepEqual(codexReviewer.args, [
-      "--full-auto",
       "--sandbox",
       "read-only",
     ]);
@@ -307,7 +306,6 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       "plan",
     ]);
     assert.deepEqual(claudeReviewer.args, [
-      "--dangerously-skip-permissions",
       "--permission-mode",
       "plan",
     ]);
@@ -493,7 +491,6 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       baseEnv: makeBaseEnv(),
     });
     assert.deepEqual(reviewerWithBudget.args, [
-      "--full-auto",
       "--reasoning-effort",
       "high",
       "--sandbox",
@@ -4662,12 +4659,11 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         "xhigh",
       ]);
 
-      // Reviewer (inherit-parent + read-only sandbox for resolved claude CLI)
+      // Reviewer (inherit-parent + read-only sandbox for resolved claude CLI, unsafe write flags stripped)
       const revSpec = spawnedSpecs.find((s) => s.role === "Reviewer")!;
       assert.equal(revSpec.cli, "claude");
       assert.equal(revSpec.model, "claude-opus-4-6");
       assert.deepEqual(revSpec.args, [
-        "--dangerously-skip-permissions",
         "--effort",
         "xhigh",
         "--permission-mode",

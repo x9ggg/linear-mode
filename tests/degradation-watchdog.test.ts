@@ -37,6 +37,7 @@ import {
   recordCodeFixRound,
 } from "../src/state/budget.ts";
 import {
+  bumpLeaseEpoch,
   createCheckpointStore,
   initCheckpoint,
   loadCheckpoint,
@@ -67,13 +68,11 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
 
     assert.throws(
       () =>
-        classifyAgentHealth({
-          cli: "codex",
-          state: "invalid" as "working",
-          paneOutput: "",
-          elapsedSinceLastProgressMs: 0,
-          turnTimeoutMs: 1000,
-        }),
+        classifyAgentHealth(
+          JSON.parse(
+            '{"cli":"codex","state":"invalid","paneOutput":"","elapsedSinceLastProgressMs":0,"turnTimeoutMs":1000}',
+          ),
+        ),
       HealthValidationError,
     );
 
@@ -302,6 +301,9 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
       contextUsagePercent: 80,
     });
     assert.equal(atThreshold.status, "soft_warning");
+    if (atThreshold.status !== "soft_warning") {
+      throw new Error("Expected soft_warning");
+    }
     assert.equal(atThreshold.kind, "context_window_warning");
     assert.equal(atThreshold.matchedSignal, "context_usage_threshold");
 
@@ -324,6 +326,9 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
       turnTimeoutMs: 30_000,
     });
     assert.equal(quotaBanner.detected, true);
+    if (!quotaBanner.detected) {
+      throw new Error("Expected quotaBanner detected");
+    }
     assert.equal(quotaBanner.kind, "quota_warning");
     assert.equal(quotaBanner.matchedSignal, "approaching your usage limit");
     assert.match(quotaBanner.reason, /approaching your usage limit/);
@@ -336,6 +341,9 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
       turnTimeoutMs: 30_000,
     });
     assert.equal(contextBanner.detected, true);
+    if (!contextBanner.detected) {
+      throw new Error("Expected contextBanner detected");
+    }
     assert.equal(contextBanner.kind, "context_window_warning");
     assert.equal(contextBanner.matchedSignal, "context window is almost full");
 
@@ -347,6 +355,9 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
       turnTimeoutMs: 30_000,
     });
     assert.equal(rateBanner.detected, true);
+    if (!rateBanner.detected) {
+      throw new Error("Expected rateBanner detected");
+    }
     assert.equal(rateBanner.kind, "rate_limit_approaching");
     assert.equal(rateBanner.matchedSignal, "nearing rate limit");
 
@@ -466,6 +477,9 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
         "hard_exhausted",
         `Expected hard_exhausted for ${testCase.cli}`,
       );
+      if (result.status !== "hard_exhausted") {
+        throw new Error(`Expected hard_exhausted for ${testCase.cli}`);
+      }
       assert.equal(result.reason, testCase.expectedReason);
       assert.ok(result.matchedSignal.length > 0);
     }
@@ -480,6 +494,9 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
       canStillOutput: false,
     });
     assert.equal(idleCannotOutput.status, "hard_exhausted");
+    if (idleCannotOutput.status !== "hard_exhausted") {
+      throw new Error("Expected idleCannotOutput hard_exhausted");
+    }
     assert.equal(idleCannotOutput.reason, "cli_quota_exhausted");
     assert.equal(idleCannotOutput.matchedSignal, "insufficient_quota");
 
@@ -491,6 +508,9 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
       turnTimeoutMs: 30_000,
     });
     assert.equal(stalledTimeout.status, "hard_exhausted");
+    if (stalledTimeout.status !== "hard_exhausted") {
+      throw new Error("Expected stalledTimeout hard_exhausted");
+    }
     assert.equal(stalledTimeout.reason, "stalled_turn_timeout");
 
     const justBeforeTimeout = classifyAgentHealth({
@@ -512,6 +532,9 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
       contextUsagePercent: 95,
     });
     assert.equal(hardOverridesSoft.status, "hard_exhausted");
+    if (hardOverridesSoft.status !== "hard_exhausted") {
+      throw new Error("Expected hardOverridesSoft hard_exhausted");
+    }
     assert.equal(hardOverridesSoft.reason, "cli_quota_exhausted");
   });
 });
@@ -921,6 +944,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(emptyIntentHandoff.inFlightIntents.length, 0);
       assert.equal(emptyIntentHandoff.artifactPointers.length, 0);
       assert.equal(emptyIntentHandoff.resumeTarget.kind, "workspace");
+      if (emptyIntentHandoff.resumeTarget.kind !== "workspace") {
+        throw new Error("Expected workspace resumeTarget");
+      }
       assert.equal(emptyIntentHandoff.resumeTarget.branch, undefined);
       assert.equal(emptyIntentHandoff.createdAt, "2026-12-04T12:10:00.000Z");
 
@@ -990,6 +1016,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(handoff.createdAt, "2026-12-04T12:11:00.000Z");
       assert.equal(handoff.previousWriterIsolated, true);
       assert.equal(handoff.resumeTarget.kind, "workspace");
+      if (handoff.resumeTarget.kind !== "workspace") {
+        throw new Error("Expected workspace resumeTarget");
+      }
       assert.equal(handoff.resumeTarget.branch, "ticket/8-hard-takeover");
       assert.equal(handoff.workspaceState.headSha, headSha);
       assert.equal(handoff.workspaceState.baseSha, baseSha);
@@ -1098,6 +1127,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         },
       });
       assert.equal(failedIsolation.ok, false);
+      if (failedIsolation.ok) {
+        throw new Error("Expected writer_isolation_failed");
+      }
       assert.equal(failedIsolation.status, "writer_isolation_failed");
       assert.equal(spawnCountWhenIsolationFails, 0);
 
@@ -1149,6 +1181,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       });
 
       assert.equal(hardResult.ok, true);
+      if (!hardResult.ok) {
+        throw new Error("Expected hardResult ok");
+      }
       assert.deepEqual(events, ["isolate_old_writer", "spawn_secondary"]);
       assert.equal(hardResult.codeFixRoundsPreserved, 2);
       assert.equal(hardResult.checkpoint.budget?.tickets["ticket-8"]?.codeFixRounds, 2);
@@ -1211,6 +1246,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         },
       });
       assert.equal(softResult.ok, true);
+      if (!softResult.ok) {
+        throw new Error("Expected softResult ok");
+      }
       assert.deepEqual(softEvents, ["dismiss_primary", "spawn_secondary"]);
       assert.equal(softResult.codeFixRoundsPreserved, 2);
 
@@ -1233,6 +1271,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         mode: { track: "soft", handoff: softHandoff },
       });
       assert.equal(dispatchFail.ok, false);
+      if (dispatchFail.ok) {
+        throw new Error("Expected secondary_dispatch_failed");
+      }
       assert.equal(dispatchFail.status, "secondary_dispatch_failed");
 
       // 3c) Hard takeover using fresh isolated workspaceDir + budget_exceeded path
@@ -1268,6 +1309,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         },
       });
       assert.equal(isolatedResult.ok, true);
+      if (!isolatedResult.ok) {
+        throw new Error("Expected isolatedResult ok");
+      }
       assert.equal(isolatedResult.workspaceDir, freshWtDir);
 
       // Exhaust remaining ticket spawn budget (5th spawn succeeds, 6th hits cap!)
@@ -1307,7 +1351,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         mode: { track: "soft", handoff: softHandoff },
       });
       assert.equal(budgetExceeded.ok, false);
-      assert.equal(budgetExceeded.status, "budget_exceeded");
+      if (budgetExceeded.ok || budgetExceeded.status !== "budget_exceeded") {
+        throw new Error("Expected budget_exceeded");
+      }
       assert.equal(budgetExceeded.code, "ticket_spawn_limit_exceeded");
 
       // 3d) Checkpoint without budget succeeds with codeFixRoundsPreserved=0
@@ -1340,6 +1386,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         mode: { track: "soft", handoff: softHandoff },
       });
       assert.equal(noBudgetResult.ok, true);
+      if (!noBudgetResult.ok) {
+        throw new Error("Expected noBudgetResult ok");
+      }
       assert.equal(noBudgetResult.codeFixRoundsPreserved, 0);
 
       // 3e) Secondary tier with inherit-parent afkArgs and reasoningBudget forwards parentAfkArgs & parentReasoningBudget
@@ -1411,6 +1460,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(coordSoft.checkpoint.coordinator.paneId, "w1:p99");
       assert.equal(receivedEpoch, 2);
       assert.equal(coordSoft.handoff.resumeTarget.kind, "checkpoint");
+      if (coordSoft.handoff.resumeTarget.kind !== "checkpoint") {
+        throw new Error("Expected checkpoint resumeTarget");
+      }
       assert.equal(coordSoft.handoff.resumeTarget.leaseEpoch, 2);
       assert.equal(receivedCoordinatorPrompt.includes("ghp_CoordSecret12345"), false);
       assert.equal(receivedCoordinatorPrompt.includes("/Users/alice"), false);
@@ -1442,6 +1494,500 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           })),
         StaleLeaseEpochError,
       );
+    } finally {
+      repo.cleanup();
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("inspects the exhausted writer's old dirty worktree (not the fresh isolated worktree) for Hard Takeover Handoff while spawning Secondary in the fresh worktree", async () => {
+    const repo = createTempGitRepo();
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-hard-wt-"));
+    try {
+      const oldWtDir = join(repo.rootDir, "wt-dirty-primary");
+      repo.createWorktree(oldWtDir, "ticket/8-dirty", repo.defaultBranch);
+      repo.commitFile("tracked.txt", "base\n", "feat: seed tracked", oldWtDir);
+
+      // Populate staged, unstaged, and untracked changes ONLY in oldWtDir
+      writeFileSync(join(oldWtDir, "staged.ts"), "export const s = 1;\n", "utf8");
+      execFileSync("git", ["add", "staged.ts"], { cwd: oldWtDir });
+      writeFileSync(join(oldWtDir, "tracked.txt"), "base\nunstaged-edit\n", "utf8");
+      writeFileSync(join(oldWtDir, "wip.ts"), "export const wip = 1;\n", "utf8");
+      mkdirSync(join(oldWtDir, "scratch-dir"), { recursive: true });
+      writeFileSync(join(oldWtDir, "scratch-dir", "note.txt"), "keep\n", "utf8");
+
+      // Create a completely clean fresh worktree for Secondary subagent
+      const freshWtDir = join(repo.rootDir, "wt-clean-secondary");
+      repo.createWorktree(freshWtDir, "ticket/8-clean-sec", repo.defaultBranch);
+      assert.equal(
+        inspectWorkspaceGitState({ workspaceDir: freshWtDir }).hasUncommittedChanges,
+        false,
+      );
+
+      const paths = resolveRunStatePaths({
+        runId: "run-hard-wt-1",
+        stateRoot,
+        worktreePaths: [repo.workDir, oldWtDir, freshWtDir],
+      });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-05T10:00:00.000Z",
+      });
+      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+      let spawnedSpec: RoleSpawnSpec | undefined;
+      let deliveredPrompt = "";
+      const result = await executeSubagentTierFallback({
+        store,
+        expectedEpoch: 1,
+        runId: "run-hard-wt-1",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 2,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: oldWtDir,
+        baseRef: repo.defaultBranch,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({
+          onSpawn: (spec) => {
+            spawnedSpec = spec;
+          },
+          onPrompt: (prompt) => {
+            deliveredPrompt = prompt;
+          },
+        }),
+        nowMs: 1_000,
+        mode: {
+          track: "hard_takeover",
+          exhaustionReason: "primary writer pane locked",
+          isolateWriter: () => ({
+            isolated: true,
+            evidence: {
+              method: "worktree_isolation_fallback",
+              targetRef: "w1:p25",
+              isolatedAt: "2026-12-05T10:00:00.000Z",
+              workspaceDir: freshWtDir,
+            },
+          }),
+        },
+      });
+
+      assert.equal(result.ok, true);
+      if (!result.ok) {
+        throw new Error(`Expected ok fallback result, got ${result.status}`);
+      }
+      assert.equal(result.workspaceDir, freshWtDir);
+      assert.equal(spawnedSpec?.cwd, freshWtDir);
+      assert.equal(result.handoff.mode, "hard_takeover");
+      if (result.handoff.mode !== "hard_takeover") {
+        throw new Error("Expected hard_takeover handoff");
+      }
+      assert.equal(result.handoff.workspaceState.hasUncommittedChanges, true);
+      assert.deepEqual(result.handoff.workspaceState.stagedFiles, ["staged.ts"]);
+      assert.deepEqual(result.handoff.workspaceState.unstagedFiles, ["tracked.txt"]);
+      assert.deepEqual(
+        [...result.handoff.workspaceState.untrackedFiles].sort(),
+        ["scratch-dir/note.txt", "wip.ts"],
+      );
+      assert.deepEqual(result.handoff.workspaceState.untrackedDirectories, [
+        "scratch-dir/",
+      ]);
+      assert.ok(deliveredPrompt.includes("staged.ts"));
+      assert.ok(deliveredPrompt.includes("tracked.txt"));
+      assert.ok(deliveredPrompt.includes("wip.ts"));
+    } finally {
+      repo.cleanup();
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Lease Epoch, running status, and budget fence BEFORE side effects in executeSubagentTierFallback, validates executeCoordinatorSoftHandoff before bumping epoch, and ignores malformed porcelain lines", async () => {
+    const repo = createTempGitRepo();
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-fence-state-"));
+    try {
+      const wtDir = join(repo.rootDir, "wt-fence");
+      repo.createWorktree(wtDir, "ticket/8-fence", repo.defaultBranch);
+
+      // 1) Malformed/truncated porcelain status lines do not crash without ! assertions
+      const malformedGit = inspectWorkspaceGitState({
+        workspaceDir: wtDir,
+        runGit: (_cwd, args) => {
+          if (args[0] === "status" && args.includes("-uall")) {
+            return "x\0xy\0ABno-space\0 M valid.ts\0";
+          }
+          return "";
+        },
+      });
+      assert.deepEqual(malformedGit.stagedFiles, []);
+      assert.deepEqual(malformedGit.unstagedFiles, ["valid.ts"]);
+      assert.deepEqual(malformedGit.untrackedFiles, []);
+
+      const paths = resolveRunStatePaths({
+        runId: "run-fence-1",
+        stateRoot,
+        worktreePaths: [repo.workDir, wtDir],
+      });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({
+        paths,
+        now: () => "2026-12-05T10:10:00.000Z",
+      });
+      const tightBudget = createRunBudgetState({
+        limits: {
+          maxRunWallClockMs: 600_000,
+          maxRunSubagentSpawns: 1,
+          maxTicketWallClockMs: 300_000,
+          maxTicketSubagentSpawns: 1,
+        },
+        startedAtMs: 1_000,
+      });
+      initCheckpoint(store, {
+        holderId: "coord-primary",
+        tier: "primary",
+        budget: tightBudget,
+      });
+
+      const softHandoff = createSoftHandoff({
+        runId: "run-fence-1",
+        role: "Implementer",
+        ticketId: "ticket-8",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "approaching limit",
+        progressSummary: "ready to hand off",
+        nextSteps: ["finish"],
+        artifactPointers: [],
+        resumeTarget: { kind: "workspace", workspaceRef: wtDir },
+      });
+
+      // 2) executeCoordinatorSoftHandoff must NOT bump Lease Epoch when inputs fail validation
+      let coordSpawnCalls = 0;
+      for (const badInput of [
+        { nextHolderId: "   ", reason: "ok", progressSummary: "ok", artifactPointers: [] },
+        { nextHolderId: "coord-sec", reason: "  ", progressSummary: "ok", artifactPointers: [] },
+        { nextHolderId: "coord-sec", reason: "ok", progressSummary: "", artifactPointers: [] },
+        {
+          nextHolderId: "coord-sec",
+          reason: "ok",
+          progressSummary: "x".repeat(2001),
+          artifactPointers: [],
+        },
+        {
+          nextHolderId: "coord-sec",
+          reason: "ok",
+          progressSummary: "ok",
+          artifactPointers: [{ kind: "ledger" as const, label: "", ref: "x" }],
+        },
+      ]) {
+        await assert.rejects(
+          () =>
+            executeCoordinatorSoftHandoff({
+              store,
+              expectedCurrentEpoch: 1,
+              nextHolderId: badInput.nextHolderId,
+              reason: badInput.reason,
+              progressSummary: badInput.progressSummary,
+              nextSteps: [],
+              artifactPointers: badInput.artifactPointers,
+              spawnSecondaryCoordinator: () => {
+                coordSpawnCalls += 1;
+                return {
+                  agentId: "s",
+                  fullName: "s",
+                  paneId: "w1:p2",
+                  creatorPaneId: "w1:p1",
+                };
+              },
+            }),
+          HandoffValidationError,
+        );
+      }
+      assert.equal(loadCheckpoint(store).leaseEpoch, 1);
+      assert.equal(loadCheckpoint(store).coordinator.tier, "primary");
+      assert.equal(coordSpawnCalls, 0);
+
+      // 3) Stale Lease Epoch in executeSubagentTierFallback must throw BEFORE isolateWriter / dismissPrevious
+      let sideEffects = 0;
+      await assert.rejects(
+        () =>
+          executeSubagentTierFallback({
+            store,
+            expectedEpoch: 99,
+            runId: "run-fence-1",
+            ticketId: "ticket-8",
+            role: "Implementer",
+            seat: "impl-1",
+            attempt: 2,
+            secondaryTier: createSecondaryTierConfig(),
+            workspaceDir: wtDir,
+            creatorPaneId: "w1:p1",
+            baseEnv: { PATH: "/usr/bin" },
+            timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+            transport: createTestTransport({
+              onSpawn: () => {
+                sideEffects += 1;
+              },
+            }),
+            nowMs: 2_000,
+            mode: {
+              track: "hard_takeover",
+              exhaustionReason: "quota hit",
+              isolateWriter: () => {
+                sideEffects += 1;
+                return {
+                  isolated: true,
+                  evidence: {
+                    method: "patmat_dismiss",
+                    targetRef: "w1:p9",
+                    isolatedAt: "2026-12-05T10:10:00.000Z",
+                  },
+                };
+              },
+            },
+          }),
+        StaleLeaseEpochError,
+      );
+      assert.equal(sideEffects, 0);
+
+      // 4) Budget exceeded on pre-check must abort BEFORE isolateWriter / dismissPrevious / spawn
+      // Consume the single allowed spawn first
+      const firstSpawn = await executeSubagentTierFallback({
+        store,
+        expectedEpoch: 1,
+        runId: "run-fence-1",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 2,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({}),
+        nowMs: 2_000,
+        mode: { track: "soft", handoff: softHandoff },
+      });
+      assert.equal(firstSpawn.ok, true);
+
+      let budgetSideEffects = 0;
+      const blockedByBudget = await executeSubagentTierFallback({
+        store,
+        expectedEpoch: 1,
+        runId: "run-fence-1",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 3,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({
+          onSpawn: () => {
+            budgetSideEffects += 1;
+          },
+        }),
+        nowMs: 3_000,
+        mode: {
+          track: "hard_takeover",
+          exhaustionReason: "quota hit",
+          isolateWriter: () => {
+            budgetSideEffects += 1;
+            return {
+              isolated: true,
+              evidence: {
+                method: "patmat_dismiss",
+                targetRef: "w1:p9",
+                isolatedAt: "2026-12-05T10:10:00.000Z",
+              },
+            };
+          },
+        },
+      });
+      assert.equal(blockedByBudget.ok, false);
+      if (blockedByBudget.ok || blockedByBudget.status !== "budget_exceeded") {
+        throw new Error("Expected budget_exceeded");
+      }
+      assert.equal(blockedByBudget.code, "run_spawn_limit_exceeded");
+      assert.equal(budgetSideEffects, 0);
+      assert.equal(loadCheckpoint(store).status, "paused");
+
+      // 5) Non-running checkpoint status ("paused", "completed") must abort BEFORE dismissPrevious / isolateWriter
+      let pausedSideEffects = 0;
+      const blockedWhenPaused = await executeSubagentTierFallback({
+        store,
+        expectedEpoch: 1,
+        runId: "run-fence-1",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 4,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({
+          onSpawn: () => {
+            pausedSideEffects += 1;
+          },
+        }),
+        nowMs: 4_000,
+        mode: {
+          track: "soft",
+          handoff: softHandoff,
+          dismissPrevious: () => {
+            pausedSideEffects += 1;
+          },
+        },
+      });
+      assert.equal(blockedWhenPaused.ok, false);
+      if (blockedWhenPaused.ok || blockedWhenPaused.status !== "run_not_running") {
+        throw new Error("Expected run_not_running");
+      }
+      assert.equal(blockedWhenPaused.runStatus, "paused");
+      assert.equal(pausedSideEffects, 0);
+
+      // 6) Concurrent pause DURING isolateWriter is still caught before spawning Secondary
+      const racePaths = resolveRunStatePaths({
+        runId: "run-fence-race",
+        stateRoot,
+        worktreePaths: [repo.workDir, wtDir],
+      });
+      ensureRunStateDirs(racePaths);
+      const raceStore = createCheckpointStore({
+        paths: racePaths,
+        now: () => "2026-12-05T10:15:00.000Z",
+      });
+      initCheckpoint(raceStore, { holderId: "coord-primary", tier: "primary" });
+
+      let raceSpawnCalls = 0;
+      const racedPause = await executeSubagentTierFallback({
+        store: raceStore,
+        expectedEpoch: 1,
+        runId: "run-fence-race",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 2,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({
+          onSpawn: () => {
+            raceSpawnCalls += 1;
+          },
+        }),
+        nowMs: 5_000,
+        mode: {
+          track: "hard_takeover",
+          exhaustionReason: "quota hit",
+          isolateWriter: () => {
+            // Simulate concurrent run completion while isolating writer
+            withLeaseWrite(raceStore, 1, (cp) => ({
+              ...cp,
+              status: "completed",
+            }));
+            return {
+              isolated: true,
+              evidence: {
+                method: "patmat_dismiss",
+                targetRef: "w1:p9",
+                isolatedAt: "2026-12-05T10:15:00.000Z",
+              },
+            };
+          },
+        },
+      });
+      assert.equal(racedPause.ok, false);
+      if (racedPause.ok || racedPause.status !== "run_not_running") {
+        throw new Error("Expected run_not_running after concurrent completion");
+      }
+      assert.equal(racedPause.runStatus, "completed");
+      assert.equal(raceSpawnCalls, 0);
+
+      // 7) Concurrent budget exhaustion DURING isolateWriter is caught at commit before spawning Secondary
+      const budgetRacePaths = resolveRunStatePaths({
+        runId: "run-budget-race",
+        stateRoot,
+        worktreePaths: [repo.workDir, wtDir],
+      });
+      ensureRunStateDirs(budgetRacePaths);
+      const budgetRaceStore = createCheckpointStore({
+        paths: budgetRacePaths,
+        now: () => "2026-12-05T10:16:00.000Z",
+      });
+      initCheckpoint(budgetRaceStore, {
+        holderId: "coord-primary",
+        tier: "primary",
+        budget: createRunBudgetState({
+          limits: {
+            maxRunWallClockMs: 600_000,
+            maxRunSubagentSpawns: 1,
+            maxTicketWallClockMs: 300_000,
+            maxTicketSubagentSpawns: 1,
+          },
+          startedAtMs: 1_000,
+        }),
+      });
+
+      let budgetRaceSpawnCalls = 0;
+      const racedBudget = await executeSubagentTierFallback({
+        store: budgetRaceStore,
+        expectedEpoch: 1,
+        runId: "run-budget-race",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 2,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({
+          onSpawn: () => {
+            budgetRaceSpawnCalls += 1;
+          },
+        }),
+        nowMs: 5_000,
+        mode: {
+          track: "hard_takeover",
+          exhaustionReason: "quota hit",
+          isolateWriter: () => {
+            // Another worker consumes the final spawn slot while isolateWriter runs
+            withLeaseWrite(budgetRaceStore, 1, (cp) => ({
+              ...cp,
+              ...(cp.budget !== undefined
+                ? { budget: { ...cp.budget, totalSubagentSpawns: 1 } }
+                : {}),
+            }));
+            return {
+              isolated: true,
+              evidence: {
+                method: "patmat_dismiss",
+                targetRef: "w1:p9",
+                isolatedAt: "2026-12-05T10:16:00.000Z",
+              },
+            };
+          },
+        },
+      });
+      assert.equal(racedBudget.ok, false);
+      if (racedBudget.ok || racedBudget.status !== "budget_exceeded") {
+        throw new Error("Expected budget_exceeded after concurrent spawn cap race");
+      }
+      assert.equal(racedBudget.code, "run_spawn_limit_exceeded");
+      assert.ok(racedBudget.handoff !== undefined);
+      assert.equal(budgetRaceSpawnCalls, 0);
     } finally {
       repo.cleanup();
       rmSync(stateRoot, { recursive: true, force: true });
@@ -1491,6 +2037,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       closePaneById: (paneId) => herdr.panes.close(paneId),
     });
     assert.equal(directDismiss.reclaimed, true);
+    if (!directDismiss.reclaimed) {
+      throw new Error("Expected directDismiss reclaimed");
+    }
     assert.equal(directDismiss.strategy, "patmat_dismiss");
     assert.equal(directDismiss.isolatedOldWorkspace, false);
 
@@ -1532,7 +2081,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       closePaneById: (paneId) => herdr.panes.close(paneId),
     });
     assert.equal(paneFallback.reclaimed, true);
-    assert.equal(paneFallback.strategy, "pane_close_fallback");
+    if (!paneFallback.reclaimed || paneFallback.strategy !== "pane_close_fallback") {
+      throw new Error("Expected pane_close_fallback");
+    }
     assert.equal(paneFallback.isolatedOldWorkspace, false);
     assert.match(paneFallback.patmatError ?? "", /Only creator pane/);
     assert.equal(herdr.panes.list().includes(child.paneId), false);
@@ -1567,7 +2118,12 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       },
     });
     assert.equal(worktreeFallback.reclaimed, true);
-    assert.equal(worktreeFallback.strategy, "worktree_isolation_fallback");
+    if (
+      !worktreeFallback.reclaimed ||
+      worktreeFallback.strategy !== "worktree_isolation_fallback"
+    ) {
+      throw new Error("Expected worktree_isolation_fallback");
+    }
     assert.equal(worktreeFallback.isolatedOldWorkspace, true);
     assert.equal(worktreeFallback.previousWorkspaceDir, "/tmp/wt-old-3");
     assert.equal(worktreeFallback.workspaceDir, "/tmp/wt-old-3-isolated-fresh");
@@ -1594,6 +2150,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       },
     });
     assert.equal(allFailed.reclaimed, false);
+    if (allFailed.reclaimed) {
+      throw new Error("Expected allFailed not reclaimed");
+    }
     assert.equal(allFailed.strategy, "failed");
     assert.match(allFailed.reason, /disk full/);
     assert.match(allFailed.patmatError ?? "", /Only creator pane/);
@@ -1603,6 +2162,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       callerPaneId: "w1:p2",
     });
     assert.equal(noHooksFailed.reclaimed, false);
+    if (noHooksFailed.reclaimed) {
+      throw new Error("Expected noHooksFailed not reclaimed");
+    }
     assert.equal(noHooksFailed.strategy, "failed");
     assert.equal(noHooksFailed.patmatError, undefined);
     assert.match(noHooksFailed.reason, /Unable to dismiss/);
@@ -1618,6 +2180,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       dismissByPatmat: (args) => patmat.dismiss(args),
     });
     assert.equal(patmatOnlyFailed.reclaimed, false);
+    if (patmatOnlyFailed.reclaimed) {
+      throw new Error("Expected patmatOnlyFailed not reclaimed");
+    }
     assert.match(patmatOnlyFailed.reason, /Only creator pane/);
     assert.match(patmatOnlyFailed.patmatError ?? "", /Only creator pane/);
   });
@@ -1738,6 +2303,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       assert.deepEqual(observedPaneIds, ["w1:p1", "w1:p2"]);
       assert.equal(outcome.status, "run_finished");
+      if (outcome.status !== "run_finished") {
+        throw new Error("Expected run_finished");
+      }
       assert.equal(outcome.finalRunStatus, "completed");
       assert.equal(outcome.takeoverOccurred, true);
       assert.equal(outcome.leaseEpoch, 2);
@@ -1746,6 +2314,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(herdr.notifications.list().length, 0);
       assert.equal(spawnedSecondaryEpoch, 2);
       assert.ok(capturedHandoff);
+      if (capturedHandoff === undefined) {
+        throw new Error("Expected capturedHandoff");
+      }
       assert.equal(capturedHandoff.schemaVersion, 1);
       assert.equal(capturedHandoff.pointerOnly, true);
       assert.equal(capturedHandoff.leaseEpoch, 2);
@@ -1842,6 +2413,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       });
 
       assert.equal(outcomeA.status, "paused_both_tiers_exhausted");
+      if (outcomeA.status !== "paused_both_tiers_exhausted") {
+        throw new Error("Expected paused_both_tiers_exhausted");
+      }
       assert.equal(outcomeA.reason, "secondary_coordinator_exhausted");
       assert.equal(outcomeA.notificationsSent, 1);
       assert.equal(secondarySpawnAttempts, 1);
@@ -1872,6 +2446,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         notify: (n) => herdr.notifications.show(n),
       });
       assert.equal(rerunOutcome.status, "run_finished");
+      if (rerunOutcome.status !== "run_finished") {
+        throw new Error("Expected run_finished");
+      }
       assert.equal(rerunOutcome.finalRunStatus, "paused");
       assert.equal(rerunOutcome.pollsExecuted, 0);
       assert.equal(rerunOutcome.notificationsSent, 0);
@@ -1923,6 +2500,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       assert.equal(observedUndefinedPane, true);
       assert.equal(outcomeB.status, "paused_both_tiers_exhausted");
+      if (outcomeB.status !== "paused_both_tiers_exhausted") {
+        throw new Error("Expected paused_both_tiers_exhausted");
+      }
       assert.equal(outcomeB.reason, "secondary_coordinator_unavailable");
       assert.equal(outcomeB.takeoverOccurred, true);
       assert.equal(outcomeB.notificationsSent, 1);
@@ -2021,6 +2601,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.deepEqual(waitedPolls, [1, 2]);
       assert.equal(softHookCalls, 2);
       assert.equal(softPollOutcome.status, "poll_limit_reached");
+      if (softPollOutcome.status !== "poll_limit_reached") {
+        throw new Error("Expected poll_limit_reached");
+      }
       assert.equal(softPollOutcome.activeTier, "secondary");
       assert.equal(softPollOutcome.pollsExecuted, 3);
       assert.equal(softPollOutcome.takeoverOccurred, true);
@@ -2089,6 +2672,309 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           }),
         WatchdogValidationError,
       );
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("discards stale observations when Lease Epoch or Coordinator tier changes during observeCoordinator", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-race-"));
+    try {
+      // Scenario A: Primary completes soft handoff to Secondary DURING observeCoordinator while returning stale Primary hard_exhausted
+      const pathsA = resolveRunStatePaths({ runId: "run-wd-race-a", stateRoot });
+      ensureRunStateDirs(pathsA);
+      const storeA = createCheckpointStore({
+        paths: pathsA,
+        now: () => "2026-12-05T11:00:00.000Z",
+      });
+      initCheckpoint(storeA, {
+        holderId: "coord-primary",
+        tier: "primary",
+        paneId: "w1:p1",
+      });
+
+      let spawnCallsA = 0;
+      let notifyCallsA = 0;
+      const seenPollsA: { readonly tier: string; readonly epoch: number }[] = [];
+
+      const outcomeA = await runCoordinatorWatchdog({
+        store: storeA,
+        maxPolls: 4,
+        secondaryHolderId: "coord-secondary",
+        secondaryPaneId: "w1:p2",
+        observeCoordinator: async ({ tier, leaseEpoch, pollNumber }) => {
+          seenPollsA.push({ tier, epoch: leaseEpoch });
+          if (pollNumber === 1) {
+            // Primary finishes soft handoff to Secondary while being observed
+            await executeCoordinatorSoftHandoff({
+              store: storeA,
+              expectedCurrentEpoch: 1,
+              nextHolderId: "coord-secondary",
+              nextPaneId: "w1:p2",
+              reason: "proactive soft handoff",
+              progressSummary: "handed off cleanly",
+              nextSteps: ["finish run"],
+              artifactPointers: [],
+              spawnSecondaryCoordinator: () => ({
+                agentId: "sec-soft",
+                fullName: "coord-secondary",
+                paneId: "w1:p2",
+                creatorPaneId: "w1:p0",
+              }),
+            });
+            // Stale Primary failure observation arrives after epoch/tier already changed!
+            return {
+              cli: "codex",
+              state: "blocked",
+              paneOutput: "",
+              cliStderr: "Error: insufficient_quota",
+              elapsedSinceLastProgressMs: 1_000,
+              turnTimeoutMs: 30_000,
+            };
+          }
+          // Poll 2 observes the healthy Secondary and completes cleanly
+          assert.equal(tier, "secondary");
+          assert.equal(leaseEpoch, 2);
+          withLeaseWrite(storeA, 2, (cp) => ({ ...cp, status: "completed" }));
+          return {
+            cli: "agy",
+            state: "done",
+            paneOutput: "All tickets merged",
+            elapsedSinceLastProgressMs: 50,
+            turnTimeoutMs: 30_000,
+          };
+        },
+        spawnSecondaryCoordinator: () => {
+          spawnCallsA += 1;
+          return { ok: true };
+        },
+        notify: () => {
+          notifyCallsA += 1;
+        },
+      });
+
+      assert.equal(outcomeA.status, "run_finished");
+      if (outcomeA.status !== "run_finished") {
+        throw new Error(`Expected run_finished, got ${outcomeA.status}`);
+      }
+      assert.equal(outcomeA.finalRunStatus, "completed");
+      assert.equal(outcomeA.leaseEpoch, 2);
+      assert.equal(outcomeA.pollsExecuted, 2);
+      assert.equal(outcomeA.notificationsSent, 0);
+      assert.equal(spawnCallsA, 0);
+      assert.equal(notifyCallsA, 0);
+      assert.deepEqual(seenPollsA, [
+        { tier: "primary", epoch: 1 },
+        { tier: "secondary", epoch: 2 },
+      ]);
+
+      // Scenario B: Epoch bumped with same tier during observeCoordinator discards stale observation
+      const pathsB = resolveRunStatePaths({ runId: "run-wd-race-b", stateRoot });
+      ensureRunStateDirs(pathsB);
+      const storeB = createCheckpointStore({
+        paths: pathsB,
+        now: () => "2026-12-05T11:05:00.000Z",
+      });
+      initCheckpoint(storeB, { holderId: "coord-primary", tier: "primary" });
+
+      let spawnCallsB = 0;
+      const outcomeB = await runCoordinatorWatchdog({
+        store: storeB,
+        maxPolls: 3,
+        secondaryHolderId: "coord-secondary",
+        observeCoordinator: ({ pollNumber }) => {
+          if (pollNumber === 1) {
+            bumpLeaseEpoch(storeB, {
+              nextHolderId: "coord-primary-restarted",
+              tier: "primary",
+              expectedCurrentEpoch: 1,
+            });
+            return {
+              cli: "codex",
+              state: "blocked",
+              paneOutput: "",
+              cliStderr: "Error: insufficient_quota",
+              elapsedSinceLastProgressMs: 1_000,
+              turnTimeoutMs: 30_000,
+            };
+          }
+          withLeaseWrite(storeB, 2, (cp) => ({ ...cp, status: "completed" }));
+          return {
+            cli: "codex",
+            state: "done",
+            paneOutput: "ok",
+            elapsedSinceLastProgressMs: 10,
+            turnTimeoutMs: 30_000,
+          };
+        },
+        spawnSecondaryCoordinator: () => {
+          spawnCallsB += 1;
+          return { ok: true };
+        },
+        notify: () => {},
+      });
+      assert.equal(outcomeB.status, "run_finished");
+      assert.equal(spawnCallsB, 0);
+
+      // Scenario C: Tier changed in-place during observeCoordinator discards stale observation
+      const pathsC = resolveRunStatePaths({ runId: "run-wd-race-c", stateRoot });
+      ensureRunStateDirs(pathsC);
+      const storeC = createCheckpointStore({
+        paths: pathsC,
+        now: () => "2026-12-05T11:06:00.000Z",
+      });
+      initCheckpoint(storeC, { holderId: "coord-primary", tier: "primary" });
+
+      let notifyCallsC = 0;
+      const outcomeC = await runCoordinatorWatchdog({
+        store: storeC,
+        maxPolls: 3,
+        secondaryHolderId: "coord-secondary",
+        observeCoordinator: ({ pollNumber }) => {
+          if (pollNumber === 1) {
+            withLeaseWrite(storeC, 1, (cp) => ({
+              ...cp,
+              coordinator: { ...cp.coordinator, tier: "secondary" },
+            }));
+            return {
+              cli: "codex",
+              state: "blocked",
+              paneOutput: "",
+              cliStderr: "Error: insufficient_quota",
+              elapsedSinceLastProgressMs: 1_000,
+              turnTimeoutMs: 30_000,
+            };
+          }
+          withLeaseWrite(storeC, 1, (cp) => ({ ...cp, status: "completed" }));
+          return {
+            cli: "agy",
+            state: "done",
+            paneOutput: "ok",
+            elapsedSinceLastProgressMs: 10,
+            turnTimeoutMs: 30_000,
+          };
+        },
+        spawnSecondaryCoordinator: () => ({ ok: true }),
+        notify: () => {
+          notifyCallsC += 1;
+        },
+      });
+      assert.equal(outcomeC.status, "run_finished");
+      assert.equal(notifyCallsC, 0);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("persists watchdogNotificationSent ONLY after notify succeeds and skips duplicate notify when already sent", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-notify-order-"));
+    try {
+      // 1) During notify(), checkpoint is paused but watchdogNotificationSent is NOT yet true; after notify() succeeds it IS true
+      const pathsOk = resolveRunStatePaths({ runId: "run-wd-notify-ok", stateRoot });
+      ensureRunStateDirs(pathsOk);
+      const storeOk = createCheckpointStore({
+        paths: pathsOk,
+        now: () => "2026-12-05T11:10:00.000Z",
+      });
+      initCheckpoint(storeOk, { holderId: "coord-secondary", tier: "secondary" });
+
+      let sentFlagDuringNotify: unknown = "unset";
+      let statusDuringNotify: string | undefined;
+      const okOutcome = await runCoordinatorWatchdog({
+        store: storeOk,
+        maxPolls: 3,
+        secondaryHolderId: "coord-secondary",
+        observeCoordinator: () => ({
+          cli: "agy",
+          state: "blocked",
+          paneOutput: "[agy] error: model quota exhausted",
+          elapsedSinceLastProgressMs: 1_000,
+          turnTimeoutMs: 30_000,
+        }),
+        spawnSecondaryCoordinator: () => ({ ok: true }),
+        notify: () => {
+          const snap = loadCheckpoint(storeOk);
+          statusDuringNotify = snap.status;
+          sentFlagDuringNotify = snap.metadata.watchdogNotificationSent;
+        },
+      });
+      assert.equal(statusDuringNotify, "paused");
+      assert.notEqual(sentFlagDuringNotify, true);
+      assert.equal(okOutcome.status, "paused_both_tiers_exhausted");
+      assert.equal(okOutcome.notificationsSent, 1);
+      assert.equal(loadCheckpoint(storeOk).metadata.watchdogNotificationSent, true);
+
+      // 2) If notify() throws, checkpoint stays paused AND watchdogNotificationSent MUST NOT be persisted as true
+      const pathsFail = resolveRunStatePaths({
+        runId: "run-wd-notify-fail",
+        stateRoot,
+      });
+      ensureRunStateDirs(pathsFail);
+      const storeFail = createCheckpointStore({
+        paths: pathsFail,
+        now: () => "2026-12-05T11:15:00.000Z",
+      });
+      initCheckpoint(storeFail, { holderId: "coord-secondary", tier: "secondary" });
+
+      await assert.rejects(
+        () =>
+          runCoordinatorWatchdog({
+            store: storeFail,
+            maxPolls: 3,
+            secondaryHolderId: "coord-secondary",
+            observeCoordinator: () => ({
+              cli: "agy",
+              state: "blocked",
+              paneOutput: "[agy] error: model quota exhausted",
+              elapsedSinceLastProgressMs: 1_000,
+              turnTimeoutMs: 30_000,
+            }),
+            spawnSecondaryCoordinator: () => ({ ok: true }),
+            notify: () => {
+              throw new Error("herdr notification bus down");
+            },
+          }),
+        /herdr notification bus down/,
+      );
+      const afterFail = loadCheckpoint(storeFail);
+      assert.equal(afterFail.status, "paused");
+      assert.notEqual(afterFail.metadata.watchdogNotificationSent, true);
+
+      // 3) If watchdogNotificationSent is already true in checkpoint metadata, skip duplicate notify()
+      const pathsDup = resolveRunStatePaths({ runId: "run-wd-notify-dup", stateRoot });
+      ensureRunStateDirs(pathsDup);
+      const storeDup = createCheckpointStore({
+        paths: pathsDup,
+        now: () => "2026-12-05T11:20:00.000Z",
+      });
+      initCheckpoint(storeDup, {
+        holderId: "coord-secondary",
+        tier: "secondary",
+        metadata: { watchdogNotificationSent: true },
+      });
+
+      let dupNotifyCalls = 0;
+      const dupOutcome = await runCoordinatorWatchdog({
+        store: storeDup,
+        maxPolls: 3,
+        secondaryHolderId: "coord-secondary",
+        observeCoordinator: () => ({
+          cli: "agy",
+          state: "blocked",
+          paneOutput: "[agy] error: model quota exhausted",
+          elapsedSinceLastProgressMs: 1_000,
+          turnTimeoutMs: 30_000,
+        }),
+        spawnSecondaryCoordinator: () => ({ ok: true }),
+        notify: () => {
+          dupNotifyCalls += 1;
+        },
+      });
+      assert.equal(dupNotifyCalls, 0);
+      assert.equal(dupOutcome.status, "paused_both_tiers_exhausted");
+      assert.equal(dupOutcome.notificationsSent, 0);
+      assert.equal(loadCheckpoint(storeDup).status, "paused");
+      assert.equal(loadCheckpoint(storeDup).metadata.watchdogNotificationSent, true);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
