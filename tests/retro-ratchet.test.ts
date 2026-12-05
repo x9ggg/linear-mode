@@ -2509,9 +2509,26 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       assert.equal(retroOutputs.codeCorrectionTickets.length, 1);
       assert.equal(retroOutputs.governanceRatchets.length, 1);
 
+      const implStage = report.stages.find((s) => s.stage === "implementation");
+      assert.ok(implStage);
+      assert.match(implStage.detail, /playbook=feature/);
+      assert.match(implStage.detail, /spawns=5/);
+      assert.match(implStage.detail, /coordWriteAuth=true/);
+      assert.match(implStage.detail, /subagentWriteAuthStripped=true/);
+      assert.match(implStage.detail, /reviewersReadOnly=true/);
+
+      const reviewStage = report.stages.find(
+        (s) => s.stage === "review_verification_ledger",
+      );
+      assert.ok(reviewStage);
+      assert.match(reviewStage.detail, /nodeVerifierExit=0/);
+      assert.match(reviewStage.detail, /blindIsolated=true/);
+
       const smokeMd = readFileSync(join(outputDir, "smoke-report.md"), "utf8");
       assert.match(smokeMd, /Real Live Actions Executed/);
+      assert.match(smokeMd, /runSingleTicketLoop/);
       assert.match(smokeMd, /Controlled Local Executors/);
+      assert.equal(smokeMd.includes("/Users/"), false);
     } finally {
       rmSync(outputDir, { recursive: true, force: true });
     }
@@ -2554,11 +2571,13 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       false,
     );
 
-    // 3. Mocked live HERDR_ENV=1 tab create -> pane run -> pane read -> finally tab close + patmat who + notification show -> PASS
+    // 3. Mocked live HERDR_ENV=1 tab create -> pane run -> pane read -> finally tab close -> tab list zero-leak + patmat card -> who -> restore + notification show -> PASS
     const outputDir = createTempDir("linear-smoke-live-out-");
     const calls: { readonly command: string; readonly args: readonly string[] }[] = [];
     let capturedCwd = "";
     let computedSha = "";
+    let tabClosedState = false;
+    let currentCardDoing = "prior-task";
     const liveMockRunner: SmokeCommandRunner = (command, args) => {
       calls.push({ command, args: [...args] });
       if (command === "herdr" && args[0] === "--version") {
@@ -2567,12 +2586,30 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       if (command === "herdr" && args[0] === "status") {
         return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "" };
       }
+      if (command === "patmat" && args[0] === "card") {
+        const doingIdx = args.indexOf("--doing");
+        currentCardDoing = doingIdx >= 0 ? (args[doingIdx + 1] ?? "") : "";
+        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+      }
       if (command === "patmat" && args[0] === "who") {
-        return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              pane_id: "w9:p1",
+              name: "coord",
+              role: "Coordinator",
+              doing: currentCardDoing,
+            },
+          ]),
+          stderr: "",
+        };
       }
       if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
         const cwdIdx = args.indexOf("--cwd");
         capturedCwd = cwdIdx >= 0 ? (args[cwdIdx + 1] ?? "") : "";
+        tabClosedState = false;
         return {
           ok: true,
           exitCode: 0,
@@ -2601,7 +2638,17 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
         return { ok: true, exitCode: 0, stdout: `git rev-parse HEAD\n${computedSha}\n`, stderr: "" };
       }
       if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
+        tabClosedState = true;
         return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+      }
+      if (command === "herdr" && args[0] === "tab" && args[1] === "list") {
+        const tabs = tabClosedState
+          ? [{ tab_id: "w9:t1", root_pane: { pane_id: "w9:p1" } }]
+          : [
+              { tab_id: "w9:t1", root_pane: { pane_id: "w9:p1" } },
+              { tab_id: "w9:t42", root_pane: { pane_id: "w9:p42" } },
+            ];
+        return { ok: true, exitCode: 0, stdout: JSON.stringify({ tabs }), stderr: "" };
       }
       if (command === "herdr" && args[0] === "notification") {
         return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
@@ -2613,7 +2660,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       const liveReport = await runSmokeVerification({
         outputDir,
         requireLiveHerdr: true,
-        env: { HERDR_ENV: "1" },
+        env: { HERDR_ENV: "1", HERDR_PANE_ID: "w9:p1" },
         liveNotify: true,
         runner: liveMockRunner,
       });
@@ -2627,14 +2674,32 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       assert.equal(liveReport.herdrProbe.liveTabExercise?.tabId, "w9:t42");
       assert.equal(liveReport.herdrProbe.liveTabExercise?.matchedHeadSha, true);
       assert.equal(liveReport.herdrProbe.liveTabExercise?.tabClosed, true);
+      assert.equal(liveReport.herdrProbe.liveTabExercise?.zeroLeakedTabs, true);
+      assert.equal(liveReport.patmatProbe.liveCardExercise?.executed, true);
+      assert.equal(liveReport.patmatProbe.liveCardExercise?.cardPosted, true);
+      assert.equal(liveReport.patmatProbe.liveCardExercise?.verifiedInWho, true);
+      assert.equal(liveReport.patmatProbe.liveCardExercise?.priorCardRestored, true);
+      assert.equal(currentCardDoing, "prior-task");
       assert.ok(
         calls.some(
           (c) => c.command === "herdr" && c.args[0] === "tab" && c.args[1] === "close" && c.args[2] === "w9:t42",
         ),
       );
+      assert.ok(
+        calls.some(
+          (c) => c.command === "herdr" && c.args[0] === "tab" && c.args[1] === "list",
+        ),
+      );
+      assert.ok(
+        calls.some(
+          (c) => c.command === "patmat" && c.args[0] === "card",
+        ),
+      );
       const liveMd = readFileSync(join(outputDir, "smoke-report.md"), "utf8");
       assert.match(liveMd, /herdr tab create/);
       assert.match(liveMd, /herdr tab close/);
+      assert.match(liveMd, /zeroLeakedTabs=true/);
+      assert.match(liveMd, /patmat card/);
       assert.match(liveMd, /zero LLM quota spend/i);
     } finally {
       rmSync(outputDir, { recursive: true, force: true });
@@ -2749,6 +2814,65 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
     assert.equal(unclosedTabReport.ok, false);
     assert.equal(unclosedTabReport.herdrProbe.liveTabExercise?.matchedHeadSha, true);
     assert.equal(unclosedTabReport.herdrProbe.liveTabExercise?.tabClosed, false);
+    assert.equal(unclosedTabReport.herdrProbe.liveTabExercise?.zeroLeakedTabs, false);
+
+    // 7. requireLiveHerdr MUST fail when closed tab still appears in herdr tab list OR patmat card fails to appear in patmat who --json
+    const leakedTabAndCardMismatch = await runSmokeVerification({
+      requireLiveHerdr: true,
+      env: { HERDR_ENV: "1", HERDR_PANE_ID: "w9:p-malformed" },
+      liveNotify: false,
+      runner: (command, args) => {
+        if (command === "herdr" && (args[0] === "--version" || args[0] === "status")) {
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+        }
+        if (command === "patmat" && args[0] === "who") {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify([{ pane_id: "w9:p-malformed", name: "" }]),
+            stderr: "",
+          };
+        }
+        if (command === "patmat" && args[0] === "card") {
+          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
+          const cwdIdx = args.indexOf("--cwd");
+          capturedCwd = cwdIdx >= 0 ? (args[cwdIdx + 1] ?? "") : "";
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify({ result: { tab: { tab_id: "w9:t99" }, root_pane: { pane_id: "w9:p99" } } }),
+            stderr: "",
+          };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
+          computedSha = execFileSync("git", ["rev-parse", "HEAD"], {
+            cwd: capturedCwd,
+            encoding: "utf8",
+          }).trim();
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
+          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
+          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "list") {
+          return { ok: true, exitCode: 0, stdout: JSON.stringify([{ tab_id: "w9:t99" }]), stderr: "" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    assert.equal(leakedTabAndCardMismatch.ok, false);
+    assert.equal(leakedTabAndCardMismatch.herdrProbe.liveTabExercise?.tabClosed, true);
+    assert.equal(leakedTabAndCardMismatch.herdrProbe.liveTabExercise?.zeroLeakedTabs, false);
+    assert.equal(leakedTabAndCardMismatch.patmatProbe.liveCardExercise?.cardPosted, true);
+    assert.equal(leakedTabAndCardMismatch.patmatProbe.liveCardExercise?.verifiedInWho, false);
   });
 });
 
