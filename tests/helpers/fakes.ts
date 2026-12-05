@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -608,7 +609,9 @@ export function createFakeGh(): FakeGh {
         pr.state = "QUEUED";
         return { ok: true, state: "QUEUED" };
       }
-      const landedSha = `merged-${pr.number}-${pr.headSha}`;
+      const landedSha = createHash("sha1")
+        .update(`merged-${pr.number}-${pr.headSha}`)
+        .digest("hex");
       pr.state = "MERGED";
       pr.mergeCommitSha = landedSha;
       branchHeads.set(pr.baseBranch, landedSha);
