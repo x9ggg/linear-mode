@@ -1336,10 +1336,7 @@ async function classifyFailedDispatchHealth(
   params: DispatchManagedRoleParams,
   tier: ModelTierConfig,
   failure: Extract<DispatchSubagentResult, { readonly ok: false }>,
-): Promise<{
-  readonly classification?: AgentHealthClassification;
-  readonly explicitObserver: boolean;
-}> {
+): Promise<AgentHealthClassification | undefined> {
   if (ctx.options.observeSubagentHealth !== undefined) {
     const observed = await ctx.options.observeSubagentHealth({
       role: params.role,
@@ -1350,10 +1347,7 @@ async function classifyFailedDispatchHealth(
       failure,
     });
     if (observed !== undefined) {
-      return {
-        classification: classifyAgentHealth(observed),
-        explicitObserver: true,
-      };
+      return classifyAgentHealth(observed);
     }
   }
   const synthetic = buildSyntheticHealthObservation(
@@ -1362,26 +1356,19 @@ async function classifyFailedDispatchHealth(
     ctx.options.timeouts.completionTimeoutMs,
   );
   if (synthetic === undefined) {
-    return { explicitObserver: false };
+    return undefined;
   }
-  return {
-    classification: classifyAgentHealth(synthetic),
-    explicitObserver: false,
-  };
+  return classifyAgentHealth(synthetic);
 }
 
 function shouldAttemptTierFallback(
   handler: SubagentTierFallbackHandler,
   trigger: SubagentTierFallbackTrigger,
-  explicitObserver: boolean,
 ): boolean {
   if (handler.shouldFallback !== undefined) {
     return handler.shouldFallback(trigger);
   }
-  if (explicitObserver && trigger.health !== undefined) {
-    return trigger.health.status === "hard_exhausted";
-  }
-  return true;
+  return trigger.health?.status === "hard_exhausted";
 }
 
 function buildUnrecoveredDispatchFailure(
@@ -1400,7 +1387,6 @@ async function attemptSubagentTierFallback(
   primaryFailure: Extract<DispatchSubagentResult, { readonly ok: false }>,
   transport: HerdrPatmatTransport,
   health: AgentHealthClassification | undefined,
-  explicitObserver: boolean,
 ): Promise<
   | { readonly attempted: false }
   | { readonly attempted: true; readonly outcome: ManagedRoleDispatchResult }
@@ -1426,7 +1412,7 @@ async function attemptSubagentTierFallback(
     failure: primaryFailure,
     ...(health !== undefined ? { health } : {}),
   };
-  if (!shouldAttemptTierFallback(handler, trigger, explicitObserver)) {
+  if (!shouldAttemptTierFallback(handler, trigger)) {
     return { attempted: false };
   }
   const mode = await handler.buildMode(trigger);
@@ -1527,7 +1513,7 @@ async function handleHerdrDispatchFailure(
   transport: HerdrPatmatTransport,
 ): Promise<ManagedRoleDispatchResult> {
   recordBudgetCounterIfEnabled(ctx, recordTechRetry);
-  const { classification, explicitObserver } = await classifyFailedDispatchHealth(
+  const classification = await classifyFailedDispatchHealth(
     ctx,
     params,
     tier,
@@ -1548,7 +1534,6 @@ async function handleHerdrDispatchFailure(
       result,
       transport,
       classification,
-      explicitObserver,
     );
     if (fallback.attempted) {
       return fallback.outcome;
@@ -2772,6 +2757,7 @@ function buildReconcileMergeOptions(
     ticketId: ctx.options.ticket.ticketId,
     prNumber: params.prNumber,
     expectedBaseBranch: ctx.targetBaseBranch,
+    expectedHeadSha: params.approvedHeadSha,
     remote: ctx.options.remote,
     ...(ctx.options.reconcileMaxPolls !== undefined
       ? { maxPolls: ctx.options.reconcileMaxPolls }

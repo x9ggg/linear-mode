@@ -3746,4 +3746,134 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     assert.equal(rawUnauthResult.status, "merge_not_authorized");
     assert.equal(rawUnauthResult.mainBranchMerged, false);
   });
+
+  it("forwards integrationHeadSha as expectedHeadSha to reconcileRemoteMerge in executeFinalIntegrationMerge so only the matching pending merge intent settles", async () => {
+    const runId = "run-int-branch-reconcile-sha";
+    const { store } = createTempStore(runId);
+    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+
+    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-sha");
+    const planResult = createIntegrationBranchPlan({ snapshot });
+    assertCondition(planResult.ok);
+
+    const staleHeadSha = "9999999999999999999999999999999999999999";
+    const integrationHeadSha = "cccccccccccccccccccccccccccccccccccccccc";
+    const mainLandedSha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // Seed an unrelated stale pending merge_pr intent for PR #970 with an older head SHA
+    await assert.rejects(
+      () =>
+        executeIdempotentWrite({
+          store,
+          expectedEpoch: 1,
+          precondition: {
+            kind: "merge_pr",
+            ticketId: "spec-integration:spec-sha",
+            prNumber: 970,
+            matchHeadCommit: staleHeadSha,
+            baseBranch: "main",
+            expectedBaseSha: SHA_BASE_1,
+          },
+          executeRemote: () => {
+            throw new Error("simulated stale final merge crash");
+          },
+        }),
+      /simulated stale final merge crash/,
+    );
+
+    const result = await executeFinalIntegrationMerge({
+      runId,
+      store,
+      expectedEpoch: 1,
+      plan: planResult.plan,
+      snapshot,
+      tickets: [
+        makeParallelTicket("S-1", {
+          status: "completed",
+          deliveryProof: {
+            kind: "merged_pr",
+            prNumber: 810,
+            remoteState: "MERGED",
+            landedSha: integrationHeadSha,
+          },
+        }),
+      ],
+      acceptanceCriteria: [{ id: "ac-1", description: "SHA-bound reconcile" }],
+      integrationHeadSha,
+      breakerState: {
+        runHalted: false,
+        haltedTicketIds: [],
+        disabledCapabilities: [],
+        events: [],
+      },
+      acceptanceReport: {
+        integratedBaseSha: integrationHeadSha,
+        passed: true,
+        criteriaEvidence: [
+          {
+            criterionId: "ac-1",
+            passed: true,
+            evidenceRef: "evidence/sha-ac1.log",
+            summary: "Verified",
+          },
+        ],
+        verifiedAt: "2026-12-05T13:10:00Z",
+      },
+      prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
+        recordPassingFinalRound(
+          store,
+          runId,
+          "spec-integration:spec-sha",
+          headSha,
+        );
+        return {
+          prNumber: 970,
+          round: 1,
+          expectedDefaultBranchSha: SHA_BASE_1,
+          ci: { mode: "required_checks", requiredChecks: ["ci"] },
+          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+        };
+      },
+      reconcileOptions: { maxPolls: 2 },
+      remote: {
+        getPullRequest: (prNumber) => ({
+          prNumber,
+          headBranch: "integration/spec-sha",
+          headSha: integrationHeadSha,
+          baseBranch: "main",
+          baseRefOid: SHA_BASE_1,
+          state: "OPEN",
+          mergeable: true,
+          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
+        }),
+        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
+        getMergeStatus: (prNumber) => ({
+          prNumber,
+          state: "MERGED",
+          baseBranch: "main",
+          headSha: integrationHeadSha,
+          mergeCommitSha: mainLandedSha,
+        }),
+      },
+    });
+
+    assertCondition(result.status === "merged_to_default");
+    assert.equal(result.mainLandedSha, mainLandedSha);
+
+    const mergeIntents = loadIntentJournal(store).intents.filter(
+      (entry) => entry.precondition.kind === "merge_pr",
+    );
+    const staleIntent = mergeIntents.find(
+      (entry) =>
+        entry.precondition.kind === "merge_pr" &&
+        entry.precondition.matchHeadCommit === staleHeadSha,
+    );
+    const approvedIntent = mergeIntents.find(
+      (entry) =>
+        entry.precondition.kind === "merge_pr" &&
+        entry.precondition.matchHeadCommit === integrationHeadSha,
+    );
+    assert.equal(approvedIntent?.status, "reconciled");
+    assert.equal(staleIntent?.status, "pending");
+  });
 });

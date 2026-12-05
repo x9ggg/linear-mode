@@ -462,6 +462,31 @@ async function safeSpawnSecondary(
   }
 }
 
+function persistSpawnedSecondaryPaneId(
+  store: CheckpointStore,
+  bumped: RunCheckpoint,
+  spawnedPaneId: string | undefined,
+): void {
+  if (
+    !isNonEmptyString(spawnedPaneId) ||
+    spawnedPaneId === bumped.coordinator.paneId
+  ) {
+    return;
+  }
+  withLeaseWrite(
+    store,
+    bumped.leaseEpoch,
+    (cp) => ({
+      ...cp,
+      coordinator: {
+        ...cp.coordinator,
+        paneId: spawnedPaneId,
+      },
+    }),
+    "watchdog-secondary-pane",
+  );
+}
+
 async function executePrimaryHardTakeover(
   options: RunCoordinatorWatchdogOptions,
   checkpoint: RunCheckpoint,
@@ -515,6 +540,7 @@ async function executePrimaryHardTakeover(
     );
   }
 
+  persistSpawnedSecondaryPaneId(options.store, bumped, spawned.paneId);
   return undefined;
 }
 

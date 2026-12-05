@@ -30,7 +30,7 @@ import {
   type RunCheckpoint,
   type RunStatus,
   withLeaseLock,
-  withLeaseWrite,
+  writeJsonAtomic,
 } from "../state/checkpoint.ts";
 import {
   type ExternalWriteKind,
@@ -91,6 +91,7 @@ export type HandoffResumeTarget =
       readonly workspaceRef: string;
       readonly branch?: string;
       readonly headSha?: string | null;
+      readonly hasUncommittedChanges?: boolean;
     }
   | {
       readonly kind: "checkpoint";
@@ -116,6 +117,7 @@ export interface WriterIsolationEvidence {
   readonly targetRef: string;
   readonly isolatedAt: string;
   readonly workspaceDir?: string;
+  readonly isolatedWorkspaceDir?: string;
 }
 
 export type WriterIsolationResult =
@@ -172,6 +174,7 @@ export interface SynthesizeHardTakeoverInput {
   readonly role: RoleName;
   readonly ticketId?: string | undefined;
   readonly workspaceDir: string;
+  readonly resumeWorkspaceDir?: string | undefined;
   readonly baseRef?: string | undefined;
   readonly fromTier?: ModelTierLevel | undefined;
   readonly toTier?: ModelTierLevel | undefined;
@@ -528,10 +531,18 @@ function buildHardTakeoverPointers(
   basePointers: readonly HandoffArtifactPointer[],
   inFlightIntents: readonly InFlightIntentSummary[],
   intentsFile: string,
+  isolatedWorkspaceDir?: string,
 ): readonly HandoffArtifactPointer[] {
   const pointers: HandoffArtifactPointer[] = basePointers.map((item) => ({
     ...item,
   }));
+  if (isolatedWorkspaceDir !== undefined) {
+    pointers.push({
+      kind: "worktree",
+      label: "isolated_workspace_dir",
+      ref: isolatedWorkspaceDir,
+    });
+  }
   if (inFlightIntents.length > 0) {
     pointers.push({
       kind: "intent_journal",
@@ -551,28 +562,87 @@ function buildWorkspaceResumeTarget(
     workspaceRef: workspaceDir,
     ...(workspaceState.branch !== null ? { branch: workspaceState.branch } : {}),
     headSha: workspaceState.headSha,
+    hasUncommittedChanges: workspaceState.hasUncommittedChanges,
+  };
+}
+
+function resolveResumeWorkspaceDir(
+  input: SynthesizeHardTakeoverInput,
+): string {
+  if (input.resumeWorkspaceDir === undefined) {
+    return input.workspaceDir;
+  }
+  if (!isNonEmptyString(input.resumeWorkspaceDir)) {
+    throw new HandoffValidationError(
+      "resumeWorkspaceDir must be a non-empty string",
+    );
+  }
+  return input.resumeWorkspaceDir;
+}
+
+function resolveHardTakeoverResumeTarget(
+  input: SynthesizeHardTakeoverInput,
+  resumeWorkspaceDir: string,
+  workspaceState: WorkspaceGitState,
+): HandoffResumeTarget {
+  const targetState =
+    resumeWorkspaceDir === input.workspaceDir
+      ? workspaceState
+      : inspectWorkspaceGitState({
+          workspaceDir: resumeWorkspaceDir,
+          baseRef: input.baseRef,
+          runGit: input.runGit,
+        });
+  return buildWorkspaceResumeTarget(resumeWorkspaceDir, targetState);
+}
+
+function resolveWriterIsolationEvidence(
+  evidence: WriterIsolationEvidence,
+  isolatedWorkspaceDir: string | undefined,
+): WriterIsolationEvidence {
+  if (
+    isolatedWorkspaceDir === undefined ||
+    evidence.isolatedWorkspaceDir !== undefined
+  ) {
+    return { ...evidence };
+  }
+  return { ...evidence, isolatedWorkspaceDir };
+}
+
+function normalizeHardTakeoverDefaults(input: SynthesizeHardTakeoverInput): {
+  readonly fromTier: ModelTierLevel;
+  readonly toTier: ModelTierLevel;
+  readonly progressSummary: string;
+  readonly basePointers: readonly HandoffArtifactPointer[];
+  readonly nextSteps: readonly string[];
+  readonly createdAt: string;
+} {
+  return {
+    fromTier: input.fromTier !== undefined ? input.fromTier : "primary",
+    toTier: input.toTier !== undefined ? input.toTier : "secondary",
+    progressSummary:
+      input.progressSummary !== undefined
+        ? input.progressSummary
+        : DEFAULT_HARD_TAKEOVER_SUMMARY,
+    basePointers:
+      input.artifactPointers !== undefined ? input.artifactPointers : [],
+    nextSteps: input.nextSteps !== undefined ? [...input.nextSteps] : [],
+    createdAt:
+      input.createdAt !== undefined ? input.createdAt : input.store.now(),
   };
 }
 
 export function synthesizeHardTakeoverHandoff(
   input: SynthesizeHardTakeoverInput,
 ): HardTakeoverHandoffPackage {
-  const fromTier = input.fromTier !== undefined ? input.fromTier : "primary";
-  const toTier = input.toTier !== undefined ? input.toTier : "secondary";
-  const progressSummary =
-    input.progressSummary !== undefined
-      ? input.progressSummary
-      : DEFAULT_HARD_TAKEOVER_SUMMARY;
-  const basePointers =
-    input.artifactPointers !== undefined ? input.artifactPointers : [];
-
+  const defaults = normalizeHardTakeoverDefaults(input);
   validateHandoffCore({
     runId: input.runId,
     reason: input.reason,
-    progressSummary,
-    fromTier,
-    toTier,
-    artifactPointers: basePointers,
+    progressSummary: defaults.progressSummary,
+    fromTier: defaults.fromTier,
+    toTier: defaults.toTier,
+    artifactPointers: defaults.basePointers,
   });
   if (!isNonEmptyString(input.writerIsolation.targetRef)) {
     throw new HandoffValidationError(
@@ -580,16 +650,25 @@ export function synthesizeHardTakeoverHandoff(
     );
   }
 
+  const resumeWorkspaceDir = resolveResumeWorkspaceDir(input);
+  const isolatedWorkspaceDir =
+    resumeWorkspaceDir !== input.workspaceDir ? input.workspaceDir : undefined;
   const workspaceState = inspectWorkspaceGitState({
     workspaceDir: input.workspaceDir,
     baseRef: input.baseRef,
     runGit: input.runGit,
   });
+  const resumeTarget = resolveHardTakeoverResumeTarget(
+    input,
+    resumeWorkspaceDir,
+    workspaceState,
+  );
   const inFlightIntents = collectInFlightPendingIntents(input.store);
   const artifactPointers = buildHardTakeoverPointers(
-    basePointers,
+    defaults.basePointers,
     inFlightIntents,
     input.store.paths.intentsFile,
+    isolatedWorkspaceDir,
   );
 
   const draft: HardTakeoverHandoffPackage = {
@@ -599,19 +678,21 @@ export function synthesizeHardTakeoverHandoff(
     runId: input.runId,
     role: input.role,
     ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
-    fromTier,
-    toTier,
+    fromTier: defaults.fromTier,
+    toTier: defaults.toTier,
     reason: input.reason,
-    progressSummary,
-    nextSteps: input.nextSteps !== undefined ? [...input.nextSteps] : [],
+    progressSummary: defaults.progressSummary,
+    nextSteps: defaults.nextSteps,
     artifactPointers,
-    resumeTarget: buildWorkspaceResumeTarget(input.workspaceDir, workspaceState),
+    resumeTarget,
     workspaceState,
     inFlightIntents,
     previousWriterIsolated: true,
-    writerIsolation: { ...input.writerIsolation },
-    createdAt:
-      input.createdAt !== undefined ? input.createdAt : input.store.now(),
+    writerIsolation: resolveWriterIsolationEvidence(
+      input.writerIsolation,
+      isolatedWorkspaceDir,
+    ),
+    createdAt: defaults.createdAt,
   };
 
   return redactStructuredObject(draft);
@@ -683,6 +764,9 @@ async function prepareFallbackHandoff(
     role: options.role,
     ticketId: options.ticketId,
     workspaceDir: options.workspaceDir,
+    ...(effectiveWorkspaceDir !== options.workspaceDir
+      ? { resumeWorkspaceDir: effectiveWorkspaceDir }
+      : {}),
     baseRef: options.baseRef,
     reason: options.mode.exhaustionReason,
     progressSummary: options.mode.progressSummary,
@@ -694,24 +778,6 @@ async function prepareFallbackHandoff(
 
   return { ok: true, handoff, workspaceDir: effectiveWorkspaceDir };
 }
-
-type BudgetFallbackDecision =
-  | {
-      readonly status: "allowed";
-      readonly nextCheckpoint: RunCheckpoint;
-      readonly codeFixRoundsPreserved: number;
-    }
-  | {
-      readonly status: "run_not_running";
-      readonly runStatus: Exclude<RunStatus, "running">;
-      readonly nextCheckpoint: RunCheckpoint;
-    }
-  | {
-      readonly status: "budget_exceeded";
-      readonly code: BudgetBlockCode;
-      readonly message: string;
-      readonly nextCheckpoint: RunCheckpoint;
-    };
 
 type FallbackFencePrecheck =
   | { readonly status: "ok" }
@@ -786,22 +852,34 @@ function evaluateFallbackPrecheck(
   return { status: "ok" };
 }
 
-function applyBudgetFallbackStep(
+function commitCheckpointMutation(
+  store: CheckpointStore,
+  checkpoint: RunCheckpoint,
+): RunCheckpoint {
+  writeJsonAtomic(
+    store.paths.checkpointFile,
+    checkpoint,
+    store.atomicWriteOptions,
+  );
+  return checkpoint;
+}
+
+function evaluateAndCommitTierSwitch(
   current: RunCheckpoint,
   options: ExecuteSubagentTierFallbackOptions,
   reason: string,
-): BudgetFallbackDecision {
+): TierSwitchCommitResult {
   if (current.status !== "running") {
     return {
       status: "run_not_running",
       runStatus: current.status,
-      nextCheckpoint: current,
+      checkpoint: current,
     };
   }
-  if (!current.budget) {
+  if (current.budget === undefined) {
     return {
       status: "allowed",
-      nextCheckpoint: current,
+      checkpoint: current,
       codeFixRoundsPreserved: 0,
     };
   }
@@ -813,16 +891,18 @@ function applyBudgetFallbackStep(
     nowIso,
   });
   if (!spawnOutcome.allowed) {
+    const committed = commitCheckpointMutation(options.store, {
+      ...current,
+      status: "paused",
+      pauseReason: spawnOutcome.pauseReason,
+      budget: spawnOutcome.state,
+      updatedAt: nowIso,
+    });
     return {
       status: "budget_exceeded",
-      code: spawnOutcome.code,
-      message: spawnOutcome.message,
-      nextCheckpoint: {
-        ...current,
-        status: "paused",
-        pauseReason: spawnOutcome.pauseReason,
-        budget: spawnOutcome.state,
-      },
+      blockCode: spawnOutcome.code,
+      blockMessage: spawnOutcome.message,
+      checkpoint: committed,
     };
   }
 
@@ -834,13 +914,15 @@ function applyBudgetFallbackStep(
     nowMs: options.nowMs,
     nowIso,
   });
+  const committed = commitCheckpointMutation(options.store, {
+    ...current,
+    budget: switchedBudget,
+    updatedAt: nowIso,
+  });
   const ticketBudget = switchedBudget.tickets[options.ticketId];
   return {
     status: "allowed",
-    nextCheckpoint: {
-      ...current,
-      budget: switchedBudget,
-    },
+    checkpoint: committed,
     codeFixRoundsPreserved:
       ticketBudget !== undefined ? ticketBudget.codeFixRounds : 0,
   };
@@ -850,40 +932,12 @@ function recordTierSwitchInCheckpoint(
   options: ExecuteSubagentTierFallbackOptions,
   reason: string,
 ): TierSwitchCommitResult {
-  const box: { decision?: BudgetFallbackDecision } = {};
-
-  const checkpoint = withLeaseWrite(
+  return withLeaseLock(
     options.store,
     options.expectedEpoch,
-    (current) => {
-      const evaluated = applyBudgetFallbackStep(current, options, reason);
-      box.decision = evaluated;
-      return evaluated.nextCheckpoint;
-    },
+    (current) => evaluateAndCommitTierSwitch(current, options, reason),
     `fallback-${options.role.toLowerCase()}`,
   );
-
-  const decision = box.decision;
-  if (decision === undefined || decision.status === "run_not_running") {
-    return {
-      status: "run_not_running",
-      runStatus: decision !== undefined ? decision.runStatus : "paused",
-      checkpoint,
-    };
-  }
-  if (decision.status === "budget_exceeded") {
-    return {
-      status: "budget_exceeded",
-      blockCode: decision.code,
-      blockMessage: decision.message,
-      checkpoint,
-    };
-  }
-  return {
-    status: "allowed",
-    checkpoint,
-    codeFixRoundsPreserved: decision.codeFixRoundsPreserved,
-  };
 }
 
 function mapBlockedCommit(

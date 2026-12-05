@@ -1506,7 +1506,12 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
     try {
       const oldWtDir = join(repo.rootDir, "wt-dirty-primary");
       repo.createWorktree(oldWtDir, "ticket/8-dirty", repo.defaultBranch);
-      repo.commitFile("tracked.txt", "base\n", "feat: seed tracked", oldWtDir);
+      const oldHeadSha = repo.commitFile(
+        "tracked.txt",
+        "base\n",
+        "feat: seed tracked",
+        oldWtDir,
+      );
 
       // Populate staged, unstaged, and untracked changes ONLY in oldWtDir
       writeFileSync(join(oldWtDir, "staged.ts"), "export const s = 1;\n", "utf8");
@@ -1519,10 +1524,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       // Create a completely clean fresh worktree for Secondary subagent
       const freshWtDir = join(repo.rootDir, "wt-clean-secondary");
       repo.createWorktree(freshWtDir, "ticket/8-clean-sec", repo.defaultBranch);
-      assert.equal(
-        inspectWorkspaceGitState({ workspaceDir: freshWtDir }).hasUncommittedChanges,
-        false,
-      );
+      const freshState = inspectWorkspaceGitState({ workspaceDir: freshWtDir });
+      assert.equal(freshState.hasUncommittedChanges, false);
+      assert.notEqual(freshState.headSha, oldHeadSha);
 
       const paths = resolveRunStatePaths({
         runId: "run-hard-wt-1",
@@ -1585,6 +1589,8 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       if (result.handoff.mode !== "hard_takeover") {
         throw new Error("Expected hard_takeover handoff");
       }
+      assert.equal(result.handoff.workspaceState.branch, "ticket/8-dirty");
+      assert.equal(result.handoff.workspaceState.headSha, oldHeadSha);
       assert.equal(result.handoff.workspaceState.hasUncommittedChanges, true);
       assert.deepEqual(result.handoff.workspaceState.stagedFiles, ["staged.ts"]);
       assert.deepEqual(result.handoff.workspaceState.unstagedFiles, ["tracked.txt"]);
@@ -1595,9 +1601,76 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.deepEqual(result.handoff.workspaceState.untrackedDirectories, [
         "scratch-dir/",
       ]);
+      assert.equal(result.handoff.resumeTarget.kind, "workspace");
+      if (result.handoff.resumeTarget.kind !== "workspace") {
+        throw new Error("Expected workspace resumeTarget");
+      }
+      assert.equal(result.handoff.resumeTarget.workspaceRef, freshWtDir);
+      assert.equal(result.handoff.resumeTarget.branch, "ticket/8-clean-sec");
+      assert.equal(result.handoff.resumeTarget.headSha, freshState.headSha);
+      assert.equal(result.handoff.resumeTarget.hasUncommittedChanges, false);
+      assert.equal(result.handoff.writerIsolation.workspaceDir, freshWtDir);
+      assert.equal(result.handoff.writerIsolation.isolatedWorkspaceDir, oldWtDir);
+      assert.deepEqual(
+        result.handoff.artifactPointers.find(
+          (pointer) => pointer.label === "isolated_workspace_dir",
+        ),
+        {
+          kind: "worktree",
+          label: "isolated_workspace_dir",
+          ref: oldWtDir,
+        },
+      );
+      assert.ok(deliveredPrompt.includes(`"workspaceRef":"${freshWtDir}"`));
+      assert.ok(deliveredPrompt.includes("isolated_workspace_dir"));
+      assert.ok(deliveredPrompt.includes(oldWtDir));
       assert.ok(deliveredPrompt.includes("staged.ts"));
       assert.ok(deliveredPrompt.includes("tracked.txt"));
       assert.ok(deliveredPrompt.includes("wip.ts"));
+
+      // Direct synthesizeHardTakeoverHandoff validates resumeWorkspaceDir and preserves explicit isolatedWorkspaceDir
+      assert.throws(
+        () =>
+          synthesizeHardTakeoverHandoff({
+            store,
+            runId: "run-hard-wt-1",
+            role: "Implementer",
+            workspaceDir: oldWtDir,
+            resumeWorkspaceDir: "   ",
+            reason: "invalid resume dir",
+            writerIsolation: {
+              method: "worktree_isolation_fallback",
+              targetRef: "w1:p25",
+              isolatedAt: "2026-12-05T10:00:00.000Z",
+              workspaceDir: freshWtDir,
+            },
+          }),
+        HandoffValidationError,
+      );
+
+      const directIsolated = synthesizeHardTakeoverHandoff({
+        store,
+        runId: "run-hard-wt-1",
+        role: "Implementer",
+        workspaceDir: oldWtDir,
+        resumeWorkspaceDir: freshWtDir,
+        baseRef: repo.defaultBranch,
+        reason: "direct isolated synthesis",
+        writerIsolation: {
+          method: "worktree_isolation_fallback",
+          targetRef: "w1:p25",
+          isolatedAt: "2026-12-05T10:00:00.000Z",
+          workspaceDir: freshWtDir,
+          isolatedWorkspaceDir: oldWtDir,
+        },
+      });
+      assert.equal(directIsolated.resumeTarget.kind, "workspace");
+      if (directIsolated.resumeTarget.kind !== "workspace") {
+        throw new Error("Expected workspace resumeTarget");
+      }
+      assert.equal(directIsolated.resumeTarget.workspaceRef, freshWtDir);
+      assert.equal(directIsolated.resumeTarget.branch, "ticket/8-clean-sec");
+      assert.equal(directIsolated.writerIsolation.isolatedWorkspaceDir, oldWtDir);
     } finally {
       repo.cleanup();
       rmSync(stateRoot, { recursive: true, force: true });
@@ -1987,6 +2060,179 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(racedBudget.code, "run_spawn_limit_exceeded");
       assert.ok(racedBudget.handoff !== undefined);
       assert.equal(budgetRaceSpawnCalls, 0);
+    } finally {
+      repo.cleanup();
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("never rewrites checkpoint or updatedAt when executeSubagentTierFallback encounters a paused or non-running checkpoint", async () => {
+    const repo = createTempGitRepo();
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-handoff-no-rewrite-"));
+    try {
+      const wtDir = join(repo.rootDir, "wt-no-rewrite");
+      repo.createWorktree(wtDir, "ticket/8-no-rewrite", repo.defaultBranch);
+
+      // 1) Concurrent pause during isolateWriter hits recordTierSwitchInCheckpoint and must NOT rewrite checkpoint/updatedAt
+      let raceClock = "2026-12-05T12:00:00.000Z";
+      const racePaths = resolveRunStatePaths({
+        runId: "run-no-rewrite-race",
+        stateRoot,
+        worktreePaths: [repo.workDir, wtDir],
+      });
+      ensureRunStateDirs(racePaths);
+      const raceStore = createCheckpointStore({
+        paths: racePaths,
+        now: () => raceClock,
+      });
+      initCheckpoint(raceStore, {
+        holderId: "coord-primary",
+        tier: "primary",
+        budget: createRunBudgetState({
+          limits: {
+            maxRunWallClockMs: 600_000,
+            maxRunSubagentSpawns: 5,
+            maxTicketWallClockMs: 300_000,
+            maxTicketSubagentSpawns: 5,
+          },
+          startedAtMs: 1_000,
+        }),
+      });
+
+      const pausedAt = "2026-12-05T12:01:00.000Z";
+      let rawPausedBytes = "";
+      const pausedRaceResult = await executeSubagentTierFallback({
+        store: raceStore,
+        expectedEpoch: 1,
+        runId: "run-no-rewrite-race",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 2,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({}),
+        nowMs: 2_000,
+        mode: {
+          track: "hard_takeover",
+          exhaustionReason: "quota hit",
+          isolateWriter: () => {
+            raceClock = pausedAt;
+            withLeaseWrite(raceStore, 1, (cp) => ({
+              ...cp,
+              status: "paused",
+              pauseReason: {
+                code: "human_pause",
+                message: "Human paused run",
+                pausedAt,
+              },
+            }));
+            rawPausedBytes = readFileSync(racePaths.checkpointFile, "utf8");
+            // Advance clock BEFORE recordTierSwitchInCheckpoint runs
+            raceClock = "2026-12-05T12:09:00.000Z";
+            return {
+              isolated: true,
+              evidence: {
+                method: "patmat_dismiss",
+                targetRef: "w1:p9",
+                isolatedAt: pausedAt,
+              },
+            };
+          },
+        },
+      });
+      assert.equal(pausedRaceResult.ok, false);
+      if (pausedRaceResult.ok || pausedRaceResult.status !== "run_not_running") {
+        throw new Error("Expected run_not_running on concurrent pause");
+      }
+      assert.equal(pausedRaceResult.runStatus, "paused");
+      assert.equal(pausedRaceResult.checkpoint.updatedAt, pausedAt);
+      assert.equal(loadCheckpoint(raceStore).updatedAt, pausedAt);
+      assert.equal(readFileSync(racePaths.checkpointFile, "utf8"), rawPausedBytes);
+
+      // 2) Already-paused checkpoint caught at precheck also never rewrites checkpoint/updatedAt
+      raceClock = "2026-12-05T12:15:00.000Z";
+      const precheckPaused = await executeSubagentTierFallback({
+        store: raceStore,
+        expectedEpoch: 1,
+        runId: "run-no-rewrite-race",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 3,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({}),
+        nowMs: 3_000,
+        mode: {
+          track: "hard_takeover",
+          exhaustionReason: "quota hit",
+          isolateWriter: () => {
+            throw new Error("should not isolate paused run");
+          },
+        },
+      });
+      assert.equal(precheckPaused.ok, false);
+      if (precheckPaused.ok || precheckPaused.status !== "run_not_running") {
+        throw new Error("Expected run_not_running on already-paused run");
+      }
+      assert.equal(precheckPaused.checkpoint.updatedAt, pausedAt);
+      assert.equal(loadCheckpoint(raceStore).updatedAt, pausedAt);
+      assert.equal(readFileSync(racePaths.checkpointFile, "utf8"), rawPausedBytes);
+
+      // 3) Running checkpoint without budget commits no checkpoint mutation and leaves updatedAt untouched
+      let noBudgetClock = "2026-12-05T12:20:00.000Z";
+      const noBudgetPaths = resolveRunStatePaths({
+        runId: "run-no-rewrite-nobudget",
+        stateRoot,
+        worktreePaths: [repo.workDir, wtDir],
+      });
+      ensureRunStateDirs(noBudgetPaths);
+      const noBudgetStore = createCheckpointStore({
+        paths: noBudgetPaths,
+        now: () => noBudgetClock,
+      });
+      initCheckpoint(noBudgetStore, { holderId: "coord-primary", tier: "primary" });
+      const rawNoBudgetBefore = readFileSync(noBudgetPaths.checkpointFile, "utf8");
+      noBudgetClock = "2026-12-05T12:25:00.000Z";
+      const softHandoff = createSoftHandoff({
+        runId: "run-no-rewrite-nobudget",
+        role: "Implementer",
+        ticketId: "ticket-8",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "context warning",
+        progressSummary: "ready",
+        nextSteps: ["finish"],
+        artifactPointers: [],
+        resumeTarget: { kind: "workspace", workspaceRef: wtDir },
+      });
+      const noBudgetRes = await executeSubagentTierFallback({
+        store: noBudgetStore,
+        expectedEpoch: 1,
+        runId: "run-no-rewrite-nobudget",
+        ticketId: "ticket-8",
+        role: "Implementer",
+        seat: "impl-1",
+        attempt: 2,
+        secondaryTier: createSecondaryTierConfig(),
+        workspaceDir: wtDir,
+        creatorPaneId: "w1:p1",
+        baseEnv: { PATH: "/usr/bin" },
+        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
+        transport: createTestTransport({}),
+        nowMs: 4_000,
+        mode: { track: "soft", handoff: softHandoff },
+      });
+      assert.equal(noBudgetRes.ok, true);
+      assert.equal(loadCheckpoint(noBudgetStore).updatedAt, "2026-12-05T12:20:00.000Z");
+      assert.equal(readFileSync(noBudgetPaths.checkpointFile, "utf8"), rawNoBudgetBefore);
     } finally {
       repo.cleanup();
       rmSync(stateRoot, { recursive: true, force: true });
@@ -2973,6 +3219,165 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(dupOutcome.notificationsSent, 0);
       assert.equal(loadCheckpoint(storeDup).status, "paused");
       assert.equal(loadCheckpoint(storeDup).metadata.watchdogNotificationSent, true);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("persists spawned.paneId into checkpoint.coordinator.paneId when secondaryPaneId is omitted or updated by spawnSecondaryCoordinator", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-spawn-pane-"));
+    try {
+      // 1) options.secondaryPaneId omitted, spawnSecondaryCoordinator returns paneId "w2:p99"
+      const pathsA = resolveRunStatePaths({ runId: "run-wd-pane-a", stateRoot });
+      ensureRunStateDirs(pathsA);
+      const storeA = createCheckpointStore({
+        paths: pathsA,
+        now: () => "2026-12-05T12:30:00.000Z",
+      });
+      initCheckpoint(storeA, {
+        holderId: "coord-primary",
+        tier: "primary",
+        paneId: "w1:p1",
+      });
+
+      const observedA: { readonly tier: string; readonly paneId?: string }[] = [];
+      let checkpointPaneOnPoll2: string | undefined;
+      const outcomeA = await runCoordinatorWatchdog({
+        store: storeA,
+        maxPolls: 4,
+        secondaryHolderId: "coord-secondary",
+        observeCoordinator: ({ tier, paneId, leaseEpoch }) => {
+          observedA.push({ tier, ...(paneId !== undefined ? { paneId } : {}) });
+          if (tier === "primary") {
+            return {
+              cli: "codex",
+              state: "blocked",
+              paneOutput: "",
+              cliStderr: "Error: insufficient_quota",
+              elapsedSinceLastProgressMs: 1_000,
+              turnTimeoutMs: 30_000,
+            };
+          }
+          checkpointPaneOnPoll2 = loadCheckpoint(storeA).coordinator.paneId;
+          withLeaseWrite(storeA, leaseEpoch, (cp) => ({ ...cp, status: "completed" }));
+          return {
+            cli: "agy",
+            state: "done",
+            paneOutput: "completed",
+            elapsedSinceLastProgressMs: 100,
+            turnTimeoutMs: 30_000,
+          };
+        },
+        spawnSecondaryCoordinator: ({ checkpoint }) => {
+          assert.equal(checkpoint.coordinator.paneId, undefined);
+          return { ok: true, paneId: "w2:p99" };
+        },
+        notify: () => {
+          throw new Error("should not notify on healthy secondary completion");
+        },
+      });
+
+      assert.equal(outcomeA.status, "run_finished");
+      assert.deepEqual(observedA, [
+        { tier: "primary", paneId: "w1:p1" },
+        { tier: "secondary", paneId: "w2:p99" },
+      ]);
+      assert.equal(checkpointPaneOnPoll2, "w2:p99");
+      assert.equal(loadCheckpoint(storeA).coordinator.paneId, "w2:p99");
+
+      // 2) options.secondaryPaneId provided as stale/provisional "w1:p2", spawn returns real "w2:p100"
+      const pathsB = resolveRunStatePaths({ runId: "run-wd-pane-b", stateRoot });
+      ensureRunStateDirs(pathsB);
+      const storeB = createCheckpointStore({
+        paths: pathsB,
+        now: () => "2026-12-05T12:35:00.000Z",
+      });
+      initCheckpoint(storeB, {
+        holderId: "coord-primary",
+        tier: "primary",
+        paneId: "w1:p1",
+      });
+
+      const observedPanesB: (string | undefined)[] = [];
+      const outcomeB = await runCoordinatorWatchdog({
+        store: storeB,
+        maxPolls: 4,
+        secondaryHolderId: "coord-secondary",
+        secondaryPaneId: "w1:p2",
+        observeCoordinator: ({ tier, paneId, leaseEpoch }) => {
+          observedPanesB.push(paneId);
+          if (tier === "primary") {
+            return {
+              cli: "codex",
+              state: "blocked",
+              paneOutput: "",
+              cliStderr: "Error: insufficient_quota",
+              elapsedSinceLastProgressMs: 1_000,
+              turnTimeoutMs: 30_000,
+            };
+          }
+          withLeaseWrite(storeB, leaseEpoch, (cp) => ({ ...cp, status: "completed" }));
+          return {
+            cli: "agy",
+            state: "done",
+            paneOutput: "completed",
+            elapsedSinceLastProgressMs: 100,
+            turnTimeoutMs: 30_000,
+          };
+        },
+        spawnSecondaryCoordinator: () => ({ ok: true, paneId: "w2:p100" }),
+        notify: () => {},
+      });
+
+      assert.equal(outcomeB.status, "run_finished");
+      assert.deepEqual(observedPanesB, ["w1:p1", "w2:p100"]);
+      assert.equal(loadCheckpoint(storeB).coordinator.paneId, "w2:p100");
+
+      // 3) options.secondaryPaneId omitted and spawn omits paneId -> remains undefined cleanly
+      const pathsC = resolveRunStatePaths({ runId: "run-wd-pane-c", stateRoot });
+      ensureRunStateDirs(pathsC);
+      const storeC = createCheckpointStore({
+        paths: pathsC,
+        now: () => "2026-12-05T12:40:00.000Z",
+      });
+      initCheckpoint(storeC, {
+        holderId: "coord-primary",
+        tier: "primary",
+      });
+
+      const observedPanesC: (string | undefined)[] = [];
+      const outcomeC = await runCoordinatorWatchdog({
+        store: storeC,
+        maxPolls: 4,
+        secondaryHolderId: "coord-secondary",
+        observeCoordinator: ({ tier, paneId, leaseEpoch }) => {
+          observedPanesC.push(paneId);
+          if (tier === "primary") {
+            return {
+              cli: "codex",
+              state: "blocked",
+              paneOutput: "",
+              cliStderr: "Error: insufficient_quota",
+              elapsedSinceLastProgressMs: 1_000,
+              turnTimeoutMs: 30_000,
+            };
+          }
+          withLeaseWrite(storeC, leaseEpoch, (cp) => ({ ...cp, status: "completed" }));
+          return {
+            cli: "agy",
+            state: "done",
+            paneOutput: "completed",
+            elapsedSinceLastProgressMs: 100,
+            turnTimeoutMs: 30_000,
+          };
+        },
+        spawnSecondaryCoordinator: () => ({ ok: true }),
+        notify: () => {},
+      });
+
+      assert.equal(outcomeC.status, "run_finished");
+      assert.deepEqual(observedPanesC, [undefined, undefined]);
+      assert.equal(loadCheckpoint(storeC).coordinator.paneId, undefined);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
