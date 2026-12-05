@@ -218,6 +218,16 @@ function formatBulletSection(
   return `## ${heading}\n\n${body}`;
 }
 
+function formatClosedInvestigationLine(
+  investigation: ClosedInvestigationSummary,
+): string {
+  const artifacts =
+    investigation.verifiedArtifactIds.length > 0
+      ? investigation.verifiedArtifactIds.join(", ")
+      : "none";
+  return `${investigation.ticketId}: ${investigation.title} [Artifacts: ${artifacts}] — ${investigation.summary}`;
+}
+
 function formatHumanQueueLine(item: HumanQueueItem): string {
   const blockedSuffix =
     item.blockedTicketIds.length > 0
@@ -262,6 +272,11 @@ export function formatAuditDigestMarkdown(digest: AuditDigest): string {
           `${pr.ticketId}: PR #${pr.prNumber} (\`${pr.landedSha}\`) — ${pr.title} [Review: ${pr.reviewVerdict}, Verification: ${pr.verificationVerdict}]`,
       ),
       "No PRs merged in this run.",
+    ),
+    formatBulletSection(
+      "Closed Investigations",
+      digest.closedInvestigations.map(formatClosedInvestigationLine),
+      "No non-code investigations closed in this run.",
     ),
     formatBulletSection(
       "Review & Verification Conclusions",

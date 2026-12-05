@@ -400,7 +400,7 @@ function checkTicketPrefixSafety(
   errors: SplitValidationError[],
   adr0002Exceptions: string[],
 ): void {
-  if (draft.executionClass === "human" || draft.isolatable === true) {
+  if (draft.executionClass === "human") {
     return;
   }
   if (draft.prefixSafety === "inherent_human_task") {
@@ -409,6 +409,9 @@ function checkTicketPrefixSafety(
       ticketKey: draft.ticketKey,
       message: `Inherent human task "${draft.ticketKey}" must be classified as executionClass "human" (${HUMAN_QUEUE_LABEL})`,
     });
+    return;
+  }
+  if (draft.isolatable === true) {
     return;
   }
   if (draft.prefixSafety === "external_publish_side_effect") {
