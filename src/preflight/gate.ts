@@ -2,12 +2,20 @@ import { createHash } from "node:crypto";
 import {
   evaluateConfigWarnings,
   mergeConfigs,
+  mergeExecutionConfig,
+  resolveExecutionConfig,
   serializeCanonicalJson,
   type WarningEvaluationContext,
 } from "../config/setup.ts";
 import {
+  buildCapabilityMatrix,
   type CapabilityMatrixDeclaration,
+  detectTransportMode,
   evaluateAutoMergeEligibility,
+  NativeFallbackValidationError,
+  type NativeHostKind,
+  type TransportCapabilityMatrix,
+  type TransportMode,
 } from "../dispatch/native-fallback.ts";
 import type {
   AfkArgs,
@@ -68,6 +76,13 @@ export interface RunBudgetCaps {
   readonly maxFixRounds: number;
 }
 
+export interface StartupGateTransportContext {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly forcedMode?: TransportMode;
+  readonly explicitHost?: NativeHostKind;
+  readonly capabilityOverrides?: Readonly<Partial<TransportCapabilityMatrix>>;
+}
+
 export interface StartupGatePromptRequest {
   readonly repoId: string;
   readonly baseBranch: string;
@@ -83,6 +98,7 @@ export interface StartupGatePromptRequest {
   readonly parentSession?: ParentSessionContext;
   readonly detectedClis?: readonly DetectedCli[];
   readonly capabilityMatrix?: CapabilityMatrixDeclaration;
+  readonly transportContext?: StartupGateTransportContext;
 }
 
 export interface FrozenRoleModelTierSnapshot {
@@ -110,6 +126,8 @@ export interface StartupGatePrompt {
   readonly preflightStatus: PreflightStatus;
   readonly requestedExecutionMode: StartupExecutionMode;
   readonly integrationBranchMode: IntegrationBranchMode;
+  readonly maxParallelTickets: number;
+  readonly serializeVerification: boolean;
   readonly authorizedWrites: readonly ExternalWriteOperation[];
   readonly missingWritesForMode: readonly ExternalWriteOperation[];
   readonly specApprovalImpliesWriteAuth: false;
@@ -157,6 +175,8 @@ export interface FrozenRunSnapshot {
   readonly specSnapshotHash: string;
   readonly executionMode: StartupExecutionMode;
   readonly integrationBranchMode: IntegrationBranchMode;
+  readonly maxParallelTickets?: number;
+  readonly serializeVerification?: boolean;
   readonly degraded: boolean;
   readonly degradedReasons: readonly string[];
   readonly authorizedWrites: readonly ExternalWriteOperation[];
@@ -257,9 +277,16 @@ function resolveConfigForGate(
       warnings: merged.warnings,
     };
   }
-  const proposedRedLine = composeRedLineWithRelaxations(
-    request.globalConfig.redLine,
-    override.redLine!,
+  const proposedRedLine =
+    override.redLine !== undefined
+      ? composeRedLineWithRelaxations(
+          request.globalConfig.redLine,
+          override.redLine,
+        )
+      : request.globalConfig.redLine;
+  const execution = mergeExecutionConfig(
+    request.globalConfig.execution,
+    override.execution,
   );
   const proposedConfig: LinearModeConfig = {
     schemaVersion: request.globalConfig.schemaVersion,
@@ -273,6 +300,7 @@ function resolveConfigForGate(
       ...request.globalConfig.cliDefaultModels,
       ...override.cliDefaultModels,
     },
+    ...(execution !== undefined ? { execution } : {}),
   };
   return {
     proposedConfig,
@@ -375,6 +403,7 @@ function renderSummaryMarkdown(
     `- Spec: \`${prompt.specId}\` (SHA-256: \`${prompt.specSnapshotHash}\`)`,
     `- Preflight Status: \`${prompt.preflightStatus}\``,
     `- Execution Mode: \`${prompt.requestedExecutionMode}\` (${prompt.integrationBranchMode})`,
+    `- Execution: maxParallelTickets=${prompt.maxParallelTickets}, serializeVerification=${prompt.serializeVerification}`,
     `- Authorized External Writes: ${writesLabel}`,
     `- Budgets: run=${prompt.budgets.runWallClockMs}ms, ticket=${prompt.budgets.ticketWallClockMs}ms, maxSpawns=${prompt.budgets.maxSubagentSpawns}, maxFixRounds=${prompt.budgets.maxFixRounds}`,
   ];
@@ -412,35 +441,70 @@ function getCapabilityLockoutReason(
   return eligibility.autoMergeLockedOut ? eligibility.reason : undefined;
 }
 
-export function buildStartupGatePrompt(
+function resolveCapabilityMatrix(
   request: StartupGatePromptRequest,
-): StartupGatePrompt {
-  const mode =
-    request.requestedExecutionMode !== undefined
-      ? request.requestedExecutionMode
-      : "full_auto";
-  const integrationBranchMode =
-    request.integrationBranchMode !== undefined
-      ? request.integrationBranchMode
-      : "per_ticket_pr";
-  const specSnapshotHash = computeSpecSnapshotHash(request.specContent);
-  const authorizedWrites = normalizeAuthorizedWrites(request.authorizedWrites);
-  const missingWritesForMode = findMissingWritesForMode(authorizedWrites, mode);
-  const resolvedConfig = resolveConfigForGate(request);
+): CapabilityMatrixDeclaration | undefined {
+  if (request.capabilityMatrix !== undefined) {
+    return request.capabilityMatrix;
+  }
+  if (request.transportContext === undefined) {
+    return undefined;
+  }
+  const { env, forcedMode, explicitHost, capabilityOverrides } =
+    request.transportContext;
+  const transport = detectTransportMode({
+    env,
+    ...(forcedMode !== undefined ? { forcedMode } : {}),
+    ...(explicitHost !== undefined ? { explicitHost } : {}),
+  });
+  return buildCapabilityMatrix({
+    transport,
+    ...(capabilityOverrides !== undefined
+      ? { overrides: capabilityOverrides }
+      : {}),
+  });
+}
 
-  const blockingReasons = request.preflight.findings
+function collectGateReasons(
+  preflight: PreflightReport,
+  capabilityMatrix: CapabilityMatrixDeclaration | undefined,
+  mode: StartupExecutionMode,
+): {
+  readonly blockingReasons: readonly string[];
+  readonly degradedReasons: readonly string[];
+} {
+  const blockingReasons = preflight.findings
     .filter((f) => f.severity === "blocking" && !f.degradableToCandidatePrOnly)
     .map((f) => f.summary);
-  const capabilityLockout = getCapabilityLockoutReason(
-    request.capabilityMatrix,
-    mode,
-  );
+  const capabilityLockout = getCapabilityLockoutReason(capabilityMatrix, mode);
   const degradedReasons = [
-    ...request.preflight.findings
+    ...preflight.findings
       .filter((f) => f.severity === "degraded" || f.degradableToCandidatePrOnly)
       .map((f) => f.summary),
     ...(capabilityLockout !== undefined ? [capabilityLockout] : []),
   ];
+  return { blockingReasons, degradedReasons };
+}
+
+export function buildStartupGatePrompt(
+  request: StartupGatePromptRequest,
+): StartupGatePrompt {
+  const mode = request.requestedExecutionMode ?? "full_auto";
+  const integrationBranchMode =
+    request.integrationBranchMode ?? "per_ticket_pr";
+  const specSnapshotHash = computeSpecSnapshotHash(request.specContent);
+  const authorizedWrites = normalizeAuthorizedWrites(request.authorizedWrites);
+  const missingWritesForMode = findMissingWritesForMode(authorizedWrites, mode);
+  const resolvedConfig = resolveConfigForGate(request);
+  const execution = resolveExecutionConfig(
+    resolvedConfig.proposedConfig.execution,
+  );
+  const capabilityMatrix = resolveCapabilityMatrix(request);
+  const { blockingReasons, degradedReasons } = collectGateReasons(
+    request.preflight,
+    capabilityMatrix,
+    mode,
+  );
 
   const modelSnapshot = buildModelSnapshot(
     resolvedConfig.proposedConfig,
@@ -460,6 +524,8 @@ export function buildStartupGatePrompt(
     preflightStatus: request.preflight.status,
     requestedExecutionMode: mode,
     integrationBranchMode,
+    maxParallelTickets: execution.maxParallelTickets,
+    serializeVerification: execution.serializeVerification,
     authorizedWrites,
     missingWritesForMode,
     specApprovalImpliesWriteAuth: false,
@@ -474,9 +540,7 @@ export function buildStartupGatePrompt(
     configWarnings: resolvedConfig.warnings,
     blockingReasons,
     degradedReasons,
-    ...(request.capabilityMatrix !== undefined
-      ? { capabilityMatrix: request.capabilityMatrix }
-      : {}),
+    ...(capabilityMatrix !== undefined ? { capabilityMatrix } : {}),
   };
 
   return {
@@ -512,6 +576,20 @@ function areBudgetsValid(budgets: RunBudgetCaps): boolean {
   );
 }
 
+function isValidExecutionSettings(request: FreezeRunSnapshotRequest): boolean {
+  const merged = mergeExecutionConfig(
+    request.globalConfig.execution,
+    request.repoOverride?.execution,
+  );
+  const resolved = resolveExecutionConfig(merged);
+  return (
+    typeof resolved.maxParallelTickets === "number" &&
+    Number.isSafeInteger(resolved.maxParallelTickets) &&
+    resolved.maxParallelTickets >= 1 &&
+    typeof resolved.serializeVerification === "boolean"
+  );
+}
+
 function validateFreezeInputs(
   request: FreezeRunSnapshotRequest,
 ): FreezeRunSnapshotResult | undefined {
@@ -520,6 +598,14 @@ function validateFreezeInputs(
       ok: false,
       reason: "invalid_input",
       message: "repoId, baseBranch, specId, and specContent must be non-empty.",
+    };
+  }
+  if (!isValidExecutionSettings(request)) {
+    return {
+      ok: false,
+      reason: "invalid_input",
+      message:
+        "Execution settings must specify a positive safe integer maxParallelTickets and boolean serializeVerification.",
     };
   }
   if (!areBudgetsValid(request.budgets)) {
@@ -547,34 +633,45 @@ function validatePreflightGate(
   preflight: PreflightReport,
   mode: StartupExecutionMode,
   degradedAcknowledged: boolean,
-): FreezeRunSnapshotResult | undefined {
+):
+  | { readonly ok: true; readonly baseSha: string }
+  | { readonly ok: false; readonly rejection: FreezeRunSnapshotResult } {
   if (preflight.status === "blocked" || preflight.baseSha === undefined) {
     return {
       ok: false,
-      reason: "preflight_blocked",
-      message: "Cannot freeze Run Snapshot while blocking Preflight checks failed.",
-      blockingFindings: preflight.findings,
+      rejection: {
+        ok: false,
+        reason: "preflight_blocked",
+        message: "Cannot freeze Run Snapshot while blocking Preflight checks failed.",
+        blockingFindings: preflight.findings,
+      },
     };
   }
   if (mode === "full_auto" && !preflight.canRunFullAuto) {
     return {
       ok: false,
-      reason: "preflight_blocks_full_auto",
-      message:
-        "Preflight detected degradation or branch-protection incompatibilities blocking full_auto; explicitly opt into candidate_pr_only mode to proceed.",
-      blockingFindings: preflight.findings,
+      rejection: {
+        ok: false,
+        reason: "preflight_blocks_full_auto",
+        message:
+          "Preflight detected degradation or branch-protection incompatibilities blocking full_auto; explicitly opt into candidate_pr_only mode to proceed.",
+        blockingFindings: preflight.findings,
+      },
     };
   }
   if (preflight.status === "degraded" && !degradedAcknowledged) {
     return {
       ok: false,
-      reason: "preflight_degraded_unacknowledged",
-      message:
-        "Preflight status is degraded; explicit degradedModeAcknowledged confirmation is required.",
-      blockingFindings: preflight.findings,
+      rejection: {
+        ok: false,
+        reason: "preflight_degraded_unacknowledged",
+        message:
+          "Preflight status is degraded; explicit degradedModeAcknowledged confirmation is required.",
+        blockingFindings: preflight.findings,
+      },
     };
   }
-  return undefined;
+  return { ok: true, baseSha: preflight.baseSha };
 }
 
 function findUnconfirmedRelaxations(
@@ -596,7 +693,7 @@ function findUnconfirmedRelaxations(
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === "object") {
     Object.freeze(value);
-    for (const entry of Object.values(value as Record<string, unknown>)) {
+    for (const entry of Object.values(value)) {
       deepFreeze(entry);
     }
   }
@@ -658,6 +755,7 @@ function validateCapabilityMatrixGate(
 function buildFrozenSnapshotPayload(
   request: FreezeRunSnapshotRequest,
   prompt: StartupGatePrompt,
+  baseSha: string,
   executionMode: StartupExecutionMode,
   authorizedWrites: readonly ExternalWriteOperation[],
 ): Omit<FrozenRunSnapshot, "snapshotHash"> {
@@ -669,14 +767,16 @@ function buildFrozenSnapshotPayload(
         : new Date().toISOString(),
     repoId: request.repoId,
     baseBranch: request.baseBranch,
-    baseSha: request.preflight.baseSha!,
+    baseSha,
     specId: request.specId,
     specSnapshotHash: prompt.specSnapshotHash,
     executionMode,
     integrationBranchMode: prompt.integrationBranchMode,
+    maxParallelTickets: prompt.maxParallelTickets,
+    serializeVerification: prompt.serializeVerification,
     degraded:
       request.preflight.status === "degraded" ||
-      request.capabilityMatrix?.degraded === true,
+      prompt.capabilityMatrix?.degraded === true,
     degradedReasons: prompt.degradedReasons,
     authorizedWrites,
     effectiveRedLine: prompt.proposedRedLine,
@@ -687,25 +787,61 @@ function buildFrozenSnapshotPayload(
     blockedCapabilities: request.preflight.blockedCapabilities.map(
       (c) => `${c.cli}:${c.model} (${c.status})`,
     ),
-    ...(request.capabilityMatrix !== undefined
-      ? { capabilityMatrix: request.capabilityMatrix }
+    ...(prompt.capabilityMatrix !== undefined
+      ? { capabilityMatrix: prompt.capabilityMatrix }
       : {}),
   };
+}
+
+function resolveCapabilityMatrixForFreeze(
+  request: FreezeRunSnapshotRequest,
+):
+  | { readonly ok: true; readonly matrix?: CapabilityMatrixDeclaration }
+  | { readonly ok: false; readonly rejection: FreezeRunSnapshotResult } {
+  try {
+    const matrix = resolveCapabilityMatrix(request);
+    return {
+      ok: true,
+      ...(matrix !== undefined ? { matrix } : {}),
+    };
+  } catch (error) {
+    if (error instanceof NativeFallbackValidationError) {
+      return {
+        ok: false,
+        rejection: {
+          ok: false,
+          reason: "invalid_input",
+          message: error.message,
+        },
+      };
+    }
+    throw error;
+  }
 }
 
 function validateGatePreconditions(
   request: FreezeRunSnapshotRequest,
   executionMode: StartupExecutionMode,
-): FreezeRunSnapshotResult | undefined {
-  const preflightError = validatePreflightGate(
+  capabilityMatrix: CapabilityMatrixDeclaration | undefined,
+):
+  | { readonly ok: true; readonly baseSha: string }
+  | { readonly ok: false; readonly rejection: FreezeRunSnapshotResult } {
+  const preflightCheck = validatePreflightGate(
     request.preflight,
     executionMode,
     request.approval.degradedModeAcknowledged === true,
   );
-  if (preflightError !== undefined) {
-    return preflightError;
+  if (!preflightCheck.ok) {
+    return preflightCheck;
   }
-  return validateCapabilityMatrixGate(request.capabilityMatrix, executionMode);
+  const matrixError = validateCapabilityMatrixGate(
+    capabilityMatrix,
+    executionMode,
+  );
+  if (matrixError !== undefined) {
+    return { ok: false, rejection: matrixError };
+  }
+  return { ok: true, baseSha: preflightCheck.baseSha };
 }
 
 export function freezeRunSnapshot(
@@ -716,14 +852,23 @@ export function freezeRunSnapshot(
     return inputError;
   }
 
+  const matrixCheck = resolveCapabilityMatrixForFreeze(request);
+  if (!matrixCheck.ok) {
+    return matrixCheck.rejection;
+  }
+
   const executionMode =
     request.approval.executionMode ??
     request.requestedExecutionMode ??
     "full_auto";
 
-  const gateError = validateGatePreconditions(request, executionMode);
-  if (gateError !== undefined) {
-    return gateError;
+  const gateCheck = validateGatePreconditions(
+    request,
+    executionMode,
+    matrixCheck.matrix,
+  );
+  if (!gateCheck.ok) {
+    return gateCheck.rejection;
   }
 
   const writeCheck = validateApprovalAndWrites(request, executionMode);
@@ -733,6 +878,9 @@ export function freezeRunSnapshot(
 
   const prompt = buildStartupGatePrompt({
     ...request,
+    ...(matrixCheck.matrix !== undefined
+      ? { capabilityMatrix: matrixCheck.matrix }
+      : {}),
     authorizedWrites: writeCheck.authorizedWrites,
     requestedExecutionMode: executionMode,
   });
@@ -754,6 +902,7 @@ export function freezeRunSnapshot(
   const payloadWithoutHash = buildFrozenSnapshotPayload(
     request,
     prompt,
+    gateCheck.baseSha,
     executionMode,
     writeCheck.authorizedWrites,
   );

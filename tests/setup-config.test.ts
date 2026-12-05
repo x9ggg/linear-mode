@@ -1,6 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,21 +16,36 @@ import {
   inferVendorForCliOrModel,
 } from "../src/adapters/cli-probe.ts";
 import {
+  renderHostAdapterFiles,
+  SUPPORTED_HOSTS as HOST_SYNC_SUPPORTED_HOSTS,
+} from "../src/adapters/host-sync.ts";
+import {
+  buildDefaultConfigFromClis,
+  DEFAULT_EXECUTION_CONFIG,
   DEFAULT_RED_LINE_POLICY,
   evaluateConfigWarnings,
   loadConfigFile,
   mergeConfigs,
   parseConfig,
   parseRepoOverride,
+  resolveExecutionConfig,
   runSetupLinearMode,
   saveConfigIdempotent,
 } from "../src/config/setup.ts";
-import type { LinearModeConfig, ModelTierConfig } from "../src/domain/types.ts";
+import {
+  type LinearModeConfig,
+  type ModelTierConfig,
+  type SetupWarning,
+  SUPPORTED_HOSTS,
+} from "../src/domain/types.ts";
+import {
+  loadPersistedPlaybookRoutes,
+  PlaybookRouterValidationError,
+} from "../src/playbook/router.ts";
+import { createCheckpointStore } from "../src/state/checkpoint.ts";
+import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 import {
   createFakeCliProbe,
-  createFakeGh,
-  createFakeHerdr,
-  createFakePatmat,
   createTempGitRepo,
 } from "./helpers/fakes.ts";
 
@@ -103,19 +125,19 @@ describe("CLI auto-detection adapter", () => {
     assert.equal(minimalDetected[0]?.path, "codex");
   });
 
-  it("local CLI probe finds installed local executables and reports missing binaries cleanly", () => {
+  it("local CLI probe finds installed local executables and reports missing binaries cleanly", async () => {
     const localProbe = createLocalCliProbe();
 
-    const nodeResult = localProbe.probe("node");
+    const nodeResult = await localProbe.probe("node");
     assert.equal(nodeResult.found, true);
     assert.ok(nodeResult.path && nodeResult.path.length > 0);
     assert.ok(nodeResult.version && nodeResult.version.startsWith("v"));
 
-    const missingResult = localProbe.probe("__linear_mode_nonexistent_cli_xyz__");
+    const missingResult = await localProbe.probe("__linear_mode_nonexistent_cli_xyz__");
     assert.deepEqual(missingResult, { found: false });
   });
 
-  it("local CLI probe handles executables whose --version fails gracefully", () => {
+  it("local CLI probe handles executables whose --version fails gracefully", async () => {
     const probe = createLocalCliProbe((cmd, args) => {
       if (cmd === "which" && args[0] === "custom-tool") {
         return "/usr/local/bin/custom-tool\n";
@@ -123,14 +145,14 @@ describe("CLI auto-detection adapter", () => {
       return undefined;
     });
 
-    const result = probe.probe("custom-tool");
+    const result = await probe.probe("custom-tool");
     assert.deepEqual(result, {
       found: true,
       path: "/usr/local/bin/custom-tool",
     });
 
     const emptyPathProbe = createLocalCliProbe(() => "   \n");
-    assert.deepEqual(emptyPathProbe.probe("blank-tool"), { found: false });
+    assert.deepEqual(await emptyPathProbe.probe("blank-tool"), { found: false });
   });
 
   it("infers vendor consistently from CLI names and model prefixes", () => {
@@ -145,145 +167,166 @@ describe("CLI auto-detection adapter", () => {
   });
 });
 
-describe("Controlled behavioral test harness seams (fakes)", () => {
-  it("provides isolated temp git repos with bare origin, commits, worktrees, and cleanup", () => {
+describe("Real CLI probe, setup defaults, host-sync decoupling, and router I/O safety", () => {
+  it("throws a clear error from buildDefaultConfigFromClis when detectedClis is empty", () => {
+    assert.throws(
+      () => buildDefaultConfigFromClis([]),
+      /requires at least one detected Agent CLI/i,
+    );
+  });
+
+  it("probes via createLocalCliProbe and syncs host adapters inside a real temp git repo without mutating git history", async () => {
     const repo = createTempGitRepo();
-    let rootDir = repo.rootDir;
     try {
-      const sha1 = repo.commitFile("README.md", "# test\n", "docs: add readme");
-      repo.push("main");
-      assert.equal(repo.headSha(), sha1);
+      const headBefore = repo.headSha();
+      const probe = createLocalCliProbe((cmd, args) => {
+        if (cmd === "which" && args[0] === "claude") {
+          return "/usr/local/bin/claude\n";
+        }
+        if (cmd === "/usr/local/bin/claude" && args[0] === "--version") {
+          return "claude 2.1.0\n";
+        }
+        if (cmd === "which" && args[0] === "codex") {
+          return "/usr/local/bin/codex\n";
+        }
+        if (cmd === "/usr/local/bin/codex" && args[0] === "--version") {
+          return "codex 0.42.0\n";
+        }
+        return undefined;
+      });
 
-      const wtPath = join(repo.rootDir, "wt-feature");
-      repo.createWorktree(wtPath, "feat/slice-1");
-      assert.equal(existsSync(join(wtPath, "README.md")), true);
-      const sha2 = repo.commitFile("src.txt", "hello\n", "feat: add src", wtPath);
-      assert.notEqual(sha2, sha1);
+      const detected = await detectInstalledClis(probe, ["claude", "codex", "missing"]);
+      assert.deepEqual(
+        detected.map((entry) => ({
+          cli: entry.cli,
+          version: entry.version,
+          vendor: entry.vendor,
+        })),
+        [
+          { cli: "claude", version: "claude 2.1.0", vendor: "anthropic" },
+          { cli: "codex", version: "codex 0.42.0", vendor: "openai" },
+        ],
+      );
 
-      repo.removeWorktree(wtPath);
-      assert.equal(existsSync(wtPath), false);
+      const repoConfigPath = join(repo.workDir, ".linear-mode", "config.json");
+      const setup = await runSetupLinearMode({
+        cliProbe: probe,
+        candidateClis: ["claude", "codex"],
+        repoRoot: repo.workDir,
+        repoConfigPath,
+        repoOverrideInput: {
+          execution: { maxParallelTickets: 2, serializeVerification: true },
+        },
+        targetHosts: ["claude-code", "cursor", "agent-skills"],
+      });
+
+      assert.equal(setup.ok, true);
+      if (!setup.ok) return;
+      assert.equal(setup.effectiveConfig.roles.Coordinator.primary.cli, "claude");
+      assert.equal(setup.effectiveConfig.roles.Coordinator.secondary.cli, "codex");
+      assert.deepEqual(setup.effectiveConfig.execution, {
+        maxParallelTickets: 2,
+        serializeVerification: true,
+      });
+      assert.equal(existsSync(repoConfigPath), true);
+      assert.equal(existsSync(join(repo.workDir, ".claude/linear-mode-rules.md")), true);
+      assert.equal(existsSync(join(repo.workDir, ".cursor/rules/linear-mode.mdc")), true);
+      assert.equal(
+        existsSync(join(repo.workDir, ".agents/skills/linear-mode-config.json")),
+        true,
+      );
+      assert.equal(repo.headSha(), headBefore);
     } finally {
       repo.cleanup();
     }
-    assert.equal(existsSync(rootDir), false);
+  });
 
-    const emptyRepo = createTempGitRepo({ empty: true });
+  it("keeps host-sync circular-import-free and shares SUPPORTED_HOSTS from domain/types.ts", () => {
+    const hostSyncSource = readFileSync(
+      join(process.cwd(), "src/adapters/host-sync.ts"),
+      "utf8",
+    );
+    assert.equal(
+      hostSyncSource.includes("../config/setup.ts"),
+      false,
+      "src/adapters/host-sync.ts must not import ../config/setup.ts",
+    );
+    assert.deepEqual(HOST_SYNC_SUPPORTED_HOSTS, SUPPORTED_HOSTS);
+    const rendered = renderHostAdapterFiles({
+      config: makeValidConfig(),
+      hosts: ["claude-code"],
+    });
+    assert.equal(rendered.length, 2);
+  });
+
+  it("propagates OS I/O errors from loadPersistedPlaybookRoutes instead of masking them as corrupt JSON", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-router-io-"));
     try {
-      assert.equal(emptyRepo.headSha(), null);
+      const paths = resolveRunStatePaths({
+        runId: "run-router-io",
+        stateRoot: tempDir,
+      });
+      ensureRunStateDirs(paths);
+      const store = createCheckpointStore({ paths });
+
+      // Missing routes file (ENOENT) returns empty store cleanly
+      const empty = loadPersistedPlaybookRoutes(store);
+      assert.deepEqual(empty, {
+        schemaVersion: 1,
+        runId: "run-router-io",
+        routes: {},
+      });
+
+      // Directory at playbook-routes.json triggers real OS EISDIR error, NOT PlaybookRouterValidationError
+      const routesPath = join(paths.runDir, "playbook-routes.json");
+      mkdirSync(routesPath);
+      assert.throws(
+        () => loadPersistedPlaybookRoutes(store),
+        (error: unknown) => {
+          assert.equal(error instanceof PlaybookRouterValidationError, false);
+          return (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "EISDIR"
+          );
+        },
+      );
+      rmSync(routesPath, { recursive: true, force: true });
+
+      // Malformed JSON still raises PlaybookRouterValidationError
+      writeFileSync(routesPath, "{not-valid-json", "utf8");
+      assert.throws(
+        () => loadPersistedPlaybookRoutes(store),
+        (error: unknown) =>
+          error instanceof PlaybookRouterValidationError &&
+          /malformed JSON/.test(error.message),
+      );
     } finally {
-      emptyRepo.cleanup();
+      rmSync(tempDir, { recursive: true, force: true });
     }
-  });
-
-  it("simulates Herdr worktrees, agent states, bounded wait timeouts, panes, and notifications", () => {
-    const herdr = createFakeHerdr();
-    herdr.worktrees.create({ name: "wt-1", path: "/tmp/wt-1", branch: "feat/1" });
-    assert.equal(herdr.worktrees.list().length, 1);
-
-    herdr.agents.register({ id: "agent-1", kind: "codex", paneId: "w1:p2", state: "working" });
-    herdr.panes.appendOutput("w1:p2", "compiling...\n");
-    assert.equal(herdr.agents.read("agent-1"), "compiling...\n");
-
-    const timedOut = herdr.agents.wait("agent-1", { timeoutMs: 100 });
-    assert.equal(timedOut.timedOut, true);
-    assert.equal(timedOut.state, "working");
-
-    herdr.agents.setState("agent-1", "done");
-    const completed = herdr.agents.wait("agent-1", { timeoutMs: 100 });
-    assert.equal(completed.timedOut, false);
-    assert.equal(completed.state, "done");
-
-    herdr.notifications.show({ title: "Linear Mode", body: "Digest ready", sound: "done" });
-    assert.equal(herdr.notifications.list().length, 1);
-
-    herdr.panes.close("w1:p2");
-    herdr.worktrees.remove("wt-1");
-    assert.equal(herdr.worktrees.list().length, 0);
-  });
-
-  it("simulates patmat spawn, messaging, ACK cards, and creator-pane dismiss ownership", () => {
-    const patmat = createFakePatmat();
-    const spawned = patmat.spawn({
-      kind: "codex",
-      name: "impl-1",
-      fullName: "impl-1",
-      cwd: "/tmp/wt-1",
-      role: "Implementer",
-      creatorPaneId: "w1:p1",
-      env: { GH_TOKEN: undefined },
-    });
-    assert.equal(spawned.env.GH_TOKEN, undefined);
-
-    patmat.card({ agent: "impl-1", name: "impl-1", role: "Implementer", doing: "ACK ticket #2" });
-    assert.equal(patmat.who()[0]?.doing, "ACK ticket #2");
-
-    const askId = patmat.ask({ from: "coord", target: "impl-1", subject: "run", body: "start" });
-    patmat.reply({ from: "impl-1", target: "coord", re: askId, body: "ACK" });
-    assert.equal(patmat.messages.length, 2);
-
-    const wrongOwner = patmat.dismiss({ callerPaneId: "w1:p9", fullName: "impl-1" });
-    assert.equal(wrongOwner.ok, false);
-
-    const rightOwner = patmat.dismiss({ callerPaneId: "w1:p1", fullName: "impl-1" });
-    assert.equal(rightOwner.ok, true);
-  });
-
-  it("simulates gh pagination (>30 issues), SHA-bound PR merge, and Merge Queue state", () => {
-    const gh = createFakeGh();
-    for (let i = 1; i <= 35; i++) {
-      gh.createIssue({ title: `Ticket ${i}`, body: `Body ${i}`, labels: ["ready-for-agent"] });
-    }
-    const page1 = gh.listIssues({ state: "open", page: 1 });
-    const page2 = gh.listIssues({ state: "open", page: 2 });
-    assert.equal(page1.length, 30);
-    assert.equal(page2.length, 5);
-
-    gh.setBranchProtection("main", {
-      requiredApprovals: 0,
-      allowSquashMerge: true,
-      requireMergeQueue: true,
-      requiredChecks: ["ci/test"],
-    });
-    const pr = gh.createPr({
-      title: "feat: ticket 1",
-      body: "Closes #1",
-      headBranch: "ticket/1",
-      headSha: "sha-aaa",
-      baseBranch: "main",
-      baseSha: "base-111",
-    });
-    gh.setCheckRuns(pr.number, [{ name: "ci/test", conclusion: "success" }]);
-
-    const staleMerge = gh.mergePr(pr.number, {
-      method: "squash",
-      matchHeadCommit: "sha-stale",
-    });
-    assert.equal(staleMerge.ok, false);
-
-    const queuedMerge = gh.mergePr(pr.number, {
-      method: "squash",
-      matchHeadCommit: "sha-aaa",
-    });
-    assert.equal(queuedMerge.ok, true);
-    assert.equal(gh.viewPr(pr.number)?.state, "QUEUED");
-
-    gh.completeMergeQueue(pr.number, "landed-sha-999");
-    assert.equal(gh.viewPr(pr.number)?.state, "MERGED");
-    assert.equal(gh.viewPr(pr.number)?.mergeCommitSha, "landed-sha-999");
   });
 });
+
+interface TierOverrides {
+  readonly reasoningBudget?: ModelTierConfig["reasoningBudget"];
+  readonly afkArgs?: ModelTierConfig["afkArgs"];
+  readonly vendor?: string;
+  readonly quotaPool?: string;
+}
 
 function makeTier(
   cli: string,
   model: string,
-  extra: Partial<ModelTierConfig> = {},
+  extra: TierOverrides = {},
 ): ModelTierConfig {
   return {
     cli,
     model,
-    reasoningBudget: "high",
-    afkArgs: "auto",
-    ...extra,
+    reasoningBudget: extra.reasoningBudget ?? "high",
+    afkArgs: extra.afkArgs ?? "auto",
+    ...(extra.vendor !== undefined ? { vendor: extra.vendor } : {}),
+    ...(extra.quotaPool !== undefined ? { quotaPool: extra.quotaPool } : {}),
   };
 }
 
@@ -398,7 +441,7 @@ describe("Config boundary parsing & validation", () => {
         },
         Researcher: "bad",
         Implementer: {
-          primary: makeTier("codex", "gpt-5.4", { afkArgs: 42 as unknown as "auto" }),
+          primary: { ...makeTier("codex", "gpt-5.4"), afkArgs: 42 },
           secondary: makeTier("claude", "claude-opus-4-6"),
         },
         Reviewer: [],
@@ -555,7 +598,74 @@ describe("Config boundary parsing & validation", () => {
       assert.deepEqual(minimalOptional.value.redLine.customRules, {});
       assert.deepEqual(minimalOptional.value.modelAliases, {});
       assert.deepEqual(minimalOptional.value.cliDefaultModels, {});
+      assert.equal(minimalOptional.value.execution, undefined);
+      assert.deepEqual(
+        resolveExecutionConfig(minimalOptional.value.execution),
+        DEFAULT_EXECUTION_CONFIG,
+      );
     }
+  });
+
+  it("parses, validates, and merges execution.maxParallelTickets and execution.serializeVerification with safe defaults", () => {
+    const parsedWithExec = parseConfig({
+      ...makeValidConfig(),
+      execution: {
+        maxParallelTickets: 3,
+        serializeVerification: true,
+      },
+    });
+    assert.equal(parsedWithExec.ok, true);
+    if (!parsedWithExec.ok) return;
+    assert.deepEqual(parsedWithExec.value.execution, {
+      maxParallelTickets: 3,
+      serializeVerification: true,
+    });
+    assert.deepEqual(resolveExecutionConfig(parsedWithExec.value.execution), {
+      maxParallelTickets: 3,
+      serializeVerification: true,
+    });
+
+    // Rejects invalid execution shapes and values
+    for (const badExec of [
+      "parallel",
+      { maxParallelTickets: 0 },
+      { maxParallelTickets: -1 },
+      { maxParallelTickets: 2.5 },
+      { maxParallelTickets: Number.NaN },
+      { maxParallelTickets: Number.MAX_SAFE_INTEGER + 1 },
+      { maxParallelTickets: "3" },
+      { serializeVerification: "true" },
+    ]) {
+      const badCfg = parseConfig({ ...makeValidConfig(), execution: badExec });
+      assert.equal(badCfg.ok, false);
+      const badOv = parseRepoOverride({ execution: badExec });
+      assert.equal(badOv.ok, false);
+    }
+
+    // Repo override merges execution fields selectively over global config
+    const globalWithExec: LinearModeConfig = {
+      ...makeValidConfig(),
+      execution: { maxParallelTickets: 2, serializeVerification: false },
+    };
+    const mergedPartial = mergeConfigs(globalWithExec, {
+      execution: { serializeVerification: true },
+    });
+    assert.equal(mergedPartial.ok, true);
+    if (!mergedPartial.ok) return;
+    assert.deepEqual(mergedPartial.config.execution, {
+      maxParallelTickets: 2,
+      serializeVerification: true,
+    });
+
+    const mergedFromDefault = mergeConfigs(makeValidConfig(), {
+      execution: { maxParallelTickets: 4 },
+    });
+    assert.equal(mergedFromDefault.ok, true);
+    if (!mergedFromDefault.ok) return;
+    assert.deepEqual(resolveExecutionConfig(mergedFromDefault.config.execution), {
+      maxParallelTickets: 4,
+      serializeVerification: false,
+    });
   });
 });
 
@@ -725,12 +835,17 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
     });
 
     const fakeWarnings = warnings.filter(
-      (w) => w.code === "reviewer_fake_heterogeneity",
+      (
+        w,
+      ): w is Extract<
+        SetupWarning,
+        { readonly code: "reviewer_fake_heterogeneity" }
+      > => w.code === "reviewer_fake_heterogeneity",
     );
     assert.equal(fakeWarnings.length, 2);
 
     const primaryFake = fakeWarnings.find((w) => w.tier === "primary");
-    assert.ok(primaryFake);
+    assert.ok(primaryFake !== undefined);
     assert.equal(primaryFake.effectiveModel, "claude-opus-4-6");
     assert.deepEqual(primaryFake.seatIds, [
       "seat-alias",
@@ -739,7 +854,7 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
     ]);
 
     const secondaryFake = fakeWarnings.find((w) => w.tier === "secondary");
-    assert.ok(secondaryFake);
+    assert.ok(secondaryFake !== undefined);
     assert.equal(secondaryFake.effectiveModel, "gpt-5.4");
     assert.deepEqual(secondaryFake.seatIds, ["seat-alias", "seat-cross-cli"]);
 
@@ -811,7 +926,12 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
 
     const warnings = evaluateConfigWarnings(config);
     const poolWarnings = warnings.filter(
-      (w) => w.code === "same_vendor_or_quota_pool",
+      (
+        w,
+      ): w is Extract<
+        SetupWarning,
+        { readonly code: "same_vendor_or_quota_pool" }
+      > => w.code === "same_vendor_or_quota_pool",
     );
 
     assert.equal(poolWarnings.length, 3);
@@ -862,7 +982,12 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
         { cli: "codex", path: "/bin/codex", vendor: "openai", defaultModel: "gpt-5.4" },
       ],
     });
-    const missingCliWarnings = warnings.filter((w) => w.code === "cli_not_installed");
+    const missingCliWarnings = warnings.filter(
+      (
+        w,
+      ): w is Extract<SetupWarning, { readonly code: "cli_not_installed" }> =>
+        w.code === "cli_not_installed",
+    );
     assert.ok(
       missingCliWarnings.some(
         (w) => w.role === "Reviewer" && w.seatId === "r1" && w.cli === "claude",
@@ -927,7 +1052,14 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
       ],
     });
 
-    const fakes = warnings.filter((w) => w.code === "reviewer_fake_heterogeneity");
+    const fakes = warnings.filter(
+      (
+        w,
+      ): w is Extract<
+        SetupWarning,
+        { readonly code: "reviewer_fake_heterogeneity" }
+      > => w.code === "reviewer_fake_heterogeneity",
+    );
     assert.ok(
       fakes.some(
         (w) =>
@@ -954,7 +1086,12 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
     );
 
     const coordPoolWarn = warnings.find(
-      (w) => w.code === "same_vendor_or_quota_pool" && w.role === "Coordinator",
+      (
+        w,
+      ): w is Extract<
+        SetupWarning,
+        { readonly code: "same_vendor_or_quota_pool" }
+      > => w.code === "same_vendor_or_quota_pool" && w.role === "Coordinator",
     );
     assert.equal(coordPoolWarn?.sharedVendor, "acme-ai");
     assert.equal(coordPoolWarn?.sharedQuotaPool, "shared-pool");
@@ -1364,10 +1501,10 @@ describe("End-to-end /setup-linear-mode flow & idempotent persistence", () => {
           ...(badRoot !== undefined ? { repoRoot: badRoot } : {}),
         });
         assert.equal(missingRoot.ok, false);
-        if (!missingRoot.ok) {
-          assert.equal(missingRoot.reason, "validation_failed");
-          assert.ok(missingRoot.errors.some((e) => e.path === "repoRoot"));
+        if (missingRoot.ok || missingRoot.reason !== "validation_failed") {
+          assert.fail("Expected validation_failed when repoRoot is missing or blank");
         }
+        assert.ok(missingRoot.errors.some((e) => e.path === "repoRoot"));
       }
 
       // Unsupported or empty targetHosts -> validation_failed cleanly
@@ -1378,11 +1515,28 @@ describe("End-to-end /setup-linear-mode flow & idempotent persistence", () => {
           targetHosts: badHosts,
         });
         assert.equal(invalidHost.ok, false);
-        if (!invalidHost.ok) {
-          assert.equal(invalidHost.reason, "validation_failed");
-          assert.ok(invalidHost.errors.some((e) => e.path === "targetHosts"));
+        if (invalidHost.ok || invalidHost.reason !== "validation_failed") {
+          assert.fail("Expected validation_failed for invalid targetHosts");
         }
+        assert.ok(invalidHost.errors.some((e) => e.path === "targetHosts"));
       }
+
+      // OS I/O error during host sync (repoRoot points to a regular file) returns distinct host_sync_io_error, NOT validation_failed
+      const fileAsRepoRoot = join(tempDir, "not-a-directory");
+      writeFileSync(fileAsRepoRoot, "regular file", "utf8");
+      const ioFailure = await runSetupLinearMode({
+        cliProbe: probe,
+        repoRoot: fileAsRepoRoot,
+        targetHosts: ["claude-code"],
+      });
+      assert.equal(ioFailure.ok, false);
+      if (ioFailure.ok || ioFailure.reason !== "host_sync_io_error") {
+        assert.fail(
+          `Expected host_sync_io_error, received ${ioFailure.ok ? "ok" : ioFailure.reason}`,
+        );
+      }
+      assert.ok(ioFailure.errorCode !== undefined && ioFailure.errorCode.length > 0);
+      assert.match(ioFailure.message, /I\/O error/i);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

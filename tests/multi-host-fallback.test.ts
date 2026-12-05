@@ -18,7 +18,7 @@ import {
   buildStartupGatePrompt,
   freezeRunSnapshot,
 } from "../src/preflight/gate.ts";
-import type { PreflightReport } from "../src/preflight/probe.ts";
+import type { PreflightReport, RoleAvailability } from "../src/preflight/probe.ts";
 import {
   attachDegradationToAuditDigest,
   AUTO_MERGE_REQUIRED_CAPABILITIES,
@@ -32,15 +32,74 @@ import {
   routeCandidatePrForFallback,
   type NativeSubagentRequest,
 } from "../src/dispatch/native-fallback.ts";
-import type { LinearModeConfig } from "../src/domain/types.ts";
+import type {
+  ExecutionConfig,
+  LinearModeConfig,
+} from "../src/domain/types.ts";
+
+interface SampleConfigOverrides {
+  readonly roles?: LinearModeConfig["roles"];
+  readonly redLine?: LinearModeConfig["redLine"];
+  readonly modelAliases?: LinearModeConfig["modelAliases"];
+  readonly cliDefaultModels?: LinearModeConfig["cliDefaultModels"];
+  readonly execution?: ExecutionConfig;
+}
 
 function makeSampleConfig(
-  overrides?: Partial<LinearModeConfig>,
+  overrides?: SampleConfigOverrides,
 ): LinearModeConfig {
-  return {
-    schemaVersion: 1,
-    roles: {
-      Coordinator: {
+  const defaultRoles: LinearModeConfig["roles"] = {
+    Coordinator: {
+      primary: {
+        cli: "claude",
+        model: "claude-opus-4-6",
+        reasoningBudget: "high",
+        afkArgs: "auto",
+        vendor: "anthropic",
+      },
+      secondary: {
+        cli: "codex",
+        model: "gpt-5.4",
+        reasoningBudget: "high",
+        afkArgs: ["--full-auto"],
+        vendor: "openai",
+      },
+    },
+    Researcher: {
+      primary: {
+        cli: "gemini",
+        model: "gemini-2.5-pro",
+        reasoningBudget: "medium",
+        afkArgs: "auto",
+        vendor: "google",
+      },
+      secondary: {
+        cli: "grok",
+        model: "grok-4",
+        reasoningBudget: "medium",
+        afkArgs: "auto",
+        vendor: "xai",
+      },
+    },
+    Implementer: {
+      primary: {
+        cli: "codex",
+        model: "gpt-5.4",
+        reasoningBudget: "high",
+        afkArgs: ["--full-auto"],
+        vendor: "openai",
+      },
+      secondary: {
+        cli: "claude",
+        model: "claude-sonnet-4-6",
+        reasoningBudget: "high",
+        afkArgs: "auto",
+        vendor: "anthropic",
+      },
+    },
+    Reviewer: [
+      {
+        seatId: "reviewer-claude",
         primary: {
           cli: "claude",
           model: "claude-opus-4-6",
@@ -49,116 +108,80 @@ function makeSampleConfig(
           vendor: "anthropic",
         },
         secondary: {
-          cli: "codex",
-          model: "gpt-5.4",
-          reasoningBudget: "high",
-          afkArgs: ["--full-auto"],
-          vendor: "openai",
-        },
-      },
-      Researcher: {
-        primary: {
-          cli: "gemini",
-          model: "gemini-2.5-pro",
-          reasoningBudget: "medium",
-          afkArgs: "auto",
-          vendor: "google",
-        },
-        secondary: {
           cli: "grok",
           model: "grok-4",
-          reasoningBudget: "medium",
+          reasoningBudget: "high",
           afkArgs: "auto",
           vendor: "xai",
         },
       },
-      Implementer: {
+      {
+        seatId: "reviewer-codex",
         primary: {
           cli: "codex",
           model: "gpt-5.4",
           reasoningBudget: "high",
-          afkArgs: ["--full-auto"],
+          afkArgs: ["--sandbox", "read-only"],
+          vendor: "openai",
+        },
+        secondary: {
+          cli: "gemini",
+          model: "gemini-2.5-pro",
+          reasoningBudget: "high",
+          afkArgs: "auto",
+          vendor: "google",
+        },
+      },
+    ],
+    Verifier: [
+      {
+        seatId: "verifier-1",
+        primary: {
+          cli: "codex",
+          model: "gpt-5.4",
+          reasoningBudget: "medium",
+          afkArgs: "inherit-parent",
           vendor: "openai",
         },
         secondary: {
           cli: "claude",
           model: "claude-sonnet-4-6",
-          reasoningBudget: "high",
+          reasoningBudget: "medium",
           afkArgs: "auto",
           vendor: "anthropic",
         },
       },
-      Reviewer: [
-        {
-          seatId: "reviewer-claude",
-          primary: {
-            cli: "claude",
-            model: "claude-opus-4-6",
-            reasoningBudget: "high",
-            afkArgs: "auto",
-            vendor: "anthropic",
-          },
-          secondary: {
-            cli: "grok",
-            model: "grok-4",
-            reasoningBudget: "high",
-            afkArgs: "auto",
-            vendor: "xai",
-          },
-        },
-        {
-          seatId: "reviewer-codex",
-          primary: {
-            cli: "codex",
-            model: "gpt-5.4",
-            reasoningBudget: "high",
-            afkArgs: ["--sandbox", "read-only"],
-            vendor: "openai",
-          },
-          secondary: {
-            cli: "gemini",
-            model: "gemini-2.5-pro",
-            reasoningBudget: "high",
-            afkArgs: "auto",
-            vendor: "google",
-          },
-        },
-      ],
-      Verifier: [
-        {
-          seatId: "verifier-1",
-          primary: {
-            cli: "codex",
-            model: "gpt-5.4",
-            reasoningBudget: "medium",
-            afkArgs: "inherit-parent",
-            vendor: "openai",
-          },
-          secondary: {
-            cli: "claude",
-            model: "claude-sonnet-4-6",
-            reasoningBudget: "medium",
-            afkArgs: "auto",
-            vendor: "anthropic",
-          },
-        },
-      ],
-    },
-    redLine: {
+    ],
+  };
+
+  return {
+    schemaVersion: 1,
+    roles: overrides?.roles ?? defaultRoles,
+    redLine: overrides?.redLine ?? {
       ...DEFAULT_RED_LINE_POLICY,
       absoluteProtectedPaths: ["infra/prod/", "migrations/"],
       customRules: {
         billing_webhook: "always_human",
       },
     },
-    modelAliases: {
+    modelAliases: overrides?.modelAliases ?? {
       opus: "claude-opus-4-6",
     },
-    cliDefaultModels: {
+    cliDefaultModels: overrides?.cliDefaultModels ?? {
       codex: "gpt-5.4",
     },
-    ...overrides,
+    ...(overrides?.execution !== undefined
+      ? { execution: overrides.execution }
+      : {}),
   };
+}
+
+function parseJsonRecord(text: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(text);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    assert.fail("Expected parsed JSON to be a plain object");
+  }
+  return Object.fromEntries(Object.entries(parsed));
 }
 
 function withTempDir(fn: (dir: string) => void): void {
@@ -227,7 +250,10 @@ describe("Multi-host rule & config sync (claude-code, cursor, agent-skills)", ()
 
     const claudeRules = filesA.find(
       (f) => f.relativePath === ".claude/linear-mode-rules.md",
-    )!;
+    );
+    if (claudeRules === undefined) {
+      assert.fail("Expected .claude/linear-mode-rules.md");
+    }
     assert.match(claudeRules.content, /# Linear Mode Rules \(Claude Code\)/);
     assert.match(claudeRules.content, /Coordinator.*claude\/claude-opus-4-6.*codex\/gpt-5\.4/);
     assert.match(claudeRules.content, /Reviewer\[reviewer-claude\]/);
@@ -239,21 +265,46 @@ describe("Multi-host rule & config sync (claude-code, cursor, agent-skills)", ()
 
     const cursorMdc = filesA.find(
       (f) => f.relativePath === ".cursor/rules/linear-mode.mdc",
-    )!;
+    );
+    if (cursorMdc === undefined) {
+      assert.fail("Expected .cursor/rules/linear-mode.mdc");
+    }
     assert.ok(cursorMdc.content.startsWith("---\n"));
     assert.match(cursorMdc.content, /alwaysApply: true/);
     assert.match(cursorMdc.content, /# Linear Mode Rules \(Cursor\)/);
 
-    const agentSkillsJson = JSON.parse(
-      filesA.find((f) => f.relativePath === ".agents/skills/linear-mode-config.json")!
-        .content,
-    ) as Record<string, unknown>;
+    const agentSkillsFile = filesA.find(
+      (f) => f.relativePath === ".agents/skills/linear-mode-config.json",
+    );
+    if (agentSkillsFile === undefined) {
+      assert.fail("Expected .agents/skills/linear-mode-config.json");
+    }
+    const agentSkillsJson = parseJsonRecord(agentSkillsFile.content);
     assert.equal(agentSkillsJson.schemaVersion, 1);
     assert.equal(agentSkillsJson.host, "agent-skills");
     assert.deepEqual(agentSkillsJson.roles, config.roles);
     assert.deepEqual(agentSkillsJson.redLine, config.redLine);
     assert.deepEqual(agentSkillsJson.modelAliases, config.modelAliases);
     assert.deepEqual(agentSkillsJson.cliDefaultModels, config.cliDefaultModels);
+
+    // Optional execution config is preserved in rendered host JSON when present
+    const withExecution = renderHostAdapterFiles({
+      config: makeSampleConfig({
+        execution: { maxParallelTickets: 3, serializeVerification: true },
+      }),
+      hosts: ["claude-code"],
+    });
+    const claudeJsonFile = withExecution.find(
+      (f) => f.relativePath === ".claude/linear-mode-roles.json",
+    );
+    if (claudeJsonFile === undefined) {
+      assert.fail("Expected .claude/linear-mode-roles.json");
+    }
+    const claudeJson = parseJsonRecord(claudeJsonFile.content);
+    assert.deepEqual(claudeJson.execution, {
+      maxParallelTickets: 3,
+      serializeVerification: true,
+    });
   });
 
   it("syncs to disk idempotently on repeat runs and cleanly updates files when config changes", () => {
@@ -387,16 +438,32 @@ describe("Multi-host rule & config sync (claude-code, cursor, agent-skills)", ()
       HostSyncValidationError,
     );
 
-    assert.throws(
-      () =>
-        renderHostAdapterFiles({
-          config: { schemaVersion: 2 } as unknown as LinearModeConfig,
-          hosts: ["claude-code"],
-        }),
-      (error: unknown) =>
-        error instanceof HostSyncValidationError &&
-        /invalid linear mode config/i.test(error.message),
-    );
+    for (const invalidConfigPayload of [
+      JSON.stringify({ schemaVersion: 2 }),
+      JSON.stringify({ ...validConfig, roles: null }),
+      JSON.stringify({ ...validConfig, redLine: null }),
+      JSON.stringify({ ...validConfig, modelAliases: "bad" }),
+      JSON.stringify({ ...validConfig, execution: "bad" }),
+      JSON.stringify({
+        ...validConfig,
+        execution: { maxParallelTickets: 0 },
+      }),
+      JSON.stringify({
+        ...validConfig,
+        execution: { serializeVerification: "yes" },
+      }),
+    ]) {
+      assert.throws(
+        () =>
+          renderHostAdapterFiles({
+            config: JSON.parse(invalidConfigPayload),
+            hosts: ["claude-code"],
+          }),
+        (error: unknown) =>
+          error instanceof HostSyncValidationError &&
+          /invalid linear mode config/i.test(error.message),
+      );
+    }
 
     assert.throws(
       () =>
@@ -484,19 +551,17 @@ describe("Non-Herdr environment detection & Startup Gate Capability Matrix", () 
 
     assert.throws(
       () =>
-        detectTransportMode({
-          env: {},
-          forcedMode: "ssh-tunnel" as "herdr-patmat",
-        }),
+        detectTransportMode(
+          JSON.parse('{"env":{},"forcedMode":"ssh-tunnel"}'),
+        ),
       NativeFallbackValidationError,
     );
 
     assert.throws(
       () =>
-        detectTransportMode({
-          env: {},
-          explicitHost: "vscode-unknown" as "cursor",
-        }),
+        detectTransportMode(
+          JSON.parse('{"env":{},"explicitHost":"vscode-unknown"}'),
+        ),
       NativeFallbackValidationError,
     );
   });
@@ -621,6 +686,9 @@ describe("Auto-merge safety lockout & Human Queue routing under degraded fallbac
       });
 
       assert.equal(landing.action, "route_to_human_queue");
+      if (landing.action !== "route_to_human_queue") {
+        assert.fail("Expected route_to_human_queue landing decision");
+      }
       assert.equal(landing.landingMode, "candidate_pr_only");
       assert.equal(landing.humanQueueItem.category, "cli_capability_blocked");
       assert.equal(landing.humanQueueItem.itemId, "T-11");
@@ -665,6 +733,9 @@ describe("Auto-merge safety lockout & Human Queue routing under degraded fallbac
       },
     });
     assert.equal(explicitCandidateOnly.action, "route_to_human_queue");
+    if (explicitCandidateOnly.action !== "route_to_human_queue") {
+      assert.fail("Expected route_to_human_queue landing decision");
+    }
     assert.equal(explicitCandidateOnly.landingMode, "candidate_pr_only");
     assert.equal(explicitCandidateOnly.eligibility.allowed, true);
     assert.equal(explicitCandidateOnly.eligibility.autoMergeLockedOut, false);
@@ -792,6 +863,9 @@ describe("Thin host-native subagent dispatch adapter", () => {
     });
 
     assert.equal(reviewerResult.ok, true);
+    if (!reviewerResult.ok) {
+      assert.fail("Expected reviewerResult.ok === true");
+    }
     assert.equal(reviewerResult.status, "completed");
     assert.equal(reviewerResult.output, "VERDICT: PASS");
     assert.equal(captured.length, 1);
@@ -859,6 +933,9 @@ describe("Thin host-native subagent dispatch adapter", () => {
       },
     });
     assert.equal(coordinatorResult.ok, true);
+    if (!coordinatorResult.ok) {
+      assert.fail("Expected coordinatorResult.ok === true");
+    }
     assert.equal(coordinatorResult.output, "");
     assert.equal(captured[2]?.readOnlyRequested, false);
     assert.equal(captured[2]?.readOnlyEnforced, false);
@@ -894,6 +971,9 @@ describe("Thin host-native subagent dispatch adapter", () => {
       runner: { invoke: () => ({ ok: false, error: "subagent syntax crash" }) },
     });
     assert.equal(failed.ok, false);
+    if (failed.ok) {
+      assert.fail("Expected failed.ok === false");
+    }
     assert.equal(failed.status, "execution_failed");
     assert.match(failed.reason, /subagent syntax crash/);
 
@@ -913,6 +993,9 @@ describe("Thin host-native subagent dispatch adapter", () => {
       },
     });
     assert.equal(thrown.ok, false);
+    if (thrown.ok) {
+      assert.fail("Expected thrown.ok === false");
+    }
     assert.equal(thrown.status, "invocation_failed");
     assert.match(thrown.reason, /host bridge disconnected/);
 
@@ -925,6 +1008,9 @@ describe("Thin host-native subagent dispatch adapter", () => {
       },
     });
     assert.equal(thrownNonError.ok, false);
+    if (thrownNonError.ok) {
+      assert.fail("Expected thrownNonError.ok === false");
+    }
     assert.equal(thrownNonError.status, "invocation_failed");
     assert.match(thrownNonError.reason, /plain string error/);
 
@@ -943,6 +1029,9 @@ describe("Thin host-native subagent dispatch adapter", () => {
       },
     });
     assert.equal(timedOut.ok, false);
+    if (timedOut.ok) {
+      assert.fail("Expected timedOut.ok === false");
+    }
     assert.equal(timedOut.status, "timeout");
     assert.equal(timedOut.independentCancelAvailable, false);
     assert.match(timedOut.reason, /15ms/);
@@ -993,6 +1082,9 @@ describe("Redacted Audit Digest degradation section", () => {
       },
     });
     assert.equal(landing.action, "route_to_human_queue");
+    if (landing.action !== "route_to_human_queue") {
+      assert.fail("Expected route_to_human_queue landing decision");
+    }
 
     const degradation = buildDegradedAuditSection({
       matrix,
@@ -1161,6 +1253,9 @@ describe("Redacted Audit Digest degradation section", () => {
     });
 
     assert.ok(digestWithDegradation.degradation);
+    if (digestWithDegradation.degradation === undefined) {
+      assert.fail("Expected degradation section on AuditDigest");
+    }
     assert.equal(digestWithDegradation.degradation.degraded, true);
     assert.equal(digestWithDegradation.degradation.transportMode, "host-native-subagent");
     assert.equal(digestWithDegradation.degradation.host, "claude-code");
@@ -1209,19 +1304,69 @@ describe("Redacted Audit Digest degradation section", () => {
 
 describe("Startup Gate integration with non-Herdr Capability Matrix", () => {
   function makeReadyPreflight(): PreflightReport {
+    const readyRoles: readonly RoleAvailability[] = [
+      {
+        role: "Coordinator",
+        status: "ready",
+        primaryStatus: "ready",
+        secondaryStatus: "ready",
+        activeTier: "primary",
+      },
+      {
+        role: "Researcher",
+        status: "ready",
+        primaryStatus: "ready",
+        secondaryStatus: "ready",
+        activeTier: "primary",
+      },
+      {
+        role: "Implementer",
+        status: "ready",
+        primaryStatus: "ready",
+        secondaryStatus: "ready",
+        activeTier: "primary",
+      },
+      {
+        role: "Reviewer",
+        seatId: "reviewer-claude",
+        status: "ready",
+        primaryStatus: "ready",
+        secondaryStatus: "ready",
+        activeTier: "primary",
+      },
+      {
+        role: "Reviewer",
+        seatId: "reviewer-codex",
+        status: "ready",
+        primaryStatus: "ready",
+        secondaryStatus: "ready",
+        activeTier: "primary",
+      },
+      {
+        role: "Verifier",
+        seatId: "verifier-1",
+        status: "ready",
+        primaryStatus: "ready",
+        secondaryStatus: "ready",
+        activeTier: "primary",
+      },
+    ];
     return {
       status: "ready",
       canRunFullAuto: true,
+      canRunCandidatePrOnly: true,
       repoId: "x9ggg/linear-mode",
       baseBranch: "main",
       baseSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      worktreeParentDir: "/trusted/worktrees",
       remoteWritesExecuted: 0,
       trustScopeExpanded: false,
       findings: [],
-      verifiedSkills: [{ skill: "tdd", version: "1.0.0" }],
+      verifiedSkills: [{ name: "tdd", version: "1.0.0" }],
       cliProbes: [],
       blockedCapabilities: [],
-      unaffectedRoles: ["Coordinator", "Researcher", "Implementer", "Reviewer", "Verifier"],
+      roleAvailability: readyRoles,
+      unaffectedRoles: readyRoles,
       degradedRoles: [],
       blockedRoles: [],
     };

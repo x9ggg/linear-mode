@@ -20,6 +20,11 @@ import {
   runPreflight,
 } from "../src/preflight/probe.ts";
 import {
+  buildCapabilityMatrix,
+  detectTransportMode,
+  NativeFallbackValidationError,
+} from "../src/dispatch/native-fallback.ts";
+import {
   buildStartupGatePrompt,
   computeSpecSnapshotHash,
   freezeRunSnapshot,
@@ -2224,5 +2229,292 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       "require_spec",
     );
     assert.equal(customRelax.snapshot.effectiveRedLine.blockWorkflowChanges, true);
+  });
+
+  it("resolves and freezes maxParallelTickets and serializeVerification defaults, overrides, and rejects invalid execution settings", async () => {
+    const preflight = await makeHealthyPreflightReport();
+    const baseConfig = makeValidConfig();
+
+    // Defaults: maxParallelTickets=1, serializeVerification=false when execution is omitted
+    const defaultPrompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: baseConfig,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+    });
+    assert.equal(defaultPrompt.maxParallelTickets, 1);
+    assert.equal(defaultPrompt.serializeVerification, false);
+    assert.match(
+      defaultPrompt.summaryMarkdown,
+      /maxParallelTickets=1, serializeVerification=false/,
+    );
+
+    const defaultFrozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: baseConfig,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      frozenAt: "2026-12-05T00:00:00Z",
+      approval: {
+        specApproved: true,
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      },
+    });
+    assert.equal(defaultFrozen.ok, true);
+    if (!defaultFrozen.ok) return;
+    assert.equal(defaultFrozen.snapshot.maxParallelTickets, 1);
+    assert.equal(defaultFrozen.snapshot.serializeVerification, false);
+
+    // Global + repo override execution settings merge and freeze into snapshotHash
+    const configuredGlobal: LinearModeConfig = {
+      ...baseConfig,
+      execution: {
+        maxParallelTickets: 2,
+        serializeVerification: false,
+      },
+    };
+    const configuredFrozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: configuredGlobal,
+      repoOverride: {
+        execution: {
+          maxParallelTickets: 4,
+          serializeVerification: true,
+        },
+        redLine: {
+          blockWorkflowChanges: false,
+        },
+      },
+      preflight,
+      budgets: makeDefaultBudgets(),
+      frozenAt: "2026-12-05T00:00:00Z",
+      approval: {
+        specApproved: true,
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+        confirmedRedLineRelaxations: [
+          {
+            rule: "blockWorkflowChanges",
+            globalValue: "true",
+            attemptedValue: "false",
+          },
+        ],
+      },
+    });
+    assert.equal(configuredFrozen.ok, true);
+    if (!configuredFrozen.ok) return;
+    assert.equal(configuredFrozen.snapshot.maxParallelTickets, 4);
+    assert.equal(configuredFrozen.snapshot.serializeVerification, true);
+    assert.notEqual(
+      configuredFrozen.snapshot.snapshotHash,
+      defaultFrozen.snapshot.snapshotHash,
+    );
+
+    // Rejects invalid execution settings passed directly to freezeRunSnapshot
+    for (const badExecution of [
+      { maxParallelTickets: 0 },
+      { maxParallelTickets: -2 },
+      { maxParallelTickets: 1.5 },
+      { maxParallelTickets: Number.MAX_SAFE_INTEGER + 1 },
+    ]) {
+      const rejected = freezeRunSnapshot({
+        repoId: "x9ggg/linear-mode",
+        baseBranch: "main",
+        specId: "#1",
+        specContent: "# Spec\n",
+        globalConfig: {
+          ...baseConfig,
+          execution: badExecution,
+        },
+        preflight,
+        budgets: makeDefaultBudgets(),
+        approval: {
+          specApproved: true,
+          authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+        },
+      });
+      assert.equal(rejected.ok, false);
+      if (!rejected.ok) {
+        assert.equal(rejected.reason, "invalid_input");
+      }
+    }
+  });
+
+  it("auto-detects non-Herdr and Herdr capability matrices from transportContext in Startup Gate without manual matrix construction", async () => {
+    const preflight = await makeHealthyPreflightReport();
+    const config = makeValidConfig();
+
+    // Non-Herdr environment auto-detected from transportContext.env
+    const nonHerdrPrompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: config,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      transportContext: {
+        env: { CLAUDE_CODE: "1" },
+      },
+    });
+    assert.equal(nonHerdrPrompt.capabilityMatrix?.transportMode, "host-native-subagent");
+    assert.equal(nonHerdrPrompt.capabilityMatrix?.host, "claude-code");
+    assert.equal(nonHerdrPrompt.capabilityMatrix?.degraded, true);
+    assert.match(nonHerdrPrompt.summaryMarkdown, /## Startup Gate Capability Matrix/);
+    assert.match(nonHerdrPrompt.summaryMarkdown, /LOCKED OUT/);
+    assert.ok(
+      nonHerdrPrompt.degradedReasons.some((r) => r.includes("candidate_pr_only")),
+    );
+
+    // Auto-detected non-Herdr matrix blocks full_auto in freezeRunSnapshot
+    const blockedFullAuto = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: config,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: {
+        env: { CLAUDE_CODE: "1" },
+      },
+      approval: {
+        specApproved: true,
+        executionMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      },
+    });
+    assert.equal(blockedFullAuto.ok, false);
+    if (!blockedFullAuto.ok) {
+      assert.equal(blockedFullAuto.reason, "capability_matrix_blocks_full_auto");
+    }
+
+    // Opting into candidate_pr_only with transportContext freezes detected capabilityMatrix and degraded=true
+    const degradedFrozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: config,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: {
+        env: { CURSOR_AGENT: "1" },
+        explicitHost: "cursor",
+        capabilityOverrides: { readOnlySandbox: true },
+      },
+      approval: {
+        specApproved: true,
+        executionMode: "candidate_pr_only",
+        authorizedWrites: ["push_branch", "create_pr"],
+      },
+    });
+    assert.equal(degradedFrozen.ok, true);
+    if (!degradedFrozen.ok) return;
+    assert.equal(degradedFrozen.snapshot.degraded, true);
+    assert.equal(degradedFrozen.snapshot.executionMode, "candidate_pr_only");
+    assert.equal(
+      degradedFrozen.snapshot.capabilityMatrix?.transportMode,
+      "host-native-subagent",
+    );
+    assert.equal(degradedFrozen.snapshot.capabilityMatrix?.host, "cursor");
+    assert.equal(Object.isFrozen(degradedFrozen.snapshot.capabilityMatrix), true);
+
+    // Herdr environment auto-detected from transportContext allows full_auto
+    const herdrFrozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: config,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: {
+        env: { HERDR_ENV: "1" },
+        forcedMode: "herdr-patmat",
+      },
+      approval: {
+        specApproved: true,
+        executionMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      },
+    });
+    assert.equal(herdrFrozen.ok, true);
+    if (!herdrFrozen.ok) return;
+    assert.equal(herdrFrozen.snapshot.degraded, false);
+    assert.equal(herdrFrozen.snapshot.executionMode, "full_auto");
+    assert.equal(
+      herdrFrozen.snapshot.capabilityMatrix?.transportMode,
+      "herdr-patmat",
+    );
+
+    // Explicit capabilityMatrix takes precedence over transportContext
+    const explicitHerdr = buildCapabilityMatrix({
+      transport: detectTransportMode({ env: { HERDR_ENV: "1" } }),
+    });
+    const explicitWins = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: config,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      capabilityMatrix: explicitHerdr,
+      transportContext: { env: {} },
+      approval: {
+        specApproved: true,
+        executionMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      },
+    });
+    assert.equal(explicitWins.ok, true);
+    if (!explicitWins.ok) return;
+    assert.equal(explicitWins.snapshot.capabilityMatrix?.transportMode, "herdr-patmat");
+
+    // Invalid transportContext (forcing herdr-patmat outside Herdr) is rejected cleanly
+    assert.throws(
+      () =>
+        buildStartupGatePrompt({
+          repoId: "x9ggg/linear-mode",
+          baseBranch: "main",
+          specId: "#1",
+          specContent: "# Spec\n",
+          globalConfig: config,
+          preflight,
+          budgets: makeDefaultBudgets(),
+          transportContext: { env: {}, forcedMode: "herdr-patmat" },
+        }),
+      NativeFallbackValidationError,
+    );
+    const invalidTransportFrozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#1",
+      specContent: "# Spec\n",
+      globalConfig: config,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: { env: {}, forcedMode: "herdr-patmat" },
+      approval: {
+        specApproved: true,
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      },
+    });
+    assert.equal(invalidTransportFrozen.ok, false);
+    if (!invalidTransportFrozen.ok) {
+      assert.equal(invalidTransportFrozen.reason, "invalid_input");
+      assert.match(invalidTransportFrozen.message, /HERDR_ENV/);
+    }
   });
 });
