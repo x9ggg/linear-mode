@@ -1,3 +1,4 @@
+import { evaluateAutoMergeEligibility } from "../dispatch/native-fallback.ts";
 import type { RoleName } from "../domain/types.ts";
 import {
   type CiGateConfig,
@@ -12,27 +13,30 @@ import {
 import { isNonEmptyString } from "../ledger/ledger.ts";
 import type { SpecAcceptanceCriterion } from "../planner/splitter.ts";
 import type {
+  ExternalWriteOperation,
   FrozenRunSnapshot,
   IntegrationBranchMode,
+  StartupExecutionMode,
 } from "../preflight/gate.ts";
 import type { CheckpointStore, ModelTierLevel } from "../state/checkpoint.ts";
 import { isRunPaused } from "./pause-resume.ts";
 import {
-  canRetryTicketAfterCapabilityBreaker,
   type CircuitBreakerEvent,
   type CircuitBreakerState,
   createInitialCircuitBreakerState,
   type CrossTicketAcceptanceReport,
-  evaluateCircuitBreaker,
   evaluateSpecCloseout,
   isUpstreamDependencySatisfied,
   type RequiredHumanItem,
+  resolveCircuitBreakerTicketTransition,
   resolveRoleAvailability,
   type RoleCapabilityRouting,
   type SchedulerTicketNode,
   selectFrontierTickets,
   type SpecCloseoutResult,
 } from "./scheduler.ts";
+
+export type AutoMergeLockoutCode = "candidate_pr_only" | "merge_not_authorized";
 
 export interface IntegrationBranchPlan {
   readonly landingStrategy: "spec_integration_branch";
@@ -41,6 +45,9 @@ export interface IntegrationBranchPlan {
   readonly defaultBaseSha: string;
   readonly integrationBranch: string;
   readonly allowDirectChildLandingToDefaultBranch: false;
+  readonly executionMode?: StartupExecutionMode;
+  readonly authorizedWrites?: readonly ExternalWriteOperation[];
+  readonly allowAutoMerge?: boolean;
 }
 
 export interface CreateIntegrationBranchPlanInput {
@@ -115,6 +122,9 @@ export interface ExecuteFinalIntegrationMergeInput {
   readonly store: CheckpointStore;
   readonly expectedEpoch: number;
   readonly plan: IntegrationBranchPlan;
+  readonly snapshot?: FrozenRunSnapshot;
+  readonly executionMode?: StartupExecutionMode;
+  readonly authorizedWrites?: readonly ExternalWriteOperation[];
   readonly tickets: readonly SchedulerTicketNode[];
   readonly requiredHumanItems?: readonly RequiredHumanItem[];
   readonly acceptanceCriteria: readonly SpecAcceptanceCriterion[];
@@ -179,6 +189,20 @@ export type FinalIntegrationMergeResult =
       readonly landedChildren: readonly IntegrationChildLandingReceipt[];
       readonly tickets: readonly SchedulerTicketNode[];
       readonly breakerState: CircuitBreakerState;
+    }
+  | {
+      readonly status: AutoMergeLockoutCode;
+      readonly stage: "final_merge";
+      readonly mainBranchMerged: false;
+      readonly routeToHumanQueue: true;
+      readonly reason: string;
+      readonly plan: IntegrationBranchPlan;
+      readonly finalPrNumber?: number;
+      readonly integrationHeadSha: string;
+      readonly closeout: SpecCloseoutResult;
+      readonly landedChildren: readonly IntegrationChildLandingReceipt[];
+      readonly tickets: readonly SchedulerTicketNode[];
+      readonly breakerState: CircuitBreakerState;
     };
 
 export interface RunIntegrationBranchModeOptions {
@@ -207,6 +231,9 @@ export interface RunIntegrationBranchModeOptions {
     readonly defaultBranch: string;
     readonly activeTiers: Readonly<Partial<Record<RoleName, ModelTierLevel>>>;
     readonly breakerState: CircuitBreakerState;
+    readonly executionMode: StartupExecutionMode;
+    readonly authorizedWrites: readonly ExternalWriteOperation[];
+    readonly allowAutoMerge: boolean;
   }) => IntegrationChildOutcome | Promise<IntegrationChildOutcome>;
   readonly runIntegratedAcceptance: (input: {
     readonly specId: string;
@@ -268,7 +295,110 @@ export type RunIntegrationBranchModeResult =
       readonly landedChildren: readonly IntegrationChildLandingReceipt[];
       readonly tickets: readonly SchedulerTicketNode[];
       readonly breakerState: CircuitBreakerState;
+    }
+  | {
+      readonly status: AutoMergeLockoutCode;
+      readonly stage: "child_landing";
+      readonly mainBranchMerged: false;
+      readonly routeToHumanQueue: true;
+      readonly reason: string;
+      readonly plan: IntegrationBranchPlan;
+      readonly candidatePrNumber: number;
+      readonly offendingTicketId: string;
+      readonly integrationHeadSha: string;
+      readonly landedChildren: readonly IntegrationChildLandingReceipt[];
+      readonly tickets: readonly SchedulerTicketNode[];
+      readonly breakerState: CircuitBreakerState;
     };
+
+type IntegrationAutoMergeLockout =
+  | {
+      readonly allowed: true;
+      readonly canCreatePr: boolean;
+    }
+  | {
+      readonly allowed: false;
+      readonly code: AutoMergeLockoutCode;
+      readonly reason: string;
+      readonly canCreatePr: boolean;
+    };
+
+function getCapabilityMatrixLockoutReason(
+  snapshot: FrozenRunSnapshot | undefined,
+  executionMode: StartupExecutionMode | undefined,
+): string | undefined {
+  if (snapshot?.capabilityMatrix === undefined) {
+    return undefined;
+  }
+  const eligibility = evaluateAutoMergeEligibility({
+    matrix: snapshot.capabilityMatrix,
+    requestedMode: executionMode ?? "full_auto",
+  });
+  return eligibility.autoMergeLockedOut ? eligibility.reason : undefined;
+}
+
+function evaluateAutoMergePolicy(
+  executionMode: StartupExecutionMode | undefined,
+  authorizedWrites: readonly ExternalWriteOperation[] | undefined,
+  snapshot: FrozenRunSnapshot | undefined,
+  planAllowAutoMerge: boolean | undefined,
+): IntegrationAutoMergeLockout {
+  const canCreatePr = authorizedWrites?.includes("create_pr") === true;
+  if (executionMode === "candidate_pr_only") {
+    return {
+      allowed: false,
+      code: "candidate_pr_only",
+      reason:
+        'Auto-merge is locked out because executionMode is "candidate_pr_only"; verified candidate PR routed to Human Queue',
+      canCreatePr,
+    };
+  }
+  const matrixLockout = getCapabilityMatrixLockoutReason(snapshot, executionMode);
+  if (matrixLockout !== undefined) {
+    return {
+      allowed: false,
+      code: "candidate_pr_only",
+      reason: matrixLockout,
+      canCreatePr,
+    };
+  }
+  if (
+    authorizedWrites?.includes("merge_pr") !== true ||
+    planAllowAutoMerge === false
+  ) {
+    return {
+      allowed: false,
+      code: "merge_not_authorized",
+      reason:
+        'Auto-merge is locked out because "merge_pr" is not authorized; verified candidate PR routed to Human Queue',
+      canCreatePr,
+    };
+  }
+  return { allowed: true, canCreatePr };
+}
+
+function resolveFinalMergeLockout(
+  input: ExecuteFinalIntegrationMergeInput,
+): IntegrationAutoMergeLockout {
+  const executionMode =
+    input.executionMode ??
+    input.snapshot?.executionMode ??
+    input.plan.executionMode;
+  const authorizedWrites =
+    input.authorizedWrites ??
+    input.snapshot?.authorizedWrites ??
+    input.plan.authorizedWrites;
+  const planAllowAutoMerge =
+    input.authorizedWrites === undefined && input.snapshot === undefined
+      ? input.plan.allowAutoMerge
+      : undefined;
+  return evaluateAutoMergePolicy(
+    executionMode,
+    authorizedWrites,
+    input.snapshot,
+    planAllowAutoMerge,
+  );
+}
 
 function sanitizeBranchSegment(specId: string): string {
   const slug = specId
@@ -311,6 +441,13 @@ export function createIntegrationBranchPlan(
     };
   }
 
+  const mergePolicy = evaluateAutoMergePolicy(
+    snapshot.executionMode,
+    snapshot.authorizedWrites,
+    snapshot,
+    undefined,
+  );
+
   return {
     ok: true,
     plan: {
@@ -320,6 +457,9 @@ export function createIntegrationBranchPlan(
       defaultBaseSha: snapshot.baseSha,
       integrationBranch: branchName,
       allowDirectChildLandingToDefaultBranch: false,
+      executionMode: snapshot.executionMode,
+      authorizedWrites: [...snapshot.authorizedWrites],
+      allowAutoMerge: mergePolicy.allowed,
     },
   };
 }
@@ -397,6 +537,37 @@ async function submitAndReconcileFinalMerge(
   };
 }
 
+async function stopFinalMergeAtCandidatePr(
+  input: ExecuteFinalIntegrationMergeInput,
+  lockout: Extract<IntegrationAutoMergeLockout, { readonly allowed: false }>,
+  closeout: SpecCloseoutResult,
+  landedChildren: readonly IntegrationChildLandingReceipt[],
+): Promise<FinalIntegrationMergeResult> {
+  const finalPr = lockout.canCreatePr
+    ? await input.prepareFinalIntegrationPr({
+        specId: input.plan.specId,
+        integrationBranch: input.plan.integrationBranch,
+        integrationHeadSha: input.integrationHeadSha,
+        defaultBranch: input.plan.defaultBranch,
+        defaultBaseSha: input.plan.defaultBaseSha,
+      })
+    : undefined;
+  return {
+    status: lockout.code,
+    stage: "final_merge",
+    mainBranchMerged: false,
+    routeToHumanQueue: true,
+    reason: lockout.reason,
+    plan: input.plan,
+    ...(finalPr !== undefined ? { finalPrNumber: finalPr.prNumber } : {}),
+    integrationHeadSha: input.integrationHeadSha,
+    closeout,
+    landedChildren,
+    tickets: input.tickets,
+    breakerState: input.breakerState,
+  };
+}
+
 export async function executeFinalIntegrationMerge(
   input: ExecuteFinalIntegrationMergeInput,
 ): Promise<FinalIntegrationMergeResult> {
@@ -436,6 +607,11 @@ export async function executeFinalIntegrationMerge(
     };
   }
 
+  const lockout = resolveFinalMergeLockout(input);
+  if (!lockout.allowed) {
+    return stopFinalMergeAtCandidatePr(input, lockout, closeout, landedChildren);
+  }
+
   const finalPr = await input.prepareFinalIntegrationPr({
     specId: input.plan.specId,
     integrationBranch: input.plan.integrationBranch,
@@ -463,6 +639,12 @@ type ChildLoopStop =
       readonly stop: "direct_default_merge_forbidden";
       readonly offendingTicketId: string;
       readonly attemptedTargetBranch: string;
+    }
+  | {
+      readonly stop: AutoMergeLockoutCode;
+      readonly reason: string;
+      readonly offendingTicketId: string;
+      readonly candidatePrNumber: number;
     };
 
 function applyNonMergeChildOutcome(
@@ -495,32 +677,25 @@ function applyNonMergeChildOutcome(
     });
     return;
   }
-  const evaluated = evaluateCircuitBreaker(
-    state.breakerState,
-    outcome.breaker,
+  const transition = resolveCircuitBreakerTicketTransition({
+    state: state.breakerState,
+    ticket,
+    breaker: outcome.breaker,
     roleRoutings,
-  );
-  state.breakerState = evaluated.nextState;
-  if (evaluated.scope === "run") {
-    return;
-  }
-  if (
-    evaluated.scope === "cli_capability" &&
-    canRetryTicketAfterCapabilityBreaker(
-      ticket,
-      evaluated,
-      state.capabilityFallbackRetried,
-    )
-  ) {
+    retriedTicketIds: state.capabilityFallbackRetried,
+    ...(outcome.prNumber !== undefined ? { prNumber: outcome.prNumber } : {}),
+  });
+  state.breakerState = transition.nextBreakerState;
+  if (transition.action === "retry_fallback") {
     state.capabilityFallbackRetried.add(ticket.ticketId);
     return;
   }
-  state.ticketMap.set(ticket.ticketId, {
-    ...ticket,
-    status: "circuit_breaker",
-    humanReason: outcome.breaker.reason,
-    ...(outcome.prNumber !== undefined ? { prNumber: outcome.prNumber } : {}),
-  });
+  if (transition.action === "halt_ticket") {
+    state.ticketMap.set(ticket.ticketId, {
+      ...ticket,
+      ...transition.ticketPatch,
+    });
+  }
 }
 
 function applyIntegrationChildOutcome(
@@ -529,6 +704,7 @@ function applyIntegrationChildOutcome(
   outcome: IntegrationChildOutcome,
   integrationBranch: string,
   roleRoutings: readonly RoleCapabilityRouting[],
+  mergePolicy: IntegrationAutoMergeLockout,
 ): ChildLoopStop | undefined {
   if (outcome.status !== "merged_to_integration") {
     applyNonMergeChildOutcome(state, ticket, outcome, roleRoutings);
@@ -539,6 +715,20 @@ function applyIntegrationChildOutcome(
       stop: "direct_default_merge_forbidden",
       offendingTicketId: ticket.ticketId,
       attemptedTargetBranch: outcome.targetBranch,
+    };
+  }
+  if (!mergePolicy.allowed) {
+    state.ticketMap.set(ticket.ticketId, {
+      ...ticket,
+      status: "human_queue",
+      prNumber: outcome.prNumber,
+      humanReason: mergePolicy.reason,
+    });
+    return {
+      stop: mergePolicy.code,
+      reason: mergePolicy.reason,
+      offendingTicketId: ticket.ticketId,
+      candidatePrNumber: outcome.prNumber,
     };
   }
   state.integrationHeadSha = outcome.landedSha;
@@ -567,6 +757,7 @@ async function runChildrenOntoIntegrationBranch(
   state: IntegrationChildLoopState,
   options: RunIntegrationBranchModeOptions,
   roleRoutings: readonly RoleCapabilityRouting[],
+  mergePolicy: IntegrationAutoMergeLockout,
 ): Promise<ChildLoopStop> {
   while (!state.breakerState.runHalted) {
     if (isRunPaused(options.store)) {
@@ -577,10 +768,10 @@ async function runChildrenOntoIntegrationBranch(
       state.breakerState,
       { roleRoutings },
     );
-    if (frontier.runnable.length === 0) {
+    const [nextTicket] = frontier.runnable;
+    if (nextTicket === undefined) {
       return { stop: "done" };
     }
-    const nextTicket = frontier.runnable[0]!;
     const availability = resolveRoleAvailability(
       roleRoutings,
       state.breakerState.disabledCapabilities,
@@ -592,6 +783,9 @@ async function runChildrenOntoIntegrationBranch(
       defaultBranch: plan.defaultBranch,
       activeTiers: availability.activeTiers,
       breakerState: state.breakerState,
+      executionMode: options.snapshot.executionMode,
+      authorizedWrites: options.snapshot.authorizedWrites,
+      allowAutoMerge: mergePolicy.allowed,
     });
     const abortStop = applyIntegrationChildOutcome(
       state,
@@ -599,6 +793,7 @@ async function runChildrenOntoIntegrationBranch(
       outcome,
       plan.integrationBranch,
       roleRoutings,
+      mergePolicy,
     );
     if (abortStop !== undefined) {
       return abortStop;
@@ -625,11 +820,23 @@ function mapLoopStopResult(
   if (loopResult.stop === "halted") {
     return { status: "halted", mainBranchMerged: false, ...shared };
   }
+  if (loopResult.stop === "direct_default_merge_forbidden") {
+    return {
+      status: "direct_default_merge_forbidden",
+      mainBranchMerged: false,
+      offendingTicketId: loopResult.offendingTicketId,
+      attemptedTargetBranch: loopResult.attemptedTargetBranch,
+      ...shared,
+    };
+  }
   return {
-    status: "direct_default_merge_forbidden",
+    status: loopResult.stop,
+    stage: "child_landing",
     mainBranchMerged: false,
+    routeToHumanQueue: true,
+    reason: loopResult.reason,
+    candidatePrNumber: loopResult.candidatePrNumber,
     offendingTicketId: loopResult.offendingTicketId,
-    attemptedTargetBranch: loopResult.attemptedTargetBranch,
     ...shared,
   };
 }
@@ -740,11 +947,19 @@ export async function runIntegrationBranchMode(
     integrationHeadSha: branchInfo.headSha,
   };
 
+  const mergePolicy = evaluateAutoMergePolicy(
+    options.snapshot.executionMode,
+    options.snapshot.authorizedWrites,
+    options.snapshot,
+    undefined,
+  );
+
   const loopResult = await runChildrenOntoIntegrationBranch(
     plan,
     state,
     options,
     roleRoutings,
+    mergePolicy,
   );
   const shared: IntegrationSharedContext = {
     plan,
@@ -770,6 +985,7 @@ export async function runIntegrationBranchMode(
     runId: options.runId,
     store: options.store,
     expectedEpoch: options.expectedEpoch,
+    snapshot: options.snapshot,
     ...shared,
     requiredHumanItems,
     acceptanceCriteria: options.acceptanceCriteria,

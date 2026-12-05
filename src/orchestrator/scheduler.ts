@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import {
   type AuditDigest,
   type AuditRiskEntry,
@@ -30,7 +31,11 @@ import {
   type SpecAcceptanceCriterion,
   WONTFIX_LABEL,
 } from "../planner/splitter.ts";
-import type { CheckpointStore, ModelTierLevel } from "../state/checkpoint.ts";
+import {
+  type CheckpointStore,
+  type ModelTierLevel,
+  writeJsonAtomic,
+} from "../state/checkpoint.ts";
 import { isRunPaused } from "./pause-resume.ts";
 
 export interface RemoteIssueRecord {
@@ -187,11 +192,13 @@ export type CircuitBreakerEvaluation =
       readonly nextState: CircuitBreakerState;
     };
 
-export interface FrontierSelectionResult {
+export interface FrontierSelectionResult<
+  T extends SchedulerTicketNode = SchedulerTicketNode,
+> {
   readonly runHalted: boolean;
-  readonly runnable: readonly SchedulerTicketNode[];
-  readonly skippedHuman: readonly SchedulerTicketNode[];
-  readonly haltedTickets: readonly SchedulerTicketNode[];
+  readonly runnable: readonly T[];
+  readonly skippedHuman: readonly T[];
+  readonly haltedTickets: readonly T[];
   readonly blockedByUpstream: readonly {
     readonly ticketId: string;
     readonly blockingTicketIds: readonly string[];
@@ -338,6 +345,7 @@ export interface SchedulerRunResult {
   readonly closeout: SpecCloseoutResult;
   readonly auditDigest: AuditDigest;
   readonly auditDigestMarkdown: string;
+  readonly auditDigestPath?: string;
   readonly notificationSent: boolean;
 }
 
@@ -629,8 +637,7 @@ export function computeBlockedDownstreamTickets(
   const blocked: string[] = [];
   const queue: string[] = [sourceTicketId];
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
+  for (const current of queue) {
     const children = dependents.get(current);
     if (children === undefined) {
       continue;
@@ -650,10 +657,18 @@ function isSpecNode(ticket: SchedulerTicketNode): boolean {
   return classifyTicketType(ticket) === "spec";
 }
 
-interface FrontierBuckets {
-  readonly runnable: SchedulerTicketNode[];
-  readonly skippedHuman: SchedulerTicketNode[];
-  readonly haltedTickets: SchedulerTicketNode[];
+function hasTicketStatusOrLabel(
+  ticket: SchedulerTicketNode,
+  status: SchedulerTicketStatus,
+  label: string,
+): boolean {
+  return ticket.status === status || hasNormalizedLabel(ticket.labels, label);
+}
+
+interface FrontierBuckets<T extends SchedulerTicketNode> {
+  readonly runnable: T[];
+  readonly skippedHuman: T[];
+  readonly haltedTickets: T[];
   readonly blockedByUpstream: {
     readonly ticketId: string;
     readonly blockingTicketIds: readonly string[];
@@ -700,12 +715,77 @@ export function canRetryTicketAfterCapabilityBreaker(
   return effectiveRoles.some((role) => evaluated.fallbackRoles.includes(role));
 }
 
-function classifyPendingTicket(
-  ticket: SchedulerTicketNode,
+export interface CircuitBreakerTicketPatch {
+  readonly status: "circuit_breaker";
+  readonly humanReason: string;
+  readonly recoveryEntryPoint?: string;
+  readonly prNumber?: number;
+}
+
+export type CircuitBreakerTicketTransition =
+  | {
+      readonly action: "halt_run";
+      readonly nextBreakerState: CircuitBreakerState;
+    }
+  | {
+      readonly action: "retry_fallback";
+      readonly nextBreakerState: CircuitBreakerState;
+    }
+  | {
+      readonly action: "halt_ticket";
+      readonly scope: "ticket" | "cli_capability";
+      readonly nextBreakerState: CircuitBreakerState;
+      readonly ticketPatch: CircuitBreakerTicketPatch;
+    };
+
+export function resolveCircuitBreakerTicketTransition(input: {
+  readonly state: CircuitBreakerState;
+  readonly ticket: SchedulerTicketNode;
+  readonly breaker: CircuitBreakerEvent;
+  readonly roleRoutings: readonly RoleCapabilityRouting[];
+  readonly retriedTicketIds: ReadonlySet<string>;
+  readonly recoveryEntryPoint?: string;
+  readonly prNumber?: number;
+}): CircuitBreakerTicketTransition {
+  const evaluated = evaluateCircuitBreaker(
+    input.state,
+    input.breaker,
+    input.roleRoutings,
+  );
+  if (evaluated.scope === "run") {
+    return { action: "halt_run", nextBreakerState: evaluated.nextState };
+  }
+  if (
+    evaluated.scope === "cli_capability" &&
+    canRetryTicketAfterCapabilityBreaker(
+      input.ticket,
+      evaluated,
+      input.retriedTicketIds,
+    )
+  ) {
+    return { action: "retry_fallback", nextBreakerState: evaluated.nextState };
+  }
+  return {
+    action: "halt_ticket",
+    scope: evaluated.scope,
+    nextBreakerState: evaluated.nextState,
+    ticketPatch: {
+      status: "circuit_breaker",
+      humanReason: input.breaker.reason,
+      ...(input.recoveryEntryPoint !== undefined
+        ? { recoveryEntryPoint: input.recoveryEntryPoint }
+        : {}),
+      ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
+    },
+  };
+}
+
+function classifyPendingTicket<T extends SchedulerTicketNode>(
+  ticket: T,
   satisfiedSet: ReadonlySet<string>,
   blockedRolesSet: ReadonlySet<RoleName>,
   runHalted: boolean,
-  buckets: FrontierBuckets,
+  buckets: FrontierBuckets<T>,
 ): void {
   const effectiveRoles = resolveEffectiveTicketRoles(ticket);
   const unsatisfied = ticket.blockedBy.filter((b) => !satisfiedSet.has(b));
@@ -730,25 +810,25 @@ function classifyPendingTicket(
   }
 }
 
-function classifyChildTicketForFrontier(
-  ticket: SchedulerTicketNode,
+function classifyChildTicketForFrontier<T extends SchedulerTicketNode>(
+  ticket: T,
   satisfiedSet: ReadonlySet<string>,
   haltedSet: ReadonlySet<string>,
   blockedRolesSet: ReadonlySet<RoleName>,
   runHalted: boolean,
-  buckets: FrontierBuckets,
+  buckets: FrontierBuckets<T>,
 ): void {
-  if (satisfiedSet.has(ticket.ticketId)) {
+  if (
+    satisfiedSet.has(ticket.ticketId) ||
+    hasTicketStatusOrLabel(ticket, "wontfix", WONTFIX_LABEL)
+  ) {
     return;
   }
   if (ticket.status === "circuit_breaker" || haltedSet.has(ticket.ticketId)) {
     buckets.haltedTickets.push(ticket);
     return;
   }
-  if (
-    ticket.status === "human_queue" ||
-    hasNormalizedLabel(ticket.labels, HUMAN_QUEUE_LABEL)
-  ) {
+  if (hasTicketStatusOrLabel(ticket, "human_queue", HUMAN_QUEUE_LABEL)) {
     buckets.skippedHuman.push(ticket);
     return;
   }
@@ -763,11 +843,13 @@ function classifyChildTicketForFrontier(
   }
 }
 
-export function selectFrontierTickets(
-  tickets: readonly SchedulerTicketNode[],
+export function selectFrontierTickets<
+  T extends SchedulerTicketNode = SchedulerTicketNode,
+>(
+  tickets: readonly T[],
   breakerState: CircuitBreakerState,
   options: { readonly roleRoutings?: readonly RoleCapabilityRouting[] } = {},
-): FrontierSelectionResult {
+): FrontierSelectionResult<T> {
   const { roleRoutings = [] } = options;
   const ignoredSpecIds = tickets
     .filter((ticket) => isSpecNode(ticket))
@@ -791,7 +873,7 @@ export function selectFrontierTickets(
     ).blockedRoles,
   );
 
-  const buckets: FrontierBuckets = {
+  const buckets: FrontierBuckets<T> = {
     runnable: [],
     skippedHuman: [],
     haltedTickets: [],
@@ -948,6 +1030,7 @@ interface SchedulerMutableState {
   readonly residualRisks: AuditRiskEntry[];
   readonly evidenceIssues: EvidenceInventoryEntry[];
   readonly capabilityFallbackRetried: Set<string>;
+  readonly capabilityBlockedTicketIds: Set<string>;
 }
 
 function appendAuditContributions(
@@ -1082,45 +1165,32 @@ function applyCircuitBreakerOutcome(
     verificationSummary,
   });
 
-  const evaluated = evaluateCircuitBreaker(
-    state.breakerState,
-    outcome.breaker,
+  const transition = resolveCircuitBreakerTicketTransition({
+    state: state.breakerState,
+    ticket,
+    breaker: outcome.breaker,
     roleRoutings,
-  );
-  state.breakerState = evaluated.nextState;
+    retriedTicketIds: state.capabilityFallbackRetried,
+    recoveryEntryPoint: outcome.recoveryEntryPoint,
+    ...(outcome.prNumber !== undefined ? { prNumber: outcome.prNumber } : {}),
+  });
+  state.breakerState = transition.nextBreakerState;
 
-  if (evaluated.scope === "run") {
+  if (transition.action === "halt_run") {
     state.externalSideEffectsHalted = true;
     state.runHaltRecoveryEntryPoint = outcome.recoveryEntryPoint;
     return;
   }
-
-  if (evaluated.scope === "cli_capability") {
-    if (
-      canRetryTicketAfterCapabilityBreaker(
-        ticket,
-        evaluated,
-        state.capabilityFallbackRetried,
-      )
-    ) {
-      state.capabilityFallbackRetried.add(ticket.ticketId);
-      return;
-    }
-    state.tickets = replaceTicketNode(state.tickets, {
-      ...ticket,
-      status: "human_queue",
-      humanReason: outcome.breaker.reason,
-      recoveryEntryPoint: outcome.recoveryEntryPoint,
-    });
+  if (transition.action === "retry_fallback") {
+    state.capabilityFallbackRetried.add(ticket.ticketId);
     return;
   }
-
+  if (transition.scope === "cli_capability") {
+    state.capabilityBlockedTicketIds.add(ticket.ticketId);
+  }
   state.tickets = replaceTicketNode(state.tickets, {
     ...ticket,
-    status: "circuit_breaker",
-    humanReason: outcome.breaker.reason,
-    recoveryEntryPoint: outcome.recoveryEntryPoint,
-    ...(outcome.prNumber !== undefined ? { prNumber: outcome.prNumber } : {}),
+    ...transition.ticketPatch,
   });
 }
 
@@ -1150,12 +1220,17 @@ function applyTicketOutcome(
 function classifyHumanQueueCategory(
   ticket: SchedulerTicketNode,
   blockedCapMap: ReadonlyMap<string, readonly RoleName[]>,
+  capabilityBlockedTicketIds: ReadonlySet<string>,
+  haltedSet: ReadonlySet<string>,
 ): HumanQueueCategory {
-  if (ticket.status === "circuit_breaker") {
-    return "circuit_breaker";
-  }
-  if (blockedCapMap.has(ticket.ticketId)) {
+  if (
+    blockedCapMap.has(ticket.ticketId) ||
+    capabilityBlockedTicketIds.has(ticket.ticketId)
+  ) {
     return "cli_capability_blocked";
+  }
+  if (ticket.status === "circuit_breaker" || haltedSet.has(ticket.ticketId)) {
+    return "circuit_breaker";
   }
   return "inherent_human";
 }
@@ -1183,34 +1258,133 @@ function buildRunHaltedHumanItem(
   };
 }
 
+function resolveDefaultTicketHumanCopy(
+  ticket: SchedulerTicketNode,
+  runId: string,
+  blockedDownstream: readonly string[],
+  blockedCapMap: ReadonlyMap<string, readonly RoleName[]>,
+): { readonly reason: string; readonly recoveryEntryPoint: string } {
+  const defaultRecovery = `Resolve ticket ${ticket.ticketId}, land verified delivery, then resume /linear-mode ${runId}`;
+  const missingRoles = blockedCapMap.get(ticket.ticketId);
+  if (missingRoles !== undefined) {
+    return {
+      reason: `Blocked by disabled CLI capability for role(s): ${missingRoles.join(", ")}`,
+      recoveryEntryPoint: defaultRecovery,
+    };
+  }
+  if (hasTicketStatusOrLabel(ticket, "wontfix", WONTFIX_LABEL)) {
+    const reason =
+      blockedDownstream.length > 0
+        ? `Closed/labeled wontfix; blocks downstream ticket(s): ${blockedDownstream.join(", ")}`
+        : "Closed/labeled wontfix; requires authorized waiver or Spec update";
+    return {
+      reason,
+      recoveryEntryPoint: `Grant authorized waiver for ${ticket.ticketId} or update Spec dependencies, then resume /linear-mode ${runId}`,
+    };
+  }
+  if (ticket.status === "closed_unverified") {
+    return {
+      reason:
+        "Closed without verified delivery proof (missing MERGED landedSha or verified artifact)",
+      recoveryEntryPoint: defaultRecovery,
+    };
+  }
+  return {
+    reason: "Requires human intervention",
+    recoveryEntryPoint: defaultRecovery,
+  };
+}
+
 function buildTicketHumanQueueItem(
   ticket: SchedulerTicketNode,
   state: SchedulerMutableState,
   runId: string,
   blockedCapMap: ReadonlyMap<string, readonly RoleName[]>,
+  haltedSet: ReadonlySet<string>,
 ): HumanQueueItem {
   const blockedDownstream = computeBlockedDownstreamTickets(
     ticket.ticketId,
     state.tickets,
   );
-  const missingRoles = blockedCapMap.get(ticket.ticketId);
-  const defaultReason =
-    missingRoles !== undefined
-      ? `Blocked by disabled CLI capability for role(s): ${missingRoles.join(", ")}`
-      : "Requires human intervention";
+  const defaults = resolveDefaultTicketHumanCopy(
+    ticket,
+    runId,
+    blockedDownstream,
+    blockedCapMap,
+  );
   const {
-    humanReason = defaultReason,
-    recoveryEntryPoint = `Resolve ticket ${ticket.ticketId}, land verified delivery, then resume /linear-mode ${runId}`,
+    humanReason = defaults.reason,
+    recoveryEntryPoint = defaults.recoveryEntryPoint,
   } = ticket;
   return {
     itemId: ticket.ticketId,
     title: ticket.title,
-    category: classifyHumanQueueCategory(ticket, blockedCapMap),
+    category: classifyHumanQueueCategory(
+      ticket,
+      blockedCapMap,
+      state.capabilityBlockedTicketIds,
+      haltedSet,
+    ),
     reason: humanReason,
     blockingImpact: blockedDownstream.length,
     blockedTicketIds: blockedDownstream,
     recoveryEntryPoint,
   };
+}
+
+function ticketNeedsHumanQueue(
+  ticket: SchedulerTicketNode,
+  haltedSet: ReadonlySet<string>,
+  blockedCapMap: ReadonlyMap<string, readonly RoleName[]>,
+): boolean {
+  if (isSpecNode(ticket) || isUpstreamDependencySatisfied(ticket)) {
+    return false;
+  }
+  return (
+    ticket.status === "circuit_breaker" ||
+    haltedSet.has(ticket.ticketId) ||
+    blockedCapMap.has(ticket.ticketId) ||
+    hasTicketStatusOrLabel(ticket, "human_queue", HUMAN_QUEUE_LABEL) ||
+    hasTicketStatusOrLabel(ticket, "wontfix", WONTFIX_LABEL) ||
+    ticket.status === "closed_unverified"
+  );
+}
+
+function appendMissingUpstreamHumanItems(
+  items: HumanQueueItem[],
+  seenIds: Set<string>,
+  state: SchedulerMutableState,
+  finalFrontier: FrontierSelectionResult,
+  runId: string,
+): void {
+  const ticketById = new Map(state.tickets.map((t) => [t.ticketId, t]));
+  for (const entry of finalFrontier.blockedByUpstream) {
+    const missingBlockers = entry.blockingTicketIds.filter(
+      (id) => !ticketById.has(id),
+    );
+    const ticket = ticketById.get(entry.ticketId);
+    if (
+      missingBlockers.length === 0 ||
+      ticket === undefined ||
+      seenIds.has(ticket.ticketId)
+    ) {
+      continue;
+    }
+    const blockedDownstream = computeBlockedDownstreamTickets(
+      ticket.ticketId,
+      state.tickets,
+    );
+    items.push({
+      itemId: ticket.ticketId,
+      title: ticket.title,
+      category: "inherent_human",
+      reason: `Blocked by missing upstream ticket(s): ${missingBlockers.join(", ")}`,
+      blockingImpact: blockedDownstream.length,
+      blockedTicketIds: blockedDownstream,
+      recoveryEntryPoint: `Resolve or remove missing blocker(s) [${missingBlockers.join(", ")}] for ${ticket.ticketId}, then resume /linear-mode ${runId}`,
+    });
+    seenIds.add(ticket.ticketId);
+  }
 }
 
 function appendRequiredHumanItems(
@@ -1250,6 +1424,7 @@ function buildHumanQueueItems(
     seenIds.add(haltedItem.itemId);
   }
 
+  const haltedSet = new Set(state.breakerState.haltedTicketIds);
   const blockedCapMap = new Map(
     finalFrontier.blockedByCapability.map((entry) => [
       entry.ticketId,
@@ -1258,18 +1433,30 @@ function buildHumanQueueItems(
   );
 
   for (const ticket of state.tickets) {
-    const needsHuman =
-      ticket.status === "human_queue" ||
-      ticket.status === "circuit_breaker" ||
-      blockedCapMap.has(ticket.ticketId);
-    if (needsHuman && !seenIds.has(ticket.ticketId)) {
+    if (
+      ticketNeedsHumanQueue(ticket, haltedSet, blockedCapMap) &&
+      !seenIds.has(ticket.ticketId)
+    ) {
       items.push(
-        buildTicketHumanQueueItem(ticket, state, options.runId, blockedCapMap),
+        buildTicketHumanQueueItem(
+          ticket,
+          state,
+          options.runId,
+          blockedCapMap,
+          haltedSet,
+        ),
       );
       seenIds.add(ticket.ticketId);
     }
   }
 
+  appendMissingUpstreamHumanItems(
+    items,
+    seenIds,
+    state,
+    finalFrontier,
+    options.runId,
+  );
   appendRequiredHumanItems(items, seenIds, requiredHumanItems);
   return items;
 }
@@ -1310,10 +1497,10 @@ async function runFrontierLoop(
     const frontier = selectFrontierTickets(state.tickets, state.breakerState, {
       roleRoutings,
     });
-    if (frontier.runnable.length === 0) {
+    const [nextTicket] = frontier.runnable;
+    if (nextTicket === undefined) {
       return;
     }
-    const nextTicket = frontier.runnable[0]!;
     state.dispatchedTicketIds.push(nextTicket.ticketId);
 
     const availability = resolveRoleAvailability(
@@ -1393,6 +1580,25 @@ async function resolveSpecAcceptanceAndCloseout(
   };
 }
 
+function persistRunAuditDigest(
+  checkpointStore: CheckpointStore | undefined,
+  auditDigest: AuditDigest,
+): string | undefined {
+  if (checkpointStore === undefined) {
+    return undefined;
+  }
+  const auditDigestPath = join(
+    checkpointStore.paths.runDir,
+    "audit-digest.json",
+  );
+  writeJsonAtomic(
+    auditDigestPath,
+    auditDigest,
+    checkpointStore.atomicWriteOptions,
+  );
+  return auditDigestPath;
+}
+
 async function buildAndDeliverRunDigest(
   state: SchedulerMutableState,
   options: RunMultiTicketSchedulerOptions,
@@ -1402,6 +1608,7 @@ async function buildAndDeliverRunDigest(
 ): Promise<{
   readonly auditDigest: AuditDigest;
   readonly auditDigestMarkdown: string;
+  readonly auditDigestPath?: string;
   readonly notificationSent: boolean;
 }> {
   const { now = () => new Date().toISOString() } = options;
@@ -1439,6 +1646,11 @@ async function buildAndDeliverRunDigest(
       : {}),
   });
 
+  const auditDigestPath = persistRunAuditDigest(
+    options.checkpointStore,
+    auditDigest,
+  );
+
   if (options.notifier !== undefined) {
     const delivered = await deliverAuditDigestAndNotify({
       digest: auditDigest,
@@ -1447,6 +1659,7 @@ async function buildAndDeliverRunDigest(
     return {
       auditDigest,
       auditDigestMarkdown: delivered.markdown,
+      ...(auditDigestPath !== undefined ? { auditDigestPath } : {}),
       notificationSent: delivered.notified,
     };
   }
@@ -1454,6 +1667,7 @@ async function buildAndDeliverRunDigest(
   return {
     auditDigest,
     auditDigestMarkdown: formatAuditDigestMarkdown(auditDigest),
+    ...(auditDigestPath !== undefined ? { auditDigestPath } : {}),
     notificationSent: false,
   };
 }
@@ -1481,6 +1695,7 @@ export async function runMultiTicketScheduler(
     residualRisks: [],
     evidenceIssues: [...staleOrInaccessibleEvidence],
     capabilityFallbackRetried: new Set(),
+    capabilityBlockedTicketIds: new Set(),
   };
 
   await runFrontierLoop(state, options, roleRoutings);
