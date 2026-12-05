@@ -2603,6 +2603,9 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       if (command === "herdr" && args[0] === "status") {
         return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "" };
       }
+      if (command === "patmat" && args[0] === "doctor") {
+        return { ok: true, exitCode: 0, stdout: "All set.\n", stderr: "" };
+      }
       if (command === "patmat" && args[0] === "card") {
         const doingIdx = args.indexOf("--doing");
         currentCardDoing = doingIdx >= 0 ? (args[doingIdx + 1] ?? "") : "";
@@ -2914,6 +2917,9 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
         }
         if (command === "herdr" && args[0] === "status") {
           return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "" };
+        }
+        if (command === "patmat" && args[0] === "doctor") {
+          return { ok: true, exitCode: 0, stdout: "All set.\n", stderr: "" };
         }
         if (command === "patmat" && args[0] === "card") {
           cardCalls.push([...args]);
