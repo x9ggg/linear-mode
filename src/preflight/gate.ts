@@ -1,21 +1,19 @@
 import { createHash } from "node:crypto";
+import { serializeCanonicalJson } from "../config/schema.ts";
 import {
   evaluateConfigWarnings,
   mergeConfigs,
   mergeExecutionConfig,
   resolveExecutionConfig,
-  serializeCanonicalJson,
   type WarningEvaluationContext,
 } from "../config/setup.ts";
 import {
-  buildCapabilityMatrix,
   type CapabilityMatrixDeclaration,
-  detectTransportMode,
-  evaluateAutoMergeEligibility,
+  getAutoMergeLockoutReason,
   NativeFallbackValidationError,
-  type NativeHostKind,
-  type TransportCapabilityMatrix,
-  type TransportMode,
+  type RequestedLandingMode,
+  resolveCapabilityMatrixFromContext,
+  type TransportCapabilityContext,
 } from "../dispatch/native-fallback.ts";
 import type {
   AfkArgs,
@@ -63,7 +61,7 @@ const MODE_REQUIRED_WRITES: Readonly<
   candidate_pr_only: ["create_pr", "push_branch"],
 };
 
-export type StartupExecutionMode = "full_auto" | "candidate_pr_only";
+export type StartupExecutionMode = RequestedLandingMode;
 
 export type IntegrationBranchMode =
   | "per_ticket_pr"
@@ -76,11 +74,9 @@ export interface RunBudgetCaps {
   readonly maxFixRounds: number;
 }
 
-export interface StartupGateTransportContext {
+export interface StartupGateTransportContext
+  extends TransportCapabilityContext {
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly forcedMode?: TransportMode;
-  readonly explicitHost?: NativeHostKind;
-  readonly capabilityOverrides?: Readonly<Partial<TransportCapabilityMatrix>>;
 }
 
 export interface StartupGatePromptRequest {
@@ -427,20 +423,6 @@ function renderSummaryMarkdown(
   return `${lines.join("\n")}\n`;
 }
 
-function getCapabilityLockoutReason(
-  matrix: CapabilityMatrixDeclaration | undefined,
-  mode: StartupExecutionMode,
-): string | undefined {
-  if (matrix === undefined) {
-    return undefined;
-  }
-  const eligibility = evaluateAutoMergeEligibility({
-    matrix,
-    requestedMode: mode,
-  });
-  return eligibility.autoMergeLockedOut ? eligibility.reason : undefined;
-}
-
 function resolveCapabilityMatrix(
   request: StartupGatePromptRequest,
 ): CapabilityMatrixDeclaration | undefined {
@@ -450,19 +432,7 @@ function resolveCapabilityMatrix(
   if (request.transportContext === undefined) {
     return undefined;
   }
-  const { env, forcedMode, explicitHost, capabilityOverrides } =
-    request.transportContext;
-  const transport = detectTransportMode({
-    env,
-    ...(forcedMode !== undefined ? { forcedMode } : {}),
-    ...(explicitHost !== undefined ? { explicitHost } : {}),
-  });
-  return buildCapabilityMatrix({
-    transport,
-    ...(capabilityOverrides !== undefined
-      ? { overrides: capabilityOverrides }
-      : {}),
-  });
+  return resolveCapabilityMatrixFromContext(request.transportContext);
 }
 
 function collectGateReasons(
@@ -476,7 +446,7 @@ function collectGateReasons(
   const blockingReasons = preflight.findings
     .filter((f) => f.severity === "blocking" && !f.degradableToCandidatePrOnly)
     .map((f) => f.summary);
-  const capabilityLockout = getCapabilityLockoutReason(capabilityMatrix, mode);
+  const capabilityLockout = getAutoMergeLockoutReason(capabilityMatrix, mode);
   const degradedReasons = [
     ...preflight.findings
       .filter((f) => f.severity === "degraded" || f.degradableToCandidatePrOnly)
@@ -741,7 +711,7 @@ function validateCapabilityMatrixGate(
   matrix: CapabilityMatrixDeclaration | undefined,
   mode: StartupExecutionMode,
 ): FreezeRunSnapshotResult | undefined {
-  const capabilityLockout = getCapabilityLockoutReason(matrix, mode);
+  const capabilityLockout = getAutoMergeLockoutReason(matrix, mode);
   if (mode === "full_auto" && capabilityLockout !== undefined) {
     return {
       ok: false,

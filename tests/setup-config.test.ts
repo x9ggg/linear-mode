@@ -17,8 +17,14 @@ import {
 } from "../src/adapters/cli-probe.ts";
 import {
   renderHostAdapterFiles,
+  serializeCanonicalJson as hostSyncSerializeCanonicalJson,
   SUPPORTED_HOSTS as HOST_SYNC_SUPPORTED_HOSTS,
 } from "../src/adapters/host-sync.ts";
+import {
+  canonicalizeJsonValue,
+  parseConfig as schemaParseConfig,
+  serializeCanonicalJson as schemaSerializeCanonicalJson,
+} from "../src/config/schema.ts";
 import {
   buildDefaultConfigFromClis,
   DEFAULT_EXECUTION_CONFIG,
@@ -31,6 +37,7 @@ import {
   resolveExecutionConfig,
   runSetupLinearMode,
   saveConfigIdempotent,
+  serializeCanonicalJson as setupSerializeCanonicalJson,
 } from "../src/config/setup.ts";
 import {
   type LinearModeConfig,
@@ -246,10 +253,32 @@ describe("Real CLI probe, setup defaults, host-sync decoupling, and router I/O s
       join(process.cwd(), "src/adapters/host-sync.ts"),
       "utf8",
     );
+    const schemaSource = readFileSync(
+      join(process.cwd(), "src/config/schema.ts"),
+      "utf8",
+    );
     assert.equal(
       hostSyncSource.includes("../config/setup.ts"),
       false,
       "src/adapters/host-sync.ts must not import ../config/setup.ts",
+    );
+    assert.equal(
+      hostSyncSource.includes("../config/schema.ts"),
+      true,
+      "src/adapters/host-sync.ts must import shared validation & JSON serializer from ../config/schema.ts",
+    );
+    assert.equal(
+      schemaSource.includes("./setup.ts") ||
+        schemaSource.includes("../adapters/host-sync.ts"),
+      false,
+      "src/config/schema.ts must remain a neutral zero-cycle module",
+    );
+    assert.equal(parseConfig, schemaParseConfig);
+    assert.equal(setupSerializeCanonicalJson, schemaSerializeCanonicalJson);
+    assert.equal(hostSyncSerializeCanonicalJson, schemaSerializeCanonicalJson);
+    assert.deepEqual(
+      canonicalizeJsonValue({ b: 2, a: [{ z: 1, y: undefined, x: 3 }] }),
+      { a: [{ x: 3, z: 1 }], b: 2 },
     );
     assert.deepEqual(HOST_SYNC_SUPPORTED_HOSTS, SUPPORTED_HOSTS);
     const rendered = renderHostAdapterFiles({

@@ -25,12 +25,17 @@ import {
   buildCapabilityMatrix,
   buildDegradedAuditSection,
   CAPABILITY_KEYS,
+  type CapabilityOverrides,
   detectTransportMode,
   dispatchNativeSubagent,
   evaluateAutoMergeEligibility,
+  type FallbackHostKind,
+  getAutoMergeLockoutReason,
   NativeFallbackValidationError,
+  resolveCapabilityMatrixFromContext,
   routeCandidatePrForFallback,
   type NativeSubagentRequest,
+  type TransportCapabilityContext,
 } from "../src/dispatch/native-fallback.ts";
 import type {
   ExecutionConfig,
@@ -477,6 +482,126 @@ describe("Multi-host rule & config sync (claude-code, cursor, agent-skills)", ()
         /repoRoot/i.test(error.message),
     );
   });
+
+  it("rejects invalid reasoningBudget, invalid categoryRules, and duplicate seatIds during syncHostAdapters without writing files", () => {
+    const validConfig = makeSampleConfig();
+    const invalidCases: readonly {
+      readonly label: string;
+      readonly payload: string;
+      readonly pattern: RegExp;
+    }[] = [
+      {
+        label: "invalid reasoningBudget enum",
+        payload: JSON.stringify({
+          ...validConfig,
+          roles: {
+            ...validConfig.roles,
+            Coordinator: {
+              ...validConfig.roles.Coordinator,
+              primary: {
+                ...validConfig.roles.Coordinator.primary,
+                reasoningBudget: "ultra",
+              },
+            },
+          },
+        }),
+        pattern: /reasoningBudget/i,
+      },
+      {
+        label: "invalid categoryRules enforcement value",
+        payload: JSON.stringify({
+          ...validConfig,
+          redLine: {
+            ...validConfig.redLine,
+            categoryRules: {
+              ...validConfig.redLine.categoryRules,
+              auth_permissions_secrets: "block_forever",
+            },
+          },
+        }),
+        pattern: /categoryRules/i,
+      },
+      {
+        label: "unknown categoryRules key",
+        payload: JSON.stringify({
+          ...validConfig,
+          redLine: {
+            ...validConfig.redLine,
+            categoryRules: {
+              ...validConfig.redLine.categoryRules,
+              unknown_category: "always_human",
+            },
+          },
+        }),
+        pattern: /categoryRules/i,
+      },
+      {
+        label: "missing required categoryRules key",
+        payload: JSON.stringify({
+          ...validConfig,
+          redLine: {
+            ...validConfig.redLine,
+            categoryRules: {
+              auth_permissions_secrets: "require_spec",
+            },
+          },
+        }),
+        pattern: /categoryRules/i,
+      },
+      {
+        label: "duplicate Reviewer seatId",
+        payload: JSON.stringify({
+          ...validConfig,
+          roles: {
+            ...validConfig.roles,
+            Reviewer: [
+              { ...validConfig.roles.Reviewer[0], seatId: "dup-seat" },
+              { ...validConfig.roles.Reviewer[1], seatId: "dup-seat" },
+            ],
+          },
+        }),
+        pattern: /duplicate seatId/i,
+      },
+      {
+        label: "duplicate Verifier seatId",
+        payload: JSON.stringify({
+          ...validConfig,
+          roles: {
+            ...validConfig.roles,
+            Verifier: [
+              { ...validConfig.roles.Verifier[0], seatId: "v-dup" },
+              { ...validConfig.roles.Verifier[0], seatId: "v-dup" },
+            ],
+          },
+        }),
+        pattern: /duplicate seatId/i,
+      },
+    ];
+
+    withTempDir((repoRoot) => {
+      for (const testCase of invalidCases) {
+        assert.throws(
+          () =>
+            syncHostAdapters({
+              repoRoot,
+              config: JSON.parse(testCase.payload),
+              hosts: ["claude-code"],
+            }),
+          (error: unknown) =>
+            error instanceof HostSyncValidationError &&
+            /invalid linear mode config/i.test(error.message) &&
+            testCase.pattern.test(error.message),
+          `Expected syncHostAdapters to reject ${testCase.label}`,
+        );
+      }
+
+      assert.equal(
+        existsSync(join(repoRoot, ".claude/linear-mode-rules.md")),
+        false,
+        "Rejected configs must not write host adapter files",
+      );
+    });
+  });
 });
 
 describe("Non-Herdr environment detection & Startup Gate Capability Matrix", () => {
@@ -628,6 +753,74 @@ describe("Non-Herdr environment detection & Startup Gate Capability Matrix", () 
       transport: detectTransportMode({ env: {} }),
     });
     assert.deepEqual(genericMatrix.missingCapabilities, [...CAPABILITY_KEYS]);
+  });
+
+  it("resolves capability matrices from TransportCapabilityContext with fallbackEnv precedence and computes auto-merge lockout reasons", () => {
+    const fallbackEnv = { CLAUDE_CODE: "1" };
+    const fromFallback = resolveCapabilityMatrixFromContext({}, fallbackEnv);
+    assert.equal(fromFallback.transportMode, "host-native-subagent");
+    assert.equal(fromFallback.host, "claude-code");
+    assert.equal(fromFallback.degraded, true);
+
+    const contextEnvWins = resolveCapabilityMatrixFromContext(
+      { env: { HERDR_ENV: "1" } },
+      fallbackEnv,
+    );
+    assert.equal(contextEnvWins.transportMode, "herdr-patmat");
+    assert.equal(contextEnvWins.host, "herdr");
+    assert.equal(contextEnvWins.degraded, false);
+
+    const emptyDefault = resolveCapabilityMatrixFromContext({});
+    assert.equal(emptyDefault.transportMode, "host-native-subagent");
+    assert.equal(emptyDefault.host, "generic");
+
+    const host: FallbackHostKind = "cursor";
+    const overrides: CapabilityOverrides = {
+      crossVendorBlindReview: true,
+      paneHardExhaustionTakeover: true,
+      independentProcessCancel: true,
+    };
+    const forcedContext: TransportCapabilityContext = {
+      env: { HERDR_ENV: "1" },
+      forcedMode: "host-native-subagent",
+      explicitHost: host,
+      capabilityOverrides: overrides,
+    };
+    const forcedMatrix = resolveCapabilityMatrixFromContext(forcedContext);
+    assert.equal(forcedMatrix.transportMode, "host-native-subagent");
+    assert.equal(forcedMatrix.host, "cursor");
+    assert.deepEqual(forcedMatrix.missingAutoMergePrerequisites, []);
+
+    assert.throws(
+      () =>
+        resolveCapabilityMatrixFromContext(
+          { forcedMode: "herdr-patmat" },
+          { CLAUDE_CODE: "1" },
+        ),
+      NativeFallbackValidationError,
+    );
+
+    // getAutoMergeLockoutReason: undefined matrix or satisfied prerequisites -> undefined
+    assert.equal(getAutoMergeLockoutReason(undefined, "full_auto"), undefined);
+    assert.equal(getAutoMergeLockoutReason(contextEnvWins, "full_auto"), undefined);
+    assert.equal(
+      getAutoMergeLockoutReason(contextEnvWins, "candidate_pr_only"),
+      undefined,
+    );
+    assert.equal(getAutoMergeLockoutReason(forcedMatrix, "full_auto"), undefined);
+
+    // Missing prerequisites -> explicit lockout reason mentioning missing safeguards & candidate_pr_only
+    const lockoutFullAuto = getAutoMergeLockoutReason(fromFallback, "full_auto");
+    assert.ok(lockoutFullAuto !== undefined);
+    assert.match(lockoutFullAuto, /crossVendorBlindReview/);
+    assert.match(lockoutFullAuto, /candidate_pr_only/);
+
+    const lockoutCandidateOnly = getAutoMergeLockoutReason(
+      fromFallback,
+      "candidate_pr_only",
+    );
+    assert.ok(lockoutCandidateOnly !== undefined);
+    assert.match(lockoutCandidateOnly, /candidate_pr_only/);
   });
 });
 
