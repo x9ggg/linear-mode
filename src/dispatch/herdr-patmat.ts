@@ -38,6 +38,28 @@ const CLI_AUTO_AFK_FLAGS: Readonly<Record<string, readonly string[]>> = {
 
 const DEFAULT_AUTO_AFK_FLAGS: readonly string[] = ["--non-interactive"];
 
+const UNSAFE_READ_ONLY_STANDALONE_FLAGS = new Set<string>([
+  "--full-auto",
+  "--dangerously-skip-permissions",
+  "--allow-dangerously-skip-permissions",
+  "--dangerously-bypass-approvals-and-sandbox",
+  "--yolo",
+  "-y",
+  "--auto-approve",
+  "--approve-all",
+  "--auto-edit",
+]);
+
+const UNSAFE_READ_ONLY_VALUE_FLAGS = new Set<string>([
+  "--approval-mode",
+  "--ask-for-approval",
+  "-a",
+  "--sandbox",
+  "-s",
+  "--permission-mode",
+  "--mode",
+]);
+
 const CLI_REASONING_BUDGET_FLAGS: Readonly<Record<string, string>> = {
   codex: "--reasoning-effort",
   claude: "--effort",
@@ -65,6 +87,7 @@ export interface TierCliArgsInput {
 export interface ResolveTierCliArgsOptions {
   readonly parentAfkArgs?: readonly string[] | undefined;
   readonly parentReasoningBudget?: ReasoningBudget | undefined;
+  readonly readOnlySandbox?: boolean | undefined;
 }
 
 export class DispatchValidationError extends Error {
@@ -236,7 +259,66 @@ export function resolveReadOnlySandboxArgs(cli: string): readonly string[] {
   return custom !== undefined ? [...custom] : [...DEFAULT_READ_ONLY_SANDBOX_FLAGS];
 }
 
-function resolveAfkArgs(
+function parseFlagToken(token: string): {
+  readonly name: string;
+  readonly hasInlineValue: boolean;
+} {
+  const eqIndex = token.indexOf("=");
+  if (eqIndex === -1) {
+    return { name: token.trim().toLowerCase(), hasInlineValue: false };
+  }
+  return {
+    name: token.slice(0, eqIndex).trim().toLowerCase(),
+    hasInlineValue: true,
+  };
+}
+
+function hasFollowingFlagValue(
+  hasInlineValue: boolean,
+  nextToken: string | undefined,
+): boolean {
+  return (
+    !hasInlineValue &&
+    nextToken !== undefined &&
+    !nextToken.startsWith("-")
+  );
+}
+
+function unsafeArgSkipCount(
+  token: string,
+  nextToken: string | undefined,
+): number {
+  const { name, hasInlineValue } = parseFlagToken(token);
+  if (UNSAFE_READ_ONLY_STANDALONE_FLAGS.has(name)) {
+    return 1;
+  }
+  if (UNSAFE_READ_ONLY_VALUE_FLAGS.has(name)) {
+    return hasFollowingFlagValue(hasInlineValue, nextToken) ? 2 : 1;
+  }
+  return 0;
+}
+
+export function stripUnsafeReadOnlyArgs(
+  args: readonly string[],
+): readonly string[] {
+  const safe: string[] = [];
+  let skipNext = false;
+  for (const [index, token] of args.entries()) {
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    const skip = unsafeArgSkipCount(token, args[index + 1]);
+    if (skip === 0) {
+      safe.push(token);
+    } else {
+      skipNext = skip === 2;
+    }
+  }
+  return safe;
+}
+
+function resolveRawAfkArgs(
   cli: string,
   afkArgs: AfkArgs | undefined,
   parentAfkArgs: readonly string[] | undefined,
@@ -252,6 +334,17 @@ function resolveAfkArgs(
   }
   const autoFlags = CLI_AUTO_AFK_FLAGS[cli.trim().toLowerCase()];
   return autoFlags !== undefined ? [...autoFlags] : [...DEFAULT_AUTO_AFK_FLAGS];
+}
+
+function resolveAfkArgs(
+  cli: string,
+  afkArgs: AfkArgs | undefined,
+  options: ResolveTierCliArgsOptions | undefined,
+): readonly string[] {
+  const resolved = resolveRawAfkArgs(cli, afkArgs, options?.parentAfkArgs);
+  return options?.readOnlySandbox === true
+    ? stripUnsafeReadOnlyArgs(resolved)
+    : resolved;
 }
 
 function resolveReasoningBudgetArgs(
@@ -277,7 +370,7 @@ export function resolveTierCliArgs(
   options?: ResolveTierCliArgsOptions,
 ): readonly string[] {
   return [
-    ...resolveAfkArgs(tier.cli, tier.afkArgs, options?.parentAfkArgs),
+    ...resolveAfkArgs(tier.cli, tier.afkArgs, options),
     ...resolveReasoningBudgetArgs(
       tier.cli,
       tier.reasoningBudget,
@@ -331,6 +424,7 @@ export function buildRoleSpawnSpec(
     {
       parentAfkArgs: input.parentAfkArgs,
       parentReasoningBudget: input.parentReasoningBudget,
+      readOnlySandbox,
     },
   );
   const name = isNonEmptyString(input.name)
@@ -386,7 +480,7 @@ async function raceWithTimeout<T>(
   timeoutMs: number,
   onTimeout: () => T,
 ): Promise<T> {
-  let timerId!: ReturnType<typeof setTimeout>;
+  let timerId: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<T>((resolveTimeout) => {
     timerId = setTimeout(() => {
       resolveTimeout(onTimeout());

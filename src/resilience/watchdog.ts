@@ -180,7 +180,7 @@ export type WatchdogOutcome =
       readonly pollsExecuted: number;
       readonly takeoverOccurred: boolean;
       readonly reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[];
-      readonly notificationsSent: 1;
+      readonly notificationsSent: 0 | 1;
       readonly notification: WatchdogNotification;
     }
   | {
@@ -408,6 +408,17 @@ async function pauseAndNotifyOnce(
     },
   });
 
+  const notification: WatchdogNotification = redactStructuredObject({
+    title: `Linear Mode paused (${paused.runId})`,
+    body: `Run paused (${reason}): ${safeDetail}. Recoverable Run Checkpoint saved at epoch ${paused.leaseEpoch}.`,
+    sound: "request",
+  });
+
+  const alreadyNotified = paused.metadata.watchdogNotificationSent === true;
+  if (!alreadyNotified) {
+    await options.notify(notification);
+  }
+
   const persisted = withLeaseWrite(
     options.store,
     paused.leaseEpoch,
@@ -422,14 +433,6 @@ async function pauseAndNotifyOnce(
     "watchdog-paused",
   );
 
-  const notification: WatchdogNotification = redactStructuredObject({
-    title: `Linear Mode paused (${persisted.runId})`,
-    body: `Run paused (${reason}): ${safeDetail}. Recoverable Run Checkpoint saved at epoch ${persisted.leaseEpoch}.`,
-    sound: "request",
-  });
-
-  await options.notify(notification);
-
   return {
     status: "paused_both_tiers_exhausted",
     reason,
@@ -438,7 +441,7 @@ async function pauseAndNotifyOnce(
     pollsExecuted,
     takeoverOccurred,
     reclaimedSubagents,
-    notificationsSent: 1,
+    notificationsSent: alreadyNotified ? 0 : 1,
     notification,
   };
 }
@@ -516,15 +519,16 @@ async function executePrimaryHardTakeover(
 }
 
 function buildRunFinishedOutcome(
-  checkpoint: RunCheckpoint,
+  finalRunStatus: "completed" | "failed" | "paused",
+  leaseEpoch: number,
   pollsExecuted: number,
   takeoverOccurred: boolean,
   reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[],
 ): Extract<WatchdogOutcome, { readonly status: "run_finished" }> {
   return {
     status: "run_finished",
-    finalRunStatus: checkpoint.status as "completed" | "failed" | "paused",
-    leaseEpoch: checkpoint.leaseEpoch,
+    finalRunStatus,
+    leaseEpoch,
     pollsExecuted,
     takeoverOccurred,
     reclaimedSubagents,
@@ -589,7 +593,8 @@ async function runSingleWatchdogPoll(
   const checkpoint = loadCheckpoint(options.store);
   if (checkpoint.status !== "running") {
     return buildRunFinishedOutcome(
-      checkpoint,
+      checkpoint.status,
+      checkpoint.leaseEpoch,
       poll - 1,
       state.takeoverOccurred,
       state.reclaimedSubagents,
@@ -610,11 +615,19 @@ async function runSingleWatchdogPoll(
   const afterObserve = loadCheckpoint(options.store);
   if (afterObserve.status !== "running") {
     return buildRunFinishedOutcome(
-      afterObserve,
+      afterObserve.status,
+      afterObserve.leaseEpoch,
       poll,
       state.takeoverOccurred,
       state.reclaimedSubagents,
     );
+  }
+
+  if (
+    afterObserve.leaseEpoch !== checkpoint.leaseEpoch ||
+    afterObserve.coordinator.tier !== checkpoint.coordinator.tier
+  ) {
+    return undefined;
   }
 
   return handleObservedHealth(options, afterObserve, health, poll, state);
