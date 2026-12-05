@@ -1633,6 +1633,79 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     }
   });
 
+  it("throws from cleanupProbe on non-zero patmat dismiss failure when herdr pane close also fails or paneId is empty", async () => {
+    const handleWithPane = {
+      probeId: "p-cleanup-1",
+      agentId: "ag-cleanup-1",
+      paneId: "w7:p7",
+      fullName: "probe-cleanup-1",
+    };
+
+    // 1. patmat dismiss ok -> returns normally without calling herdr pane close
+    const dismissOkCalls: string[] = [];
+    const dismissOkTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      dismissOkCalls.push(`${cmd} ${args.join(" ")}`);
+      return okCmd("dismissed");
+    });
+    await dismissOkTransport.cleanupProbe(handleWithPane);
+    assert.deepEqual(dismissOkCalls, ["patmat dismiss probe-cleanup-1"]);
+
+    // 2. patmat dismiss non-zero + herdr pane close ok -> returns normally
+    const fallbackOkCalls: string[] = [];
+    const fallbackOkTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      fallbackOkCalls.push(`${cmd} ${args.join(" ")}`);
+      if (cmd === "patmat" && args[0] === "dismiss") {
+        return failCmd("creator pane mismatch");
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+        return okCmd("closed");
+      }
+      return failCmd(`unexpected ${cmd}`);
+    });
+    await fallbackOkTransport.cleanupProbe(handleWithPane);
+    assert.deepEqual(fallbackOkCalls, [
+      "patmat dismiss probe-cleanup-1",
+      "herdr pane close w7:p7",
+    ]);
+
+    // 3. patmat dismiss non-zero + herdr pane close non-zero -> throws summarizing both failures (with redaction)
+    const bothFailTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "patmat" && args[0] === "dismiss") {
+        return failCmd("dismiss refused (GH_TOKEN=ghp_cleanupsecret1234567890)");
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+        return failCmd("pane close socket error", { exitCode: 2 });
+      }
+      return failCmd(`unexpected ${cmd}`);
+    });
+    assert.throws(
+      () => bothFailTransport.cleanupProbe(handleWithPane),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("patmat dismiss") &&
+        err.message.includes("dismiss refused") &&
+        err.message.includes("herdr pane close") &&
+        err.message.includes("pane close socket error") &&
+        !err.message.includes("ghp_cleanupsecret1234567890"),
+    );
+
+    // 4. patmat dismiss non-zero + empty paneId -> throws summarizing patmat dismiss without calling herdr pane close
+    const emptyPaneCalls: string[] = [];
+    const emptyPaneFailTransport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      emptyPaneCalls.push(`${cmd} ${args.join(" ")}`);
+      return failCmd("peer not found", { exitCode: 1 });
+    });
+    assert.throws(
+      () => emptyPaneFailTransport.cleanupProbe({ ...handleWithPane, paneId: "" }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("patmat dismiss") &&
+        err.message.includes("peer not found") &&
+        !err.message.includes("herdr pane close"),
+    );
+    assert.deepEqual(emptyPaneCalls, ["patmat dismiss probe-cleanup-1"]);
+  });
+
   it("createGhMergeGateRemoteAdapter uses valid gh pr view --json fields, GraphQL mergeQueueEntry lookup, and MERGED/QUEUED/DEQUEUED/CLOSED/OPEN reconciliation", async () => {
     let prMerged = false;
     let mergeBehavior: "merged" | "queued_stdout" | "queued_status" | "fail" | "no_sha" =

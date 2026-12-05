@@ -933,21 +933,26 @@ async function spawnProbeSafely(
   | { readonly ok: true; readonly handle: CliProbeHandle }
   | { readonly ok: false; readonly result: CliCapabilityProbeResult }
 > {
-  let spawned: CliProbeSpawnResult;
-  try {
-    spawned = await transport.spawnProbe(request);
-  } catch (error) {
+  const outcome = await runBoundedTransportOp(
+    () => transport.spawnProbe(request),
+    ackTimeoutMs,
+  );
+  if (!outcome.ok) {
+    const reason = outcome.timedOut
+      ? `CLI "${target.cli}" (${target.model}) did not complete spawn within ${ackTimeoutMs}ms.`
+      : `Failed to spawn CLI "${target.cli}" (${target.model}): ${outcome.error}`;
     return {
       ok: false,
       result: buildCliProbeResult(
         target,
         cwd,
         "spawn_failed",
-        `Failed to spawn CLI "${target.cli}" (${target.model}): ${formatTransportError(error)}`,
+        reason,
         ackTimeoutMs,
       ),
     };
   }
+  const spawned = outcome.value;
   if (!spawned.ok) {
     return {
       ok: false,
@@ -966,12 +971,10 @@ async function spawnProbeSafely(
 async function cleanupProbeBestEffort(
   handle: CliProbeHandle,
   transport: CliProbeTransport,
+  timeoutMs: number,
 ): Promise<void> {
-  try {
-    await transport.cleanupProbe(handle);
-  } catch {
-    // Best-effort cleanup must never abort sibling probes.
-  }
+  // Best-effort bounded cleanup must never throw or hang sibling probes.
+  await runBoundedTransportOp(() => transport.cleanupProbe(handle), timeoutMs);
 }
 
 async function probeCapabilityTarget(
@@ -1010,7 +1013,11 @@ async function probeCapabilityTarget(
       transport,
     );
   } finally {
-    await cleanupProbeBestEffort(spawned.handle, transport);
+    await cleanupProbeBestEffort(
+      spawned.handle,
+      transport,
+      timeouts.ackTimeoutMs,
+    );
   }
 }
 

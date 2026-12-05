@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
   createExecSmokeRunner,
@@ -46,6 +46,8 @@ function createHealthyLiveHerdrRunner(options: {
   readonly agentWaitResult?: SmokeCommandResult;
   readonly onSpawn?: (args: readonly string[]) => SmokeCommandResult | undefined;
   readonly onDismiss?: (args: readonly string[]) => SmokeCommandResult | undefined;
+  readonly onPaneClose?: (args: readonly string[]) => SmokeCommandResult | undefined;
+  readonly omitProbePaneId?: boolean;
 } = {}): {
   readonly runner: SmokeCommandRunner;
   readonly spawnCalls: readonly (readonly string[])[];
@@ -88,6 +90,10 @@ function createHealthyLiveHerdrRunner(options: {
     if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
       return okCmd(`${capturedTabHeadSha}\n${askedToken}\n`);
     }
+    if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+      const custom = options.onPaneClose?.(args);
+      return custom ?? okCmd("closed\n");
+    }
     if (cmd === "herdr" && args[0] === "tab" && args[1] === "close") {
       tabClosed = true;
       return okCmd("");
@@ -113,7 +119,7 @@ function createHealthyLiveHerdrRunner(options: {
       return okCmd(
         JSON.stringify([
           {
-            pane_id: "w1:p1",
+            ...(options.omitProbePaneId === true ? {} : { pane_id: "w1:p1" }),
             focused: true,
             tokens: {
               short: "smoke-live-smoke-run-1",
@@ -357,6 +363,68 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
       )?.ok,
       false,
     );
+
+    // Real subprocess non-zero cleanup (patmat dismiss + herdr pane close both return { ok: false } without throwing)
+    const nonZeroBothCleanupHarness = createHealthyLiveHerdrRunner({
+      onDismiss: () => failCmd("dismiss exited non-zero", { exitCode: 1 }),
+      onPaneClose: () => failCmd("pane close refused", { exitCode: 1 }),
+    });
+    const nonZeroBothReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      livePatmatCli: "codex",
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: nonZeroBothCleanupHarness.runner,
+      cliRunner: FAST_CLI_RUNNER,
+    });
+    assert.equal(nonZeroBothReport.ok, false);
+    const nonZeroBothExercise =
+      nonZeroBothReport.patmatProbe.liveTransportExercise;
+    assert.equal(nonZeroBothExercise?.mode, "live_cli");
+    assert.equal(nonZeroBothExercise?.spawned, true);
+    assert.equal(nonZeroBothExercise?.dismissed, false);
+    assert.match(nonZeroBothExercise?.detail ?? "", /dismissed=false/);
+    assert.match(nonZeroBothExercise?.detail ?? "", /dismiss exited non-zero/);
+    assert.match(nonZeroBothExercise?.detail ?? "", /pane close refused/);
+    assert.equal(
+      nonZeroBothReport.stages.find(
+        (stage) => stage.stage === "herdr_patmat_live",
+      )?.ok,
+      false,
+    );
+
+    // Real subprocess non-zero patmat dismiss with empty paneId returns { ok: false } without throwing
+    const nonZeroEmptyPaneHarness = createHealthyLiveHerdrRunner({
+      omitProbePaneId: true,
+      agentWaitResult: okCmd(
+        JSON.stringify({ state: "done", reply: "PONG:smoke-live-smoke-run-1" }),
+      ),
+      onDismiss: () => failCmd("dismiss failed with no pane", { exitCode: 1 }),
+    });
+    const nonZeroEmptyPaneReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      livePatmatCli: "codex",
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: nonZeroEmptyPaneHarness.runner,
+      cliRunner: FAST_CLI_RUNNER,
+    });
+    assert.equal(nonZeroEmptyPaneReport.ok, false);
+    const nonZeroEmptyPaneExercise =
+      nonZeroEmptyPaneReport.patmatProbe.liveTransportExercise;
+    assert.equal(nonZeroEmptyPaneExercise?.mode, "live_cli");
+    assert.equal(nonZeroEmptyPaneExercise?.spawned, true);
+    assert.equal(nonZeroEmptyPaneExercise?.dismissed, false);
+    assert.match(
+      nonZeroEmptyPaneExercise?.detail ?? "",
+      /dismiss failed with no pane/,
+    );
+    assert.equal(
+      nonZeroEmptyPaneReport.stages.find(
+        (stage) => stage.stage === "herdr_patmat_live",
+      )?.ok,
+      false,
+    );
   });
 
   it("fails closed when --live-patmat-cli is requested without requireLiveHerdr or live Herdr preconditions", async () => {
@@ -529,5 +597,68 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
         "createHerdrPatmatPreflightTransport",
       ),
     );
+  });
+
+  it("fails closed on missing, blank, or flag-like values for value flags in parseSmokeArgs and CLI entrypoint", () => {
+    const missingValueCases: readonly {
+      readonly argv: readonly string[];
+      readonly flag: string;
+    }[] = [
+      { argv: ["--live-patmat-cli"], flag: "--live-patmat-cli" },
+      {
+        argv: ["--live-patmat-cli", "--allow-offline"],
+        flag: "--live-patmat-cli",
+      },
+      { argv: ["--live-patmat-cli", "   "], flag: "--live-patmat-cli" },
+      { argv: ["--live-patmat-model"], flag: "--live-patmat-model" },
+      {
+        argv: ["--live-patmat-cli", "codex", "--live-patmat-model", "--keep-temp"],
+        flag: "--live-patmat-model",
+      },
+      { argv: ["--output-dir"], flag: "--output-dir" },
+      { argv: ["--output-dir", ""], flag: "--output-dir" },
+      { argv: ["--output-dir", "--allow-offline"], flag: "--output-dir" },
+    ];
+
+    for (const testCase of missingValueCases) {
+      assert.throws(
+        () => parseSmokeArgs(testCase.argv),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message === `Missing value for flag "${testCase.flag}"`,
+      );
+    }
+
+    const smokeScriptPath = resolve(
+      process.cwd(),
+      "scripts",
+      "smoke-herdr-patmat.ts",
+    );
+    const execRunner = createExecSmokeRunner();
+    for (const cliCase of [
+      { argv: ["--live-patmat-cli"], flag: "--live-patmat-cli" },
+      {
+        argv: ["--live-patmat-cli", "--allow-offline"],
+        flag: "--live-patmat-cli",
+      },
+      { argv: ["--output-dir"], flag: "--output-dir" },
+    ]) {
+      const res = execRunner(
+        process.execPath,
+        [smokeScriptPath, ...cliCase.argv],
+        {
+          env: { PATH: process.env.PATH },
+          timeoutMs: 10_000,
+        },
+      );
+      assert.equal(res.ok, false);
+      assert.equal(res.exitCode, 1);
+      assert.equal(res.stdout, "");
+      assert.match(
+        res.stderr,
+        new RegExp(`Missing value for flag "${cliCase.flag}"`),
+      );
+      assert.equal(res.stderr.includes("\n    at "), false);
+    }
   });
 });
