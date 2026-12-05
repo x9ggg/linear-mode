@@ -2874,6 +2874,237 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
     assert.equal(leakedTabAndCardMismatch.patmatProbe.liveCardExercise?.cardPosted, true);
     assert.equal(leakedTabAndCardMismatch.patmatProbe.liveCardExercise?.verifiedInWho, false);
   });
+
+  it("verifies and restores real Herdr 0.9.5 patmat who --json tokens schema via HC_TERMINAL_ID and focused fallback", async () => {
+    function flagValue(args: readonly string[], flag: string): string | undefined {
+      const idx = args.indexOf(flag);
+      return idx >= 0 ? args[idx + 1] : undefined;
+    }
+
+    function createTokensSmokeHarness(options: {
+      readonly initialEntries: readonly Record<string, unknown>[];
+      readonly targetIndex: number;
+    }) {
+      let capturedCwd = "";
+      let computedSha = "";
+      let tabClosedState = false;
+      const cardCalls: (readonly string[])[] = [];
+      const entries = options.initialEntries.map((entry) => structuredClone(entry));
+
+      const runner: SmokeCommandRunner = (command, args) => {
+        if (command === "herdr" && args[0] === "--version") {
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "status") {
+          return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "" };
+        }
+        if (command === "patmat" && args[0] === "card") {
+          cardCalls.push([...args]);
+          const target = entries[options.targetIndex];
+          const prevTokens =
+            target !== undefined &&
+            typeof target.tokens === "object" &&
+            target.tokens !== null &&
+            !Array.isArray(target.tokens)
+              ? target.tokens
+              : {};
+          const nextName = flagValue(args, "--name");
+          const nextRole = flagValue(args, "--role");
+          const nextDoing = flagValue(args, "--doing");
+          if (target !== undefined) {
+            target.tokens = {
+              ...prevTokens,
+              ...(nextName !== undefined ? { short: nextName } : {}),
+              ...(nextRole !== undefined ? { role: nextRole } : {}),
+              ...(nextDoing !== undefined ? { doing: nextDoing } : {}),
+            };
+          }
+          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+        }
+        if (command === "patmat" && args[0] === "who") {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify(entries),
+            stderr: "",
+          };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
+          capturedCwd = flagValue(args, "--cwd") ?? "";
+          tabClosedState = false;
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                tab: { tab_id: "w8:t90" },
+                root_pane: { pane_id: "w8:p90" },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
+          computedSha = execFileSync("git", ["rev-parse", "HEAD"], {
+            cwd: capturedCwd,
+            encoding: "utf8",
+          }).trim();
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
+          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
+          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
+          tabClosedState = true;
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        }
+        if (command === "herdr" && args[0] === "tab" && args[1] === "list") {
+          const tabs = tabClosedState
+            ? [{ tab_id: "w8:t1", root_pane: { pane_id: "w8:p1" } }]
+            : [
+                { tab_id: "w8:t1", root_pane: { pane_id: "w8:p1" } },
+                { tab_id: "w8:t90", root_pane: { pane_id: "w8:p90" } },
+              ];
+          return { ok: true, exitCode: 0, stdout: JSON.stringify({ tabs }), stderr: "" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command} ${args.join(" ")}` };
+      };
+
+      return { runner, cardCalls };
+    }
+
+    // 1. Matches current pane by HC_TERMINAL_ID (over focused: true on another pane), reads tokens.short/role/doing,
+    //    verifies smoke marker via entry.tokens.doing, and restores prior card with tokens.short.
+    const terminalHarness = createTokensSmokeHarness({
+      targetIndex: 1,
+      initialEntries: [
+        {
+          agent: "codex",
+          agent_status: "idle",
+          cwd: "/tmp/other",
+          focused: true,
+          pane_id: "w8:p0",
+          tab_id: "w8:t0",
+          terminal_id: "term_other",
+          tokens: {
+            doing: "other-work",
+            name: "other-project",
+            role: "other role",
+            short: "other-pane",
+          },
+          workspace_id: "w8",
+        },
+        {
+          agent: "agy",
+          agent_status: "working",
+          cwd: "/tmp/linear-mode",
+          focused: false,
+          pane_id: "w8:p1",
+          tab_id: "w8:t1",
+          terminal_id: "term_661bf16e407c1d",
+          tokens: {
+            doing: "prior-coord-task",
+            name: "linear-mode",
+            role: "coordinator",
+            short: "lm-coord",
+          },
+          workspace_id: "w8",
+        },
+      ],
+    });
+    const terminalReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      liveNotify: false,
+      env: { HERDR_ENV: "1", HC_TERMINAL_ID: "term_661bf16e407c1d" },
+      runner: terminalHarness.runner,
+    });
+    assert.equal(terminalReport.ok, true);
+    assert.equal(terminalReport.patmatProbe.liveCardExercise?.cardPosted, true);
+    assert.equal(terminalReport.patmatProbe.liveCardExercise?.verifiedInWho, true);
+    assert.equal(terminalReport.patmatProbe.liveCardExercise?.priorCardRestored, true);
+    assert.equal(terminalHarness.cardCalls.length, 2);
+    assert.deepEqual(terminalHarness.cardCalls[1], [
+      "card",
+      "--name",
+      "lm-coord",
+      "--role",
+      "coordinator",
+      "--doing",
+      "prior-coord-task",
+    ]);
+
+    // 2. Falls back to focused: true when HERDR_PANE_ID and HC_TERMINAL_ID are unset,
+    //    uses tokens.name when tokens.short is absent, and restores cleanly without --doing when prior doing is missing.
+    const focusedHarness = createTokensSmokeHarness({
+      targetIndex: 0,
+      initialEntries: [
+        {
+          agent: "agy",
+          agent_status: "working",
+          cwd: "/tmp/linear-mode",
+          focused: true,
+          pane_id: "w8:p1",
+          tab_id: "w8:t1",
+          terminal_id: "term_focused",
+          tokens: {
+            name: "linear-mode",
+            role: "reviewer",
+          },
+          workspace_id: "w8",
+        },
+      ],
+    });
+    const focusedReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      liveNotify: false,
+      env: { HERDR_ENV: "1" },
+      runner: focusedHarness.runner,
+    });
+    assert.equal(focusedReport.ok, true);
+    assert.equal(focusedReport.patmatProbe.liveCardExercise?.verifiedInWho, true);
+    assert.equal(focusedReport.patmatProbe.liveCardExercise?.priorCardRestored, true);
+    assert.equal(focusedHarness.cardCalls.length, 2);
+    assert.deepEqual(focusedHarness.cardCalls[1], [
+      "card",
+      "--name",
+      "linear-mode",
+      "--role",
+      "reviewer",
+    ]);
+
+    // 3. Fresh pane with tokens.name only (missing role) verifies marker in tokens.doing and skips restore cleanly.
+    const noRoleHarness = createTokensSmokeHarness({
+      targetIndex: 0,
+      initialEntries: [
+        {
+          agent: "agy",
+          agent_status: "working",
+          cwd: "/tmp/linear-mode",
+          focused: true,
+          pane_id: "w8:p2",
+          tab_id: "w8:t2",
+          terminal_id: "term_fresh",
+          tokens: {
+            name: "linear-mode",
+          },
+          workspace_id: "w8",
+        },
+      ],
+    });
+    const noRoleReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      liveNotify: false,
+      env: { HERDR_ENV: "1" },
+      runner: noRoleHarness.runner,
+    });
+    assert.equal(noRoleReport.ok, true);
+    assert.equal(noRoleReport.patmatProbe.liveCardExercise?.verifiedInWho, true);
+    assert.equal(noRoleReport.patmatProbe.liveCardExercise?.priorCardRestored, false);
+    assert.equal(noRoleHarness.cardCalls.length, 1);
+  });
 });
 
 describe("Boundary & failure-path enforcement across retro, ADR supersede, and CLI", () => {

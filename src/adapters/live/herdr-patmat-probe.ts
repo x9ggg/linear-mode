@@ -87,17 +87,37 @@ function matchesHandleCandidate(
   return slashIndex !== -1 && candidates.has(trimmed.slice(slashIndex + 1));
 }
 
-function entryMatchesHandleName(
-  entry: Record<string, unknown>,
+function recordMatchesHandleKeys(
+  record: Record<string, unknown>,
+  keys: readonly string[],
   candidates: ReadonlySet<string>,
 ): boolean {
-  for (const key of ["full_name", "fullName", "name", "agent_id", "agentId"]) {
-    const value = entry[key];
+  for (const key of keys) {
+    const value = record[key];
     if (isNonEmptyString(value) && matchesHandleCandidate(value, candidates)) {
       return true;
     }
   }
   return false;
+}
+
+function entryMatchesHandleName(
+  entry: Record<string, unknown>,
+  candidates: ReadonlySet<string>,
+): boolean {
+  if (
+    recordMatchesHandleKeys(
+      entry,
+      ["full_name", "fullName", "name", "agent_id", "agentId"],
+      candidates,
+    )
+  ) {
+    return true;
+  }
+  return (
+    isPlainRecord(entry.tokens) &&
+    recordMatchesHandleKeys(entry.tokens, ["short", "name"], candidates)
+  );
 }
 
 function findRosterEntry(
