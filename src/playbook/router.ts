@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PlaybookKind } from "../domain/types.ts";
 import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
@@ -324,6 +324,69 @@ function collectValidTriggers(
   return [...new Set(triggers.filter((entry) => VALID_OPTIONAL_TRIGGERS.has(entry)))];
 }
 
+interface ValidatedOptionalModeGuards {
+  readonly triggers: readonly OptionalModeTrigger[];
+  readonly quantitativeMetric: string;
+  readonly stopCondition: string;
+  readonly budgetCap: OptionalModeBudgetCap;
+}
+
+function collectMissingOptionalModeGuardNames(
+  hasTrigger: boolean,
+  hasMetric: boolean,
+  hasStop: boolean,
+  hasBudget: boolean,
+): readonly string[] {
+  const missing: string[] = [];
+  if (!hasTrigger) missing.push("explicit_trigger");
+  if (!hasMetric) missing.push("quantitative_metric");
+  if (!hasStop) missing.push("stop_condition");
+  if (!hasBudget) missing.push("budget_cap");
+  return missing;
+}
+
+function extractOptionalModeGuards(
+  request: OptionalModeRequest,
+):
+  | { readonly ok: true; readonly guards: ValidatedOptionalModeGuards }
+  | { readonly ok: false; readonly missing: readonly string[] } {
+  const triggers = collectValidTriggers(request.triggers);
+  const quantitativeMetric = isNonEmptyString(request.quantitativeMetric)
+    ? request.quantitativeMetric
+    : undefined;
+  const stopCondition = isNonEmptyString(request.stopCondition)
+    ? request.stopCondition
+    : undefined;
+  const budgetCap = isValidBudgetCap(request.budgetCap)
+    ? request.budgetCap
+    : undefined;
+  if (
+    triggers.length > 0 &&
+    quantitativeMetric !== undefined &&
+    stopCondition !== undefined &&
+    budgetCap !== undefined
+  ) {
+    return {
+      ok: true,
+      guards: {
+        triggers,
+        quantitativeMetric,
+        stopCondition,
+        budgetCap: { ...budgetCap },
+      },
+    };
+  }
+  return {
+    ok: false,
+    missing: collectMissingOptionalModeGuardNames(
+      triggers.length > 0,
+      quantitativeMetric !== undefined,
+      stopCondition !== undefined,
+      budgetCap !== undefined,
+    ),
+  };
+}
+
 export function evaluateOptionalModeGate(
   request?: OptionalModeRequest,
 ): OptionalModeGateResult {
@@ -344,38 +407,25 @@ export function evaluateOptionalModeGate(
     };
   }
 
-  const missing: string[] = [];
-  const validTriggers = collectValidTriggers(request.triggers);
-  if (validTriggers.length === 0) {
-    missing.push("explicit_trigger");
-  }
-  if (!isNonEmptyString(request.quantitativeMetric)) {
-    missing.push("quantitative_metric");
-  }
-  if (!isNonEmptyString(request.stopCondition)) {
-    missing.push("stop_condition");
-  }
-  if (!isValidBudgetCap(request.budgetCap)) {
-    missing.push("budget_cap");
-  }
-
-  if (missing.length > 0) {
+  const guardCheck = extractOptionalModeGuards(request);
+  if (!guardCheck.ok) {
     return {
       enabled: false,
       mode: request.mode,
-      missingRequirements: missing,
-      reason: `Optional mode "${request.mode}" remains OFF because required guards are missing: ${missing.join(", ")}`,
+      missingRequirements: guardCheck.missing,
+      reason: `Optional mode "${request.mode}" remains OFF because required guards are missing: ${guardCheck.missing.join(", ")}`,
     };
   }
 
+  const { guards } = guardCheck;
   return {
     enabled: true,
     mode: request.mode,
-    triggers: validTriggers,
-    quantitativeMetric: request.quantitativeMetric!,
-    stopCondition: request.stopCondition!,
-    budgetCap: { ...request.budgetCap! },
-    reason: `Optional mode "${request.mode}" enabled with metric "${request.quantitativeMetric}" and explicit stop/budget guards`,
+    triggers: guards.triggers,
+    quantitativeMetric: guards.quantitativeMetric,
+    stopCondition: guards.stopCondition,
+    budgetCap: guards.budgetCap,
+    reason: `Optional mode "${request.mode}" enabled with metric "${guards.quantitativeMetric}" and explicit stop/budget guards`,
   };
 }
 
@@ -383,7 +433,9 @@ function resolveRoutesFilePath(store: CheckpointStore): string {
   return join(store.paths.runDir, "playbook-routes.json");
 }
 
-function isNonEmptyStringArray(value: unknown): value is readonly string[] {
+function isNonEmptyArrayOfNonEmptyStrings(
+  value: unknown,
+): value is readonly string[] {
   return (
     Array.isArray(value) &&
     value.length > 0 &&
@@ -400,8 +452,8 @@ function isValidPlaybookChecklist(
     raw.playbook === expectedPlaybook &&
     isNonEmptyString(raw.docPath) &&
     typeof raw.requiresCodePr === "boolean" &&
-    isNonEmptyStringArray(raw.mandatoryStages) &&
-    isNonEmptyStringArray(raw.checklistItems)
+    isNonEmptyArrayOfNonEmptyStrings(raw.mandatoryStages) &&
+    isNonEmptyArrayOfNonEmptyStrings(raw.checklistItems)
   );
 }
 
@@ -471,26 +523,53 @@ function isPlaybookRouteStoreDocument(
   );
 }
 
+function isEnoentError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "ENOENT"
+  );
+}
+
+function readPlaybookRoutesText(routesPath: string): string | undefined {
+  try {
+    return readFileSync(routesPath, "utf8");
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function parsePlaybookRoutesJson(content: string, routesPath: string): unknown {
+  try {
+    return JSON.parse(content) as unknown;
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new PlaybookRouterValidationError(
+        routesPath,
+        "malformed JSON in playbook routes file",
+      );
+    }
+    throw error;
+  }
+}
+
 export function loadPersistedPlaybookRoutes(
   store: CheckpointStore,
 ): PlaybookRouteStoreDocument {
   const routesPath = resolveRoutesFilePath(store);
-  if (!existsSync(routesPath)) {
+  const content = readPlaybookRoutesText(routesPath);
+  if (content === undefined) {
     return {
       schemaVersion: 1,
       runId: store.paths.runId,
       routes: {},
     };
   }
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(routesPath, "utf8")) as unknown;
-  } catch {
-    throw new PlaybookRouterValidationError(
-      routesPath,
-      "malformed JSON in playbook routes file",
-    );
-  }
+  const raw = parsePlaybookRoutesJson(content, routesPath);
   if (!isPlaybookRouteStoreDocument(raw, store.paths.runId)) {
     throw new PlaybookRouterValidationError(
       routesPath,
@@ -647,14 +726,11 @@ function rejectInvestigation(
 }
 
 function isValidResearchArtifact(artifact: InvestigationArtifactEvidence): boolean {
-  const hasRefs =
-    artifact.verifiableRefs.length > 0 &&
-    artifact.verifiableRefs.every((ref) => isNonEmptyString(ref));
   return (
     isNonEmptyString(artifact.id) &&
     isNonEmptyString(artifact.path) &&
     isNonEmptyString(artifact.summary) &&
-    hasRefs
+    isNonEmptyArrayOfNonEmptyStrings(artifact.verifiableRefs)
   );
 }
 

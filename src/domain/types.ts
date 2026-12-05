@@ -76,12 +76,23 @@ export interface RedLinePolicyOverride {
   readonly blockWorkflowChanges?: boolean;
 }
 
+export interface ExecutionConfig {
+  readonly maxParallelTickets?: number;
+  readonly serializeVerification?: boolean;
+}
+
+export interface ResolvedExecutionConfig {
+  readonly maxParallelTickets: number;
+  readonly serializeVerification: boolean;
+}
+
 export interface LinearModeConfig {
   readonly schemaVersion: 1;
   readonly roles: RolesConfig;
   readonly redLine: RedLinePolicy;
   readonly modelAliases: Readonly<Record<string, string>>;
   readonly cliDefaultModels: Readonly<Record<string, string>>;
+  readonly execution?: ExecutionConfig;
 }
 
 export interface RepoConfigOverride {
@@ -89,6 +100,7 @@ export interface RepoConfigOverride {
   readonly redLine?: RedLinePolicyOverride;
   readonly modelAliases?: Readonly<Record<string, string>>;
   readonly cliDefaultModels?: Readonly<Record<string, string>>;
+  readonly execution?: ExecutionConfig;
 }
 
 export interface DetectedCli {
@@ -167,6 +179,35 @@ export interface IdempotentWriteResult {
   readonly path: string;
   readonly changed: boolean;
   readonly content: string;
+}
+
+export const SUPPORTED_HOSTS = [
+  "claude-code",
+  "cursor",
+  "agent-skills",
+] as const;
+
+export type SupportedHost = (typeof SUPPORTED_HOSTS)[number];
+
+export type HostArtifactFormat = "markdown" | "mdc" | "json";
+
+export interface HostAdapterFile {
+  readonly host: SupportedHost;
+  readonly relativePath: string;
+  readonly format: HostArtifactFormat;
+  readonly content: string;
+}
+
+export interface SyncedHostFile extends IdempotentWriteResult {
+  readonly host: SupportedHost;
+  readonly relativePath: string;
+  readonly format: HostArtifactFormat;
+}
+
+export interface SyncHostAdaptersResult {
+  readonly hosts: readonly SupportedHost[];
+  readonly changed: boolean;
+  readonly files: readonly SyncedHostFile[];
 }
 
 export type PlaybookKind =

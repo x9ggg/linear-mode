@@ -13,12 +13,14 @@ import {
   inferVendorForCliOrModel,
 } from "../adapters/cli-probe.ts";
 import {
+  HostSyncValidationError,
+  serializeCanonicalJson,
   syncHostAdapters,
-  type SyncHostAdaptersResult,
 } from "../adapters/host-sync.ts";
 import type {
   AfkArgs,
   DetectedCli,
+  ExecutionConfig,
   IdempotentWriteResult,
   LinearModeConfig,
   MergeConfigResult,
@@ -34,13 +36,17 @@ import type {
   RedLinePolicyOverride,
   RedLineRelaxationViolation,
   RepoConfigOverride,
+  ResolvedExecutionConfig,
   RoleName,
   RolesConfig,
   RoleTierPair,
   SetupWarning,
   SingleRoleName,
+  SyncHostAdaptersResult,
   ValidationIssue,
 } from "../domain/types.ts";
+
+export { serializeCanonicalJson };
 
 const SINGLE_ROLES: readonly SingleRoleName[] = [
   "Coordinator",
@@ -50,14 +56,14 @@ const SINGLE_ROLES: readonly SingleRoleName[] = [
 
 const PANEL_ROLES: readonly PanelRoleName[] = ["Reviewer", "Verifier"];
 
-const REASONING_BUDGETS = new Set<string>([
-  "none",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "auto",
-  "inherit-parent",
+const REASONING_BUDGET_MAP: ReadonlyMap<string, ReasoningBudget> = new Map([
+  ["none", "none"],
+  ["low", "low"],
+  ["medium", "medium"],
+  ["high", "high"],
+  ["xhigh", "xhigh"],
+  ["auto", "auto"],
+  ["inherit-parent", "inherit-parent"],
 ]);
 
 const RED_LINE_CATEGORIES: readonly RedLineCategory[] = [
@@ -88,6 +94,40 @@ export const DEFAULT_RED_LINE_POLICY: RedLinePolicy = {
   customRules: {},
   blockWorkflowChanges: true,
 };
+
+export const DEFAULT_EXECUTION_CONFIG: ResolvedExecutionConfig = {
+  maxParallelTickets: 1,
+  serializeVerification: false,
+};
+
+export function resolveExecutionConfig(
+  execution?: ExecutionConfig,
+): ResolvedExecutionConfig {
+  return {
+    maxParallelTickets:
+      execution?.maxParallelTickets ??
+      DEFAULT_EXECUTION_CONFIG.maxParallelTickets,
+    serializeVerification:
+      execution?.serializeVerification ??
+      DEFAULT_EXECUTION_CONFIG.serializeVerification,
+  };
+}
+
+export function mergeExecutionConfig(
+  globalExecution: ExecutionConfig | undefined,
+  overrideExecution: ExecutionConfig | undefined,
+): ExecutionConfig | undefined {
+  if (globalExecution === undefined) {
+    return overrideExecution;
+  }
+  if (overrideExecution === undefined) {
+    return globalExecution;
+  }
+  return {
+    ...globalExecution,
+    ...overrideExecution,
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -167,13 +207,81 @@ function parseStringMap(
   return result;
 }
 
+function parseBooleanField(
+  value: unknown,
+  path: string,
+  errors: ValidationIssue[],
+): boolean | undefined {
+  if (typeof value !== "boolean") {
+    errors.push({ path, message: "must be a boolean" });
+    return undefined;
+  }
+  return value;
+}
+
+function parsePositiveSafeIntField(
+  value: unknown,
+  path: string,
+  errors: ValidationIssue[],
+): number | undefined {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    errors.push({ path, message: "must be a positive safe integer" });
+    return undefined;
+  }
+  return value;
+}
+
+function parseExecutionConfig(
+  input: unknown,
+  errors: ValidationIssue[],
+): ExecutionConfig | undefined {
+  if (input === undefined) {
+    return undefined;
+  }
+  if (!isRecord(input)) {
+    errors.push({
+      path: "execution",
+      message: "must be an ExecutionConfig object",
+    });
+    return undefined;
+  }
+  const out: {
+    maxParallelTickets?: number;
+    serializeVerification?: boolean;
+  } = {};
+  if (input.maxParallelTickets !== undefined) {
+    const maxParallelTickets = parsePositiveSafeIntField(
+      input.maxParallelTickets,
+      "execution.maxParallelTickets",
+      errors,
+    );
+    if (maxParallelTickets !== undefined) {
+      out.maxParallelTickets = maxParallelTickets;
+    }
+  }
+  if (input.serializeVerification !== undefined) {
+    const serializeVerification = parseBooleanField(
+      input.serializeVerification,
+      "execution.serializeVerification",
+      errors,
+    );
+    if (serializeVerification !== undefined) {
+      out.serializeVerification = serializeVerification;
+    }
+  }
+  return out;
+}
+
 function parseReasoningBudget(
   value: unknown,
   path: string,
   errors: ValidationIssue[],
 ): ReasoningBudget | undefined {
-  if (typeof value === "string" && REASONING_BUDGETS.has(value)) {
-    return value as ReasoningBudget;
+  if (typeof value === "string") {
+    const matched = REASONING_BUDGET_MAP.get(value);
+    if (matched !== undefined) {
+      return matched;
+    }
   }
   errors.push({ path, message: "must be a valid reasoning budget" });
   return undefined;
@@ -205,6 +313,32 @@ function parseAfkArgs(
   return undefined;
 }
 
+function assembleModelTier(
+  cli: string | undefined,
+  model: string | undefined,
+  reasoningBudget: ReasoningBudget | undefined,
+  afkArgs: AfkArgs | undefined,
+  vendor: string | undefined,
+  quotaPool: string | undefined,
+): ModelTierConfig | undefined {
+  if (
+    cli === undefined ||
+    model === undefined ||
+    reasoningBudget === undefined ||
+    afkArgs === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    cli,
+    model,
+    reasoningBudget,
+    afkArgs,
+    ...(vendor !== undefined ? { vendor } : {}),
+    ...(quotaPool !== undefined ? { quotaPool } : {}),
+  };
+}
+
 function parseModelTier(
   input: unknown,
   path: string,
@@ -229,25 +363,15 @@ function parseModelTier(
     `${path}.quotaPool`,
     errors,
   );
-  if (errors.length !== startErrors) {
-    return undefined;
-  }
-  const tier: {
-    cli: string;
-    model: string;
-    reasoningBudget: ReasoningBudget;
-    afkArgs: AfkArgs;
-    vendor?: string;
-    quotaPool?: string;
-  } = {
-    cli: cli!,
-    model: model!,
-    reasoningBudget: reasoningBudget!,
-    afkArgs: afkArgs!,
-  };
-  if (vendor !== undefined) tier.vendor = vendor;
-  if (quotaPool !== undefined) tier.quotaPool = quotaPool;
-  return tier;
+  const tier = assembleModelTier(
+    cli,
+    model,
+    reasoningBudget,
+    afkArgs,
+    vendor,
+    quotaPool,
+  );
+  return errors.length === startErrors ? tier : undefined;
 }
 
 function parseRoleTierPair(
@@ -265,10 +389,14 @@ function parseRoleTierPair(
   const startErrors = errors.length;
   const primary = parseModelTier(input.primary, `${path}.primary`, errors);
   const secondary = parseModelTier(input.secondary, `${path}.secondary`, errors);
-  if (errors.length !== startErrors) {
+  if (
+    errors.length !== startErrors ||
+    primary === undefined ||
+    secondary === undefined
+  ) {
     return undefined;
   }
-  return { primary: primary!, secondary: secondary! };
+  return { primary, secondary };
 }
 
 function parseSinglePanelSeat(
@@ -294,11 +422,15 @@ function parseSinglePanelSeat(
     });
   }
   const pair = parseRoleTierPair(rawSeat, seatPath, errors);
-  if (errors.length !== startErrors) {
+  if (
+    errors.length !== startErrors ||
+    seatId === undefined ||
+    pair === undefined
+  ) {
     return undefined;
   }
-  seenIds.add(seatId!);
-  return { seatId: seatId!, primary: pair!.primary, secondary: pair!.secondary };
+  seenIds.add(seatId);
+  return { seatId, primary: pair.primary, secondary: pair.secondary };
 }
 
 function parsePanelSeats(
@@ -319,6 +451,25 @@ function parsePanelSeats(
     }
   }
   return seats;
+}
+
+function assembleRolesConfig(
+  Coordinator: RoleTierPair | undefined,
+  Researcher: RoleTierPair | undefined,
+  Implementer: RoleTierPair | undefined,
+  Reviewer: readonly PanelSeatConfig[] | undefined,
+  Verifier: readonly PanelSeatConfig[] | undefined,
+): RolesConfig | undefined {
+  if (
+    Coordinator === undefined ||
+    Researcher === undefined ||
+    Implementer === undefined ||
+    Reviewer === undefined ||
+    Verifier === undefined
+  ) {
+    return undefined;
+  }
+  return { Coordinator, Researcher, Implementer, Reviewer, Verifier };
 }
 
 function parseRolesConfig(
@@ -350,16 +501,14 @@ function parseRolesConfig(
   );
   const Reviewer = parsePanelSeats(input.Reviewer, "roles.Reviewer", errors);
   const Verifier = parsePanelSeats(input.Verifier, "roles.Verifier", errors);
-  if (errors.length !== startErrors) {
-    return undefined;
-  }
-  return {
-    Coordinator: Coordinator!,
-    Researcher: Researcher!,
-    Implementer: Implementer!,
-    Reviewer: Reviewer!,
-    Verifier: Verifier!,
-  };
+  const roles = assembleRolesConfig(
+    Coordinator,
+    Researcher,
+    Implementer,
+    Reviewer,
+    Verifier,
+  );
+  return errors.length === startErrors ? roles : undefined;
 }
 
 function parseEnforcementEntries(
@@ -394,6 +543,32 @@ function parseEnforcementEntries(
   return out;
 }
 
+function extractCompleteCategoryRules(
+  parsed: Readonly<Record<string, RedLineEnforcement>>,
+): Record<RedLineCategory, RedLineEnforcement> | undefined {
+  const auth = parsed.auth_permissions_secrets;
+  const migration = parsed.destructive_db_migration;
+  const deploy = parsed.production_deploy_pipeline;
+  const externalApi = parsed.breaking_external_api;
+  const paidDep = parsed.new_paid_dependency;
+  if (
+    auth === undefined ||
+    migration === undefined ||
+    deploy === undefined ||
+    externalApi === undefined ||
+    paidDep === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    auth_permissions_secrets: auth,
+    destructive_db_migration: migration,
+    production_deploy_pipeline: deploy,
+    breaking_external_api: externalApi,
+    new_paid_dependency: paidDep,
+  };
+}
+
 function parseRequiredCategoryRules(
   input: unknown,
   errors: ValidationIssue[],
@@ -415,7 +590,7 @@ function parseRequiredCategoryRules(
       });
     }
   }
-  return parsed as Record<RedLineCategory, RedLineEnforcement>;
+  return extractCompleteCategoryRules(parsed);
 }
 
 function parseRedLinePolicy(
@@ -438,20 +613,25 @@ function parseRedLinePolicy(
     input.customRules === undefined
       ? {}
       : parseEnforcementEntries(input.customRules, "redLine.customRules", errors);
-  if (typeof input.blockWorkflowChanges !== "boolean") {
-    errors.push({
-      path: "redLine.blockWorkflowChanges",
-      message: "must be a boolean",
-    });
-  }
-  if (errors.length !== startErrors) {
+  const blockWorkflowChanges = parseBooleanField(
+    input.blockWorkflowChanges,
+    "redLine.blockWorkflowChanges",
+    errors,
+  );
+  if (
+    errors.length !== startErrors ||
+    categoryRules === undefined ||
+    absoluteProtectedPaths === undefined ||
+    customRules === undefined ||
+    blockWorkflowChanges === undefined
+  ) {
     return undefined;
   }
   return {
-    categoryRules: categoryRules!,
-    absoluteProtectedPaths: absoluteProtectedPaths!,
-    customRules: customRules!,
-    blockWorkflowChanges: input.blockWorkflowChanges as boolean,
+    categoryRules,
+    absoluteProtectedPaths,
+    customRules,
+    blockWorkflowChanges,
   };
 }
 
@@ -474,18 +654,20 @@ export function parseConfig(input: unknown): ParseResult<LinearModeConfig> {
     "cliDefaultModels",
     errors,
   );
+  const execution = parseExecutionConfig(input.execution, errors);
 
-  if (errors.length !== 0) {
+  if (errors.length !== 0 || roles === undefined || redLine === undefined) {
     return { ok: false, errors };
   }
   return {
     ok: true,
     value: {
       schemaVersion: 1,
-      roles: roles!,
-      redLine: redLine!,
+      roles,
+      redLine,
       modelAliases,
       cliDefaultModels,
+      ...(execution !== undefined ? { execution } : {}),
     },
   };
 }
@@ -551,6 +733,19 @@ function assignOverridePaths(
   }
 }
 
+function extractPartialCategoryRules(
+  parsed: Readonly<Record<string, RedLineEnforcement>>,
+): Partial<Record<RedLineCategory, RedLineEnforcement>> {
+  const result: Partial<Record<RedLineCategory, RedLineEnforcement>> = {};
+  for (const category of RED_LINE_CATEGORIES) {
+    const value = parsed[category];
+    if (value !== undefined) {
+      result[category] = value;
+    }
+  }
+  return result;
+}
+
 function assignOverrideRules(
   input: Record<string, unknown>,
   out: MutableRedLineOverride,
@@ -564,9 +759,7 @@ function assignOverrideRules(
       ALLOWED_RED_LINE_CATEGORIES,
     );
     if (parsed !== undefined) {
-      out.categoryRules = parsed as Partial<
-        Record<RedLineCategory, RedLineEnforcement>
-      >;
+      out.categoryRules = extractPartialCategoryRules(parsed);
     }
   }
   if (input.customRules !== undefined) {
@@ -597,13 +790,13 @@ function parseRedLineOverride(
   assignOverrideRules(input, out, errors);
   assignOverridePaths(input, out, errors);
   if (input.blockWorkflowChanges !== undefined) {
-    if (typeof input.blockWorkflowChanges === "boolean") {
-      out.blockWorkflowChanges = input.blockWorkflowChanges;
-    } else {
-      errors.push({
-        path: "redLine.blockWorkflowChanges",
-        message: "must be a boolean",
-      });
+    const blockWorkflowChanges = parseBooleanField(
+      input.blockWorkflowChanges,
+      "redLine.blockWorkflowChanges",
+      errors,
+    );
+    if (blockWorkflowChanges !== undefined) {
+      out.blockWorkflowChanges = blockWorkflowChanges;
     }
   }
   return out;
@@ -622,6 +815,7 @@ export function parseRepoOverride(input: unknown): ParseResult<RepoConfigOverrid
     redLine?: RedLinePolicyOverride;
     modelAliases?: Readonly<Record<string, string>>;
     cliDefaultModels?: Readonly<Record<string, string>>;
+    execution?: ExecutionConfig;
   } = {};
   const roles = parsePartialRoles(input.roles, errors);
   if (roles !== undefined) out.roles = roles;
@@ -637,6 +831,8 @@ export function parseRepoOverride(input: unknown): ParseResult<RepoConfigOverrid
       errors,
     );
   }
+  const execution = parseExecutionConfig(input.execution, errors);
+  if (execution !== undefined) out.execution = execution;
   if (errors.length > 0) {
     return { ok: false, errors };
   }
@@ -1130,6 +1326,11 @@ export function mergeConfigs(
     };
   }
 
+  const execution = mergeExecutionConfig(
+    globalConfig.execution,
+    repoOverride.execution,
+  );
+
   const merged: LinearModeConfig = {
     schemaVersion: 1,
     roles: {
@@ -1145,6 +1346,7 @@ export function mergeConfigs(
       ...globalConfig.cliDefaultModels,
       ...repoOverride.cliDefaultModels,
     },
+    ...(execution !== undefined ? { execution } : {}),
   };
 
   const warnings = evaluateConfigWarnings(merged, context);
@@ -1189,7 +1391,12 @@ function selectSecondaryCli(
 export function buildDefaultConfigFromClis(
   detectedClis: readonly DetectedCli[],
 ): LinearModeConfig {
-  const primaryCli = detectedClis[0]!;
+  const primaryCli = detectedClis[0];
+  if (primaryCli === undefined) {
+    throw new Error(
+      "buildDefaultConfigFromClis requires at least one detected Agent CLI.",
+    );
+  }
   const secondaryCli = selectSecondaryCli(detectedClis, primaryCli);
 
   const pair = (budget: ReasoningBudget): RoleTierPair => ({
@@ -1232,27 +1439,6 @@ export function buildDefaultConfigFromClis(
     modelAliases: {},
     cliDefaultModels: {},
   };
-}
-
-function canonicalizeJsonValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeJsonValue(item));
-  }
-  if (isRecord(value)) {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const entry = value[key];
-      if (entry !== undefined) {
-        sorted[key] = canonicalizeJsonValue(entry);
-      }
-    }
-    return sorted;
-  }
-  return value;
-}
-
-export function serializeCanonicalJson(value: unknown): string {
-  return `${JSON.stringify(canonicalizeJsonValue(value), null, 2)}\n`;
 }
 
 export function saveConfigIdempotent(
@@ -1325,6 +1511,12 @@ export type RunSetupResult =
       readonly requiresStartupGateConfirmation: true;
       readonly message: string;
       readonly violations: readonly RedLineRelaxationViolation[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "host_sync_io_error";
+      readonly message: string;
+      readonly errorCode?: string;
     };
 
 function resolveGlobalConfig(
@@ -1420,6 +1612,33 @@ function persistSetupFiles(
   return writes;
 }
 
+function extractErrnoCode(error: unknown): string | undefined {
+  if (!isRecord(error)) {
+    return undefined;
+  }
+  return typeof error.code === "string" && error.code.trim() !== ""
+    ? error.code
+    : undefined;
+}
+
+function classifyHostSyncFailure(error: unknown): RunSetupResult {
+  if (error instanceof HostSyncValidationError) {
+    return {
+      ok: false,
+      reason: "validation_failed",
+      errors: [{ path: "targetHosts", message: error.message }],
+    };
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  const errorCode = extractErrnoCode(error);
+  return {
+    ok: false,
+    reason: "host_sync_io_error",
+    message: `Host adapter sync failed due to I/O error: ${message}`,
+    ...(errorCode !== undefined ? { errorCode } : {}),
+  };
+}
+
 function syncTargetHostsForSetup(
   config: LinearModeConfig,
   options: RunSetupOptions,
@@ -1454,15 +1673,7 @@ function syncTargetHostsForSetup(
       }),
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false,
-      result: {
-        ok: false,
-        reason: "validation_failed",
-        errors: [{ path: "targetHosts", message }],
-      },
-    };
+    return { ok: false, result: classifyHostSyncFailure(error) };
   }
 }
 
