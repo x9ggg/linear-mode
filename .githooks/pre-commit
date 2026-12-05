@@ -1,6 +1,9 @@
 #!/usr/bin/env sh
 set -eu
 
+# Clear Git hook environment variables so temp-repo tests never target the outer repo's .git dir or index.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+
 if [ "${LINEAR_MODE_FAST_HOOK:-0}" = "1" ]; then
   echo "[pre-commit] LINEAR_MODE_FAST_HOOK=1 -> running npm run check:fast"
   exec npm run check:fast

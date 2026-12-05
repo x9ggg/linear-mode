@@ -1,0 +1,104 @@
+{
+  "schemaVersion": "herdr-0.9.5-patmat-0.1.0",
+  "patmatHelpRequiredFlags": [
+    "--full-name",
+    "--name",
+    "--role",
+    "--cwd",
+    "--force"
+  ],
+  "herdrAgentWaitRequiredFlags": [
+    "--until",
+    "--timeout"
+  ],
+  "herdrAgentWaitStates": [
+    "idle",
+    "working",
+    "blocked",
+    "done",
+    "unknown"
+  ],
+  "sampleRosterEntry": {
+    "agent": "agy",
+    "agent_status": "idle",
+    "cwd": "/workspace/linear-mode",
+    "focused": false,
+    "foreground_cwd": "/workspace/linear-mode",
+    "name": "probe-contract",
+    "pane_id": "w8:p14",
+    "revision": 1,
+    "state_change_seq": 1029,
+    "tab_id": "w8:t14",
+    "terminal_id": "term_contract_probe",
+    "tokens": {
+      "name": "probe-contract",
+      "parent": "w8:p1",
+      "role": "preflight-probe",
+      "short": "probe-contract"
+    },
+    "workspace_id": "w8"
+  },
+  "sampleAgentWaitWorking": {
+    "id": "cli:agent:wait",
+    "result": {
+      "agent": {
+        "agent": "agy",
+        "agent_status": "working",
+        "cwd": "/workspace/linear-mode",
+        "focused": false,
+        "foreground_cwd": "/workspace/linear-mode",
+        "interactive_ready": true,
+        "name": "probe-contract",
+        "pane_id": "w8:p14",
+        "revision": 1,
+        "state_change_seq": 1029,
+        "tab_id": "w8:t14",
+        "terminal_id": "term_contract_probe",
+        "tokens": {
+          "name": "probe-contract",
+          "parent": "w8:p1",
+          "role": "preflight-probe",
+          "short": "probe-contract"
+        },
+        "workspace_id": "w8"
+      },
+      "type": "agent_info"
+    }
+  },
+  "sampleAgentWaitIdle": {
+    "id": "cli:agent:wait",
+    "result": {
+      "agent": {
+        "agent": "agy",
+        "agent_status": "idle",
+        "name": "probe-contract",
+        "pane_id": "w8:p14",
+        "tokens": {
+          "name": "probe-contract",
+          "role": "preflight-probe",
+          "short": "probe-contract"
+        }
+      },
+      "type": "agent_info"
+    }
+  },
+  "sampleAgentWaitBlocked": {
+    "id": "cli:agent:wait",
+    "result": {
+      "agent": {
+        "agent": "agy",
+        "agent_status": "blocked",
+        "launch_pending": true,
+        "name": "probe-contract",
+        "pane_id": "w8:p13",
+        "tokens": {
+          "name": "probe-contract",
+          "role": "preflight-probe",
+          "short": "probe-contract"
+        }
+      },
+      "type": "agent_info"
+    }
+  },
+  "sampleDismissStillWorkingError": "patmat: probe-contract is still working. Wait for it to stop before dismissing, or add --force if you mean to abort it."
+}

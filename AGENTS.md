@@ -15,5 +15,5 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/ag
 ## Engineering & runtime
 
 - **Code review**: Read `CODING_STANDARDS.md` when reviewing code (engineering judgement calls beyond automated gates).
-- **Quality gates**: Run `npm run check:fast` while iterating and `npm run check` before committing.
-- **Herdr/`patmat` runtime**: Read `docs/herdr-patmat-runtime.md` when changing Herdr/`patmat` live adapters or the smoke harness.
+- **Quality gates**: Wire `.githooks` once per clone via `npm run install-hooks`; iterate with `npm run check:fast` + affected tests (`node --test tests/<file>.test.ts`), and run `npm run check` before committing.
+- **Herdr/`patmat` runtime**: Read `docs/herdr-patmat-runtime.md` when changing or reviewing Herdr/`patmat` live adapters or the smoke harness; verify live adapter changes with `npm run check:live-contract` and `--live-patmat-cli`.

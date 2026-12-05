@@ -25,7 +25,7 @@ Wire async polling parameters (such as `pollIntervalMs`) to a real default timer
 
 ## Behavioral testing
 
-Verify public contracts and runtime behavior at module seams using real fixtures and concurrency setups. Keep public option interfaces free of test-only lifecycle hooks when real fixtures or concurrency work, and assert observable outputs rather than internal structures or raw source text.
+Verify public contracts and runtime behavior at module seams using real fixtures and concurrency setups. Keep public option interfaces free of test-only lifecycle hooks when real fixtures or concurrency work, and assert observable outputs rather than internal structures or raw source text. When reviewing live adapter changes (`src/adapters/live/*`), verify mocked CLI flags and JSON payloads match captured runtime schemas in [docs/herdr-patmat-runtime.md](./docs/herdr-patmat-runtime.md) and `tests/fixtures/herdr-patmat-contract.json` rather than simplified synthetic shapes.
 
 ## Runtime baseline & vocabulary
 

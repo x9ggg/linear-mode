@@ -12,16 +12,19 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.ts",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=\"src/**/*.ts\" --test-coverage-include=\"scripts/**/*.ts\" --test-coverage-lines=90 --test-coverage-branches=85 --test-coverage-functions=90 tests/*.test.ts",
     "coverage": "mkdir -p coverage && node --test --experimental-test-coverage --test-reporter=lcov tests/*.test.ts > coverage/lcov.info",
     "static-check": "node scripts/static-check.ts",
     "typecheck": "node scripts/typecheck.ts",
-    "crap": "crapper --threshold 10 --coverage-command \"mkdir -p coverage && node --test --experimental-test-coverage --test-reporter=lcov tests/*.test.ts > coverage/lcov.info\" src scripts",
-    "crap:existing": "crapper --threshold 10 --use-existing-coverage src scripts",
-    "crap:fast": "crapper --threshold 10 --changed --use-existing-coverage src scripts",
+    "crap": "node scripts/run-crap.ts",
+    "crap:existing": "node scripts/run-crap.ts --existing",
+    "crap:fast": "node scripts/run-crap.ts --fast",
     "dry": "dryer --threshold 0.8 src scripts",
+    "dry:tests": "dryer --threshold 0.85 --min-lines 25 tests/*.test.ts",
+    "check:live-contract": "node scripts/check-live-contract.ts",
     "mutate": "mutator --use-existing-coverage --test-command \"node --test tests/*.test.ts\" src",
     "check:fast": "npm run static-check && npm run typecheck && npm run dry",
-    "check": "npm run static-check && npm run typecheck && npm run dry && npm run crap",
+    "check": "npm run static-check && npm run typecheck && npm run dry:tests && npm run dry && npm run crap",
     "install-hooks": "node scripts/install-hooks.ts"
   }
 }

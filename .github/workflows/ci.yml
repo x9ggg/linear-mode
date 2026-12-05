@@ -38,5 +38,5 @@ jobs:
       - name: Run strict typecheck
         run: npm run typecheck
 
-      - name: Run test suite
-        run: npm test
+      - name: Run test suite with coverage thresholds
+        run: npm run test:coverage

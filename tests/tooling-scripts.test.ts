@@ -16,9 +16,23 @@ import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  CONTRACT_FIXTURE_PATH,
+  createDefaultContractRunner,
+  loadHerdrPatmatContract,
+  runLiveContractCheck,
+  validateHerdrWaitHelpContract,
+  validatePatmatHelpContract,
+  validatePatmatWhoContract,
+} from "../scripts/check-live-contract.ts";
+import {
   DEFAULT_HOOKS_PATH,
   installGitHooks,
 } from "../scripts/install-hooks.ts";
+import {
+  buildCrapperArgs,
+  parseRunCrapArgs,
+  summarizeCrapOutput,
+} from "../scripts/run-crap.ts";
 import {
   buildTscArgs,
   findDiscoverableTypeRoots,
@@ -26,6 +40,7 @@ import {
   resolveTypecheckToolchain,
   runTypecheck,
 } from "../scripts/typecheck.ts";
+import { createHerdrPatmatPreflightTransport } from "../src/adapters/live-cli.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TYPECHECK_SCRIPT = join(REPO_ROOT, "scripts", "typecheck.ts");
@@ -677,7 +692,7 @@ describe(".githooks/pre-commit executable mode and fast/full branches", () => {
       join(fakeBinDir, "npm"),
       [
         "#!/usr/bin/env sh",
-        `printf "%s\\n" "$*" >> "${logPath}"`,
+        `printf "%s|GIT_DIR=%s|GIT_INDEX_FILE=%s\\n" "$*" "\${GIT_DIR:-}" "\${GIT_INDEX_FILE:-}" >> "${logPath}"`,
         'exit "${FAKE_NPM_EXIT:-0}"',
         "",
       ].join("\n"),
@@ -685,6 +700,8 @@ describe(".githooks/pre-commit executable mode and fast/full branches", () => {
 
     const baseEnv = {
       PATH: `${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      GIT_DIR: "/outer/repo/.git",
+      GIT_INDEX_FILE: "/outer/repo/.git/index",
     };
 
     const fullRes = spawnSync(PRE_COMMIT_HOOK, [], {
@@ -710,9 +727,9 @@ describe(".githooks/pre-commit executable mode and fast/full branches", () => {
 
     const invocations = readFileSync(logPath, "utf8").trim().split("\n");
     assert.deepEqual(invocations, [
-      "run check",
-      "run check:fast",
-      "run check",
+      "run check|GIT_DIR=|GIT_INDEX_FILE=",
+      "run check:fast|GIT_DIR=|GIT_INDEX_FILE=",
+      "run check|GIT_DIR=|GIT_INDEX_FILE=",
     ]);
   });
 });
@@ -885,8 +902,11 @@ describe("package.json and .github/workflows/ci.yml contract", () => {
       "install-hooks",
       "check:fast",
       "check",
+      "check:live-contract",
       "test",
+      "test:coverage",
       "dry",
+      "dry:tests",
       "crap",
     ];
     for (const name of requiredScripts) {
@@ -898,7 +918,13 @@ describe("package.json and .github/workflows/ci.yml contract", () => {
       assert.ok((scripts[name] ?? "").trim().length > 0);
     }
 
-    for (const scriptName of ["static-check", "typecheck", "install-hooks"]) {
+    for (const scriptName of [
+      "static-check",
+      "typecheck",
+      "install-hooks",
+      "check:live-contract",
+      "crap",
+    ]) {
       const cmd = scripts[scriptName] ?? "";
       const targets = extractNodeScriptPaths(cmd);
       assert.ok(
@@ -964,6 +990,262 @@ describe("package.json and .github/workflows/ci.yml contract", () => {
 
     assert.equal(invokedNpmScripts.has("static-check"), true);
     assert.equal(invokedNpmScripts.has("typecheck"), true);
-    assert.equal(runsNpmTest || invokedNpmScripts.has("test"), true);
+    assert.equal(
+      runsNpmTest ||
+        invokedNpmScripts.has("test") ||
+        invokedNpmScripts.has("test:coverage"),
+      true,
+    );
+  });
+});
+
+describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixture", () => {
+  it("loads the captured contract fixture and validates patmat help, herdr agent wait --help, and patmat who --json shapes", () => {
+    const fixturePath = join(REPO_ROOT, CONTRACT_FIXTURE_PATH);
+    assert.equal(statSync(fixturePath).isFile(), true);
+    const contract = loadHerdrPatmatContract(fixturePath);
+    assert.equal(contract.schemaVersion, "herdr-0.9.5-patmat-0.1.0");
+    assert.ok(contract.patmatHelpRequiredFlags.includes("--full-name"));
+    assert.ok(contract.patmatHelpRequiredFlags.includes("--force"));
+
+    const validHelp =
+      "patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT]\npatmat dismiss <full name> [--force]\n";
+    assert.deepEqual(validatePatmatHelpContract(validHelp, contract), []);
+    assert.equal(
+      validatePatmatHelpContract("patmat spawn --name N", contract).length,
+      4,
+    );
+
+    const validWaitHelp =
+      "--until <STATUS> [possible values: idle, working, blocked, done, unknown]\n--timeout <MS>\n";
+    assert.deepEqual(validateHerdrWaitHelpContract(validWaitHelp, contract), []);
+    assert.equal(validateHerdrWaitHelpContract("--timeout", contract).length, 6);
+
+    const rawFixture: unknown = JSON.parse(readFileSync(fixturePath, "utf8"));
+    assert.equal(isRecord(rawFixture), true);
+    if (!isRecord(rawFixture)) return;
+    assert.deepEqual(
+      validatePatmatWhoContract(JSON.stringify([rawFixture.sampleRosterEntry])),
+      [],
+    );
+    assert.equal(validatePatmatWhoContract("not-json").length, 1);
+    assert.equal(validatePatmatWhoContract("{}").length, 1);
+    assert.equal(validatePatmatWhoContract("[123]").length, 1);
+    assert.equal(
+      validatePatmatWhoContract(
+        JSON.stringify([{ pane_id: 1, agent_status: 2, tokens: "bad" }]),
+      ).length,
+      3,
+    );
+
+    const tempDir = createTempDir("linear-mode-contract-bad-");
+    const badPath = join(tempDir, "bad.json");
+    writeFileSync(badPath, JSON.stringify({ schemaVersion: 123 }), "utf8");
+    assert.throws(() => loadHerdrPatmatContract(badPath));
+    writeFileSync(
+      badPath,
+      JSON.stringify({ schemaVersion: "1", patmatHelpRequiredFlags: [1] }),
+      "utf8",
+    );
+    assert.throws(() => loadHerdrPatmatContract(badPath));
+  });
+
+  it("handles pass, skip-when-unavailable, fail-closed --require-live, and real fixture round-trip against createHerdrPatmatPreflightTransport", async () => {
+    const contract = loadHerdrPatmatContract();
+    const okRun = runLiveContractCheck({
+      contract,
+      requireLive: true,
+      runner: (cmd, args) => {
+        if (cmd === "patmat" && args[0] === "help") {
+          return {
+            ok: true,
+            stdout: "--name --full-name --role --cwd --force",
+            stderr: "",
+          };
+        }
+        if (cmd === "herdr" && args[0] === "agent") {
+          return {
+            ok: true,
+            stdout: "--until --timeout idle working blocked done unknown",
+            stderr: "",
+          };
+        }
+        return { ok: true, stdout: "[]", stderr: "" };
+      },
+    });
+    assert.equal(okRun.ok, true);
+    assert.equal(okRun.skipped, false);
+    assert.equal(okRun.exitCode, 0);
+
+    const skippedRun = runLiveContractCheck({
+      contract,
+      requireLive: false,
+      runner: () => ({
+        ok: false,
+        stdout: "",
+        stderr: "operation not permitted",
+        errorCode: "EPERM",
+      }),
+    });
+    assert.equal(skippedRun.ok, true);
+    assert.equal(skippedRun.skipped, true);
+
+    const strictFail = runLiveContractCheck({
+      contract,
+      requireLive: true,
+      runner: () => ({ ok: false, stdout: "", stderr: "socket unavailable" }),
+    });
+    assert.equal(strictFail.ok, false);
+    assert.equal(strictFail.exitCode, 1);
+    assert.equal(strictFail.violations.length, 3);
+
+    const defaultRunner = createDefaultContractRunner();
+    const nodeOk = defaultRunner(process.execPath, [
+      "-e",
+      "process.stdout.write('ok')",
+    ]);
+    assert.equal(nodeOk.ok, true);
+    assert.equal(nodeOk.stdout, "ok");
+    const missingBin = defaultRunner(
+      join(createTempDir("linear-mode-missing-bin-"), "does-not-exist"),
+      [],
+    );
+    assert.equal(missingBin.ok, false);
+    assert.equal(missingBin.errorCode, "ENOENT");
+
+    const rawFixture: unknown = JSON.parse(
+      readFileSync(join(REPO_ROOT, CONTRACT_FIXTURE_PATH), "utf8"),
+    );
+    assert.equal(isRecord(rawFixture), true);
+    if (!isRecord(rawFixture)) return;
+    let whoCalls = 0;
+    let waitCalls = 0;
+    const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "status") {
+        return { ok: true, exitCode: 0, stdout: "running\n", stderr: "", timedOut: false };
+      }
+      if (cmd === "patmat" && args[0] === "who") {
+        whoCalls += 1;
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: whoCalls === 1 ? "[]" : JSON.stringify([rawFixture.sampleRosterEntry]),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (cmd === "patmat" && args[0] === "spawn") {
+        assert.ok(args.includes("--full-name"));
+        return { ok: true, exitCode: 0, stdout: "Started sub-agent probe-contract\n", stderr: "", timedOut: false };
+      }
+      if (cmd === "patmat" && args[0] === "ask") {
+        return { ok: true, exitCode: 0, stdout: "Delivered ask\n", stderr: "", timedOut: false };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+        waitCalls += 1;
+        const payload =
+          waitCalls === 1
+            ? rawFixture.sampleAgentWaitWorking
+            : rawFixture.sampleAgentWaitIdle;
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: JSON.stringify(payload),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+        return { ok: true, exitCode: 0, stdout: "PONG:probe-contract\n", stderr: "", timedOut: false };
+      }
+      if (cmd === "patmat" && args[0] === "dismiss") {
+        if (!args.includes("--force")) {
+          return {
+            ok: false,
+            exitCode: 1,
+            stdout: "",
+            stderr: String(rawFixture.sampleDismissStillWorkingError),
+            timedOut: false,
+          };
+        }
+        return { ok: true, exitCode: 0, stdout: "Closed\n", stderr: "", timedOut: false };
+      }
+      return { ok: false, exitCode: 1, stdout: "", stderr: "unexpected", timedOut: false };
+    });
+
+    const spawned = await transport.spawnProbe({
+      probeId: "probe-contract",
+      cli: "agy",
+      model: "auto",
+      afkArgs: [],
+      cwd: "/workspace/linear-mode",
+    });
+    assert.equal(spawned.ok, true);
+    if (!spawned.ok) return;
+    assert.equal(spawned.handle.paneId, "w8:p14");
+    await transport.sendProbePing(spawned.handle, "PONG:probe-contract");
+    const ack = await transport.waitForAck(spawned.handle, 500);
+    assert.equal(ack.acked, true);
+    assert.equal(ack.state, "working");
+    const reply = await transport.waitForReply(spawned.handle, 500);
+    assert.equal(reply.state, "idle");
+    assert.equal(reply.reply, "PONG:probe-contract");
+    await transport.cleanupProbe(spawned.handle);
+  });
+});
+
+describe("scripts/run-crap.ts argument building and concise output summary", () => {
+  it("parses --fast, --existing, and --full flags and summarizes large CRAP tables", () => {
+    assert.deepEqual(parseRunCrapArgs([]), {
+      mode: "full_coverage",
+      fullOutput: false,
+      topRows: 15,
+    });
+    assert.deepEqual(parseRunCrapArgs(["--fast", "--full"]), {
+      mode: "fast_changed",
+      fullOutput: true,
+      topRows: 15,
+    });
+    assert.equal(parseRunCrapArgs(["--existing"]).mode, "existing_coverage");
+
+    assert.ok(buildCrapperArgs(parseRunCrapArgs([])).includes("--coverage-command"));
+    assert.ok(buildCrapperArgs(parseRunCrapArgs(["--fast"])).includes("--changed"));
+    assert.ok(
+      buildCrapperArgs(parseRunCrapArgs(["--existing"])).includes(
+        "--use-existing-coverage",
+      ),
+    );
+
+    const shortReport = "CRAP Report\n---\nfnA 1 100.0% 1.0\n";
+    assert.equal(summarizeCrapOutput(shortReport, 15), shortReport);
+
+    const rows = Array.from(
+      { length: 20 },
+      (_, idx) => `fn${idx} ns 5 90.0% ${(10 - idx * 0.2).toFixed(1)}`,
+    );
+    const fullTable = [
+      "CRAP Report",
+      "===========",
+      "Function Namespace CC Cov% CRAP",
+      "-------------------------------",
+      ...rows,
+      "Wrote .metrics/crap.edn",
+    ].join("\n");
+    const compact = summarizeCrapOutput(fullTable, 5);
+    assert.match(compact, /15 lower-CRAP functions omitted; total=20, worst=10\.0/);
+    assert.match(compact, /Wrote \.metrics\/crap\.edn/);
+    assert.equal(compact.includes("fn4 "), true);
+    assert.equal(compact.includes("fn5 "), false);
+
+    const noFooterTable = [
+      "CRAP Report",
+      "-------------------------------",
+      "unparsed-row-without-score",
+      ...rows,
+    ].join("\n");
+    assert.match(
+      summarizeCrapOutput(noFooterTable, 3),
+      /18 lower-CRAP functions omitted; total=21, worst=n\/a/,
+    );
   });
 });
