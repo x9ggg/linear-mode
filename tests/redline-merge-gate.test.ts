@@ -2737,6 +2737,109 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       fixture.cleanup();
     }
   });
+
+  it("rejects MERGED remote reconciliation when merged headSha differs from expectedHeadSha and leaves pending intent unsettled", async () => {
+    const fixture = createPassingMergeGateFixture();
+    const gh = createFakeGh();
+    try {
+      gh.setBranchProtection("main", {
+        requiredApprovals: 0,
+        allowSquashMerge: true,
+        requireMergeQueue: true,
+        requiredChecks: ["ci/test"],
+      });
+      const pr = gh.createPr({
+        title: "Ticket #6 headSha check",
+        body: "pr",
+        headBranch: "ticket/6-head-sha",
+        headSha: fixture.headSha,
+        baseBranch: "main",
+        baseSha: fixture.baseSha,
+      });
+      gh.setCheckRuns(pr.number, [
+        { name: "ci/test", conclusion: "success", trustedSource: true },
+        { name: "ci/lint", conclusion: "success", trustedSource: true },
+      ]);
+
+      const queuedRemote = createRemoteAdapterFromFakeGh(gh);
+      const queued = await executeMergeGate({
+        store: fixture.store,
+        expectedEpoch: 1,
+        prNumber: pr.number,
+        candidate: fixture.baseInput.candidate,
+        ci: fixture.baseInput.ci,
+        redLine: fixture.baseInput.redLine,
+        remote: queuedRemote.adapter,
+      });
+      assert.equal(queued.status, "queued");
+      if (queued.status !== "queued") {
+        return;
+      }
+
+      const unapprovedHeadSha = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
+      const landedSha = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1";
+      const mismatchRemote = createRemoteAdapterFromFakeGh(gh, {
+        statusSequence: [
+          {
+            prNumber: pr.number,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha: unapprovedHeadSha,
+            mergeCommitSha: landedSha,
+          },
+        ],
+      });
+
+      const mismatched = await reconcileRemoteMerge({
+        runId: fixture.runId,
+        ticketId: fixture.ticketId,
+        prNumber: pr.number,
+        expectedBaseBranch: "main",
+        expectedHeadSha: fixture.headSha,
+        remote: mismatchRemote.adapter,
+        intentFence: { store: fixture.store, expectedEpoch: 1 },
+      });
+      assert.equal(mismatched.status, "head_sha_mismatch");
+      assert.equal(mismatched.unlockDownstream, false);
+      assert.equal(mismatched.safeToCleanup, false);
+      if (mismatched.status === "head_sha_mismatch") {
+        assert.ok(mismatched.reason.includes(unapprovedHeadSha));
+        assert.ok(mismatched.reason.includes(fixture.headSha));
+      }
+
+      // Pending merge intent MUST NOT be settled as reconciled/committed on headSha mismatch
+      const journalAfterMismatch = loadIntentJournal(fixture.store);
+      assert.equal(journalAfterMismatch.intents[0]?.status, "pending");
+
+      // Matching expectedHeadSha reconciles cleanly and settles the pending merge intent
+      const matchedRemote = createRemoteAdapterFromFakeGh(gh, {
+        statusSequence: [
+          {
+            prNumber: pr.number,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha: fixture.headSha,
+            mergeCommitSha: landedSha,
+          },
+        ],
+      });
+      const matched = await reconcileRemoteMerge({
+        runId: fixture.runId,
+        ticketId: fixture.ticketId,
+        prNumber: pr.number,
+        expectedBaseBranch: "main",
+        expectedHeadSha: fixture.headSha,
+        remote: matchedRemote.adapter,
+        intentFence: { store: fixture.store, expectedEpoch: 1 },
+      });
+      assert.equal(matched.status, "merged");
+      assert.equal(matched.unlockDownstream, true);
+      assert.equal(matched.safeToCleanup, true);
+      assert.equal(loadIntentJournal(fixture.store).intents[0]?.status, "reconciled");
+    } finally {
+      fixture.cleanup();
+    }
+  });
 });
 
 describe("Separate retryable post-merge cleanup & external artifact preservation", () => {
@@ -3445,7 +3548,23 @@ describe("Merge Gate CLI payload boundary validation (isMergeGateCliPayload)", (
         "circuitBreakers empty optional ticketId",
         { ...validBase, circuitBreakers: [{ active: true, scope: "ticket", ticketId: " ", reason: "r" }] },
       ],
+      [
+        "trustedCheckSources non-array",
+        { ...validBase, trustedCheckSources: "github-actions" },
+      ],
+      [
+        "trustedCheckSources empty string entry",
+        { ...validBase, trustedCheckSources: ["github-actions", " "] },
+      ],
     ];
+
+    assert.equal(
+      isMergeGateCliPayload({
+        ...validBase,
+        trustedCheckSources: ["github-actions", "buildkite"],
+      }),
+      true,
+    );
 
     for (const [label, candidate] of invalidCases) {
       assert.equal(
