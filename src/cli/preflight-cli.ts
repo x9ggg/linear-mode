@@ -162,7 +162,10 @@ function parsePreflightArgs(
     deps.cliTransport !== undefined
       ? deps.cliTransport
       : createHerdrPatmatPreflightTransport(
-          { env: resolveEnv(io) },
+          {
+            env: resolveEnv(io),
+            defaultTimeoutMs: validated.ackTimeoutMs,
+          },
           io.liveCommandRunner,
         );
   const repoDirFlag = flags.values.get("--repo-dir");

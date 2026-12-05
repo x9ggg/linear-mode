@@ -4,9 +4,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { runCli } from "../src/cli.ts";
 import { DEFAULT_RED_LINE_POLICY } from "../src/config/setup.ts";
 import type { LinearModeConfig } from "../src/domain/types.ts";
 import {
+  type CliProbeHandle,
+  type CliProbeSpawnResult,
   type CliProbeTransport,
   createEnvCredentialProbe,
   createFsSkillProbe,
@@ -1335,7 +1338,9 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         cleanupProbe(handle) {
           cleanedUpClis.push(handle.fullName);
           if (handle.fullName.includes("-claude-") && fault === "cleanup_throw") {
-            throw new Error("cleanup pane already gone");
+            throw new Error(
+              "cleanup pane already gone at /Users/alice/private-repo with GH_TOKEN=ghp_cleanupsecret1234",
+            );
           }
           if (
             handle.fullName.includes("-claude-") &&
@@ -1357,6 +1362,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       readonly expectedReportStatus: "degraded" | "ready";
       readonly expectClaudeCleanup: boolean;
       readonly expectedReasonPattern: RegExp;
+      readonly expectedCleanupFindingPattern?: RegExp;
     }[] = [
       {
         fault: "spawn_throw",
@@ -1410,23 +1416,27 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       {
         fault: "cleanup_throw",
         expectedClaudeStatus: "ready",
-        expectedReportStatus: "ready",
+        expectedReportStatus: "degraded",
         expectClaudeCleanup: true,
         expectedReasonPattern: /completed spawn -> ACK -> reply/,
+        expectedCleanupFindingPattern:
+          /cleanup pane already gone at \[REDACTED:PATH\] with GH_TOKEN=\[REDACTED:ENV\]/,
       },
       {
         fault: "cleanup_reject",
         expectedClaudeStatus: "ready",
-        expectedReportStatus: "ready",
+        expectedReportStatus: "degraded",
         expectClaudeCleanup: true,
         expectedReasonPattern: /completed spawn -> ACK -> reply/,
+        expectedCleanupFindingPattern: /async cleanup failure/,
       },
       {
         fault: "cleanup_hang",
         expectedClaudeStatus: "ready",
-        expectedReportStatus: "ready",
+        expectedReportStatus: "degraded",
         expectClaudeCleanup: true,
         expectedReasonPattern: /completed spawn -> ACK -> reply/,
+        expectedCleanupFindingPattern: /timed out.*30ms/i,
       },
     ];
 
@@ -1463,6 +1473,40 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       );
       assert.match(claudeProbe.reason, testCase.expectedReasonPattern);
 
+      const cleanupFindings = report.findings.filter(
+        (f) => f.code === "cli_probe_cleanup_failed",
+      );
+      if (testCase.expectedCleanupFindingPattern !== undefined) {
+        assert.equal(
+          cleanupFindings.length,
+          1,
+          `Expected one cli_probe_cleanup_failed finding for ${testCase.fault}`,
+        );
+        const cleanupFinding = cleanupFindings[0];
+        assert.ok(cleanupFinding !== undefined);
+        assert.equal(cleanupFinding.severity, "degraded");
+        assert.equal(cleanupFinding.degradableToCandidatePrOnly, true);
+        assert.equal(cleanupFinding.subject, "claude:claude-opus-4-6");
+        assert.match(
+          cleanupFinding.summary,
+          testCase.expectedCleanupFindingPattern,
+        );
+        assert.equal(
+          cleanupFinding.summary.includes("ghp_cleanupsecret1234"),
+          false,
+        );
+        assert.equal(cleanupFinding.summary.includes("/Users/alice"), false);
+        assert.match(cleanupFinding.remediation, /pane/i);
+        assert.equal(report.canRunFullAuto, false);
+        assert.equal(report.canRunCandidatePrOnly, true);
+      } else {
+        assert.equal(
+          cleanupFindings.length,
+          0,
+          `Expected no cli_probe_cleanup_failed finding for ${testCase.fault}`,
+        );
+      }
+
       const siblingProbes = report.cliProbes.filter((p) => p.cli !== "claude");
       assert.equal(siblingProbes.length, 4);
       assert.ok(
@@ -1474,6 +1518,322 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         testCase.expectClaudeCleanup ? 5 : 4,
         `Unexpected cleanup call count for ${testCase.fault}`,
       );
+    }
+  });
+
+  it("cleans up a late-resolved spawnProbe handle in the background after ackTimeoutMs expires without unhandled rejections", async () => {
+    const basePreflightInputs = {
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      config: makeValidConfig(),
+      worktreeParentDir: "/trusted/worktrees",
+      timeouts: { ackTimeoutMs: 30, replyTimeoutMs: 60 },
+      repoProbe: {
+        inspectRemote: () => ({
+          ok: true as const,
+          isEmpty: false as const,
+          branches: ["main"],
+          baseBranchSha: "a".repeat(40),
+        }),
+      },
+      branchProtectionProbe: { getBranchProtection: () => undefined },
+      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
+      skillProbe: makeAllSkillsPresentProbe(),
+      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
+    };
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    try {
+      // 1. Late { ok: true, handle } resolution triggers bounded cleanupProbe(handle)
+      let resolveLateSpawn: ((res: CliProbeSpawnResult) => void) | undefined;
+      let lateProbeId = "";
+      let resolveLateCleanup: ((handle: CliProbeHandle) => void) | undefined;
+      const lateCleanupPromise = new Promise<CliProbeHandle>((resolve) => {
+        resolveLateCleanup = resolve;
+      });
+      const cleanedUpHandles: CliProbeHandle[] = [];
+      const baseReady = makeReadyCliTransport();
+
+      const lateSuccessReport = await runPreflight({
+        ...basePreflightInputs,
+        cliTransport: {
+          ...baseReady,
+          spawnProbe(req) {
+            if (req.cli === "claude") {
+              lateProbeId = req.probeId;
+              return new Promise<CliProbeSpawnResult>((resolve) => {
+                resolveLateSpawn = resolve;
+              });
+            }
+            return baseReady.spawnProbe(req);
+          },
+          cleanupProbe(handle) {
+            cleanedUpHandles.push(handle);
+            if (handle.probeId === lateProbeId) {
+              resolveLateCleanup?.(handle);
+            }
+            return baseReady.cleanupProbe(handle);
+          },
+        },
+      });
+
+      assert.equal(lateSuccessReport.status, "degraded");
+      const claudeProbe = lateSuccessReport.cliProbes.find(
+        (p) => p.cli === "claude",
+      );
+      assert.equal(claudeProbe?.status, "spawn_failed");
+      assert.match(claudeProbe?.reason ?? "", /did not complete spawn within 30ms/);
+      assert.equal(cleanedUpHandles.length, 4);
+      assert.ok(resolveLateSpawn !== undefined);
+
+      const lateHandle: CliProbeHandle = {
+        probeId: lateProbeId,
+        agentId: "late-agent-claude",
+        paneId: "w8:pLate",
+        fullName: "probe-claude-late",
+      };
+      resolveLateSpawn({ ok: true, handle: lateHandle });
+
+      const cleanedLateHandle = await Promise.race([
+        lateCleanupPromise,
+        new Promise<undefined>((resolve) => {
+          setTimeout(() => resolve(undefined), 500);
+        }),
+      ]);
+      assert.deepEqual(cleanedLateHandle, lateHandle);
+
+      // 2. Late cleanup rejection is absorbed without crashing or emitting unhandledRejection
+      let resolveFailingLateSpawn: ((res: CliProbeSpawnResult) => void) | undefined;
+      let failingLateCleanupInvoked: (() => void) | undefined;
+      const failingLateCleanupPromise = new Promise<boolean>((resolve) => {
+        failingLateCleanupInvoked = () => resolve(true);
+      });
+      const baseFailing = makeReadyCliTransport();
+      const lateRejectHandle: CliProbeHandle = {
+        probeId: "preflight-0-claude",
+        agentId: "late-agent-reject",
+        paneId: "w8:pReject",
+        fullName: "probe-claude-late-reject",
+      };
+
+      await runPreflight({
+        ...basePreflightInputs,
+        cliTransport: {
+          ...baseFailing,
+          spawnProbe(req) {
+            if (req.cli === "claude") {
+              return new Promise<CliProbeSpawnResult>((resolve) => {
+                resolveFailingLateSpawn = resolve;
+              });
+            }
+            return baseFailing.spawnProbe(req);
+          },
+          cleanupProbe(handle) {
+            if (handle.agentId === lateRejectHandle.agentId) {
+              failingLateCleanupInvoked?.();
+              return Promise.reject(new Error("late cleanup socket closed"));
+            }
+            return baseFailing.cleanupProbe(handle);
+          },
+        },
+      });
+
+      assert.ok(resolveFailingLateSpawn !== undefined);
+      resolveFailingLateSpawn({ ok: true, handle: lateRejectHandle });
+      const invoked = await Promise.race([
+        failingLateCleanupPromise,
+        new Promise<boolean>((resolve) => {
+          setTimeout(() => resolve(false), 500);
+        }),
+      ]);
+      assert.equal(invoked, true);
+
+      // 3. Late { ok: false, error } resolution does not call cleanupProbe
+      let resolveErrLateSpawn: ((res: CliProbeSpawnResult) => void) | undefined;
+      const errCaseCleanups: string[] = [];
+      const baseErr = makeReadyCliTransport();
+
+      await runPreflight({
+        ...basePreflightInputs,
+        cliTransport: {
+          ...baseErr,
+          spawnProbe(req) {
+            if (req.cli === "claude") {
+              return new Promise<CliProbeSpawnResult>((resolve) => {
+                resolveErrLateSpawn = resolve;
+              });
+            }
+            return baseErr.spawnProbe(req);
+          },
+          cleanupProbe(handle) {
+            errCaseCleanups.push(handle.fullName);
+            return baseErr.cleanupProbe(handle);
+          },
+        },
+      });
+
+      assert.ok(resolveErrLateSpawn !== undefined);
+      resolveErrLateSpawn({ ok: false, error: "spawn eventually failed" });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 30);
+      });
+      assert.equal(errCaseCleanups.length, 4);
+      assert.equal(unhandledRejections.length, 0);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  });
+
+  it("forwards --ack-timeout-ms as defaultTimeoutMs to the default live preflight transport runner", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-preflight-cli-"));
+    try {
+      const worktreeParentDir = join(tempDir, "worktrees");
+      mkdirSync(worktreeParentDir, { recursive: true });
+      const configPath = join(tempDir, "config.json");
+      writeFileSync(configPath, JSON.stringify(makeValidConfig(), null, 2), "utf8");
+
+      const recordedCalls: {
+        readonly command: string;
+        readonly args: readonly string[];
+        readonly timeoutMs: number | undefined;
+        readonly herdrEnv: string | undefined;
+      }[] = [];
+      const tokenByPane = new Map<string, string>();
+      const paneByName = new Map<string, string>();
+
+      let stdout = "";
+      let stderr = "";
+      const cliResult = await runCli(
+        [
+          "preflight",
+          "--repo-id",
+          "x9ggg/linear-mode",
+          "--config",
+          configPath,
+          "--worktree-parent",
+          worktreeParentDir,
+          "--trusted-parent",
+          worktreeParentDir,
+          "--ack-timeout-ms",
+          "1234",
+          "--reply-timeout-ms",
+          "2345",
+          "--json",
+        ],
+        {
+          cwd: tempDir,
+          env: { GH_TOKEN: "ghp_cli_timeout_test", HERDR_ENV: "1" },
+          stdout: (chunk) => {
+            stdout += chunk;
+          },
+          stderr: (chunk) => {
+            stderr += chunk;
+          },
+          preflightDeps: {
+            repoProbe: {
+              inspectRemote: () => ({
+                ok: true,
+                isEmpty: false,
+                branches: ["main"],
+                baseBranchSha: "a".repeat(40),
+              }),
+            },
+            branchProtectionProbe: { getBranchProtection: () => undefined },
+            skillProbe: makeAllSkillsPresentProbe(),
+          },
+          liveCommandRunner: (command, args, options) => {
+            recordedCalls.push({
+              command,
+              args: [...args],
+              timeoutMs: options?.timeoutMs,
+              herdrEnv: options?.env?.HERDR_ENV,
+            });
+            const ok = (out: string) => ({
+              ok: true,
+              exitCode: 0,
+              stdout: out,
+              stderr: "",
+              timedOut: false,
+            });
+            if (command === "herdr" && args[0] === "status") {
+              return ok("running\n");
+            }
+            if (command === "patmat" && args[0] === "who") {
+              return ok("[]\n");
+            }
+            if (command === "patmat" && args[0] === "spawn") {
+              const nameIdx = args.indexOf("--name");
+              const probeId = nameIdx >= 0 ? (args[nameIdx + 1] ?? "probe") : "probe";
+              const paneId = `w8:p-${probeId}`;
+              paneByName.set(probeId, paneId);
+              return ok(
+                JSON.stringify({
+                  full_name: probeId,
+                  agent_id: `agent-${probeId}`,
+                  pane_id: paneId,
+                }),
+              );
+            }
+            if (command === "patmat" && args[0] === "ask") {
+              const targetName = args[1] ?? "";
+              const paneId = paneByName.get(targetName) ?? "";
+              const tokenMatch = /PONG:[^\s"']+/.exec(options?.input ?? "");
+              if (tokenMatch !== null) {
+                tokenByPane.set(paneId, tokenMatch[0]);
+              }
+              return ok("ask-1\n");
+            }
+            if (command === "herdr" && args[0] === "agent" && args[1] === "wait") {
+              return ok(args.includes("working") ? "working\n" : "done\n");
+            }
+            if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
+              const paneId = args[2] ?? "";
+              return ok(`${tokenByPane.get(paneId) ?? ""}\n`);
+            }
+            if (command === "patmat" && args[0] === "dismiss") {
+              return ok("dismissed\n");
+            }
+            return {
+              ok: false,
+              exitCode: 1,
+              stdout: "",
+              stderr: `unexpected command: ${command} ${args.join(" ")}`,
+              timedOut: false,
+            };
+          },
+        },
+      );
+
+      assert.equal(cliResult.exitCode, 0, `stderr was: ${stderr}`);
+      assert.equal(stderr, "");
+      const parsedReport: unknown = JSON.parse(stdout);
+      assert.ok(typeof parsedReport === "object" && parsedReport !== null);
+      assert.equal(Reflect.get(parsedReport, "status"), "ready");
+
+      const defaultTimeoutCalls = recordedCalls.filter(
+        (call) =>
+          (call.command === "herdr" && call.args[0] === "status") ||
+          (call.command === "patmat" &&
+            (call.args[0] === "who" ||
+              call.args[0] === "spawn" ||
+              call.args[0] === "ask")),
+      );
+      assert.ok(defaultTimeoutCalls.length >= 20);
+      for (const call of defaultTimeoutCalls) {
+        assert.equal(
+          call.timeoutMs,
+          1234,
+          `Expected ${call.command} ${call.args[0]} to receive --ack-timeout-ms (1234), got ${String(call.timeoutMs)}`,
+        );
+        assert.equal(call.herdrEnv, "1");
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });
