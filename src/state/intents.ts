@@ -162,13 +162,24 @@ export class RunPausedError extends Error {
   }
 }
 
+export interface PreconditionByKind {
+  readonly create_issue: CreateIssuePrecondition;
+  readonly create_pr: CreatePrPrecondition;
+  readonly merge_pr: MergePrPrecondition;
+}
+
+export interface RemoteRefByKind {
+  readonly create_issue: CreateIssueRemoteRef;
+  readonly create_pr: CreatePrRemoteRef;
+  readonly merge_pr: MergePrRemoteRef;
+}
+
 export interface ExecuteIdempotentWriteOptions<TRef extends RemoteArtifactRef> {
   readonly store: CheckpointStore;
   readonly expectedEpoch: number;
-  readonly precondition: Extract<
-    IntentPrecondition,
-    { readonly kind: TRef["kind"] }
-  >;
+  readonly precondition: PreconditionByKind[TRef["kind"]] & {
+    readonly kind: TRef["kind"];
+  };
   readonly holderId?: string;
   readonly executeRemote: (intent: PendingIntent) => TRef | Promise<TRef>;
   readonly onBeforeCommit?: (remoteRef: TRef) => void;
@@ -463,17 +474,49 @@ function preparePendingIntent(
   );
 }
 
-function assertMatchingRefKind(
+function mismatchedRefKindError(
+  filePath: string,
   expectedKind: ExternalWriteKind,
+  actualKind: ExternalWriteKind,
+): IntentValidationError {
+  return new IntentValidationError(
+    filePath,
+    `remote artifact kind "${actualKind}" does not match expected "${expectedKind}"`,
+  );
+}
+
+const MATCH_REMOTE_REF_BY_KIND: {
+  readonly [K in ExternalWriteKind]: (
+    remoteRef: RemoteArtifactRef,
+    filePath: string,
+  ) => RemoteRefByKind[K];
+} = {
+  create_issue: (remoteRef, filePath) => {
+    if (remoteRef.kind === "create_issue") {
+      return remoteRef;
+    }
+    throw mismatchedRefKindError(filePath, "create_issue", remoteRef.kind);
+  },
+  create_pr: (remoteRef, filePath) => {
+    if (remoteRef.kind === "create_pr") {
+      return remoteRef;
+    }
+    throw mismatchedRefKindError(filePath, "create_pr", remoteRef.kind);
+  },
+  merge_pr: (remoteRef, filePath) => {
+    if (remoteRef.kind === "merge_pr") {
+      return remoteRef;
+    }
+    throw mismatchedRefKindError(filePath, "merge_pr", remoteRef.kind);
+  },
+};
+
+export function resolveMatchingRef<TKind extends ExternalWriteKind>(
+  expectedKind: TKind,
   remoteRef: RemoteArtifactRef,
   filePath: string,
-): void {
-  if (remoteRef.kind !== expectedKind) {
-    throw new IntentValidationError(
-      filePath,
-      `remote artifact kind "${remoteRef.kind}" does not match expected "${expectedKind}"`,
-    );
-  }
+): RemoteRefByKind[TKind] {
+  return MATCH_REMOTE_REF_BY_KIND[expectedKind](remoteRef, filePath);
 }
 
 function commitIntentReceipt(
@@ -520,10 +563,10 @@ export function executeIdempotentWrite(
 ): Promise<ExecuteIdempotentWriteResult<MergePrRemoteRef>>;
 export function executeIdempotentWrite<TRef extends RemoteArtifactRef>(
   options: ExecuteIdempotentWriteOptions<TRef>,
-): Promise<ExecuteIdempotentWriteResult<TRef>>;
+): Promise<ExecuteIdempotentWriteResult<RemoteRefByKind[TRef["kind"]]>>;
 export async function executeIdempotentWrite<TRef extends RemoteArtifactRef>(
   options: ExecuteIdempotentWriteOptions<TRef>,
-): Promise<ExecuteIdempotentWriteResult<RemoteArtifactRef>> {
+): Promise<ExecuteIdempotentWriteResult<RemoteRefByKind[TRef["kind"]]>> {
   const decision = preparePendingIntent(
     options.store,
     options.expectedEpoch,
@@ -532,7 +575,7 @@ export async function executeIdempotentWrite<TRef extends RemoteArtifactRef>(
   );
 
   if (decision.mode === "reuse") {
-    assertMatchingRefKind(
+    const matchedRef = resolveMatchingRef(
       options.precondition.kind,
       decision.existing.remoteRef,
       options.store.paths.intentsFile,
@@ -540,17 +583,17 @@ export async function executeIdempotentWrite<TRef extends RemoteArtifactRef>(
     return {
       outcome: "reused",
       intent: decision.existing,
-      remoteRef: decision.existing.remoteRef,
+      remoteRef: matchedRef,
     };
   }
 
-  const remoteRef = await options.executeRemote(decision.pendingIntent);
-  assertMatchingRefKind(
+  const rawRemoteRef = await options.executeRemote(decision.pendingIntent);
+  const remoteRef = resolveMatchingRef(
     options.precondition.kind,
-    remoteRef,
+    rawRemoteRef,
     options.store.paths.intentsFile,
   );
-  options.onBeforeCommit?.(remoteRef);
+  options.onBeforeCommit?.(rawRemoteRef);
 
   const committed = commitIntentReceipt(
     options.store,
@@ -707,7 +750,7 @@ export async function reconcilePendingIntents(
   for (const pending of pendingEntries) {
     const probeResult = await options.reconciler.probe(pending);
     if (probeResult.found) {
-      assertMatchingRefKind(
+      resolveMatchingRef(
         pending.kind,
         probeResult.remoteRef,
         options.store.paths.intentsFile,
