@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -10,7 +11,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
@@ -19,6 +20,7 @@ import {
   CheckpointValidationError,
   createCheckpointStore,
   initCheckpoint,
+  isPlainRecord,
   loadCheckpoint,
   StaleLeaseEpochError,
   withFileLock,
@@ -319,7 +321,7 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
       );
 
       assert.deepEqual(loadCheckpoint(baseStore), initial);
-      const leftoverTemps = readdirSync(paths.runDir).filter((name) =>
+      const leftoverTemps = readdirSync(paths.runDir).filter((name: string) =>
         name.includes(".tmp-"),
       );
       assert.deepEqual(leftoverTemps, []);
@@ -498,6 +500,32 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
       rmSync(paths.checkpointFile);
       const createdWithDefaultClock = initCheckpoint(store, { holderId: "c-default" });
       assert.equal(Number.isNaN(Date.parse(createdWithDefaultClock.createdAt)), false);
+
+      // OS I/O errors (EISDIR, EACCES) must NOT be masked as corrupt JSON CheckpointValidationError
+      rmSync(paths.checkpointFile);
+      mkdirSync(paths.checkpointFile, { recursive: true });
+      assert.throws(
+        () => loadCheckpoint(store),
+        (err: unknown) =>
+          !(err instanceof CheckpointValidationError) &&
+          isPlainRecord(err) &&
+          err.code === "EISDIR",
+      );
+      rmSync(paths.checkpointFile, { recursive: true, force: true });
+
+      writeFileSync(paths.checkpointFile, JSON.stringify(validBase), "utf8");
+      chmodSync(paths.checkpointFile, 0o000);
+      try {
+        assert.throws(
+          () => loadCheckpoint(store),
+          (err: unknown) =>
+            !(err instanceof CheckpointValidationError) &&
+            isPlainRecord(err) &&
+            err.code === "EACCES",
+        );
+      } finally {
+        chmodSync(paths.checkpointFile, 0o600);
+      }
     } finally {
       temp.cleanup();
     }
@@ -520,13 +548,14 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       };
 
       const result = withFileLock(paths.lockFile, lockMeta, () => {
-        const raw = JSON.parse(readFileSync(paths.lockFile, "utf8")) as Record<
-          string,
-          unknown
-        >;
+        const raw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
+        if (!isPlainRecord(raw)) {
+          throw new Error("expected plain record lock metadata");
+        }
         assert.equal(raw.holderId, "coord-primary");
         assert.equal(raw.expectedEpoch, 1);
         assert.equal(raw.pid, process.pid);
+        assert.equal(raw.hostname, hostname());
 
         // Concurrent lock attempt while held must fail deterministically
         assert.throws(
@@ -597,6 +626,181 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       } finally {
         chmodSync(readOnlyDir, 0o700);
       }
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("unlinks lockfile when write/fsync fails after O_EXCL creation and safely reclaims only provably stale locks", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-lock-recovery",
+        stateRoot: temp.dir,
+      });
+      const localHost = hostname();
+      const lockMeta = {
+        holderId: "coord-recovery",
+        expectedEpoch: 1,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:22:00Z",
+      };
+
+      // Failure during write/fsync after O_EXCL creation must unlink the lockfile so it cannot leak
+      assert.throws(
+        () =>
+          withFileLock(
+            paths.lockFile,
+            lockMeta,
+            () => "should-not-run",
+            {
+              writeLockContent() {
+                assert.equal(existsSync(paths.lockFile), true);
+                throw new Error("SIMULATED_LOCK_WRITE_FAILURE");
+              },
+            },
+          ),
+        /SIMULATED_LOCK_WRITE_FAILURE/,
+      );
+      assert.equal(existsSync(paths.lockFile), false);
+
+      // Spawn and wait for a real short-lived process to obtain a provably dead local PID
+      const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = exitedChild.pid;
+      assert.equal(typeof deadPid, "number");
+      assert.ok(deadPid !== undefined && deadPid > 0);
+      assert.throws(
+        () => process.kill(deadPid, 0),
+        (err: unknown) => isPlainRecord(err) && err.code === "ESRCH",
+      );
+
+      // 1. Stale lock held by dead local PID on same host is safely reclaimed
+      mkdirSync(paths.runDir, { recursive: true });
+      writeFileSync(
+        paths.lockFile,
+        JSON.stringify({
+          holderId: "crashed-coord",
+          expectedEpoch: 1,
+          pid: deadPid,
+          hostname: localHost,
+          acquiredAt: "2026-12-04T12:20:00Z",
+        }),
+        "utf8",
+      );
+      const reclaimed = withFileLock(paths.lockFile, lockMeta, () => {
+        const raw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
+        if (!isPlainRecord(raw)) {
+          throw new Error("expected plain record after reclaim");
+        }
+        assert.equal(raw.holderId, "coord-recovery");
+        assert.equal(raw.pid, process.pid);
+        return "reclaimed-ok";
+      });
+      assert.equal(reclaimed, "reclaimed-ok");
+      assert.equal(existsSync(paths.lockFile), false);
+
+      // 2. Lock held by a LIVE local PID is NEVER stolen
+      writeFileSync(
+        paths.lockFile,
+        JSON.stringify({
+          holderId: "live-coord",
+          expectedEpoch: 1,
+          pid: process.pid,
+          hostname: localHost,
+          acquiredAt: "2026-12-04T12:21:00Z",
+        }),
+        "utf8",
+      );
+      assert.throws(
+        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+        (err: unknown) =>
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "live-coord",
+      );
+
+      // 3. Foreign-host lock with locally dead PID is NEVER stolen
+      writeFileSync(
+        paths.lockFile,
+        JSON.stringify({
+          holderId: "foreign-coord",
+          expectedEpoch: 1,
+          pid: deadPid,
+          hostname: "other-machine.invalid",
+          acquiredAt: "2026-12-04T12:21:00Z",
+        }),
+        "utf8",
+      );
+      assert.throws(
+        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+        (err: unknown) =>
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "foreign-coord",
+      );
+
+      // 4. Non-positive PID (0 or -1) on local host is NEVER stolen or signalled
+      for (const unsafePid of [0, -1]) {
+        writeFileSync(
+          paths.lockFile,
+          JSON.stringify({
+            holderId: "unsafe-pid-coord",
+            expectedEpoch: 1,
+            pid: unsafePid,
+            hostname: localHost,
+            acquiredAt: "2026-12-04T12:21:00Z",
+          }),
+          "utf8",
+        );
+        assert.throws(
+          () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+          (err: unknown) =>
+            err instanceof CheckpointLockError &&
+            err.existingHolder?.holderId === "unsafe-pid-coord",
+        );
+      }
+
+      // 5. Invalid optional lock metadata fields (empty hostname, non-boolean stale) still block safely
+      for (const badPayload of [
+        JSON.stringify({
+          holderId: "bad-host",
+          expectedEpoch: 1,
+          pid: deadPid,
+          hostname: "",
+          acquiredAt: "2026-12-04T12:21:00Z",
+        }),
+        JSON.stringify({
+          holderId: "bad-stale",
+          expectedEpoch: 1,
+          pid: deadPid,
+          hostname: localHost,
+          stale: "true",
+          acquiredAt: "2026-12-04T12:21:00Z",
+        }),
+      ]) {
+        writeFileSync(paths.lockFile, badPayload, "utf8");
+        assert.throws(
+          () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+          (err: unknown) =>
+            err instanceof CheckpointLockError && err.existingHolder === undefined,
+        );
+      }
+
+      // 6. Foreign-host lock explicitly marked stale: true IS reclaimed safely
+      writeFileSync(
+        paths.lockFile,
+        JSON.stringify({
+          holderId: "foreign-explicit-stale",
+          expectedEpoch: 1,
+          pid: deadPid,
+          hostname: "other-machine.invalid",
+          stale: true,
+          acquiredAt: "2026-12-04T12:21:00Z",
+        }),
+        "utf8",
+      );
+      const explicitReclaim = withFileLock(paths.lockFile, lockMeta, () => "explicit-stale-ok");
+      assert.equal(explicitReclaim, "explicit-stale-ok");
+      assert.equal(existsSync(paths.lockFile), false);
     } finally {
       temp.cleanup();
     }
@@ -742,10 +946,9 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       );
       assert.throws(
         () =>
-          withLeaseWrite(store, 2, (cp) => ({
-            ...cp,
-            schemaVersion: 2 as unknown as 1,
-          })),
+          withLeaseWrite(store, 2, (cp) =>
+            JSON.parse(JSON.stringify({ ...cp, schemaVersion: 2 })),
+          ),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
 
@@ -783,6 +986,54 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       assert.equal(cp3.status, "paused");
       assert.equal(cp3.pauseReason?.code, "secondary_coordinator_exhausted");
       assert.equal(loadCheckpoint(store).leaseEpoch, 3);
+
+      // Bumping while staying paused preserves existing pauseReason
+      const cp4 = bumpLeaseEpoch(store, {
+        nextHolderId: "watchdog-still-paused",
+        tier: "secondary",
+        expectedCurrentEpoch: 3,
+      });
+      assert.equal(cp4.leaseEpoch, 4);
+      assert.equal(cp4.status, "paused");
+      assert.equal(cp4.pauseReason?.code, "secondary_coordinator_exhausted");
+
+      // Transitioning from paused back to running without a new pauseReason clears stale pauseReason
+      const cp5 = bumpLeaseEpoch(store, {
+        nextHolderId: "coord-resumed",
+        tier: "primary",
+        expectedCurrentEpoch: 4,
+        status: "running",
+      });
+      assert.equal(cp5.leaseEpoch, 5);
+      assert.equal(cp5.status, "running");
+      assert.equal(cp5.pauseReason, undefined);
+      assert.equal("pauseReason" in cp5, false);
+      const reloadedResumed = loadCheckpoint(store);
+      assert.equal(reloadedResumed.status, "running");
+      assert.equal(reloadedResumed.pauseReason, undefined);
+      assert.equal("pauseReason" in reloadedResumed, false);
+
+      // Transitioning from paused to completed also clears stale pauseReason
+      bumpLeaseEpoch(store, {
+        nextHolderId: "watchdog-re-paused",
+        tier: "secondary",
+        expectedCurrentEpoch: 5,
+        status: "paused",
+        pauseReason: {
+          code: "human_pause",
+          message: "Human paused run",
+          pausedAt: "2026-12-04T12:38:00Z",
+        },
+      });
+      const cp7 = bumpLeaseEpoch(store, {
+        nextHolderId: "coord-completed",
+        tier: "primary",
+        expectedCurrentEpoch: 6,
+        status: "completed",
+      });
+      assert.equal(cp7.status, "completed");
+      assert.equal(cp7.pauseReason, undefined);
+      assert.equal("pauseReason" in cp7, false);
     } finally {
       temp.cleanup();
     }

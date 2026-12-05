@@ -4,7 +4,8 @@ import {
   type ModelTierLevel,
   type PauseRecord,
   type RunCheckpoint,
-  withLeaseWrite,
+  withLeaseLock,
+  writeJsonAtomic,
 } from "./checkpoint.ts";
 
 export interface BudgetLimits {
@@ -376,53 +377,77 @@ export function switchModelTier(
   });
 }
 
+function evaluateAndCommitBudgetDispatch(
+  current: RunCheckpoint,
+  options: DispatchSubagentWithBudgetOptions,
+): DispatchSubagentWithBudgetResult {
+  if (!current.budget) {
+    throw new BudgetValidationError(
+      `Checkpoint for run "${current.runId}" has no budget state initialized`,
+    );
+  }
+  if (current.status === "paused") {
+    return {
+      allowed: false,
+      code: "run_paused",
+      message:
+        current.pauseReason !== undefined
+          ? current.pauseReason.message
+          : `Run "${current.runId}" is paused and cannot dispatch new subagents`,
+      checkpoint: current,
+    };
+  }
+
+  const nowIso = options.store.now();
+  const evaluated = recordSubagentSpawn(current.budget, {
+    ticketId: options.ticketId,
+    nowMs: options.nowMs,
+    nowIso,
+  });
+  if (evaluated.allowed) {
+    const committed: RunCheckpoint = {
+      ...current,
+      budget: evaluated.state,
+      updatedAt: nowIso,
+    };
+    writeJsonAtomic(
+      options.store.paths.checkpointFile,
+      committed,
+      options.store.atomicWriteOptions,
+    );
+    return {
+      allowed: true,
+      checkpoint: committed,
+    };
+  }
+
+  const committed: RunCheckpoint = {
+    ...current,
+    status: "paused",
+    pauseReason: evaluated.pauseReason,
+    budget: evaluated.state,
+    updatedAt: nowIso,
+  };
+  writeJsonAtomic(
+    options.store.paths.checkpointFile,
+    committed,
+    options.store.atomicWriteOptions,
+  );
+  return {
+    allowed: false,
+    code: evaluated.code,
+    message: evaluated.message,
+    checkpoint: committed,
+  };
+}
+
 export function dispatchSubagentWithBudget(
   options: DispatchSubagentWithBudgetOptions,
 ): DispatchSubagentWithBudgetResult {
-  let decision: RecordSubagentSpawnResult | undefined;
-
-  const checkpoint = withLeaseWrite(
+  return withLeaseLock(
     options.store,
     options.expectedEpoch,
-    (current) => {
-      if (!current.budget) {
-        throw new BudgetValidationError(
-          `Checkpoint for run "${current.runId}" has no budget state initialized`,
-        );
-      }
-      const evaluated = recordSubagentSpawn(current.budget, {
-        ticketId: options.ticketId,
-        nowMs: options.nowMs,
-        nowIso: options.store.now(),
-      });
-      decision = evaluated;
-
-      if (evaluated.allowed) {
-        return {
-          ...current,
-          budget: evaluated.state,
-        };
-      }
-      return {
-        ...current,
-        status: "paused",
-        pauseReason: evaluated.pauseReason,
-        budget: evaluated.state,
-      };
-    },
+    (current) => evaluateAndCommitBudgetDispatch(current, options),
     options.holderId,
   );
-
-  if (decision && !decision.allowed) {
-    return {
-      allowed: false,
-      code: decision.code,
-      message: decision.message,
-      checkpoint,
-    };
-  }
-  return {
-    allowed: true,
-    checkpoint,
-  };
 }

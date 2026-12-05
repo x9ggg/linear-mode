@@ -1,6 +1,6 @@
 import { isPlainRecord } from "../state/checkpoint.ts";
 
-const REDACTED_PREFIX = "[REDACTED:";
+const CANONICAL_REDACTED_TOKEN_PATTERN = /^\[REDACTED:[A-Z_]+\]$/;
 
 const SECRET_ENV_ASSIGNMENT_PATTERN =
   /\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY)[A-Za-z0-9_]*)(\s*=\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi;
@@ -22,11 +22,15 @@ const WINDOWS_HOME_PATH_PATTERN =
 const SENSITIVE_KEY_PATTERN =
   /(?:token|secret|password|api_?key|authorization)/i;
 
+function isCanonicalRedactedToken(value: string): boolean {
+  return CANONICAL_REDACTED_TOKEN_PATTERN.test(value);
+}
+
 function redactEnvAssignments(text: string): string {
   return text.replace(
     SECRET_ENV_ASSIGNMENT_PATTERN,
     (fullMatch, key: string, separator: string, value: string) =>
-      value.startsWith(REDACTED_PREFIX)
+      isCanonicalRedactedToken(value)
         ? fullMatch
         : `${key}${separator}[REDACTED:ENV]`,
   );
@@ -47,7 +51,7 @@ function redactEntryValue(key: string, value: unknown): unknown {
     typeof value === "string" &&
     value !== ""
   ) {
-    return value.startsWith(REDACTED_PREFIX) ? value : "[REDACTED:SECRET]";
+    return isCanonicalRedactedToken(value) ? value : "[REDACTED:SECRET]";
   }
   return redactUnknownValue(value);
 }
@@ -69,6 +73,7 @@ function redactUnknownValue(value: unknown): unknown {
   return value;
 }
 
-export function redactStructuredObject<T>(value: T): T {
-  return redactUnknownValue(value) as T;
+export function redactStructuredObject<T>(value: T): T;
+export function redactStructuredObject(value: unknown): unknown {
+  return redactUnknownValue(value);
 }
