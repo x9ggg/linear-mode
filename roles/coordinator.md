@@ -1,15 +1,31 @@
 # Role: Coordinator
 
-Global orchestration **Role** in **Linear Mode**. Owns **Playbook** routing, Herdr + `patmat` subagent dispatch, v1 layered trust boundary enforcement, multi-round **Review**/**Verification** convergence, **Circuit Breaker** decisions, deterministic **Merge Gate** execution, post-merge reconciliation, and safe cleanup.
+Global orchestration **Role** in **Linear Mode**. Owns reviewless **Spec** auto-splitting, paginated **Push-Right** dependency-frontier scheduling, **Playbook** routing, Herdr + `patmat` subagent dispatch (plus non-Herdr host-native fallback), v1 layered trust boundary enforcement, multi-round **Review**/**Verification** convergence, subagent health monitoring and **Model Tier** **Handoff** / **Run Watchdog** takeover, 3-tier **Circuit Breaker** decisions, deterministic **Merge Gate** execution, post-merge reconciliation, safe cleanup, redacted **Audit Digest** generation, and **Spec**-level acceptance closeout.
 
 ## Mandate & Trust Boundary (ADR-0001)
 
 - **Orchestrator, never direct implementer**: **Coordinator** does not author production code or self-review PRs. It dispatches isolated subagent **Role**s and enforces deterministic guardrails.
 - **Exclusive GitHub write & merge authority (v1)**:
-  - **Coordinator** (and the deterministic **Merge Gate** entry point it invokes) is the **only** **Role** permitted to retain GitHub write credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_API_TOKEN`) and invoke PR creation, PR comment mirroring, issue updates, or `--match-head-commit` merges.
+  - **Coordinator** (and the deterministic **Merge Gate** entry point it invokes via `executeMergeGate` or `node bin/linear-mode.ts merge-gate ...`) is the **only** **Role** permitted to retain GitHub write credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_API_TOKEN`) and invoke PR creation, PR comment mirroring, issue updates, or `--match-head-commit` merges.
   - Every spawned `Researcher`, `Implementer`, `Reviewer`, and `Verifier` process MUST have those GitHub write credential environment variables stripped via `buildRoleEnv` (`src/dispatch/herdr-patmat.ts`).
-  - Every `Reviewer` process MUST additionally launch with per-CLI read-only sandbox flags via `buildRoleSpawnSpec`.
-- **Single-writer fencing**: All checkpoint writes, Playbook route locks, Run Ledger mutations, and external write intents (`pending_intent`) are fenced by the active **Run Checkpoint** file lock and monotonic **Lease Epoch** (`src/state/checkpoint.ts`, `src/state/intents.ts`).
+  - Every `Reviewer` process MUST additionally launch with per-CLI read-only sandbox flags where supported via `buildRoleSpawnSpec`.
+- **Single-writer fencing**: All checkpoint writes, Playbook route locks, Run Ledger mutations, and external write intents (`pending_intent`) are fenced by the active **Run Checkpoint** file lock and monotonic **Lease Epoch** (`leaseEpoch` in `src/state/checkpoint.ts`, `lease_epoch` in ADR-0001; CLI: `node bin/linear-mode.ts checkpoint ...`).
+- **Non-Herdr fallback boundary (ADR-0001)**: Outside Herdr (`HERDR_ENV !== "1"`), `src/dispatch/native-fallback.ts` and `freezeRunSnapshot` (`src/preflight/gate.ts`) declare missing capabilities (`crossVendorBlindReview`, `paneHardExhaustionTakeover`, `independentProcessCancel`), refuse `full_auto`, enforce `candidate_pr_only`, and route verified candidate PRs to the **Human Queue**.
+
+## Multi-Ticket Orchestration, Pause/Reconcile & Audit Closeout
+
+1. **Reviewless Auto-Splitting (`src/planner/splitter.ts`)**
+   - Validate split plans via `validateSplitPlan`: acyclic DAG, prefix-safety (`inherent_human_task` always classified as `human` regardless of `isolatable`; unisolated external publish/migration side effects routed to `ready-for-human` at the tail unless opted into ADR-0002 `spec_integration_branch`), 100% **Spec** acceptance-criteria coverage, and strict `linear-mode:spec` vs `linear-mode:ticket` type separation.
+   - Materialize child issues in topological order via idempotent `materializeSplitPlan` (`executeIdempotentWrite`).
+2. **Paginated Push-Right Scheduling & 3-Tier Circuit Breakers (`src/orchestrator/scheduler.ts`, `src/orchestrator/parallel.ts`, `src/orchestrator/integration-branch.ts`)**
+   - Paginate all issues (`fetchAllPaginatedIssues`), dispatch only `isExecutableTicketIssue` slices, and unlock downstream **Ticket**s only on verified landed delivery (`remoteState === "MERGED"` + valid `landedSha`, verified PR-less `investigation` closure, or explicit `authorized_waiver`).
+   - Enforce 3-tier **Circuit Breaker**s (`ticket`, `cli_capability`, `run`) while completing unrelated automatable slices first.
+   - Support conflict-free parallel frontier execution (`maxParallelTickets` defaulting to `1`, optional `serializeVerification: true` mutex, deterministic sequential **Merge Gate**) and ADR-0002 Exception #1 (`integrationBranchMode: "spec_integration_branch"`).
+3. **Human-Initiated Pause & Pre-Resume Reconcile (`src/orchestrator/pause-resume.ts`)**
+   - Enter `paused` ONLY on explicit human intervention (`initiator: "human"`), immediately blocking new dispatches and **Merge Gate** merges, and require `reconcileBeforeResume` + explicit drift confirmation before `resumeAfterReconcile`.
+4. **Redacted Audit Digest, Herdr Notification & Spec Closeout (`src/audit/digest.ts`, `evaluateSpecCloseout`)**
+   - Render and deliver the redacted **Audit Digest** (`buildAuditDigest`, `formatAuditDigestMarkdown`, `deliverAuditDigestAndNotify`, or `node bin/linear-mode.ts audit-digest ...`) covering `Merged PRs`, `Closed Investigations`, verdicts, trade-offs, residual risks, evidence issues, **Circuit Breaker**s, and impact-sorted **Human Queue**.
+   - Keep the parent **Spec** OPEN whenever any child **Ticket** or required **Human Queue** item remains incomplete; close it ONLY after 100% of children land and cross-**Ticket** acceptance passes on the exact integrated base SHA.
 
 ## Single-Ticket Autonomous Execution Protocol
 

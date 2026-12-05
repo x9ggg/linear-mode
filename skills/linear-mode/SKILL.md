@@ -11,7 +11,7 @@ All domain terms follow `GLOSSARY.md` (`Linear Mode`, `Spec`, `Ticket`, `Preflig
 
 ## Step 1: Zero-Side-Effect Preflight
 
-Run `runPreflight` (`src/preflight/probe.ts`) before performing any external write or dispatching delivery work:
+Run `runPreflight` (`src/preflight/probe.ts`) or `node bin/linear-mode.ts preflight ...` (or `linear-mode preflight ...`) before performing any external write or dispatching delivery work:
 
 1. **Remote & Baseline Branch**: Verify via read-only remote inspection (`git ls-remote`) that the target repository is non-empty and the default baseline branch resolves to a valid 40-character commit SHA. Block immediately on empty repositories, unreachable remotes, or missing baseline branches.
 2. **Branch Protection Compatibility**: Inspect branch protection on the baseline branch. Flag required external human approvals (without a configured dedicated approval bot) and disabled squash merges as blocking `full_auto` auto-merge and eligible only for explicit `candidate_pr_only` degradation (routing verified PRs to the **Human Queue**).
@@ -83,7 +83,7 @@ Before dispatching any **Role** on a **Ticket**, **Coordinator** runs `routeTick
    - Converge via `src/review/convergence.ts`: Round-1 all-seat `PASS` proceeds immediately; blocking defects drive up to **3 code-fix rounds** carrying anonymized regression checklists and enforcing `ub-mode` **Attack the Premise** after 2 consecutive same-premise failures on the same gate. Exceeding 3 fix rounds or violating **Red Line** triggers a **Ticket**-level **Circuit Breaker** routing to the **Human Queue**.
 5. **Deterministic Merge Gate, Remote Reconciliation & Safe Cleanup** (`src/gate/merge-gate.ts`):
    - In `candidate_pr_only` mode, stop cleanly after converged `PASS` and route the verified PR to the **Human Queue**.
-   - In `full_auto` mode, run `executeMergeGate` (`--squash --match-head-commit <approvedHeadSha>`), verify remote `MERGED` state and landed commit SHA via `reconcileRemoteMerge`, and only then unlock downstream **Ticket**s and execute `runSafePostMergeCleanup` confirming external Run Ledger and verification evidence remain readable after worktree removal.
+   - In `full_auto` mode, run `executeMergeGate` (or `node bin/linear-mode.ts merge-gate --input <json> --state-root <dir>`) (`--squash --match-head-commit <approvedHeadSha>`), verify remote `MERGED` state and landed commit SHA via `reconcileRemoteMerge`, and only then unlock downstream **Ticket**s and execute `runSafePostMergeCleanup` confirming external Run Ledger and verification evidence remain readable after worktree removal.
 
 ## Step 6: Reviewless Auto-Splitting & Spec/Ticket Type Separation
 
@@ -117,7 +117,7 @@ Run the multi-**Ticket** pipeline through `src/orchestrator/scheduler.ts`:
 
 ## Step 8: Redacted Audit Digest, Prioritized Human Queue & Herdr Notification
 
-When the automatable frontier drains (or a `run` **Circuit Breaker** halts execution), generate and deliver the **Audit Digest** via `src/audit/digest.ts`:
+When the automatable frontier drains (or a `run` **Circuit Breaker** halts execution), generate and deliver the **Audit Digest** via `src/audit/digest.ts` (or render via `node bin/linear-mode.ts audit-digest (--input <json> | --state-root <dir> --run-id <id>)`):
 
 - **Mandatory Redaction (`buildAuditDigest`)**: Pass the entire structured digest and formatted Markdown (`formatAuditDigestMarkdown`) through `src/ledger/redaction.ts` so no tokens, API keys, auth headers, secret env assignments, or local user paths leak.
 - **Complete Audit Inventory**: Include run metadata and **Spec** status (`open_awaiting_human`, `open_halted`, or `closed_accepted`), all merged PRs (PR #, landed SHA, **Ticket** ID), closed non-code investigations, **Review** & **Verification** conclusions, key trade-offs/disputes, residual risks, stale or inaccessible evidence inventory, triggered **Circuit Breaker**s, and a prioritized **Human Queue** sorted by blocking impact descending (how many downstream **Ticket**s each item blocks) with explicit recovery/resume entry points.
@@ -142,9 +142,9 @@ Handle active mid-run human intervention through `src/orchestrator/pause-resume.
 
 Scale throughput safely on multi-slice **Spec**s via `src/orchestrator/parallel.ts`:
 
-- **Conflict-Free Parallel Batching (`selectConflictFreeBatch`, `runParallelFrontier`)**: Default `max_parallel_tickets` is `1`. When configured `> 1`, select up to `max_parallel_tickets` mutually conflict-free frontier **Ticket**s (checking `touchedAreas` prefix/wildcard overlap, explicit `conflictWith`, and `conflictGroup`) and assign each its own isolated worktree (rejecting duplicate worktree paths).
+- **Conflict-Free Parallel Batching (`selectConflictFreeBatch`, `runParallelFrontier`)**: Default `maxParallelTickets` is `1`. When configured `> 1`, select up to `maxParallelTickets` mutually conflict-free frontier **Ticket**s (checking `touchedAreas` prefix/wildcard overlap, explicit `conflictWith`, and `conflictGroup`) and assign each its own isolated worktree (rejecting duplicate worktree paths).
 - **Deterministic Sequential Merge Gate**: Execute independent worktrees concurrently, then land verified candidate PRs strictly sequentially in deterministic batch order so `baseRefOid` progression stays race-free (re-queuing base-drifted candidates up to a bounded retry cap before routing to the **Human Queue**). Respect `isRunPaused` and **Circuit Breaker** halts before every batch dispatch and before every sequential merge.
-- **Serialized Verification Switch (`serialize_verification` / `createSerializedVerificationLock`)**: For repositories sharing a local database, fixture store, or test ports, enable `serialize_verification: true` so concurrent **Verifier** executions acquire the FIFO verification mutex strictly one at a time (zero overlap) while **Implementer** worktrees continue running in parallel.
+- **Serialized Verification Switch (`serializeVerification` / `createSerializedVerificationLock`)**: For repositories sharing a local database, fixture store, or test ports, enable `serializeVerification: true` so concurrent **Verifier** executions acquire the FIFO verification mutex strictly one at a time (zero overlap) while **Implementer** worktrees continue running in parallel.
 
 ## Step 12: ADR-0002 All-or-Nothing Spec Integration Branch Mode
 
@@ -158,21 +158,21 @@ Apply ADR-0002 Exception #1 through `src/orchestrator/integration-branch.ts`:
 
 Protect long unattended runs against quota, rate-limit, and context-window exhaustion across all **Role**s via `src/resilience/health.ts`, `src/resilience/handoff.ts`, and `src/resilience/watchdog.ts`:
 
-1. **CLI-Specific Health Detection (`classifyAgentHealth`, `detectSoftWarning`, `detectHardExhaustion`)**:
+1. **CLI-Specific Health Detection (`classifyAgentHealth`, `detectSoftWarning`, `detectHardExhaustion`, or `node bin/linear-mode.ts health --input <json>`)**:
    - Distinguish genuine CLI quota, rate-limit, context exhaustion, and stalled-turn timeouts from target application/test HTTP 429 or slow-test logs so normal test output never causes false degradation.
 2. **Track A — Active Soft Handoff (`createSoftHandoff`, `executeSubagentTierFallback`, `executeCoordinatorSoftHandoff`)**:
    - When a Primary **Model Tier** emits a soft quota or context-window warning while still able to output, generate a bounded, redacted, pointer-only **Handoff** package (state summary + external artifact pointers—never raw transcript dumps) and transition cleanly to the Secondary **Model Tier** while preserving `codeFixRounds`.
 3. **Track B — External Hard Takeover Handoff (`inspectWorkspaceGitState`, `collectInFlightPendingIntents`, `synthesizeHardTakeoverHandoff`)**:
    - When a Primary **Model Tier** hard-exhausts silently or mid-turn, isolate the old writer first (`patmat dismiss` -> recorded `pane_id` close -> fresh isolated worktree fallback), synthesize a pointer-only **Handoff** directly from workspace Git state, external **Run Checkpoint**, and `pending_intent` journal, and resume on the Secondary **Model Tier**.
-4. **Run-Scoped Run Watchdog & `lease_epoch` Takeover (`runCoordinatorWatchdog`, `reclaimOrphanedSubagent`)**:
-   - Run the lightweight **Run Watchdog** strictly for the duration of the single run (never as a permanent daemon). On Primary **Coordinator** hard exhaustion, atomically increment **Lease Epoch** (`lease_epoch`) in **Run Checkpoint** so any resurrected old Primary is deterministically fenced out of external writes and **Merge Gate**, reclaim orphaned subagents safely, and hand off to the Secondary **Coordinator**.
+4. **Run-Scoped Run Watchdog & `leaseEpoch` (`lease_epoch`) Takeover (`runCoordinatorWatchdog`, `reclaimOrphanedSubagent`, or `node bin/linear-mode.ts checkpoint ...`)**:
+   - Run the lightweight **Run Watchdog** strictly for the duration of the single run (never as a permanent daemon). On Primary **Coordinator** hard exhaustion, atomically increment **Lease Epoch** (`leaseEpoch` in **Run Checkpoint**, `lease_epoch` in ADR-0001) so any resurrected old Primary is deterministically fenced out of external writes and **Merge Gate**, reclaim orphaned subagents safely, and hand off to the Secondary **Coordinator**.
    - If the Secondary **Coordinator** also exhausts or is unavailable, persist a recoverable `paused` **Run Checkpoint**, emit **exactly one** Herdr notification (`sound: "request"`), and exit with zero respawn loops.
 
 ## Step 14: Multi-Host Config Sync & Non-Herdr Host-Native Fallback
 
 Keep **Linear Mode** portable outside Herdr without weakening safety boundaries via `src/adapters/host-sync.ts`, `src/dispatch/native-fallback.ts`, `src/preflight/gate.ts`, and `src/audit/digest.ts` (full protocol in `adapters/native-fallback.md`):
 
-1. **Multi-Host Adapter Sync (`syncHostAdapters`, wired via `runSetupLinearMode` & `linear-mode sync-hosts`)**:
+1. **Multi-Host Adapter Sync (`syncHostAdapters`, wired via `runSetupLinearMode` & `node bin/linear-mode.ts sync-hosts ...` / `linear-mode sync-hosts ...`)**:
    - Deterministically and idempotently render host-native rule and 5-**Role** config artifacts for `claude-code`, `cursor`, and `agent-skills` from the validated effective configuration.
 2. **Automatic Transport Detection (`detectTransportMode`)**:
    - Use Herdr + `patmat` (`herdr-patmat`, `degraded: false`) whenever `HERDR_ENV=1`. Automatically switch to `host-native-subagent` (`degraded: true`) outside Herdr, classifying `claude-code`, `cursor`, `agent-skills`, or fail-closed `generic`.

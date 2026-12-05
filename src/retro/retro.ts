@@ -94,8 +94,13 @@ const DEGRADATION_HOST_SET = new Set<string>(["herdr", ...NATIVE_HOST_KINDS]);
 const LANDING_MODE_SET = new Set<string>(["full_auto", "candidate_pr_only"]);
 const CAPABILITY_KEY_SET = new Set<string>(CAPABILITY_KEYS);
 const AUTO_MERGE_PREREQ_SET = new Set<string>(AUTO_MERGE_REQUIRED_CAPABILITIES);
-const RATCHET_TARGET_SET = new Set<string>(RATCHET_TARGETS);
-const CODE_ACTION_SET = new Set<string>(["fix", "rollback"]);
+const RATCHET_TARGET_MAP: ReadonlyMap<unknown, RatchetTargetKind> = new Map(
+  RATCHET_TARGETS.map((target) => [target, target]),
+);
+const CODE_ACTION_MAP: ReadonlyMap<unknown, CodeCorrectionAction> = new Map([
+  ["fix", "fix"],
+  ["rollback", "rollback"],
+]);
 const MANDATORY_RATCHET_FIELDS = [
   "linkedIncident",
   "scope",
@@ -484,7 +489,7 @@ export function loadAuditDigestFile(
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    parsed = JSON.parse(readFileSync(filePath, "utf8"));
   } catch {
     return {
       ok: false,
@@ -587,15 +592,15 @@ function resolveDigestCandidateBySpecId(
     };
   }
   const matches = collectSpecMatches(stateRoot, runsDir, specId);
-  if (matches.length === 0) {
+  matches.sort(compareMatchesNewestFirst);
+  const newest = matches[0];
+  if (newest === undefined) {
     return {
       ok: false,
       code: "run_not_found",
       message: `No Audit Digest found matching specId "${specId}"`,
     };
   }
-  matches.sort(compareMatchesNewestFirst);
-  const newest = matches[0]!;
   return {
     ok: true,
     paths: newest.paths,
@@ -729,19 +734,18 @@ export function loadRetroContext(
       message: "stateRoot must be a non-empty directory path",
     };
   }
-  const hasRunId = isNonEmptyString(input.runId);
-  const hasSpecId = isNonEmptyString(input.specId);
-  if (!hasRunId && !hasSpecId) {
+  let resolved: ResolvedDigestCandidate;
+  if (isNonEmptyString(input.runId)) {
+    resolved = resolveDigestCandidateByRunId(input.stateRoot, input.runId.trim());
+  } else if (isNonEmptyString(input.specId)) {
+    resolved = resolveDigestCandidateBySpecId(input.stateRoot, input.specId.trim());
+  } else {
     return {
       ok: false,
       code: "invalid_query",
       message: "Either runId or specId must be provided to load Retro context",
     };
   }
-
-  const resolved = hasRunId
-    ? resolveDigestCandidateByRunId(input.stateRoot, input.runId!.trim())
-    : resolveDigestCandidateBySpecId(input.stateRoot, input.specId!.trim());
   if (!resolved.ok) {
     return resolved;
   }
@@ -859,12 +863,48 @@ function checkUniqueIdField(
   }
 }
 
-function checkCodeTicketProvenanceAndCriteria(
-  draft: CodeCorrectionTicketInput,
+function parseStringList(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const items: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      return undefined;
+    }
+    items.push(entry);
+  }
+  return items;
+}
+
+function parseNonEmptyCriteriaList(
+  value: unknown,
+): readonly string[] | undefined {
+  const items = parseStringList(value);
+  if (
+    items === undefined ||
+    items.length === 0 ||
+    !items.every((item) => isNonEmptyString(item))
+  ) {
+    return undefined;
+  }
+  return items;
+}
+
+function parseCodeTicketProvenance(
+  record: Record<string, unknown>,
   prefix: string,
   errors: RetroValidationError[],
-): void {
-  if (!isPositiveSafeInt(draft.parentPrNumber) && !isValidGitSha(draft.landedSha)) {
+): { readonly parentPrNumber?: number; readonly landedSha?: string } {
+  const result: { parentPrNumber?: number; landedSha?: string } = {};
+  const { parentPrNumber, landedSha } = record;
+  if (isPositiveSafeInt(parentPrNumber)) {
+    result.parentPrNumber = parentPrNumber;
+  }
+  if (isValidGitSha(landedSha)) {
+    result.landedSha = landedSha;
+  }
+  if (result.parentPrNumber === undefined && result.landedSha === undefined) {
     errors.push({
       code: "missing_provenance",
       field: `${prefix}.provenance`,
@@ -872,75 +912,146 @@ function checkCodeTicketProvenanceAndCriteria(
         "Code Correction Ticket requires a valid parentPrNumber or landedSha reference",
     });
   }
-  if (
-    draft.acceptanceCriteria.length === 0 ||
-    !draft.acceptanceCriteria.every((item) => isNonEmptyString(item))
-  ) {
-    errors.push({
-      code: "invalid_field",
-      field: `${prefix}.acceptanceCriteria`,
-      message: "acceptanceCriteria must contain at least one non-empty string",
-    });
-  }
+  return result;
 }
 
-function checkCodeTicketFields(
-  draft: CodeCorrectionTicketInput,
+function parseOptionalLabels(
+  raw: unknown,
   prefix: string,
   errors: RetroValidationError[],
-): void {
-  if (!CODE_ACTION_SET.has(draft.action)) {
+): { readonly labels?: readonly string[] } {
+  if (raw === undefined) {
+    return {};
+  }
+  const items = parseStringList(raw);
+  if (items === undefined) {
     errors.push({
       code: "invalid_field",
-      field: `${prefix}.action`,
-      message: 'action must be "fix" or "rollback"',
+      field: `${prefix}.labels`,
+      message: "labels must be an array of strings when provided",
     });
+    return {};
   }
+  return { labels: items };
+}
+
+interface CodeTicketCoreStrings {
+  readonly title: string;
+  readonly parentTicketId: string;
+  readonly incidentSummary: string;
+}
+
+function parseCodeTicketCoreStrings(
+  record: Record<string, unknown>,
+  prefix: string,
+  errors: RetroValidationError[],
+): CodeTicketCoreStrings | undefined {
+  const { title, parentTicketId, incidentSummary } = record;
   if (
-    !isNonEmptyString(draft.title) ||
-    !isNonEmptyString(draft.parentTicketId) ||
-    !isNonEmptyString(draft.incidentSummary)
+    !isNonEmptyString(title) ||
+    !isNonEmptyString(parentTicketId) ||
+    !isNonEmptyString(incidentSummary)
   ) {
     errors.push({
       code: "invalid_field",
       field: prefix,
       message: "title, parentTicketId, and incidentSummary must be non-empty",
     });
+    return undefined;
   }
-  checkCodeTicketProvenanceAndCriteria(draft, prefix, errors);
+  return { title, parentTicketId, incidentSummary };
+}
+
+function parseCodeTicketFields(
+  record: Record<string, unknown>,
+  prefix: string,
+  errors: RetroValidationError[],
+): CodeCorrectionTicketInput | undefined {
+  const action = CODE_ACTION_MAP.get(record.action);
+  if (action === undefined) {
+    errors.push({
+      code: "invalid_field",
+      field: `${prefix}.action`,
+      message: 'action must be "fix" or "rollback"',
+    });
+  }
+  const coreStrings = parseCodeTicketCoreStrings(record, prefix, errors);
+  const provenance = parseCodeTicketProvenance(record, prefix, errors);
+  const acceptanceCriteria = parseNonEmptyCriteriaList(
+    record.acceptanceCriteria,
+  );
+  if (acceptanceCriteria === undefined) {
+    errors.push({
+      code: "invalid_field",
+      field: `${prefix}.acceptanceCriteria`,
+      message: "acceptanceCriteria must contain at least one non-empty string",
+    });
+  }
+  const labels = parseOptionalLabels(record.labels, prefix, errors);
+  const { ticketKey } = record;
+  if (
+    !isNonEmptyString(ticketKey) ||
+    action === undefined ||
+    coreStrings === undefined ||
+    acceptanceCriteria === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ticketKey,
+    action,
+    ...coreStrings,
+    ...provenance,
+    acceptanceCriteria,
+    ...labels,
+  };
 }
 
 function validatePathDraft<T>(options: {
-  readonly draft: T;
+  readonly draft: unknown;
   readonly prefix: string;
   readonly idField: string;
-  readonly idValue: unknown;
   readonly forbiddenKeys: readonly string[];
   readonly forbiddenOutputKind: string;
   readonly mixedMessage: string;
   readonly seenIds: ReadonlySet<string>;
   readonly errors: RetroValidationError[];
-  readonly checkFields: (draft: T, prefix: string, errors: RetroValidationError[]) => void;
-}): boolean {
-  const record = options.draft as unknown as Record<string, unknown>;
-  const mixedKey = findForbiddenKeys(record, options.forbiddenKeys);
-  if (mixedKey !== undefined || record.outputKind === options.forbiddenOutputKind) {
+  readonly parseFields: (
+    record: Record<string, unknown>,
+    prefix: string,
+    errors: RetroValidationError[],
+  ) => T | undefined;
+}): T | undefined {
+  const { draft } = options;
+  if (!isPlainRecord(draft)) {
+    options.errors.push({
+      code: "invalid_field",
+      field: options.prefix,
+      message: `${options.prefix} must be a plain object`,
+    });
+    return undefined;
+  }
+  const mixedKey = findForbiddenKeys(draft, options.forbiddenKeys);
+  if (
+    mixedKey !== undefined ||
+    draft.outputKind === options.forbiddenOutputKind
+  ) {
     options.errors.push({
       code: "mixed_output_path_rejected",
       field: `${options.prefix}.${mixedKey !== undefined ? mixedKey : "outputKind"}`,
       message: options.mixedMessage,
     });
-    return false;
+    return undefined;
   }
   const startErrors = options.errors.length;
   checkUniqueIdField(
-    options.idValue,
+    draft[options.idField],
     `${options.prefix}.${options.idField}`,
     options.seenIds,
     options.errors,
   );
-  options.checkFields(options.draft, options.prefix, options.errors);
-  return options.errors.length === startErrors;
+  const parsed = options.parseFields(draft, options.prefix, options.errors);
+  return options.errors.length === startErrors ? parsed : undefined;
 }
 
 function normalizeTicketLabels(extraLabels?: readonly string[]): readonly string[] {
@@ -1017,7 +1128,7 @@ function buildCodeCorrectionTicket(
 export function createCodeCorrectionTickets(input: {
   readonly runId: string;
   readonly specId: string;
-  readonly drafts: readonly CodeCorrectionTicketInput[];
+  readonly drafts: readonly unknown[];
 }): CreateCodeCorrectionTicketsResult {
   const errors: RetroValidationError[] = [];
   if (!isNonEmptyString(input.runId) || !isNonEmptyString(input.specId)) {
@@ -1030,24 +1141,22 @@ export function createCodeCorrectionTickets(input: {
   const seenKeys = new Set<string>();
   const tickets: CodeCorrectionTicketDraft[] = [];
   for (let i = 0; i < input.drafts.length; i++) {
-    const draft = input.drafts[i]!;
-    const ok = validatePathDraft({
-      draft,
+    const parsed = validatePathDraft({
+      draft: input.drafts[i],
       prefix: `codeCorrectionInputs[${i}]`,
       idField: "ticketKey",
-      idValue: draft.ticketKey,
       forbiddenKeys: RATCHET_ONLY_KEYS,
       forbiddenOutputKind: "governance_ratchet",
       mixedMessage:
         "Code Correction Tickets must not embed Governance Ratchet fields; split into Path 2",
       seenIds: seenKeys,
       errors,
-      checkFields: checkCodeTicketFields,
+      parseFields: parseCodeTicketFields,
     });
-    if (ok) {
-      seenKeys.add(draft.ticketKey.trim());
+    if (parsed !== undefined) {
+      seenKeys.add(parsed.ticketKey.trim());
       tickets.push(
-        buildCodeCorrectionTicket(input.runId.trim(), input.specId.trim(), draft),
+        buildCodeCorrectionTicket(input.runId.trim(), input.specId.trim(), parsed),
       );
     }
   }
@@ -1074,27 +1183,19 @@ function isSafeRepoRelativePath(candidate: string): boolean {
   );
 }
 
-function checkRatchetFields(
-  draft: GovernanceRatchetInput,
-  prefix: string,
+interface MandatoryRatchetFields {
+  readonly linkedIncident: string;
+  readonly scope: string;
+  readonly conflictReview: string;
+  readonly rollbackCondition: string;
+}
+
+function parseMandatoryRatchetFields(
+  record: Record<string, unknown>,
   errors: RetroValidationError[],
-): void {
-  if (!RATCHET_TARGET_SET.has(draft.target)) {
-    errors.push({
-      code: "invalid_target",
-      field: `${prefix}.target`,
-      message: `target must be one of: ${RATCHET_TARGETS.join(", ")}`,
-    });
-  }
-  if (!isNonEmptyString(draft.title) || !isNonEmptyString(draft.ruleChange)) {
-    errors.push({
-      code: "invalid_field",
-      field: prefix,
-      message: "title and ruleChange must be non-empty strings",
-    });
-  }
+): MandatoryRatchetFields | undefined {
   for (const field of MANDATORY_RATCHET_FIELDS) {
-    if (!isNonEmptyString(draft[field])) {
+    if (!isNonEmptyString(record[field])) {
       errors.push({
         code: "missing_mandatory_ratchet_field",
         field,
@@ -1102,16 +1203,102 @@ function checkRatchetFields(
       });
     }
   }
+  const { linkedIncident, scope, conflictReview, rollbackCondition } = record;
   if (
-    draft.targetPath !== undefined &&
-    !isSafeRepoRelativePath(draft.targetPath)
+    !isNonEmptyString(linkedIncident) ||
+    !isNonEmptyString(scope) ||
+    !isNonEmptyString(conflictReview) ||
+    !isNonEmptyString(rollbackCondition)
   ) {
+    return undefined;
+  }
+  return { linkedIncident, scope, conflictReview, rollbackCondition };
+}
+
+function parseRatchetTitleAndRule(
+  record: Record<string, unknown>,
+  prefix: string,
+  errors: RetroValidationError[],
+): { readonly title: string; readonly ruleChange: string } | undefined {
+  const { title, ruleChange } = record;
+  if (!isNonEmptyString(title) || !isNonEmptyString(ruleChange)) {
     errors.push({
-      code: "invalid_target_path",
-      field: `${prefix}.targetPath`,
-      message: `targetPath "${draft.targetPath}" must be a safe repo-relative path`,
+      code: "invalid_field",
+      field: prefix,
+      message: "title and ruleChange must be non-empty strings",
+    });
+    return undefined;
+  }
+  return { title, ruleChange };
+}
+
+function parseOptionalRatchetStrings(
+  record: Record<string, unknown>,
+  prefix: string,
+  errors: RetroValidationError[],
+): {
+  readonly targetPath?: string;
+  readonly supersedesAdr?: string;
+  readonly adrSlug?: string;
+} {
+  const result: {
+    targetPath?: string;
+    supersedesAdr?: string;
+    adrSlug?: string;
+  } = {};
+  const { targetPath, supersedesAdr, adrSlug } = record;
+  if (targetPath !== undefined) {
+    if (typeof targetPath !== "string" || !isSafeRepoRelativePath(targetPath)) {
+      errors.push({
+        code: "invalid_target_path",
+        field: `${prefix}.targetPath`,
+        message: `targetPath "${String(targetPath)}" must be a safe repo-relative path`,
+      });
+    } else {
+      result.targetPath = targetPath;
+    }
+  }
+  if (isNonEmptyString(supersedesAdr)) {
+    result.supersedesAdr = supersedesAdr;
+  }
+  if (isNonEmptyString(adrSlug)) {
+    result.adrSlug = adrSlug;
+  }
+  return result;
+}
+
+function parseRatchetFields(
+  record: Record<string, unknown>,
+  prefix: string,
+  errors: RetroValidationError[],
+): GovernanceRatchetInput | undefined {
+  const target = RATCHET_TARGET_MAP.get(record.target);
+  if (target === undefined) {
+    errors.push({
+      code: "invalid_target",
+      field: `${prefix}.target`,
+      message: `target must be one of: ${RATCHET_TARGETS.join(", ")}`,
     });
   }
+  const text = parseRatchetTitleAndRule(record, prefix, errors);
+  const mandatory = parseMandatoryRatchetFields(record, errors);
+  const optionals = parseOptionalRatchetStrings(record, prefix, errors);
+  const { ratchetId } = record;
+  if (
+    !isNonEmptyString(ratchetId) ||
+    target === undefined ||
+    text === undefined ||
+    mandatory === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ratchetId,
+    target,
+    ...text,
+    ...mandatory,
+    ...optionals,
+  };
 }
 
 function buildGovernanceRatchet(
@@ -1169,7 +1356,7 @@ function buildGovernanceRatchet(
 
 export function draftGovernanceRatchets(input: {
   readonly effectiveAfterIso: string;
-  readonly drafts: readonly GovernanceRatchetInput[];
+  readonly drafts: readonly unknown[];
 }): DraftGovernanceRatchetsResult {
   const errors: RetroValidationError[] = [];
   if (!isValidIsoTimestamp(input.effectiveAfterIso)) {
@@ -1182,24 +1369,22 @@ export function draftGovernanceRatchets(input: {
   const seenIds = new Set<string>();
   const ratchets: GovernanceRatchetDraft[] = [];
   for (let i = 0; i < input.drafts.length; i++) {
-    const draft = input.drafts[i]!;
-    const ok = validatePathDraft({
-      draft,
+    const parsed = validatePathDraft({
+      draft: input.drafts[i],
       prefix: `ratchetInputs[${i}]`,
       idField: "ratchetId",
-      idValue: draft.ratchetId,
       forbiddenKeys: CODE_ONLY_KEYS,
       forbiddenOutputKind: "code_correction_ticket",
       mixedMessage:
         "Governance Ratchets must not embed Code Correction Ticket fields; split into Path 1",
       seenIds,
       errors,
-      checkFields: checkRatchetFields,
+      parseFields: parseRatchetFields,
     });
-    if (ok) {
-      seenIds.add(draft.ratchetId.trim());
+    if (parsed !== undefined) {
+      seenIds.add(parsed.ratchetId.trim());
       ratchets.push(
-        buildGovernanceRatchet(draft, input.effectiveAfterIso.trim()),
+        buildGovernanceRatchet(parsed, input.effectiveAfterIso.trim()),
       );
     }
   }
@@ -1213,8 +1398,8 @@ export function createRetroOutputs(input: {
   readonly runId: string;
   readonly specId: string;
   readonly createdAt: string;
-  readonly codeCorrectionInputs: readonly CodeCorrectionTicketInput[];
-  readonly ratchetInputs: readonly GovernanceRatchetInput[];
+  readonly codeCorrectionInputs: readonly unknown[];
+  readonly ratchetInputs: readonly unknown[];
 }): CreateRetroOutputsResult {
   const codeResult = createCodeCorrectionTickets({
     runId: input.runId,

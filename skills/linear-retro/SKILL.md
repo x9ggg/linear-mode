@@ -11,10 +11,10 @@ All domain terms follow `GLOSSARY.md` (`Linear Mode`, `Spec`, `Ticket`, `Audit D
 
 ## Step 1: Load Audit Digest & Redacted Evidence
 
-Invoke `loadRetroContext` (`src/retro/retro.ts`) or `src/cli.ts retro --state-root <dir> (--run-id <id> | --spec-id <id>)` with either a **Spec** reference (`specId`) or a run identifier (`runId`):
+Invoke `loadRetroContext` (`src/retro/retro.ts`) or `node bin/linear-mode.ts retro --state-root <dir> (--run-id <id> | --spec-id <id>)` (or `linear-mode retro ...`) with either a **Spec** reference (`specId`) or a run identifier (`runId`):
 
 1. **Resolve Target Run**: Load `<stateRoot>/runs/<runId>/audit-digest.json` directly when `runId` is specified, or select the latest run matching `specId` when `specId` is specified.
-2. **Load Redacted Evidence**: Load the external local Run Ledger (`run-ledger.json` outside worktrees), list surviving local evidence files in `evidence/`, and merge any supplied remote PR evidence summaries. Pass all loaded text through `src/ledger/redaction.ts` so secrets, tokens, auth headers, and local home paths never appear in retrospective notes.
+2. **Load Redacted Evidence**: Load the external local Run Ledger (`ledger/run-ledger.json` outside worktrees), list surviving local evidence files in `evidence/`, and merge any supplied remote PR evidence summaries. Pass all loaded text through `src/ledger/redaction.ts` so secrets, tokens, auth headers, and local home paths never appear in retrospective notes.
 3. **Generate Structured Inspection Checklist**: Present `formatRetroContextMarkdown(context)` covering every category requiring human scrutiny:
    - Merged PRs (`ticketId`, PR number, exact landed SHA, **Review** & **Verification** verdicts)
    - Recorded trade-offs & disputes

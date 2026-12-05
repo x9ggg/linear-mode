@@ -37,8 +37,8 @@ Repository-documented coding standards (`AGENTS.md`, style guides, ADRs) ALWAYS 
 When **Coordinator** dispatches a fix round (`attempt >= 2`):
 1. Address every blocking defect in the anonymized `regressionChecklist` at its root cause and add behavioral regression coverage.
 2. When `gateDirective === "ATTACK_THE_PREMISE_REQUIRED"` (2 consecutive fix attempts failed the same `(gate, premise)`):
-   - Write the broken premise in one concrete sentence (`premiseStatement`), list actors holding the imbalance if applicable, and remove the flawed premise (`removalAction`) BEFORE implementing the next fix.
-   - Return structured `premiseAttacks` covering every triggered premise; omitting it halts the fix loop cleanly via **Ticket** **Circuit Breaker**.
+   - Write the broken premise in one concrete sentence (`premiseStatement`), list actors holding the imbalance in `imbalanceActors` when applicable, and remove the flawed premise (`removalAction`) BEFORE implementing the next fix.
+   - Return structured `premiseAttacks` entries covering every triggered `(gate, premise)` pair. Every entry MUST supply all five required non-empty string fields validated by `src/review/convergence.ts` and `src/orchestrator/single-ticket.ts`: `gate`, `premise`, `premiseStatement`, `removalAction`, and `recordedAt` (ISO-8601 timestamp), plus optional non-empty `imbalanceActors: string[]`. Omitting or malforming required entries halts the fix loop cleanly via **Ticket** **Circuit Breaker**.
 
 ## Structured Submission Contract
 
@@ -62,5 +62,18 @@ When **Coordinator** dispatches a fix round (`attempt >= 2`):
     }
   ],
   "premiseAttacks": []
+}
+```
+
+When `gateDirective === "ATTACK_THE_PREMISE_REQUIRED"`, populate `premiseAttacks` with objects matching `PremiseAttackInput`:
+
+```json
+{
+  "gate": "verification_runtime",
+  "premise": "Short statement matching the triggered premise",
+  "premiseStatement": "One concrete sentence naming the broken premise shared across failed fixes.",
+  "removalAction": "Concrete architectural change removing that premise before coding the fix.",
+  "imbalanceActors": ["actor-a", "actor-b"],
+  "recordedAt": "2026-12-05T00:00:00.000Z"
 }
 ```

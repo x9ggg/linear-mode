@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -720,7 +729,7 @@ describe("Strict dual-path Retro outputs (Code Correction Tickets vs Governance 
           parentPrNumber: 12,
           incidentSummary: "Broke",
           rollbackCondition: "Should not be here",
-        } as unknown as Parameters<typeof createCodeCorrectionTickets>[0]["drafts"][number],
+        },
         {
           ticketKey: "retro-mixed-kind",
           outputKind: "governance_ratchet",
@@ -729,7 +738,7 @@ describe("Strict dual-path Retro outputs (Code Correction Tickets vs Governance 
           parentTicketId: "T-1",
           parentPrNumber: 12,
           incidentSummary: "Broke",
-        } as unknown as Parameters<typeof createCodeCorrectionTickets>[0]["drafts"][number],
+        },
       ],
     });
     assert.equal(mixed.ok, false);
@@ -886,7 +895,7 @@ describe("Strict dual-path Retro outputs (Code Correction Tickets vs Governance 
         {
           ...baseRatchet,
           action: "rollback",
-        } as unknown as Parameters<typeof draftGovernanceRatchets>[0]["drafts"][number],
+        },
       ],
     });
     assert.equal(mixedRatchet.ok, false);
@@ -975,6 +984,121 @@ describe("Strict dual-path Retro outputs (Code Correction Tickets vs Governance 
     assert.equal(onlyPath1Fails.ok, false);
     if (!onlyPath1Fails.ok) {
       assert.ok(onlyPath1Fails.errors.some((e) => e.code === "missing_provenance"));
+    }
+  });
+
+  it("rejects non-record drafts and malformed field types at runtime without unsafe type casts", () => {
+    const nonRecordCode = createCodeCorrectionTickets({
+      runId: "run-42",
+      specId: "spec-1",
+      drafts: [
+        null,
+        42,
+        ["not-a-plain-object"],
+        {
+          ticketKey: "missing-ac",
+          action: "fix",
+          title: "Missing acceptance criteria",
+          parentTicketId: "T-1",
+          parentPrNumber: 12,
+          incidentSummary: "Broke",
+          labels: "not-an-array",
+        },
+        {
+          ticketKey: "bad-label-entry",
+          action: "fix",
+          title: "Non-string label entry",
+          parentTicketId: "T-1",
+          parentPrNumber: 12,
+          incidentSummary: "Broke",
+          acceptanceCriteria: ["Valid criterion"],
+          labels: ["ok", 123],
+        },
+      ],
+    });
+    assert.equal(nonRecordCode.ok, false);
+    if (!nonRecordCode.ok) {
+      assert.ok(
+        nonRecordCode.errors.some(
+          (e) => e.code === "invalid_field" && e.field === "codeCorrectionInputs[0]",
+        ),
+      );
+      assert.ok(
+        nonRecordCode.errors.some(
+          (e) => e.code === "invalid_field" && e.field === "codeCorrectionInputs[1]",
+        ),
+      );
+      assert.ok(
+        nonRecordCode.errors.some(
+          (e) => e.code === "invalid_field" && e.field === "codeCorrectionInputs[2]",
+        ),
+      );
+      assert.ok(
+        nonRecordCode.errors.some(
+          (e) =>
+            e.code === "invalid_field" &&
+            e.field === "codeCorrectionInputs[3].acceptanceCriteria",
+        ),
+      );
+      assert.ok(
+        nonRecordCode.errors.some(
+          (e) =>
+            e.code === "invalid_field" &&
+            e.field === "codeCorrectionInputs[3].labels",
+        ),
+      );
+      assert.ok(
+        nonRecordCode.errors.some(
+          (e) =>
+            e.code === "invalid_field" &&
+            e.field === "codeCorrectionInputs[4].labels",
+        ),
+      );
+    }
+
+    const nonRecordRatchet = draftGovernanceRatchets({
+      effectiveAfterIso: "2026-12-04T15:00:00.000Z",
+      drafts: [
+        null,
+        "primitive",
+        ["array"],
+        {
+          ratchetId: "bad-path-type",
+          target: "glossary",
+          targetPath: 123,
+          title: "Invalid target path type",
+          ruleChange: "Rule text",
+          linkedIncident: "run-42",
+          scope: "all",
+          conflictReview: "none",
+          rollbackCondition: "revert",
+        },
+      ],
+    });
+    assert.equal(nonRecordRatchet.ok, false);
+    if (!nonRecordRatchet.ok) {
+      assert.ok(
+        nonRecordRatchet.errors.some(
+          (e) => e.code === "invalid_field" && e.field === "ratchetInputs[0]",
+        ),
+      );
+      assert.ok(
+        nonRecordRatchet.errors.some(
+          (e) => e.code === "invalid_field" && e.field === "ratchetInputs[1]",
+        ),
+      );
+      assert.ok(
+        nonRecordRatchet.errors.some(
+          (e) => e.code === "invalid_field" && e.field === "ratchetInputs[2]",
+        ),
+      );
+      assert.ok(
+        nonRecordRatchet.errors.some(
+          (e) =>
+            e.code === "invalid_target_path" &&
+            e.field === "ratchetInputs[3].targetPath",
+        ),
+      );
     }
   });
 });
@@ -2665,7 +2789,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
         drafts: [
           {
             ticketKey: "  ",
-            action: "invalid" as "fix",
+            action: "invalid",
             title: "",
             parentTicketId: "",
             incidentSummary: "",
@@ -2686,7 +2810,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
         drafts: [
           {
             ratchetId: "dup-r",
-            target: "unknown_target" as "adr",
+            target: "unknown_target",
             title: "",
             ruleChange: "",
             linkedIncident: "inc",
@@ -2941,10 +3065,67 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       assert.equal(noTransportRes.exitCode, 1);
       assert.ok(noTransportCap.getStderr().includes("CLI probe transport"));
 
-      // Setup without custom cliProbe exercises default createLocalCliProbe()
-      const defaultProbeCap = createCapturedIo();
-      const defaultProbeRes = await runCli(["setup"], defaultProbeCap.io);
-      assert.ok(defaultProbeRes.exitCode === 0 || defaultProbeRes.exitCode === 1);
+      // Setup without custom cliProbe exercises default createLocalCliProbe() deterministically via isolated PATH
+      const whichPath = execFileSync("which", ["which"], { encoding: "utf8" }).trim();
+      const whichOnlyBin = join(tempDir, "which-only-bin");
+      mkdirSync(whichOnlyBin, { recursive: true });
+      symlinkSync(whichPath, join(whichOnlyBin, "which"));
+
+      const fakeBinDir = join(tempDir, "fake-cli-bin");
+      mkdirSync(fakeBinDir, { recursive: true });
+      const fakeCodexPath = join(fakeBinDir, "codex");
+      writeFileSync(fakeCodexPath, "#!/bin/sh\necho 'codex 9.9.9-test'\n", "utf8");
+      chmodSync(fakeCodexPath, 0o755);
+
+      const originalPath = process.env.PATH;
+      try {
+        process.env.PATH = `${fakeBinDir}:${whichOnlyBin}`;
+        const defaultProbeCap = createCapturedIo();
+        const defaultProbeRes = await runCli(["setup", "--json"], defaultProbeCap.io);
+        assert.equal(defaultProbeRes.exitCode, 0);
+        const defaultSetupJson = JSON.parse(defaultProbeCap.getStdout()) as {
+          ok: boolean;
+          detectedClis: readonly { cli: string; path: string; version?: string }[];
+        };
+        assert.equal(defaultSetupJson.ok, true);
+        assert.deepEqual(
+          defaultSetupJson.detectedClis.map((c) => ({
+            cli: c.cli,
+            path: c.path,
+            version: c.version,
+          })),
+          [{ cli: "codex", path: fakeCodexPath, version: "codex 9.9.9-test" }],
+        );
+
+        // Isolated PATH without any agent CLI must deterministically fail with exitCode 1
+        process.env.PATH = whichOnlyBin;
+        const emptyPathCap = createCapturedIo();
+        const emptyPathRes = await runCli(["setup"], emptyPathCap.io);
+        assert.equal(emptyPathRes.exitCode, 1);
+        assert.ok(emptyPathCap.getStderr().includes("no_agent_cli_detected"));
+      } finally {
+        if (originalPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = originalPath;
+        }
+      }
+
+      // Real bin/linear-mode.ts binary invocation with isolated PATH detects fake codex cleanly
+      const binPath = resolve(process.cwd(), "bin", "linear-mode.ts");
+      const binSetupOut = execFileSync(process.execPath, [binPath, "setup", "--json"], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${fakeBinDir}:${whichOnlyBin}` },
+      });
+      const binSetupJson = JSON.parse(binSetupOut) as {
+        ok: boolean;
+        detectedClis: readonly { cli: string; path: string; version?: string }[];
+      };
+      assert.equal(binSetupJson.ok, true);
+      assert.equal(binSetupJson.detectedClis.length, 1);
+      assert.equal(binSetupJson.detectedClis[0]?.cli, "codex");
+      assert.equal(binSetupJson.detectedClis[0]?.path, fakeCodexPath);
+      assert.equal(binSetupJson.detectedClis[0]?.version, "codex 9.9.9-test");
 
       // Preflight blocked with default probes + omitted io.cwd/io.env + explicit --repo-dir -> exit 1 (100% local, no network)
       const blockedCap = createCapturedIo({
@@ -3071,6 +3252,15 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       const retroEnvRes = await runCli(["retro", "--spec-id", "spec-env"], retroEnvCap.io);
       assert.equal(retroEnvRes.exitCode, 0);
       assert.ok(retroEnvCap.getStdout().includes("run-env-1"));
+
+      // Real bin/linear-mode.ts retro invocation renders redacted retro context end-to-end
+      const binRetroOut = execFileSync(
+        process.execPath,
+        [binPath, "retro", "--state-root", stateRoot, "--run-id", "run-env-1"],
+        { encoding: "utf8" },
+      );
+      assert.ok(binRetroOut.includes("# Linear Retro Inspection — spec-env (run-env-1)"));
+      assert.ok(binRetroOut.includes("PR #7"));
     } finally {
       gitRepo.cleanup();
       rmSync(tempDir, { recursive: true, force: true });
