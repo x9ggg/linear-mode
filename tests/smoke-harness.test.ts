@@ -315,9 +315,7 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     assert.equal(defaultModelHarness.spawnCalls.length, 1);
     const defaultSpawnArgs = defaultModelHarness.spawnCalls[0] ?? [];
     const defaultModelIdx = defaultSpawnArgs.indexOf("--model");
-    if (defaultModelIdx >= 0) {
-      assert.equal(defaultSpawnArgs[defaultModelIdx + 1], "auto");
-    }
+    assert.equal(defaultModelIdx, -1);
 
     const customModelHarness = createHealthyLiveHerdrRunner();
     const customModelReport = await runSmokeVerification({
@@ -518,6 +516,44 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
       unavailableReport.patmatProbe.liveTransportExercise?.detail ?? "",
       /patmat unavailable/,
     );
+
+    // 4. livePatmatCli when patmat doctor fails must FAIL closed without spawning patmat
+    const failingDoctorLiveCli = createHealthyLiveHerdrRunner({
+      patmatDoctorResult: failCmd("patmat socket unhealthy"),
+    });
+    const failingDoctorLiveCliReport = await runSmokeVerification({
+      requireLiveHerdr: true,
+      livePatmatCli: "codex",
+      env: { HERDR_ENV: "1" },
+      liveNotify: false,
+      runner: failingDoctorLiveCli.runner,
+      cliRunner: FAST_CLI_RUNNER,
+    });
+    assert.equal(failingDoctorLiveCliReport.ok, false);
+    assert.equal(failingDoctorLiveCliReport.patmatProbe.doctorOk, false);
+    assert.equal(failingDoctorLiveCli.spawnCalls.length, 0);
+    assert.equal(
+      failingDoctorLiveCliReport.patmatProbe.liveTransportExercise?.mode,
+      "live_cli",
+    );
+    assert.equal(
+      failingDoctorLiveCliReport.patmatProbe.liveTransportExercise?.cli,
+      "codex",
+    );
+    assert.equal(
+      failingDoctorLiveCliReport.patmatProbe.liveTransportExercise?.spawned,
+      false,
+    );
+    assert.match(
+      failingDoctorLiveCliReport.patmatProbe.liveTransportExercise?.detail ?? "",
+      /patmat doctor failed/,
+    );
+    assert.equal(
+      failingDoctorLiveCliReport.stages.find(
+        (stage) => stage.stage === "herdr_patmat_live",
+      )?.ok,
+      false,
+    );
   });
 
   it("places real_adapter_zero_quota strictly under Controlled Local Executors and live_cli under Real Live Actions Executed", async () => {
@@ -599,33 +635,117 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     );
   });
 
-  it("fails closed on missing, blank, or flag-like values for value flags in parseSmokeArgs and CLI entrypoint", () => {
-    const missingValueCases: readonly {
+  it("fails closed on missing, blank, flag-like, unknown, --flag=value, positional, and orphan model args in parseSmokeArgs and CLI entrypoint", () => {
+    assert.deepEqual(
+      parseSmokeArgs([
+        "--live-patmat-model",
+        "gpt-5.4",
+        "--live-patmat-cli",
+        "codex",
+        "--no-live-notify",
+        "--allow-offline",
+        "--keep-temp",
+        "--require-live-herdr",
+        "--output-dir",
+        "/tmp/smoke-out",
+      ]),
+      {
+        outputDir: "/tmp/smoke-out",
+        livePatmatCli: "codex",
+        livePatmatModel: "gpt-5.4",
+        liveNotify: false,
+        requireLiveHerdr: true,
+        keepTempDir: true,
+      },
+    );
+
+    const invalidArgCases: readonly {
       readonly argv: readonly string[];
-      readonly flag: string;
+      readonly expectedMessage: RegExp;
     }[] = [
-      { argv: ["--live-patmat-cli"], flag: "--live-patmat-cli" },
+      {
+        argv: ["--live-patmat-cli"],
+        expectedMessage: /^Missing value for flag "--live-patmat-cli"$/,
+      },
       {
         argv: ["--live-patmat-cli", "--allow-offline"],
-        flag: "--live-patmat-cli",
+        expectedMessage: /^Missing value for flag "--live-patmat-cli"$/,
       },
-      { argv: ["--live-patmat-cli", "   "], flag: "--live-patmat-cli" },
-      { argv: ["--live-patmat-model"], flag: "--live-patmat-model" },
+      {
+        argv: ["--live-patmat-cli", "   "],
+        expectedMessage: /^Missing value for flag "--live-patmat-cli"$/,
+      },
+      {
+        argv: ["--live-patmat-cli", " --foo"],
+        expectedMessage: /^Missing value for flag "--live-patmat-cli"$/,
+      },
+      {
+        argv: ["--live-patmat-model"],
+        expectedMessage: /^Missing value for flag "--live-patmat-model"$/,
+      },
       {
         argv: ["--live-patmat-cli", "codex", "--live-patmat-model", "--keep-temp"],
-        flag: "--live-patmat-model",
+        expectedMessage: /^Missing value for flag "--live-patmat-model"$/,
       },
-      { argv: ["--output-dir"], flag: "--output-dir" },
-      { argv: ["--output-dir", ""], flag: "--output-dir" },
-      { argv: ["--output-dir", "--allow-offline"], flag: "--output-dir" },
+      {
+        argv: ["--live-patmat-cli", "codex", "--live-patmat-model", " --foo"],
+        expectedMessage: /^Missing value for flag "--live-patmat-model"$/,
+      },
+      {
+        argv: ["--output-dir"],
+        expectedMessage: /^Missing value for flag "--output-dir"$/,
+      },
+      {
+        argv: ["--output-dir", ""],
+        expectedMessage: /^Missing value for flag "--output-dir"$/,
+      },
+      {
+        argv: ["--output-dir", "--allow-offline"],
+        expectedMessage: /^Missing value for flag "--output-dir"$/,
+      },
+      {
+        argv: ["--output-dir", " --out"],
+        expectedMessage: /^Missing value for flag "--output-dir"$/,
+      },
+      {
+        argv: ["--unknown"],
+        expectedMessage: /Unknown flag "--unknown"/,
+      },
+      {
+        argv: ["-x"],
+        expectedMessage: /Unknown flag "-x"/,
+      },
+      {
+        argv: ["--live-patmat-cli=codex"],
+        expectedMessage: /--live-patmat-cli=codex/,
+      },
+      {
+        argv: ["--allow-offline=true"],
+        expectedMessage: /--allow-offline=true/,
+      },
+      {
+        argv: ["unexpected-positional"],
+        expectedMessage: /Unexpected positional argument "unexpected-positional"/,
+      },
+      {
+        argv: ["--allow-offline", "extra-arg"],
+        expectedMessage: /Unexpected positional argument "extra-arg"/,
+      },
+      {
+        argv: ["--live-patmat-model", "gpt-5.4"],
+        expectedMessage: /--live-patmat-model.*--live-patmat-cli/,
+      },
+      {
+        argv: ["--allow-offline", "--live-patmat-model", "gpt-5.4"],
+        expectedMessage: /--live-patmat-model.*--live-patmat-cli/,
+      },
     ];
 
-    for (const testCase of missingValueCases) {
+    for (const testCase of invalidArgCases) {
       assert.throws(
         () => parseSmokeArgs(testCase.argv),
         (err: unknown) =>
-          err instanceof Error &&
-          err.message === `Missing value for flag "${testCase.flag}"`,
+          err instanceof Error && testCase.expectedMessage.test(err.message),
       );
     }
 
@@ -636,12 +756,38 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     );
     const execRunner = createExecSmokeRunner();
     for (const cliCase of [
-      { argv: ["--live-patmat-cli"], flag: "--live-patmat-cli" },
+      {
+        argv: ["--live-patmat-cli"],
+        expectedMessage: /Missing value for flag "--live-patmat-cli"/,
+      },
       {
         argv: ["--live-patmat-cli", "--allow-offline"],
-        flag: "--live-patmat-cli",
+        expectedMessage: /Missing value for flag "--live-patmat-cli"/,
       },
-      { argv: ["--output-dir"], flag: "--output-dir" },
+      {
+        argv: ["--live-patmat-cli", " --foo"],
+        expectedMessage: /Missing value for flag "--live-patmat-cli"/,
+      },
+      {
+        argv: ["--output-dir"],
+        expectedMessage: /Missing value for flag "--output-dir"/,
+      },
+      {
+        argv: ["--unknown"],
+        expectedMessage: /Unknown flag "--unknown"/,
+      },
+      {
+        argv: ["--live-patmat-cli=codex"],
+        expectedMessage: /--live-patmat-cli=codex/,
+      },
+      {
+        argv: ["extra-arg"],
+        expectedMessage: /Unexpected positional argument "extra-arg"/,
+      },
+      {
+        argv: ["--live-patmat-model", "gpt-5.4"],
+        expectedMessage: /--live-patmat-model.*--live-patmat-cli/,
+      },
     ]) {
       const res = execRunner(
         process.execPath,
@@ -654,10 +800,7 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
       assert.equal(res.ok, false);
       assert.equal(res.exitCode, 1);
       assert.equal(res.stdout, "");
-      assert.match(
-        res.stderr,
-        new RegExp(`Missing value for flag "${cliCase.flag}"`),
-      );
+      assert.match(res.stderr, cliCase.expectedMessage);
       assert.equal(res.stderr.includes("\n    at "), false);
     }
   });

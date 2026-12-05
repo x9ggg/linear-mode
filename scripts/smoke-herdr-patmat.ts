@@ -2582,20 +2582,14 @@ function collectLivePatmatBlockers(
   cfg: ReturnType<typeof resolveSmokeRuntimeConfig>,
   cliProbes: HerdrPatmatProbeSummary,
 ): readonly string[] {
-  const blockers: string[] = [];
-  if (!cfg.requireLiveHerdr) {
-    blockers.push("requireLiveHerdr=false");
-  }
-  if (!cfg.inHerdrEnv) {
-    blockers.push("HERDR_ENV!==1");
-  }
-  if (!cliProbes.herdrAvailable) {
-    blockers.push("herdr unavailable");
-  }
-  if (!cliProbes.patmatAvailable) {
-    blockers.push("patmat unavailable");
-  }
-  return blockers;
+  const checks: readonly (readonly [boolean, string])[] = [
+    [cfg.requireLiveHerdr, "requireLiveHerdr=false"],
+    [cfg.inHerdrEnv, "HERDR_ENV!==1"],
+    [cliProbes.herdrAvailable, "herdr unavailable"],
+    [cliProbes.patmatAvailable, "patmat unavailable"],
+    [cliProbes.patmatDoctorOk, "patmat doctor failed"],
+  ];
+  return checks.filter(([ok]) => !ok).map(([, reason]) => reason);
 }
 
 async function resolveLiveTransportExercise(params: {
@@ -2816,8 +2810,42 @@ const VALUE_ARG_KEYS = new Map<
   ["--live-patmat-model", "livePatmatModel"],
 ]);
 
+const BOOLEAN_ARG_APPLIERS = new Map<
+  string,
+  (parsed: MutableSmokeArgs) => void
+>([
+  [
+    "--no-live-notify",
+    (parsed) => {
+      parsed.liveNotify = false;
+    },
+  ],
+  [
+    "--allow-offline",
+    (parsed) => {
+      parsed.requireLiveHerdr = false;
+    },
+  ],
+  [
+    "--keep-temp",
+    (parsed) => {
+      parsed.keepTempDir = true;
+    },
+  ],
+  [
+    "--require-live-herdr",
+    (parsed) => {
+      parsed.requireLiveHerdr = true;
+    },
+  ],
+]);
+
 function isValidSmokeFlagValue(value: string | undefined): value is string {
-  return value !== undefined && value.trim() !== "" && !value.startsWith("--");
+  if (value === undefined) {
+    return false;
+  }
+  const trimmed = value.trim();
+  return trimmed !== "" && !trimmed.startsWith("--");
 }
 
 function applySmokeValueArg(
@@ -2836,19 +2864,48 @@ function applySmokeValueArg(
   return true;
 }
 
+function describeUnexpectedSmokeArg(arg: string): string {
+  if (arg.startsWith("--") && arg.includes("=")) {
+    return `Unsupported "--flag=value" syntax "${arg}"; pass flag and value as separate arguments`;
+  }
+  if (arg.startsWith("-")) {
+    return `Unknown flag "${arg}"`;
+  }
+  return `Unexpected positional argument "${arg}"`;
+}
+
 function applySmokeBooleanArg(
   arg: string,
   parsed: MutableSmokeArgs,
 ): void {
-  if (arg === "--no-live-notify") {
-    parsed.liveNotify = false;
-  } else if (arg === "--allow-offline") {
-    parsed.requireLiveHerdr = false;
-  } else if (arg === "--keep-temp") {
-    parsed.keepTempDir = true;
-  } else if (arg === "--require-live-herdr") {
-    parsed.requireLiveHerdr = true;
+  const apply = BOOLEAN_ARG_APPLIERS.get(arg);
+  if (apply === undefined) {
+    throw new Error(describeUnexpectedSmokeArg(arg));
   }
+  apply(parsed);
+}
+
+function buildSmokeOptions(parsed: MutableSmokeArgs): RunSmokeOptions {
+  if (
+    parsed.livePatmatModel !== undefined &&
+    parsed.livePatmatCli === undefined
+  ) {
+    throw new Error(
+      'Flag "--live-patmat-model" requires "--live-patmat-cli <cli>"',
+    );
+  }
+  return {
+    ...(parsed.outputDir !== undefined ? { outputDir: parsed.outputDir } : {}),
+    ...(parsed.livePatmatCli !== undefined
+      ? { livePatmatCli: parsed.livePatmatCli }
+      : {}),
+    ...(parsed.livePatmatModel !== undefined
+      ? { livePatmatModel: parsed.livePatmatModel }
+      : {}),
+    liveNotify: parsed.liveNotify,
+    requireLiveHerdr: parsed.requireLiveHerdr,
+    keepTempDir: parsed.keepTempDir,
+  };
 }
 
 export function parseSmokeArgs(argv: readonly string[]): RunSmokeOptions {
@@ -2865,18 +2922,7 @@ export function parseSmokeArgs(argv: readonly string[]): RunSmokeOptions {
       applySmokeBooleanArg(arg, parsed);
     }
   }
-  return {
-    ...(parsed.outputDir !== undefined ? { outputDir: parsed.outputDir } : {}),
-    ...(parsed.livePatmatCli !== undefined
-      ? { livePatmatCli: parsed.livePatmatCli }
-      : {}),
-    ...(parsed.livePatmatModel !== undefined
-      ? { livePatmatModel: parsed.livePatmatModel }
-      : {}),
-    liveNotify: parsed.liveNotify,
-    requireLiveHerdr: parsed.requireLiveHerdr,
-    keepTempDir: parsed.keepTempDir,
-  };
+  return buildSmokeOptions(parsed);
 }
 
 if (
