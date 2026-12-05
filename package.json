@@ -13,8 +13,8 @@
   "scripts": {
     "test": "node --test tests/*.test.ts",
     "coverage": "mkdir -p coverage && node --test --experimental-test-coverage --test-reporter=lcov tests/*.test.ts > coverage/lcov.info",
-    "crap": "crapper --threshold 10 --coverage-command \"mkdir -p coverage && node --test --experimental-test-coverage --test-reporter=lcov tests/*.test.ts > coverage/lcov.info\" src",
-    "dry": "dryer --threshold 0.8 src",
+    "crap": "crapper --threshold 10 --coverage-command \"mkdir -p coverage && node --test --experimental-test-coverage --test-reporter=lcov tests/*.test.ts > coverage/lcov.info\" src scripts",
+    "dry": "dryer --threshold 0.8 src scripts",
     "mutate": "mutator --use-existing-coverage --test-command \"node --test tests/*.test.ts\" src"
   }
 }
