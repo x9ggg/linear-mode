@@ -43,6 +43,30 @@ function execGit(args: readonly string[], cwd: string): GitCmdOutput {
   };
 }
 
+const NOT_FOUND_ERRNO_CODES: ReadonlySet<string> = new Set([
+  "ENOENT",
+  "ENOTDIR",
+]);
+
+function readErrorCode(err: unknown): string | undefined {
+  if (err instanceof Error && "code" in err) {
+    return typeof err.code === "string" ? err.code : undefined;
+  }
+  return undefined;
+}
+
+function formatErrorDetail(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function formatPreCommitStatError(preCommitPath: string, err: unknown): string {
+  const code = readErrorCode(err);
+  if (code !== undefined && NOT_FOUND_ERRNO_CODES.has(code)) {
+    return `Pre-commit hook not found at ${preCommitPath}.`;
+  }
+  return `Failed to access pre-commit hook at ${preCommitPath} (${code ?? "unknown"}): ${formatErrorDetail(err)}`;
+}
+
 function ensurePreCommitExecutable(
   preCommitPath: string,
   platform: NodeJS.Platform,
@@ -50,10 +74,10 @@ function ensurePreCommitExecutable(
   let stats;
   try {
     stats = statSync(preCommitPath);
-  } catch {
+  } catch (err: unknown) {
     return {
       ok: false,
-      reason: `Pre-commit hook not found at ${preCommitPath}.`,
+      reason: formatPreCommitStatError(preCommitPath, err),
     };
   }
   if (!stats.isFile()) {

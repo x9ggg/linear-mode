@@ -49,28 +49,17 @@ export interface ResolveToolchainOptions {
   readonly platform?: NodeJS.Platform;
 }
 
-export interface SpawnTscResult {
-  readonly status: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly error?: Error;
+export interface TypecheckEnvContext {
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly platform: NodeJS.Platform;
 }
-
-export type SpawnTscRunner = (
-  command: string,
-  args: readonly string[],
-  options: {
-    readonly cwd: string;
-    readonly env: Readonly<Record<string, string | undefined>>;
-  },
-) => SpawnTscResult;
 
 export interface RunTypecheckOptions extends ResolveToolchainOptions {
   readonly tsconfigPath?: string;
   readonly extraArgs?: readonly string[];
   readonly stdout?: (text: string) => void;
   readonly stderr?: (text: string) => void;
-  readonly spawnRunner?: SpawnTscRunner;
 }
 
 export interface RunTypecheckResult {
@@ -79,24 +68,37 @@ export interface RunTypecheckResult {
   readonly args: readonly string[];
 }
 
+interface SpawnTscResult {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly error?: Error;
+}
+
 type SemverTuple = readonly [number, number, number];
+
+interface InspectedNodeModulesToolchain {
+  readonly tscBin: string;
+  readonly typeRoot: string;
+  readonly typescriptVersion?: string;
+  readonly nodeTypesVersion?: string;
+}
 
 interface NpxCacheCandidate {
   readonly entryDir: string;
-  readonly tscBin: string;
-  readonly typeRoot: string;
-  readonly typescriptVersion: string | undefined;
-  readonly nodeTypesVersion: string | undefined;
+  readonly inspected: InspectedNodeModulesToolchain;
   readonly tsSemver: SemverTuple | undefined;
   readonly nodeSemver: SemverTuple | undefined;
   readonly mtimeMs: number;
 }
 
-interface EnvOverrideResolution {
-  readonly matched: boolean;
-  readonly toolchain?: ResolvedTypecheckToolchain;
-  readonly error?: string;
-}
+type EnvOverrideResolution =
+  | { readonly status: "absent" }
+  | {
+      readonly status: "resolved";
+      readonly toolchain: ResolvedTypecheckToolchain;
+    }
+  | { readonly status: "error"; readonly error: string };
 
 const MAX_TYPE_ROOT_ASCENT = 5;
 const TYPECHECK_SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -231,19 +233,18 @@ function dedupePaths(items: readonly string[]): readonly string[] {
 
 function parseTypeRootEntries(
   raw: string | undefined,
-  cwd: string,
-  platform: NodeJS.Platform,
+  ctx: TypecheckEnvContext,
 ): readonly string[] {
   if (raw === undefined || raw.trim().length === 0) {
     return [];
   }
-  const delim = pathDelimiter(platform);
+  const delim = pathDelimiter(ctx.platform);
   const parts: string[] = [];
   for (const commaPart of raw.split(",")) {
     for (const piece of commaPart.split(delim)) {
       const trimmed = piece.trim();
       if (trimmed.length > 0) {
-        parts.push(resolve(cwd, trimmed));
+        parts.push(resolve(ctx.cwd, trimmed));
       }
     }
   }
@@ -268,41 +269,35 @@ function collectAncestorTypeRoots(startFile: string): readonly string[] {
   return roots;
 }
 
-function collectNodePathTypeRoots(
-  env: Readonly<Record<string, string | undefined>>,
-  cwd: string,
-  platform: NodeJS.Platform,
-): readonly string[] {
-  const rawNodePath = env.NODE_PATH;
+function collectNodePathTypeRoots(ctx: TypecheckEnvContext): readonly string[] {
+  const rawNodePath = ctx.env.NODE_PATH;
   if (rawNodePath === undefined || rawNodePath.trim().length === 0) {
     return [];
   }
   return rawNodePath
-    .split(pathDelimiter(platform))
+    .split(pathDelimiter(ctx.platform))
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0)
-    .map((entry) => join(resolve(cwd, entry), "@types"));
+    .map((entry) => join(resolve(ctx.cwd, entry), "@types"));
 }
 
 export function findDiscoverableTypeRoots(
   tscBin: string,
-  cwd: string,
-  env: Readonly<Record<string, string | undefined>>,
-  platform: NodeJS.Platform = process.platform,
+  ctx: TypecheckEnvContext,
 ): readonly string[] {
-  const explicit = parseTypeRootEntries(env.LINEAR_MODE_TYPE_ROOTS, cwd, platform);
+  const explicit = parseTypeRootEntries(ctx.env.LINEAR_MODE_TYPE_ROOTS, ctx);
   if (explicit.length > 0 && explicit.every((dir) => isExistingDirectory(dir))) {
     return explicit;
   }
   const candidates: string[] = [
-    join(cwd, "node_modules", "@types"),
+    join(ctx.cwd, "node_modules", "@types"),
     ...collectAncestorTypeRoots(tscBin),
   ];
   const realBin = safeRealpath(tscBin);
   if (realBin !== undefined && realBin !== tscBin) {
     candidates.push(...collectAncestorTypeRoots(realBin));
   }
-  candidates.push(...collectNodePathTypeRoots(env, cwd, platform));
+  candidates.push(...collectNodePathTypeRoots(ctx));
   for (const candidate of dedupePaths(candidates)) {
     if (hasNodeTypesDir(candidate)) {
       return [candidate];
@@ -312,50 +307,51 @@ export function findDiscoverableTypeRoots(
 }
 
 function resolveEnvOverride(
-  cwd: string,
-  env: Readonly<Record<string, string | undefined>>,
-  platform: NodeJS.Platform,
+  ctx: TypecheckEnvContext,
   checked: string[],
 ): EnvOverrideResolution {
-  const rawBin = env.LINEAR_MODE_TSC_BIN?.trim();
+  const rawBin = ctx.env.LINEAR_MODE_TSC_BIN?.trim();
   if (rawBin === undefined || rawBin.length === 0) {
-    return { matched: false };
+    return { status: "absent" };
   }
-  const tscBin = resolve(cwd, rawBin);
+  const tscBin = resolve(ctx.cwd, rawBin);
   checked.push(`env LINEAR_MODE_TSC_BIN=${tscBin}`);
   if (!isExistingFile(tscBin)) {
     return {
-      matched: true,
+      status: "error",
       error: `LINEAR_MODE_TSC_BIN points to a missing file: ${tscBin}`,
     };
   }
-  const explicitRoots = parseTypeRootEntries(env.LINEAR_MODE_TYPE_ROOTS, cwd, platform);
+  const explicitRoots = parseTypeRootEntries(ctx.env.LINEAR_MODE_TYPE_ROOTS, ctx);
   if (explicitRoots.length > 0) {
     const missingRoot = explicitRoots.find((dir) => !isExistingDirectory(dir));
     if (missingRoot !== undefined) {
       return {
-        matched: true,
+        status: "error",
         error: `LINEAR_MODE_TYPE_ROOTS points to a missing directory: ${missingRoot}`,
       };
     }
     return {
-      matched: true,
+      status: "resolved",
       toolchain: { source: "env-override", tscBin, typeRoots: explicitRoots },
     };
   }
-  const inferredRoots = findDiscoverableTypeRoots(tscBin, cwd, env, platform);
+  const inferredRoots = findDiscoverableTypeRoots(tscBin, ctx);
   return {
-    matched: true,
+    status: "resolved",
     toolchain: { source: "env-override", tscBin, typeRoots: inferredRoots },
   };
 }
 
-function buildToolchainWithVersions(
-  source: ToolchainSource,
-  tscBin: string,
-  typeRoot: string,
+function inspectNodeModulesToolchain(
   nodeModulesDir: string,
-): ResolvedTypecheckToolchain {
+  platform: NodeJS.Platform,
+): InspectedNodeModulesToolchain | undefined {
+  const tscBin = join(nodeModulesDir, ".bin", tscBinaryName(platform));
+  const typeRoot = join(nodeModulesDir, "@types");
+  if (!isExistingFile(tscBin) || !hasNodeTypesDir(typeRoot)) {
+    return undefined;
+  }
   const typescriptVersion = readPackageVersion(
     join(nodeModulesDir, "typescript", "package.json"),
   );
@@ -363,56 +359,64 @@ function buildToolchainWithVersions(
     join(nodeModulesDir, "@types", "node", "package.json"),
   );
   return {
-    source,
     tscBin,
-    typeRoots: [typeRoot],
+    typeRoot,
     ...(typescriptVersion !== undefined ? { typescriptVersion } : {}),
     ...(nodeTypesVersion !== undefined ? { nodeTypesVersion } : {}),
   };
 }
 
+function toResolvedToolchain(
+  source: ToolchainSource,
+  inspected: InspectedNodeModulesToolchain,
+): ResolvedTypecheckToolchain {
+  return {
+    source,
+    tscBin: inspected.tscBin,
+    typeRoots: [inspected.typeRoot],
+    ...(inspected.typescriptVersion !== undefined
+      ? { typescriptVersion: inspected.typescriptVersion }
+      : {}),
+    ...(inspected.nodeTypesVersion !== undefined
+      ? { nodeTypesVersion: inspected.nodeTypesVersion }
+      : {}),
+  };
+}
+
 function resolveLocalNodeModules(
-  cwd: string,
-  platform: NodeJS.Platform,
+  ctx: TypecheckEnvContext,
   checked: string[],
 ): ResolvedTypecheckToolchain | undefined {
-  const nodeModulesDir = join(cwd, "node_modules");
-  const tscBin = join(nodeModulesDir, ".bin", tscBinaryName(platform));
+  const nodeModulesDir = join(ctx.cwd, "node_modules");
+  const tscBin = join(nodeModulesDir, ".bin", tscBinaryName(ctx.platform));
   const typeRoot = join(nodeModulesDir, "@types");
   checked.push(`local ${tscBin} + ${join(typeRoot, "node")}`);
-  if (!isExistingFile(tscBin) || !hasNodeTypesDir(typeRoot)) {
-    return undefined;
-  }
-  return buildToolchainWithVersions(
-    "local-node-modules",
-    tscBin,
-    typeRoot,
-    nodeModulesDir,
-  );
+  const inspected = inspectNodeModulesToolchain(nodeModulesDir, ctx.platform);
+  return inspected !== undefined
+    ? toResolvedToolchain("local-node-modules", inspected)
+    : undefined;
 }
 
 function resolvePathTsc(
-  cwd: string,
-  env: Readonly<Record<string, string | undefined>>,
-  platform: NodeJS.Platform,
+  ctx: TypecheckEnvContext,
   checked: string[],
 ): ResolvedTypecheckToolchain | undefined {
-  const rawPath = env.PATH;
+  const rawPath = ctx.env.PATH;
   checked.push("PATH tsc + discoverable @types/node");
   if (rawPath === undefined || rawPath.trim().length === 0) {
     return undefined;
   }
-  const binName = tscBinaryName(platform);
-  for (const dir of rawPath.split(pathDelimiter(platform))) {
+  const binName = tscBinaryName(ctx.platform);
+  for (const dir of rawPath.split(pathDelimiter(ctx.platform))) {
     const trimmed = dir.trim();
     if (trimmed.length === 0) {
       continue;
     }
     const candidateBin = join(trimmed, binName);
-    if (!isExecutableFile(candidateBin, platform)) {
+    if (!isExecutableFile(candidateBin, ctx.platform)) {
       continue;
     }
-    const typeRoots = findDiscoverableTypeRoots(candidateBin, cwd, env, platform);
+    const typeRoots = findDiscoverableTypeRoots(candidateBin, ctx);
     if (typeRoots.length > 0) {
       return { source: "path", tscBin: candidateBin, typeRoots };
     }
@@ -455,26 +459,18 @@ function inspectNpxEntry(
   if (!isExistingDirectory(entryDir)) {
     return undefined;
   }
-  const nodeModulesDir = join(entryDir, "node_modules");
-  const tscBin = join(nodeModulesDir, ".bin", tscBinaryName(platform));
-  const typeRoot = join(nodeModulesDir, "@types");
-  if (!isExistingFile(tscBin) || !hasNodeTypesDir(typeRoot)) {
+  const inspected = inspectNodeModulesToolchain(
+    join(entryDir, "node_modules"),
+    platform,
+  );
+  if (inspected === undefined) {
     return undefined;
   }
-  const typescriptVersion = readPackageVersion(
-    join(nodeModulesDir, "typescript", "package.json"),
-  );
-  const nodeTypesVersion = readPackageVersion(
-    join(nodeModulesDir, "@types", "node", "package.json"),
-  );
   return {
     entryDir,
-    tscBin,
-    typeRoot,
-    typescriptVersion,
-    nodeTypesVersion,
-    tsSemver: parseSemverTuple(typescriptVersion),
-    nodeSemver: parseSemverTuple(nodeTypesVersion),
+    inspected,
+    tsSemver: parseSemverTuple(inspected.typescriptVersion),
+    nodeSemver: parseSemverTuple(inspected.nodeTypesVersion),
     mtimeMs: safeMtimeMs(entryDir),
   };
 }
@@ -530,17 +526,7 @@ function resolveNpxCache(
   if (best === undefined) {
     return undefined;
   }
-  return {
-    source: "npx-cache",
-    tscBin: best.tscBin,
-    typeRoots: [best.typeRoot],
-    ...(best.typescriptVersion !== undefined
-      ? { typescriptVersion: best.typescriptVersion }
-      : {}),
-    ...(best.nodeTypesVersion !== undefined
-      ? { nodeTypesVersion: best.nodeTypesVersion }
-      : {}),
-  };
+  return toResolvedToolchain("npx-cache", best.inspected);
 }
 
 function formatMissingToolchainMessage(
@@ -563,17 +549,30 @@ function formatMissingToolchainMessage(
   return `${lines.join("\n")}\n`;
 }
 
+function normalizeEnvContext(
+  options: ResolveToolchainOptions,
+): TypecheckEnvContext {
+  return {
+    cwd: resolve(options.cwd ?? process.cwd()),
+    env: options.env ?? process.env,
+    platform: options.platform ?? process.platform,
+  };
+}
+
 function resolveFallbackToolchain(
-  cwd: string,
-  env: Readonly<Record<string, string | undefined>>,
-  platform: NodeJS.Platform,
+  ctx: TypecheckEnvContext,
   options: ResolveToolchainOptions,
   checked: string[],
 ): ResolvedTypecheckToolchain | undefined {
   const resolvers: readonly (() => ResolvedTypecheckToolchain | undefined)[] = [
-    () => resolveLocalNodeModules(cwd, platform, checked),
-    () => resolvePathTsc(cwd, env, platform, checked),
-    () => resolveNpxCache(resolveNpxCacheRoots(options, env), platform, checked),
+    () => resolveLocalNodeModules(ctx, checked),
+    () => resolvePathTsc(ctx, checked),
+    () =>
+      resolveNpxCache(
+        resolveNpxCacheRoots(options, ctx.env),
+        ctx.platform,
+        checked,
+      ),
   ];
   for (const resolveNext of resolvers) {
     const found = resolveNext();
@@ -587,16 +586,14 @@ function resolveFallbackToolchain(
 export function resolveTypecheckToolchain(
   options: ResolveToolchainOptions = {},
 ): TypecheckResolutionResult {
-  const cwd = resolve(options.cwd ?? process.cwd());
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
+  const ctx = normalizeEnvContext(options);
   const checked: string[] = [];
 
-  const envResult = resolveEnvOverride(cwd, env, platform, checked);
-  if (envResult.matched) {
-    if (envResult.toolchain !== undefined) {
-      return { ok: true, toolchain: envResult.toolchain, checked };
-    }
+  const envResult = resolveEnvOverride(ctx, checked);
+  if (envResult.status === "resolved") {
+    return { ok: true, toolchain: envResult.toolchain, checked };
+  }
+  if (envResult.status === "error") {
     return {
       ok: false,
       message: formatMissingToolchainMessage(checked, envResult.error),
@@ -604,7 +601,7 @@ export function resolveTypecheckToolchain(
     };
   }
 
-  const fallback = resolveFallbackToolchain(cwd, env, platform, options, checked);
+  const fallback = resolveFallbackToolchain(ctx, options, checked);
   if (fallback !== undefined) {
     return { ok: true, toolchain: fallback, checked };
   }
@@ -629,7 +626,7 @@ export function buildTscArgs(
   return args;
 }
 
-function defaultSpawnTsc(
+function spawnTsc(
   command: string,
   args: readonly string[],
   options: {
@@ -653,26 +650,22 @@ function defaultSpawnTsc(
 }
 
 interface NormalizedRunContext {
-  readonly cwd: string;
-  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly envCtx: TypecheckEnvContext;
   readonly tsconfigPath: string;
   readonly extraArgs: readonly string[];
   readonly writeStdout: (text: string) => void;
   readonly writeStderr: (text: string) => void;
-  readonly runner: SpawnTscRunner;
 }
 
 function normalizeRunContext(
   options: RunTypecheckOptions,
 ): NormalizedRunContext {
   return {
-    cwd: resolve(options.cwd ?? process.cwd()),
-    env: options.env ?? process.env,
+    envCtx: normalizeEnvContext(options),
     tsconfigPath: options.tsconfigPath ?? "tsconfig.json",
     extraArgs: options.extraArgs ?? [],
     writeStdout: options.stdout ?? ((text: string) => process.stdout.write(text)),
     writeStderr: options.stderr ?? ((text: string) => process.stderr.write(text)),
-    runner: options.spawnRunner ?? defaultSpawnTsc,
   };
 }
 
@@ -712,9 +705,9 @@ export function runTypecheck(
     ctx.tsconfigPath,
     ctx.extraArgs,
   );
-  const spawned = ctx.runner(resolution.toolchain.tscBin, args, {
-    cwd: ctx.cwd,
-    env: ctx.env,
+  const spawned = spawnTsc(resolution.toolchain.tscBin, args, {
+    cwd: ctx.envCtx.cwd,
+    env: ctx.envCtx.env,
   });
   const exitCode = reportTscSpawnOutcome(
     spawned,
