@@ -27,6 +27,7 @@ const PANE_READ_TIMEOUT_MS = 2_000;
 const WAIT_PROCESS_GRACE_MS = 1_000;
 
 const WAIT_TIMEOUT_OUTPUT_PATTERN = /(?:^|[^-\w])(?:timed?[\s_]?out|timeout)\b/i;
+const DISMISS_FORCE_HINT_PATTERN = /still\s+working|--force/i;
 const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const PROBE_PROMPT_SPAN_PATTERN =
   /reply\s+verbatim\s+with[\s\S]{0,200}?perform\s+zero\s+file\s+edits\.?/gi;
@@ -288,7 +289,7 @@ function parseAgentWaitPayload(stdout: string): {
     const agent = walkRecordPath(parsed.value, ["result", "agent"]);
     const rawState = firstStringField(
       [agent, nested, parsed.value],
-      ["state", "status"],
+      ["agent_status", "agentStatus", "state", "status"],
     );
     const reply = firstStringField(
       [agent, nested, parsed.value],
@@ -446,6 +447,8 @@ function buildSpawnProbeArgs(request: CliProbeSpawnRequest): readonly string[] {
     request.cli,
     "--name",
     request.probeId,
+    "--full-name",
+    request.probeId,
     "--role",
     "preflight-probe",
     "--cwd",
@@ -597,6 +600,22 @@ function waitForHerdrReply(
   };
 }
 
+function dismissProbeHandle(
+  handle: CliProbeHandle,
+  runner: LiveCommandRunner,
+  cleanupOpts: LiveCommandOptions,
+): LiveCommandResult {
+  const dismissRes = runner("patmat", ["dismiss", handle.fullName], cleanupOpts);
+  if (dismissRes.ok) {
+    return dismissRes;
+  }
+  const combined = `${dismissRes.stderr}\n${dismissRes.stdout}`;
+  if (!DISMISS_FORCE_HINT_PATTERN.test(combined)) {
+    return dismissRes;
+  }
+  return runner("patmat", ["dismiss", handle.fullName, "--force"], cleanupOpts);
+}
+
 function cleanupHerdrProbe(
   handle: CliProbeHandle,
   runtime: HerdrProbeRuntime,
@@ -607,7 +626,7 @@ function cleanupHerdrProbe(
     ...(env !== undefined ? { env } : {}),
     timeoutMs: Math.min(CLEANUP_TIMEOUT_MS, defaultTimeoutMs),
   });
-  const dismissRes = runner("patmat", ["dismiss", handle.fullName], cleanupOpts);
+  const dismissRes = dismissProbeHandle(handle, runner, cleanupOpts);
   if (dismissRes.ok) {
     return;
   }

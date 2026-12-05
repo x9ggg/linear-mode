@@ -908,13 +908,13 @@ async function cleanupLiveProbeSafe(
 async function runLivePatmatTransportExercise(params: {
   readonly cli: string;
   readonly model?: string;
-  readonly workDir: string;
+  readonly probeCwd: string;
   readonly runId: string;
   readonly runner: SmokeCommandRunner;
   readonly env: Readonly<Record<string, string | undefined>>;
 }): Promise<PatmatLiveTransportExercise> {
   const transport = createHerdrPatmatPreflightTransport(
-    { env: params.env },
+    { env: params.env, defaultTimeoutMs: 30_000 },
     adaptSmokeRunnerToLive(params.runner),
   );
   const probeId = `smoke-live-${params.runId}`;
@@ -925,7 +925,7 @@ async function runLivePatmatTransportExercise(params: {
     cli: params.cli,
     model,
     afkArgs: [],
-    cwd: params.workDir,
+    cwd: params.probeCwd,
   });
   if (!spawned.ok) {
     return {
@@ -951,7 +951,7 @@ async function runLivePatmatTransportExercise(params: {
     askSent = true;
     const ack = await transport.waitForAck(spawned.handle, 15_000);
     ackVerified = ack.acked === true && !ack.timedOut;
-    const reply = await transport.waitForReply(spawned.handle, 25_000);
+    const reply = await transport.waitForReply(spawned.handle, 60_000);
     replyVerified = isExpectedProbeReply(reply, expectedToken);
     detail = `cli=${params.cli}, askSent=${String(askSent)}, ackVerified=${String(ackVerified)}, replyVerified=${String(replyVerified)}`;
   } catch (error) {
@@ -2620,7 +2620,7 @@ async function resolveLiveTransportExercise(params: {
     ...(params.cfg.livePatmatModel !== undefined
       ? { model: params.cfg.livePatmatModel }
       : {}),
-    workDir: params.workDir,
+    probeCwd: process.cwd(),
     runId: params.runId,
     runner: params.cfg.runner,
     env: params.cfg.env,

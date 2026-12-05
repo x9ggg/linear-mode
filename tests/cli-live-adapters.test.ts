@@ -1520,6 +1520,8 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
           "codex",
           "--name",
           "p-auto-empty",
+          "--full-name",
+          "p-auto-empty",
           "--role",
           "preflight-probe",
           "--cwd",
@@ -1538,6 +1540,8 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
           "spawn",
           "codex",
           "--name",
+          "p-auto-afk",
+          "--full-name",
           "p-auto-afk",
           "--role",
           "preflight-probe",
@@ -1560,6 +1564,8 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
           "claude",
           "--name",
           "p-inh-empty",
+          "--full-name",
+          "p-inh-empty",
           "--role",
           "preflight-probe",
           "--cwd",
@@ -1578,6 +1584,8 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
           "spawn",
           "gemini",
           "--name",
+          "p-inh-afk",
+          "--full-name",
           "p-inh-afk",
           "--role",
           "preflight-probe",
@@ -1601,6 +1609,8 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
           "spawn",
           "codex",
           "--name",
+          "p-concrete",
+          "--full-name",
           "p-concrete",
           "--role",
           "preflight-probe",
@@ -1896,6 +1906,66 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
         !err.message.includes("herdr pane close"),
     );
     assert.deepEqual(emptyPaneCalls, ["patmat dismiss probe-cleanup-1"]);
+  });
+
+  it("parses real Herdr 0.9.5 agent_status wait payloads and retries patmat dismiss with --force when probe is still working", async () => {
+    const handle = {
+      probeId: "p-herdr-095",
+      agentId: "p-herdr-095",
+      paneId: "w8:p14",
+      fullName: "p-herdr-095",
+    };
+
+    const calls: string[] = [];
+    let waitIdx = 0;
+    const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+        waitIdx += 1;
+        const agentStatus = waitIdx === 1 ? "working" : "idle";
+        return okCmd(
+          JSON.stringify({
+            id: "cli:agent:wait",
+            result: {
+              agent: {
+                agent: "agy",
+                agent_status: agentStatus,
+                name: handle.fullName,
+                pane_id: handle.paneId,
+              },
+              type: "agent_info",
+            },
+          }),
+        );
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+        return okCmd("PONG:p-herdr-095\n");
+      }
+      if (cmd === "patmat" && args[0] === "dismiss") {
+        if (!args.includes("--force")) {
+          return failCmd(
+            "patmat: p-herdr-095 is still working. Wait for it to stop before dismissing, or add --force if you mean to abort it.",
+          );
+        }
+        return okCmd("Closed sub-agent p-herdr-095.\n");
+      }
+      return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+    });
+
+    const ack = await transport.waitForAck(handle, 500);
+    assert.equal(ack.acked, true);
+    assert.equal(ack.state, "working");
+
+    const reply = await transport.waitForReply(handle, 500);
+    assert.equal(reply.timedOut, false);
+    assert.equal(reply.state, "idle");
+    assert.equal(reply.reply, "PONG:p-herdr-095");
+
+    await transport.cleanupProbe(handle);
+    assert.deepEqual(
+      calls.filter((entry) => entry.startsWith("patmat dismiss")),
+      ["patmat dismiss p-herdr-095", "patmat dismiss p-herdr-095 --force"],
+    );
   });
 
   it("caps cleanupProbe runner timeoutMs by defaultTimeoutMs when smaller than CLEANUP_TIMEOUT_MS", async () => {
