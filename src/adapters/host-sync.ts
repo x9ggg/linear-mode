@@ -234,7 +234,7 @@ function validateConfigInput(config: LinearModeConfig): LinearModeConfig {
 }
 
 function formatAfkArgs(afkArgs: AfkArgs): string {
-  return Array.isArray(afkArgs) ? afkArgs.join(" ") : afkArgs;
+  return typeof afkArgs === "string" ? afkArgs : afkArgs.join(" ");
 }
 
 function formatTierSummary(tier: ModelTierConfig): string {

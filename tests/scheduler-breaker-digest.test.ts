@@ -166,7 +166,6 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
 
     assert.equal(
       isExecutableTicketIssue({
-        number: 7,
         state: "OPEN",
         labels: [TICKET_TYPE_LABEL, HUMAN_QUEUE_LABEL, AGENT_READY_LABEL],
         body: "Human queued ticket",
@@ -175,7 +174,6 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
     );
     assert.equal(
       isExecutableTicketIssue({
-        number: 8,
         state: "OPEN",
         labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL, WONTFIX_LABEL],
         body: "Wontfix ticket",
@@ -184,7 +182,6 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
     );
     assert.equal(
       isExecutableTicketIssue({
-        number: 9,
         state: "CLOSED",
         labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
         body: "Closed ticket",
@@ -193,7 +190,6 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
     );
     assert.equal(
       isExecutableTicketIssue({
-        number: 10,
         state: "OPEN",
         labels: [TICKET_TYPE_LABEL],
         body: "Missing ready-for-agent label",

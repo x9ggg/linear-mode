@@ -1576,7 +1576,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         },
       });
 
-      assert.equal(result.ok, true);
       if (!result.ok) {
         throw new Error(`Expected ok fallback result, got ${result.status}`);
       }
@@ -2354,7 +2353,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               kind: "merge_pr",
               prNumber: 99,
               mergeCommitSha: "3333333",
-              state: "MERGED",
+              state: "MERGED" as const,
             }),
           }),
         StaleLeaseEpochError,
@@ -2753,7 +2752,6 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         },
       });
 
-      assert.equal(outcomeA.status, "run_finished");
       if (outcomeA.status !== "run_finished") {
         throw new Error(`Expected run_finished, got ${outcomeA.status}`);
       }

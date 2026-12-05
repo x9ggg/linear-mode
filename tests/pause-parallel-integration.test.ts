@@ -141,7 +141,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         kind: "merge_pr",
         prNumber: 101,
         mergeCommitSha: SHA_LANDED_1,
-        state: "MERGED",
+        state: "MERGED" as const,
       }),
     });
 
