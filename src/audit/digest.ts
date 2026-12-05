@@ -1,9 +1,23 @@
-import type { DegradedAuditSection } from "../dispatch/native-fallback.ts";
+import type {
+  AutoMergeRequiredCapability,
+  CapabilityKey,
+  DegradedAuditSection,
+  NativeHostKind,
+  RequestedLandingMode,
+  RoutedCandidatePrSummary,
+  TransportMode,
+} from "../dispatch/native-fallback.ts";
 import type { CircuitBreakerScope } from "../domain/types.ts";
 import {
   redactSensitiveText,
   redactStructuredObject,
 } from "../ledger/redaction.ts";
+import {
+  isNonEmptyString,
+  isNonNegativeInteger,
+  isPlainRecord,
+  isPositiveInteger,
+} from "../state/checkpoint.ts";
 
 export type SpecLifecycleStatus =
   | "open_awaiting_human"
@@ -149,6 +163,644 @@ export interface DeliverAuditDigestResult {
   readonly markdown: string;
   readonly notification: HerdrNotificationPayload;
   readonly notified: true;
+}
+
+export type AuditDigestParseResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly message: string };
+
+function buildEnumMap<T extends string>(
+  values: readonly T[],
+): ReadonlyMap<string, T> {
+  return new Map<string, T>(
+    values.map((value): readonly [string, T] => [value, value]),
+  );
+}
+
+export const SPEC_STATUS_MAP: ReadonlyMap<string, SpecLifecycleStatus> =
+  buildEnumMap<SpecLifecycleStatus>([
+    "open_awaiting_human",
+    "open_halted",
+    "closed_accepted",
+  ]);
+
+export const VERDICT_MAP: ReadonlyMap<string, "PASS" | "FAIL"> = buildEnumMap<
+  "PASS" | "FAIL"
+>(["PASS", "FAIL"]);
+
+export const RISK_SEVERITY_MAP: ReadonlyMap<string, "low" | "medium" | "high"> =
+  buildEnumMap<"low" | "medium" | "high">(["low", "medium", "high"]);
+
+export const EVIDENCE_STATUS_MAP: ReadonlyMap<string, "stale" | "inaccessible"> =
+  buildEnumMap<"stale" | "inaccessible">(["stale", "inaccessible"]);
+
+export const BREAKER_SCOPE_MAP: ReadonlyMap<string, CircuitBreakerScope> =
+  buildEnumMap<CircuitBreakerScope>(["ticket", "cli_capability", "run"]);
+
+export const HUMAN_QUEUE_CATEGORY_MAP: ReadonlyMap<string, HumanQueueCategory> =
+  buildEnumMap<HumanQueueCategory>([
+    "run_halted",
+    "circuit_breaker",
+    "cli_capability_blocked",
+    "inherent_human",
+    "acceptance_pending",
+  ]);
+
+export const TRANSPORT_MODE_MAP: ReadonlyMap<string, TransportMode> =
+  buildEnumMap<TransportMode>(["herdr-patmat", "host-native-subagent"]);
+
+export const DEGRADATION_HOST_MAP: ReadonlyMap<
+  string,
+  "herdr" | NativeHostKind
+> = buildEnumMap<"herdr" | NativeHostKind>([
+  "herdr",
+  "claude-code",
+  "cursor",
+  "agent-skills",
+  "generic",
+]);
+
+export const LANDING_MODE_MAP: ReadonlyMap<string, RequestedLandingMode> =
+  buildEnumMap<RequestedLandingMode>(["full_auto", "candidate_pr_only"]);
+
+export const CAPABILITY_KEY_MAP: ReadonlyMap<string, CapabilityKey> =
+  buildEnumMap<CapabilityKey>([
+    "crossVendorBlindReview",
+    "readOnlySandbox",
+    "paneHardExhaustionTakeover",
+    "independentProcessCancel",
+    "worktreeIsolation",
+  ]);
+
+export const AUTO_MERGE_PREREQ_MAP: ReadonlyMap<
+  string,
+  AutoMergeRequiredCapability
+> = buildEnumMap<AutoMergeRequiredCapability>([
+  "crossVendorBlindReview",
+  "paneHardExhaustionTakeover",
+  "independentProcessCancel",
+]);
+
+interface DigestParseState {
+  error: string | undefined;
+}
+
+function recordDigestError(state: DigestParseState, message: string): undefined {
+  if (state.error === undefined) {
+    state.error = message;
+  }
+  return undefined;
+}
+
+function readText(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+): string {
+  const value = rec[key];
+  if (isNonEmptyString(value)) {
+    return value;
+  }
+  recordDigestError(state, `${path}.${key} must be a non-empty string`);
+  return "";
+}
+
+function readOptionalField<T>(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+  guard: (value: unknown) => value is T,
+  expected: string,
+): T | undefined {
+  const value = rec[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  return guard(value)
+    ? value
+    : recordDigestError(
+        state,
+        `${path}.${key} must be ${expected} when provided`,
+      );
+}
+
+function readBool(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+): boolean {
+  const value = rec[key];
+  if (typeof value === "boolean") {
+    return value;
+  }
+  recordDigestError(state, `${path}.${key} must be a boolean`);
+  return false;
+}
+
+function readPositiveInt(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+): number {
+  const value = rec[key];
+  if (isPositiveInteger(value)) {
+    return value;
+  }
+  recordDigestError(state, `${path}.${key} must be a positive integer`);
+  return 0;
+}
+
+function readNonNegativeInt(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+): number {
+  const value = rec[key];
+  if (isNonNegativeInteger(value)) {
+    return value;
+  }
+  recordDigestError(state, `${path}.${key} must be a non-negative integer`);
+  return 0;
+}
+
+function readEnumField<T>(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  map: ReadonlyMap<string, T>,
+  path: string,
+  fallback: T,
+): T {
+  const value = rec[key];
+  const mapped = typeof value === "string" ? map.get(value) : undefined;
+  if (mapped !== undefined) {
+    return mapped;
+  }
+  recordDigestError(state, `Invalid ${path}.${key}: "${String(value)}"`);
+  return fallback;
+}
+
+function collectArrayItems<T>(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+  parseItem: (item: unknown, itemPath: string) => T | undefined,
+): readonly T[] {
+  const raw = rec[key];
+  if (!Array.isArray(raw)) {
+    recordDigestError(state, `${path}.${key} must be an array`);
+    return [];
+  }
+  const items: T[] = [];
+  for (let idx = 0; idx < raw.length; idx++) {
+    const parsed = parseItem(raw[idx], `${path}.${key}[${idx}]`);
+    if (parsed === undefined) {
+      return [];
+    }
+    items.push(parsed);
+  }
+  return items;
+}
+
+function readStringList(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+): readonly string[] {
+  return collectArrayItems(state, rec, key, path, (item, itemPath) =>
+    isNonEmptyString(item)
+      ? item
+      : recordDigestError(state, `${itemPath} must be a non-empty string`),
+  );
+}
+
+function readEnumList<T>(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  map: ReadonlyMap<string, T>,
+  path: string,
+): readonly T[] {
+  return collectArrayItems(state, rec, key, path, (item, itemPath) => {
+    const mapped = typeof item === "string" ? map.get(item) : undefined;
+    return mapped !== undefined
+      ? mapped
+      : recordDigestError(state, `Invalid ${itemPath}: "${String(item)}"`);
+  });
+}
+
+function readRecordList<T>(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+  parseRecord: (
+    parseState: DigestParseState,
+    entry: Record<string, unknown>,
+    itemPath: string,
+  ) => T,
+): readonly T[] {
+  return collectArrayItems(state, rec, key, path, (item, itemPath) =>
+    isPlainRecord(item)
+      ? parseRecord(state, item, itemPath)
+      : recordDigestError(state, `${itemPath} must be a plain object`),
+  );
+}
+
+function readMergedPr(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  path: string,
+): MergedPrSummary {
+  return {
+    ticketId: readText(state, rec, "ticketId", path),
+    title: readText(state, rec, "title", path),
+    prNumber: readPositiveInt(state, rec, "prNumber", path),
+    landedSha: readText(state, rec, "landedSha", path),
+    reviewVerdict: readEnumField(state, rec, "reviewVerdict", VERDICT_MAP, path, "PASS"),
+    verificationVerdict: readEnumField(
+      state,
+      rec,
+      "verificationVerdict",
+      VERDICT_MAP,
+      path,
+      "PASS",
+    ),
+  };
+}
+
+function readClosedInvestigation(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  path: string,
+): ClosedInvestigationSummary {
+  return {
+    ticketId: readText(state, rec, "ticketId", path),
+    title: readText(state, rec, "title", path),
+    verifiedArtifactIds: readStringList(state, rec, "verifiedArtifactIds", path),
+    summary: readText(state, rec, "summary", path),
+  };
+}
+
+function readVerdictSummary(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  path: string,
+): TicketVerdictSummary {
+  const prNumber = readOptionalField(
+    state,
+    rec,
+    "prNumber",
+    path,
+    isPositiveInteger,
+    "a positive integer",
+  );
+  return {
+    ticketId: readText(state, rec, "ticketId", path),
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    status: readText(state, rec, "status", path),
+    reviewSummary: readText(state, rec, "reviewSummary", path),
+    verificationSummary: readText(state, rec, "verificationSummary", path),
+  };
+}
+
+function readTradeoff(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  path: string,
+): AuditTradeoffEntry {
+  return {
+    ticketId: readText(state, rec, "ticketId", path),
+    topic: readText(state, rec, "topic", path),
+    decision: readText(state, rec, "decision", path),
+    rationale: readText(state, rec, "rationale", path),
+  };
+}
+
+function readOptionalStringFields<K extends string>(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  keys: readonly K[],
+  path: string,
+): Partial<Record<K, string>> {
+  const result: Partial<Record<K, string>> = {};
+  keys.forEach((key) => {
+    const value = readOptionalField(
+      state,
+      rec,
+      key,
+      path,
+      isNonEmptyString,
+      "a non-empty string",
+    );
+    if (value !== undefined) {
+      result[key] = value;
+    }
+  });
+  return result;
+}
+
+function readHumanQueueItem(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  path: string,
+): HumanQueueItem {
+  return {
+    itemId: readText(state, rec, "itemId", path),
+    title: readText(state, rec, "title", path),
+    category: readEnumField(
+      state,
+      rec,
+      "category",
+      HUMAN_QUEUE_CATEGORY_MAP,
+      path,
+      "run_halted",
+    ),
+    reason: readText(state, rec, "reason", path),
+    blockingImpact: readNonNegativeInt(state, rec, "blockingImpact", path),
+    blockedTicketIds: readStringList(state, rec, "blockedTicketIds", path),
+    recoveryEntryPoint: readText(state, rec, "recoveryEntryPoint", path),
+  };
+}
+
+function readOptionalSpecAcceptance(
+  state: DigestParseState,
+  raw: unknown,
+  path: string,
+): SpecAcceptanceDigestSummary | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!isPlainRecord(raw)) {
+    return recordDigestError(state, `${path} must be a plain object`);
+  }
+  return {
+    integratedBaseSha: readText(state, raw, "integratedBaseSha", path),
+    passed: readBool(state, raw, "passed", path),
+    verifiedCriteriaCount: readNonNegativeInt(
+      state,
+      raw,
+      "verifiedCriteriaCount",
+      path,
+    ),
+    verifiedAt: readText(state, raw, "verifiedAt", path),
+  };
+}
+
+function readRoutedCandidatePr(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  path: string,
+): RoutedCandidatePrSummary {
+  return {
+    ticketId: readText(state, rec, "ticketId", path),
+    prNumber: readPositiveInt(state, rec, "prNumber", path),
+    headSha: readText(state, rec, "headSha", path),
+  };
+}
+
+function readOptionalDegradation(
+  state: DigestParseState,
+  raw: unknown,
+  path: string,
+): DegradedAuditSection | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!isPlainRecord(raw)) {
+    return recordDigestError(state, `${path} must be a plain object`);
+  }
+  return {
+    degraded: readBool(state, raw, "degraded", path),
+    transportMode: readEnumField(
+      state,
+      raw,
+      "transportMode",
+      TRANSPORT_MODE_MAP,
+      path,
+      "herdr-patmat",
+    ),
+    host: readEnumField(state, raw, "host", DEGRADATION_HOST_MAP, path, "herdr"),
+    effectiveLandingMode: readEnumField(
+      state,
+      raw,
+      "effectiveLandingMode",
+      LANDING_MODE_MAP,
+      path,
+      "full_auto",
+    ),
+    autoMergeRefused: readBool(state, raw, "autoMergeRefused", path),
+    missingCapabilities: readEnumList(
+      state,
+      raw,
+      "missingCapabilities",
+      CAPABILITY_KEY_MAP,
+      path,
+    ),
+    missingAutoMergePrerequisites: readEnumList(
+      state,
+      raw,
+      "missingAutoMergePrerequisites",
+      AUTO_MERGE_PREREQ_MAP,
+      path,
+    ),
+    humanQueueRoutingReason: readText(state, raw, "humanQueueRoutingReason", path),
+    candidatePrsRouted: readRecordList(
+      state,
+      raw,
+      "candidatePrsRouted",
+      path,
+      readRoutedCandidatePr,
+    ),
+    notes: readStringList(state, raw, "notes", path),
+    markdown: readText(state, raw, "markdown", path),
+  };
+}
+
+function readSharedDigestFields(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  path: string,
+): Omit<BuildAuditDigestInput, "closedInvestigations"> {
+  const specAcceptance = readOptionalSpecAcceptance(
+    state,
+    rec.specAcceptance,
+    `${path}.specAcceptance`,
+  );
+  const degradation = readOptionalDegradation(
+    state,
+    rec.degradation,
+    `${path}.degradation`,
+  );
+  return {
+    runId: readText(state, rec, "runId", path),
+    specId: readText(state, rec, "specId", path),
+    specTitle: readText(state, rec, "specTitle", path),
+    generatedAt: readText(state, rec, "generatedAt", path),
+    integratedBaseSha: readText(state, rec, "integratedBaseSha", path),
+    specStatus: readEnumField(
+      state,
+      rec,
+      "specStatus",
+      SPEC_STATUS_MAP,
+      path,
+      "open_awaiting_human",
+    ),
+    automatableFrontierExhausted: readBool(
+      state,
+      rec,
+      "automatableFrontierExhausted",
+      path,
+    ),
+    mergedPrs: readRecordList(state, rec, "mergedPrs", path, readMergedPr),
+    verdictSummaries: readRecordList(
+      state,
+      rec,
+      "verdictSummaries",
+      path,
+      readVerdictSummary,
+    ),
+    tradeoffs: readRecordList(state, rec, "tradeoffs", path, readTradeoff),
+    residualRisks: readRecordList<AuditRiskEntry>(
+      state,
+      rec,
+      "residualRisks",
+      path,
+      (parseState, entry, itemPath) => ({
+        ...readOptionalStringFields(
+          parseState,
+          entry,
+          ["ticketId", "mitigation"],
+          itemPath,
+        ),
+        severity: readEnumField(
+          parseState,
+          entry,
+          "severity",
+          RISK_SEVERITY_MAP,
+          itemPath,
+          "low",
+        ),
+        summary: readText(parseState, entry, "summary", itemPath),
+      }),
+    ),
+    evidenceIssues: readRecordList<EvidenceInventoryEntry>(
+      state,
+      rec,
+      "evidenceIssues",
+      path,
+      (parseState, entry, itemPath) => ({
+        ...readOptionalStringFields(parseState, entry, ["ticketId"], itemPath),
+        evidenceRef: readText(parseState, entry, "evidenceRef", itemPath),
+        status: readEnumField(
+          parseState,
+          entry,
+          "status",
+          EVIDENCE_STATUS_MAP,
+          itemPath,
+          "stale",
+        ),
+        reason: readText(parseState, entry, "reason", itemPath),
+      }),
+    ),
+    circuitBreakers: readRecordList<CircuitBreakerSummary>(
+      state,
+      rec,
+      "circuitBreakers",
+      path,
+      (parseState, entry, itemPath) => ({
+        scope: readEnumField(
+          parseState,
+          entry,
+          "scope",
+          BREAKER_SCOPE_MAP,
+          itemPath,
+          "run",
+        ),
+        code: readText(parseState, entry, "code", itemPath),
+        reason: readText(parseState, entry, "reason", itemPath),
+        ...readOptionalStringFields(
+          parseState,
+          entry,
+          ["ticketId", "cli"],
+          itemPath,
+        ),
+      }),
+    ),
+    humanQueue: readRecordList(state, rec, "humanQueue", path, readHumanQueueItem),
+    ...(specAcceptance !== undefined ? { specAcceptance } : {}),
+    ...(degradation !== undefined ? { degradation } : {}),
+  };
+}
+
+export function parseBuildAuditDigestInput(
+  raw: unknown,
+): AuditDigestParseResult<BuildAuditDigestInput> {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, message: "auditDigestInput must be a plain object" };
+  }
+  const state: DigestParseState = { error: undefined };
+  const shared = readSharedDigestFields(state, raw, "auditDigestInput");
+  const closedInvestigations =
+    raw.closedInvestigations !== undefined
+      ? readRecordList(
+          state,
+          raw,
+          "closedInvestigations",
+          "auditDigestInput",
+          readClosedInvestigation,
+        )
+      : undefined;
+  if (state.error !== undefined) {
+    return { ok: false, message: state.error };
+  }
+  return {
+    ok: true,
+    value: {
+      ...shared,
+      ...(closedInvestigations !== undefined ? { closedInvestigations } : {}),
+    },
+  };
+}
+
+export function parseAuditDigest(
+  raw: unknown,
+): AuditDigestParseResult<AuditDigest> {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, message: "auditDigest must be a plain object" };
+  }
+  if (raw.schemaVersion !== 1) {
+    return { ok: false, message: "auditDigest.schemaVersion must be 1" };
+  }
+  const state: DigestParseState = { error: undefined };
+  const specClosed = readBool(state, raw, "specClosed", "auditDigest");
+  const shared = readSharedDigestFields(state, raw, "auditDigest");
+  const closedInvestigations = readRecordList(
+    state,
+    raw,
+    "closedInvestigations",
+    "auditDigest",
+    readClosedInvestigation,
+  );
+  if (state.error !== undefined) {
+    return { ok: false, message: state.error };
+  }
+  return {
+    ok: true,
+    value: {
+      schemaVersion: 1,
+      specClosed,
+      ...shared,
+      closedInvestigations,
+    },
+  };
 }
 
 const CATEGORY_PRIORITY: Readonly<Record<HumanQueueCategory, number>> = {

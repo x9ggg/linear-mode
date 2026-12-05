@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createSpawnLiveRunner } from "../src/adapters/live-cli.ts";
 import {
   type AuditDigest,
@@ -17,31 +17,37 @@ import {
   deliverAuditDigestAndNotify,
   type DeliverAuditDigestResult,
   type HerdrNotificationPayload,
+  parseAuditDigest,
 } from "../src/audit/digest.ts";
 import {
   buildDefaultConfigFromClis,
   DEFAULT_RED_LINE_POLICY,
 } from "../src/config/setup.ts";
+import {
+  buildRoleEnv,
+  GITHUB_WRITE_TOKEN_ENV_VARS,
+  type HerdrPatmatTransport,
+  type RoleSpawnSpec,
+  type SpawnedSubagentHandle,
+} from "../src/dispatch/herdr-patmat.ts";
 import type { LinearModeConfig } from "../src/domain/types.ts";
 import {
-  executeMergeGate,
   inspectGitWorktreeDirty,
-  type MergeGateRemoteAdapter,
   type PullRequestSnapshot,
-  reconcileRemoteMerge,
-  runSafePostMergeCleanup,
 } from "../src/gate/merge-gate.ts";
-import { type ChangesetFile, evaluateRedLines } from "../src/gate/redline.ts";
-import {
-  formatRedactedPrComment,
-  isNonEmptyString,
-  openReviewRound,
-  recordSeatVerdict,
-} from "../src/ledger/ledger.ts";
+import type { ChangesetFile } from "../src/gate/redline.ts";
+import { isNonEmptyString, loadRunLedger } from "../src/ledger/ledger.ts";
 import {
   redactSensitiveText,
   redactStructuredObject,
 } from "../src/ledger/redaction.ts";
+import {
+  runSingleTicketLoop,
+  type SingleTicketLoopResult,
+  type SingleTicketRemoteAdapter,
+  type SingleTicketWorkspaceAdapter,
+} from "../src/orchestrator/single-ticket.ts";
+import { loadPersistedPlaybookRoutes } from "../src/playbook/router.ts";
 import {
   buildStartupGatePrompt,
   freezeRunSnapshot,
@@ -49,8 +55,10 @@ import {
 } from "../src/preflight/gate.ts";
 import {
   createEnvCredentialProbe,
+  createFsSkillProbe,
   createFsWorktreeParentProbe,
   createGitPreflightRepoProbe,
+  DEFAULT_REQUIRED_SKILLS,
   type PreflightReport,
   runPreflight,
 } from "../src/preflight/probe.ts";
@@ -63,6 +71,7 @@ import {
   type RetroOutputBundle,
   saveAuditDigest,
 } from "../src/retro/retro.ts";
+import { createRunBudgetState } from "../src/state/budget.ts";
 import {
   type CheckpointStore,
   createCheckpointStore,
@@ -114,6 +123,16 @@ export interface HerdrLiveTabExercise {
   readonly paneId?: string;
   readonly matchedHeadSha: boolean;
   readonly tabClosed: boolean;
+  readonly zeroLeakedTabs: boolean;
+  readonly detail: string;
+}
+
+export interface PatmatLiveCardExercise {
+  readonly executed: boolean;
+  readonly marker: string;
+  readonly cardPosted: boolean;
+  readonly verifiedInWho: boolean;
+  readonly priorCardRestored: boolean;
   readonly detail: string;
 }
 
@@ -144,6 +163,7 @@ export interface SmokeVerificationReport {
   readonly patmatProbe: {
     readonly available: boolean;
     readonly whoSummary: string;
+    readonly liveCardExercise?: PatmatLiveCardExercise;
   };
   readonly cliExercise?: SmokeCliExerciseSummary;
   readonly baseSha: string;
@@ -160,6 +180,34 @@ interface HerdrPatmatProbeSummary {
   readonly herdrStatus: string;
   readonly patmatAvailable: boolean;
   readonly patmatWho: string;
+  readonly patmatWhoRaw: string;
+}
+
+interface PatmatCardSnapshot {
+  readonly name: string;
+  readonly role: string;
+  readonly doing: string;
+}
+
+interface SmokeVerifierOutcome {
+  readonly passed: boolean;
+  readonly verifiedSha: string;
+  readonly exitCode: number;
+  readonly output: string;
+  readonly command: string;
+  readonly evidenceFile: string;
+}
+
+interface OrchestratedTicketOutput {
+  readonly paths: RunStatePaths;
+  readonly store: CheckpointStore;
+  readonly ticketBranch: string;
+  readonly candidateHeadSha: string;
+  readonly landedSha: string;
+  readonly changeset: readonly ChangesetFile[];
+  readonly implementationCheck: SmokeStageCheck;
+  readonly reviewCheck: SmokeStageCheck;
+  readonly mergeCheck: SmokeStageCheck;
 }
 
 const SMOKE_SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -236,6 +284,18 @@ function createControlledSmokeRepo(baseTempDir: string): {
   return { originDir, workDir, baseSha };
 }
 
+function seedSmokeSkillsDir(baseTempDir: string): string {
+  const skillsDir = join(baseTempDir, "smoke-skills");
+  for (const skillName of DEFAULT_REQUIRED_SKILLS) {
+    writeRepoFile(
+      skillsDir,
+      `${skillName}/SKILL.md`,
+      `---\nname: ${skillName}\nversion: smoke-${skillName}\n---\n\n# ${skillName}\n`,
+    );
+  }
+  return skillsDir;
+}
+
 function readNestedRecord(
   parent: Record<string, unknown> | undefined,
   key: string,
@@ -265,7 +325,7 @@ export function parseHerdrTabCreateIds(stdout: string): {
 } {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(stdout) as unknown;
+    parsed = JSON.parse(stdout);
   } catch {
     return {};
   }
@@ -325,6 +385,24 @@ function closeHerdrTabSafe(
   return tabId !== undefined ? runner("herdr", ["tab", "close", tabId]).ok : false;
 }
 
+function verifyZeroLeakedTab(
+  runner: SmokeCommandRunner,
+  tabId: string | undefined,
+  paneId: string | undefined,
+  tabClosed: boolean,
+): boolean {
+  if (tabId === undefined || !tabClosed) {
+    return false;
+  }
+  const listRes = runner("herdr", ["tab", "list"]);
+  if (!listRes.ok) {
+    return false;
+  }
+  const hasTab = listRes.stdout.includes(tabId);
+  const hasPane = paneId !== undefined && listRes.stdout.includes(paneId);
+  return !hasTab && !hasPane;
+}
+
 function runLiveHerdrTabExercise(
   runner: SmokeCommandRunner,
   workDir: string,
@@ -343,6 +421,7 @@ function runLiveHerdrTabExercise(
   let matchedHeadSha = false;
   let detail = "";
   let tabClosed = false;
+  let zeroLeakedTabs = false;
 
   try {
     if (created.ok && tabId !== undefined && paneId !== undefined) {
@@ -359,6 +438,7 @@ function runLiveHerdrTabExercise(
     }
   } finally {
     tabClosed = closeHerdrTabSafe(runner, tabId);
+    zeroLeakedTabs = verifyZeroLeakedTab(runner, tabId, paneId, tabClosed);
   }
 
   return {
@@ -367,7 +447,118 @@ function runLiveHerdrTabExercise(
     ...(paneId !== undefined ? { paneId } : {}),
     matchedHeadSha,
     tabClosed,
-    detail: `${detail}, tabClosed=${String(tabClosed)}`,
+    zeroLeakedTabs,
+    detail: `${detail}, tabClosed=${String(tabClosed)}, zeroLeakedTabs=${String(zeroLeakedTabs)}`,
+  };
+}
+
+function parseJsonArrayRecords(
+  stdout: string,
+): readonly Record<string, unknown>[] {
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter((item): item is Record<string, unknown> =>
+      isPlainRecord(item),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function toPatmatCardSnapshot(
+  entry: Record<string, unknown>,
+): PatmatCardSnapshot | undefined {
+  const { name, role, doing } = entry;
+  return [name, role, doing].every(isNonEmptyString)
+    ? { name: String(name), role: String(role), doing: String(doing) }
+    : undefined;
+}
+
+function findPriorPatmatCard(
+  whoStdout: string,
+  paneId: string | undefined,
+): PatmatCardSnapshot | undefined {
+  if (!isNonEmptyString(paneId)) {
+    return undefined;
+  }
+  const entry = parseJsonArrayRecords(whoStdout).find(
+    (item) => item.pane_id === paneId || item.pane === paneId,
+  );
+  return entry !== undefined ? toPatmatCardSnapshot(entry) : undefined;
+}
+
+function hasCardMarkerInWho(whoStdout: string, marker: string): boolean {
+  return parseJsonArrayRecords(whoStdout).some(
+    (entry) => isNonEmptyString(entry.doing) && entry.doing.includes(marker),
+  );
+}
+
+function restorePriorPatmatCard(
+  runner: SmokeCommandRunner,
+  prior: PatmatCardSnapshot | undefined,
+): boolean {
+  if (prior === undefined) {
+    return false;
+  }
+  return runner("patmat", [
+    "card",
+    "--name",
+    prior.name,
+    "--role",
+    prior.role,
+    "--doing",
+    prior.doing,
+  ]).ok;
+}
+
+function runLivePatmatCardExercise(
+  runner: SmokeCommandRunner,
+  runId: string,
+  initialWhoStdout: string,
+  env: Readonly<Record<string, string | undefined>>,
+): PatmatLiveCardExercise {
+  const marker = `smoke-verify:${runId}`;
+  const prior = findPriorPatmatCard(initialWhoStdout, env.HERDR_PANE_ID);
+  let cardPosted = false;
+  let verifiedInWho = false;
+  let priorCardRestored = false;
+  let detail = "";
+
+  try {
+    const posted = runner("patmat", [
+      "card",
+      "--name",
+      "lm-smoke",
+      "--role",
+      "smoke verifier",
+      "--doing",
+      marker,
+    ]);
+    cardPosted = posted.ok;
+    if (!posted.ok) {
+      detail = `patmat card failed: ${summarizeRunnerError(posted)}`;
+    } else {
+      const whoRes = runner("patmat", ["who", "--json"]);
+      verifiedInWho =
+        whoRes.ok && hasCardMarkerInWho(whoRes.stdout, marker);
+      detail = verifiedInWho
+        ? `marker=${marker} verified via patmat who --json`
+        : `patmat who --json did not contain marker ${marker}`;
+    }
+  } finally {
+    priorCardRestored = restorePriorPatmatCard(runner, prior);
+  }
+
+  return {
+    executed: true,
+    marker,
+    cardPosted,
+    verifiedInWho,
+    priorCardRestored,
+    detail: `${detail}, priorCardRestored=${String(priorCardRestored)}`,
   };
 }
 
@@ -388,6 +579,7 @@ function probeHerdrAndPatmat(
     herdrStatus: formatProbeText(status),
     patmatAvailable: patmatWho.ok,
     patmatWho: formatProbeText(patmatWho),
+    patmatWhoRaw: patmatWho.ok ? patmatWho.stdout : "",
   };
 }
 
@@ -446,36 +638,71 @@ function buildSmokeMergeStatus(
   };
 }
 
-function createGitBackedMergeRemote(params: {
+function createGitBackedSingleTicketRemote(params: {
   readonly workDir: string;
-  readonly headBranch: string;
-  readonly headSha: string;
   readonly baseSha: string;
-}): MergeGateRemoteAdapter {
+}): {
+  readonly remote: SingleTicketRemoteAdapter;
+  readonly prComments: readonly string[];
+} {
   let prState: PullRequestSnapshot["state"] = "OPEN";
+  let prCreated = false;
+  let headBranch = "";
+  let headSha = "";
   let mergeCommitSha: string | undefined;
+  const prComments: string[] = [];
 
-  return {
-    getPullRequest: (prNumber) =>
-      prNumber === 1 ? buildSmokePrSnapshot(params, prState) : undefined,
-    mergePullRequest: (command) => {
-      if (command.prNumber !== 1 || command.matchHeadCommit !== params.headSha) {
+  const remote: SingleTicketRemoteAdapter = {
+    createPullRequest(input) {
+      prCreated = true;
+      headBranch = input.headBranch;
+      headSha = input.headSha;
+      return {
+        prNumber: 1,
+        headSha: input.headSha,
+        url: "local://origin.git/pull/1",
+      };
+    },
+    updatePullRequestHead(input) {
+      headBranch = input.headBranch;
+      headSha = input.headSha;
+    },
+    commentPullRequest(_prNumber, body) {
+      prComments.push(body);
+    },
+    getPullRequest(prNumber) {
+      if (!prCreated || prNumber !== 1) {
+        return undefined;
+      }
+      return buildSmokePrSnapshot(
+        { headBranch, headSha, baseSha: params.baseSha },
+        prState,
+      );
+    },
+    mergePullRequest(command) {
+      if (command.prNumber !== 1 || command.matchHeadCommit !== headSha) {
         return { ok: false, error: "PR number or head SHA mismatch" };
       }
       mergeCommitSha = runLocalSquashMerge(
         params.workDir,
-        params.headBranch,
+        headBranch,
         command.matchHeadCommit,
       );
       prState = "MERGED";
       return { ok: true, state: "MERGED", mergeCommitSha };
     },
-    getMergeStatus: (prNumber) =>
-      buildSmokeMergeStatus(prNumber, params.headSha, prState, mergeCommitSha),
+    getMergeStatus(prNumber) {
+      return prCreated
+        ? buildSmokeMergeStatus(prNumber, headSha, prState, mergeCommitSha)
+        : undefined;
+    },
   };
+
+  return { remote, prComments };
 }
 
 async function runPreflightStage(
+  baseTempDir: string,
   workDir: string,
   worktreeParentDir: string,
   baseSha: string,
@@ -484,6 +711,7 @@ async function runPreflightStage(
   readonly preflightReport: PreflightReport;
   readonly check: SmokeStageCheck;
 }> {
+  const skillsDir = seedSmokeSkillsDir(baseTempDir);
   const config = buildDefaultConfigFromClis([
     {
       cli: "codex",
@@ -514,9 +742,7 @@ async function runPreflightStage(
     credentialProbe: createEnvCredentialProbe({
       GH_TOKEN: "ghp_smoketesttoken1234567890",
     }),
-    skillProbe: {
-      check: (skillName) => ({ found: true, version: `smoke-${skillName}` }),
-    },
+    skillProbe: createFsSkillProbe([skillsDir]),
     worktreeParentProbe: createFsWorktreeParentProbe([worktreeParentDir]),
     cliTransport: {
       spawnProbe: (req) => ({
@@ -549,7 +775,7 @@ async function runPreflightStage(
     check: {
       stage: "preflight",
       ok,
-      detail: `status=${preflightReport.status}, baseSha=${preflightReport.baseSha ?? "none"}, remoteWrites=${preflightReport.remoteWritesExecuted}`,
+      detail: `status=${preflightReport.status}, baseSha=${preflightReport.baseSha ?? "none"}, skillsVerified=${preflightReport.verifiedSkills.length}, remoteWrites=${preflightReport.remoteWritesExecuted}`,
     },
   };
 }
@@ -602,22 +828,530 @@ function runStartupGateStage(
   };
 }
 
-function runImplementationStage(params: {
+function executeSmokeImplementerWork(
+  worktreePath: string,
+  ticketBranch: string,
+): { readonly headSha: string; readonly changeset: readonly ChangesetFile[] } {
+  writeRepoFile(
+    worktreePath,
+    "src/greeting.ts",
+    'export function greet(name: string): string {\n  return `Hello, ${name}!`;\n}\n',
+  );
+  runGit(worktreePath, ["add", "src/greeting.ts"]);
+  runGit(worktreePath, ["commit", "-m", "feat: add greeting module"]);
+  runGit(worktreePath, ["push", "-u", "origin", ticketBranch]);
+  const headSha = runGit(worktreePath, ["rev-parse", "HEAD"]);
+  return {
+    headSha,
+    changeset: [{ path: "src/greeting.ts", status: "added" }],
+  };
+}
+
+function executeSmokeReviewerCheck(
+  spec: RoleSpawnSpec,
+  promptBody: string,
+  candidateHeadSha: string,
+): {
+  readonly verdict: "PASS" | "FAIL";
+  readonly summary: string;
+  readonly siblingIsolated: boolean;
+} {
+  const source = runGit(spec.cwd, [
+    "show",
+    `${candidateHeadSha}:src/greeting.ts`,
+  ]);
+  const siblingSeat =
+    spec.taskTag.seat === "reviewer-1" ? "reviewer-2" : "reviewer-1";
+  const siblingIsolated = !promptBody.includes(siblingSeat);
+  const passed = [
+    source.includes("export function greet(name: string): string"),
+    !source.includes(" as "),
+    !source.includes("ghp_"),
+    siblingIsolated,
+    spec.readOnlySandbox,
+  ].every(Boolean);
+  return {
+    verdict: passed ? "PASS" : "FAIL",
+    summary: `Blind read-only review (${spec.cli}) on ${candidateHeadSha.slice(0, 12)}:src/greeting.ts (passed=${String(passed)}, siblingIsolated=${String(siblingIsolated)}, readOnly=${String(spec.readOnlySandbox)}).`,
+    siblingIsolated,
+  };
+}
+
+function executeSmokeVerifierNodeCheck(
+  checkoutDir: string,
+  evidenceFile: string,
+  expectedSha: string,
+): SmokeVerifierOutcome {
+  const verifiedSha = runGit(checkoutDir, ["rev-parse", "HEAD"]);
+  const moduleUrl = pathToFileURL(join(checkoutDir, "src/greeting.ts")).href;
+  const script =
+    "import(process.argv[1]).then((m) => { const out = m.greet('Linear Mode'); if (out !== 'Hello, Linear Mode!') process.exit(2); process.stdout.write(out); });";
+  const nodeRes = createExecSmokeRunner()(
+    process.execPath,
+    ["-e", script, moduleUrl],
+    { cwd: checkoutDir, timeoutMs: 10_000 },
+  );
+  const output = nodeRes.stdout.trim();
+  const passed =
+    verifiedSha === expectedSha &&
+    nodeRes.ok &&
+    output === "Hello, Linear Mode!";
+  const command =
+    'node -e "greet(\'Linear Mode\') === \'Hello, Linear Mode!\'" src/greeting.ts';
+  writeFileSync(
+    evidenceFile,
+    redactSensitiveText(
+      `checkoutSha=${verifiedSha}\nexitCode=${nodeRes.exitCode}\noutput=${output}\npassed=${String(passed)}\n`,
+    ),
+    "utf8",
+  );
+  return {
+    passed,
+    verifiedSha,
+    exitCode: nodeRes.exitCode,
+    output,
+    command,
+    evidenceFile,
+  };
+}
+
+function removeWorktreeForceSafe(workDir: string, wtPath: string): void {
+  if (existsSync(wtPath)) {
+    runGit(workDir, ["worktree", "remove", "--force", wtPath]);
+  }
+}
+
+function createSmokeWorkspaceAdapter(params: {
+  readonly runId: string;
+  readonly workDir: string;
+  readonly worktreeParentDir: string;
+  readonly ticketBranch: string;
+  readonly ticketWorktree: string;
+  readonly verifierCheckouts: Set<string>;
+}): SingleTicketWorkspaceAdapter {
+  return {
+    repoDir: params.workDir,
+    prepareTicketWorktree({ ticketId, baseBranch }) {
+      runGit(params.workDir, [
+        "worktree",
+        "add",
+        "-b",
+        params.ticketBranch,
+        params.ticketWorktree,
+        baseBranch,
+      ]);
+      return {
+        worktreePath: params.ticketWorktree,
+        branchName: params.ticketBranch,
+        registeredWorktree: {
+          runId: params.runId,
+          worktreePath: params.ticketWorktree,
+          ticketId,
+        },
+      };
+    },
+    prepareVerifierCheckout({ round, seatId, headSha }) {
+      const checkoutDir = join(
+        params.worktreeParentDir,
+        `verifier-clean-r${round}-${seatId}`,
+      );
+      runGit(params.workDir, [
+        "worktree",
+        "add",
+        "--detach",
+        checkoutDir,
+        headSha,
+      ]);
+      params.verifierCheckouts.add(checkoutDir);
+      const checkoutSha = runGit(checkoutDir, ["rev-parse", "HEAD"]);
+      const dirty = inspectGitWorktreeDirty(checkoutDir);
+      return {
+        cwd: checkoutDir,
+        checkoutState: {
+          checkoutSha,
+          isClean: !dirty.dirty,
+          stagedFiles: [],
+          unstagedFiles: dirty.entries,
+          untrackedFiles: [],
+          isImplementerWorktree: false,
+        },
+      };
+    },
+    cleanupExecutor: {
+      deleteRemoteBranch(branch) {
+        runGit(params.workDir, ["push", "origin", "--delete", branch]);
+        return { ok: true };
+      },
+      inspectWorktreeDirty: (wtPath) => inspectGitWorktreeDirty(wtPath),
+      removeWorktree(wtPath) {
+        runGit(params.workDir, ["worktree", "remove", wtPath]);
+        return { ok: true };
+      },
+    },
+  };
+}
+
+function buildVerifierCompletionPayload(params: {
+  readonly spec: RoleSpawnSpec;
+  readonly runId: string;
+  readonly paths: RunStatePaths;
+  readonly state: {
+    candidateHeadSha: string;
+    verifierOutcome?: SmokeVerifierOutcome;
+  };
+}): string {
+  const evidenceFile = join(params.paths.evidenceDir, "t1-verifier-round1.log");
+  const verified = executeSmokeVerifierNodeCheck(
+    params.spec.cwd,
+    evidenceFile,
+    params.state.candidateHeadSha,
+  );
+  params.state.verifierOutcome = verified;
+  const summary = verified.passed
+    ? `Clean detached checkout executed greet('Linear Mode') => '${verified.output}' (exit=0).`
+    : `Clean detached checkout verification failed (exit=${verified.exitCode}).`;
+  return JSON.stringify({
+    runId: params.runId,
+    ticketId: params.spec.taskTag.ticketId,
+    round: params.spec.taskTag.attempt,
+    headSha: params.state.candidateHeadSha,
+    seatId: params.spec.taskTag.seat,
+    role: "Verifier",
+    verdict: verified.passed ? "PASS" : "FAIL",
+    summary,
+    defects: [],
+    evidence: {
+      checkoutSha: verified.verifiedSha,
+      cleanCheckout: true,
+      commands: [
+        {
+          command: verified.command,
+          exitCode: verified.exitCode,
+          artifactRefs: [evidenceFile],
+        },
+      ],
+    },
+  });
+}
+
+function buildRoleCompletionPayload(params: {
+  readonly spec: RoleSpawnSpec;
+  readonly promptBody: string;
+  readonly runId: string;
+  readonly ticketBranch: string;
+  readonly paths: RunStatePaths;
+  readonly state: {
+    candidateHeadSha: string;
+    changeset: readonly ChangesetFile[];
+    verifierOutcome?: SmokeVerifierOutcome;
+    allSiblingsIsolated: boolean;
+  };
+}): string {
+  const { spec, paths, state } = params;
+  if (spec.role === "Researcher") {
+    const notesPath = join(paths.evidenceDir, "t1-research-notes.md");
+    writeFileSync(
+      notesPath,
+      "# T-1 Research Notes\n\nDeliver pure `greet(name: string): string` module.\n",
+      "utf8",
+    );
+    return JSON.stringify({
+      researchNotesPath: notesPath,
+      interfaceDesignSummary: "Export pure greet(name: string): string in src/greeting.ts",
+    });
+  }
+  if (spec.role === "Implementer") {
+    const impl = executeSmokeImplementerWork(spec.cwd, params.ticketBranch);
+    state.candidateHeadSha = impl.headSha;
+    state.changeset = impl.changeset;
+    return JSON.stringify({
+      headBranch: params.ticketBranch,
+      headSha: impl.headSha,
+      changeset: impl.changeset,
+      unslopCompleted: true,
+      redundantCommentsCleaned: true,
+      actionLog: [
+        {
+          action: "implement_greeting_slice",
+          reason: "Deliver AC-1 vertical slice greeting module",
+        },
+      ],
+    });
+  }
+  if (spec.role === "Reviewer") {
+    const review = executeSmokeReviewerCheck(
+      spec,
+      params.promptBody,
+      state.candidateHeadSha,
+    );
+    state.allSiblingsIsolated =
+      state.allSiblingsIsolated && review.siblingIsolated;
+    return JSON.stringify({
+      runId: params.runId,
+      ticketId: spec.taskTag.ticketId,
+      round: spec.taskTag.attempt,
+      headSha: state.candidateHeadSha,
+      seatId: spec.taskTag.seat,
+      role: "Reviewer",
+      verdict: review.verdict,
+      summary: review.summary,
+      defects: [],
+    });
+  }
+  return buildVerifierCompletionPayload(params);
+}
+
+function createSmokeOrchestratorTransport(params: {
+  readonly runId: string;
+  readonly workDir: string;
+  readonly ticketBranch: string;
+  readonly paths: RunStatePaths;
+  readonly verifierCheckouts: Set<string>;
+  readonly state: {
+    candidateHeadSha: string;
+    changeset: readonly ChangesetFile[];
+    verifierOutcome?: SmokeVerifierOutcome;
+    allSiblingsIsolated: boolean;
+  };
+}): {
+  readonly transport: HerdrPatmatTransport;
+  readonly spawnedSpecs: readonly RoleSpawnSpec[];
+  readonly dismissedHandles: readonly SpawnedSubagentHandle[];
+} {
+  let seq = 0;
+  const spawnedSpecs: RoleSpawnSpec[] = [];
+  const dismissedHandles: SpawnedSubagentHandle[] = [];
+  const specByName = new Map<string, RoleSpawnSpec>();
+  const ackTagByName = new Map<string, string>();
+  const promptByName = new Map<string, string>();
+
+  const transport: HerdrPatmatTransport = {
+    spawn(spec) {
+      seq += 1;
+      spawnedSpecs.push(spec);
+      specByName.set(spec.fullName, spec);
+      return {
+        agentId: spec.fullName,
+        fullName: spec.fullName,
+        paneId: `w1:p-smoke-${seq}`,
+        creatorPaneId: spec.creatorPaneId,
+      };
+    },
+    sendTask(handle, message) {
+      ackTagByName.set(handle.fullName, message.formattedTag);
+      promptByName.set(handle.fullName, message.body);
+      return { askId: `ask-${handle.fullName}` };
+    },
+    waitForAck(handle) {
+      const tag = ackTagByName.get(handle.fullName) ?? "";
+      return {
+        acked: true,
+        source: "patmat_card",
+        tagText: `ACK ${tag}`,
+      };
+    },
+    waitForCompletion(handle) {
+      const spec = specByName.get(handle.fullName);
+      if (spec === undefined) {
+        return {
+          completed: false,
+          timedOut: false,
+          state: "unknown",
+          error: `Unknown spawned spec for ${handle.fullName}`,
+        };
+      }
+      const replyBody = buildRoleCompletionPayload({
+        spec,
+        promptBody: promptByName.get(handle.fullName) ?? "",
+        runId: params.runId,
+        ticketBranch: params.ticketBranch,
+        paths: params.paths,
+        state: params.state,
+      });
+      return { completed: true, timedOut: false, state: "done", replyBody };
+    },
+    dismiss(handle) {
+      dismissedHandles.push(handle);
+      const spec = specByName.get(handle.fullName);
+      if (spec !== undefined && params.verifierCheckouts.has(spec.cwd)) {
+        removeWorktreeForceSafe(params.workDir, spec.cwd);
+        params.verifierCheckouts.delete(spec.cwd);
+      }
+    },
+  };
+
+  return { transport, spawnedSpecs, dismissedHandles };
+}
+
+function isSpecTokensStripped(spec: RoleSpawnSpec): boolean {
+  return (
+    spec.gitHubWriteTokensStripped &&
+    GITHUB_WRITE_TOKEN_ENV_VARS.every((key) => !(key in spec.env))
+  );
+}
+
+function isReviewerReadOnlySpec(spec: RoleSpawnSpec): boolean {
+  return [
+    spec.readOnlySandbox,
+    spec.readOnlySandboxArgs.length > 0,
+    !spec.args.includes("--full-auto"),
+    !spec.args.includes("--dangerously-skip-permissions"),
+  ].every(Boolean);
+}
+
+function verifyTrustBoundaries(
+  spawnedSpecs: readonly RoleSpawnSpec[],
+  coordinatorEnv: Readonly<Record<string, string>>,
+): { readonly ok: boolean; readonly detail: string } {
+  const coordPreserved = isNonEmptyString(coordinatorEnv.GH_TOKEN);
+  const subagentsStripped =
+    spawnedSpecs.length === 5 && spawnedSpecs.every(isSpecTokensStripped);
+  const reviewerSpecs = spawnedSpecs.filter((spec) => spec.role === "Reviewer");
+  const reviewersReadOnly =
+    reviewerSpecs.length === 2 && reviewerSpecs.every(isReviewerReadOnlySpec);
+  const ok = [coordPreserved, subagentsStripped, reviewersReadOnly].every(
+    Boolean,
+  );
+  return {
+    ok,
+    detail: `spawns=${spawnedSpecs.length}, coordWriteAuth=${String(coordPreserved)}, subagentWriteAuthStripped=${String(subagentsStripped)}, reviewersReadOnly=${String(reviewersReadOnly)}`,
+  };
+}
+
+function buildImplementationStageCheck(params: {
+  readonly loopResult: Extract<SingleTicketLoopResult, { readonly status: "merged" }>;
+  readonly store: CheckpointStore;
+  readonly baseSha: string;
+  readonly ticketBranch: string;
+  readonly spawnedSpecs: readonly RoleSpawnSpec[];
+  readonly dismissedCount: number;
+  readonly coordinatorEnv: Readonly<Record<string, string>>;
+}): SmokeStageCheck {
+  const trust = verifyTrustBoundaries(params.spawnedSpecs, params.coordinatorEnv);
+  const playbook = loadPersistedPlaybookRoutes(params.store).routes["T-1"]?.playbook;
+  const ok = [
+    trust.ok,
+    playbook === "feature",
+    params.loopResult.headSha !== params.baseSha,
+    params.dismissedCount === params.spawnedSpecs.length,
+  ].every(Boolean);
+  return {
+    stage: "implementation",
+    ok,
+    detail: `playbook=${String(playbook)}, branch=${params.ticketBranch}, headSha=${params.loopResult.headSha.slice(0, 12)}, ${trust.detail}`,
+  };
+}
+
+function isVerifierOutcomeOk(
+  outcome: SmokeVerifierOutcome | undefined,
+  headSha: string,
+): boolean {
+  if (outcome === undefined) {
+    return false;
+  }
+  return [
+    outcome.passed,
+    outcome.verifiedSha === headSha,
+    existsSync(outcome.evidenceFile),
+  ].every(Boolean);
+}
+
+function buildReviewStageCheck(params: {
+  readonly store: CheckpointStore;
+  readonly headSha: string;
+  readonly verifierOutcome: SmokeVerifierOutcome | undefined;
+  readonly allSiblingsIsolated: boolean;
+  readonly prComments: readonly string[];
+}): SmokeStageCheck {
+  const ledgerRound = loadRunLedger(params.store).rounds[0];
+  const seatCount =
+    ledgerRound !== undefined ? Object.keys(ledgerRound.verdicts).length : 0;
+  const mirrorPosted = params.prComments.some((body) =>
+    body.includes("Review & Verification Mirror"),
+  );
+  const ok = [
+    ledgerRound?.status === "passed",
+    seatCount === 3,
+    params.allSiblingsIsolated,
+    isVerifierOutcomeOk(params.verifierOutcome, params.headSha),
+    mirrorPosted,
+  ].every(Boolean);
+  return {
+    stage: "review_verification_ledger",
+    ok,
+    detail: `roundStatus=${String(ledgerRound?.status)}, seats=${seatCount}/3 PASS, nodeVerifierExit=${String(params.verifierOutcome?.exitCode)}, blindIsolated=${String(params.allSiblingsIsolated)}`,
+  };
+}
+
+function buildMergeStageCheck(params: {
+  readonly loopResult: Extract<SingleTicketLoopResult, { readonly status: "merged" }>;
+  readonly ticketWorktree: string;
+  readonly ledgerFile: string;
+}): SmokeStageCheck {
+  const { loopResult } = params;
+  const ok = [
+    loopResult.mergeResult.status === "merge_submitted",
+    loopResult.reconciliation.status === "merged",
+    loopResult.reconciliation.unlockDownstream,
+    loopResult.cleanup.ok,
+    loopResult.cleanup.worktreeRemoved,
+    loopResult.cleanup.branchDeleted,
+    loopResult.cleanup.ledgerIntact,
+    loopResult.cleanup.evidenceIntact,
+    !existsSync(params.ticketWorktree),
+    existsSync(params.ledgerFile),
+  ].every(Boolean);
+  return {
+    stage: "merge_gate_reconcile_cleanup",
+    ok,
+    detail: `landedSha=${loopResult.landedSha.slice(0, 12)}, worktree=${loopResult.cleanup.worktreeStatus}, ledgerIntact=${String(loopResult.cleanup.ledgerIntact)}, evidenceIntact=${String(loopResult.cleanup.evidenceIntact)}`,
+  };
+}
+
+function buildOrchestratedChecks(params: {
+  readonly loopResult: Extract<SingleTicketLoopResult, { readonly status: "merged" }>;
+  readonly store: CheckpointStore;
+  readonly paths: RunStatePaths;
+  readonly baseSha: string;
+  readonly ticketBranch: string;
+  readonly ticketWorktree: string;
+  readonly spawnedSpecs: readonly RoleSpawnSpec[];
+  readonly dismissedCount: number;
+  readonly coordinatorEnv: Readonly<Record<string, string>>;
+  readonly verifierOutcome: SmokeVerifierOutcome | undefined;
+  readonly allSiblingsIsolated: boolean;
+  readonly prComments: readonly string[];
+}): {
+  readonly implementationCheck: SmokeStageCheck;
+  readonly reviewCheck: SmokeStageCheck;
+  readonly mergeCheck: SmokeStageCheck;
+} {
+  return {
+    implementationCheck: buildImplementationStageCheck(params),
+    reviewCheck: buildReviewStageCheck({
+      store: params.store,
+      headSha: params.loopResult.headSha,
+      verifierOutcome: params.verifierOutcome,
+      allSiblingsIsolated: params.allSiblingsIsolated,
+      prComments: params.prComments,
+    }),
+    mergeCheck: buildMergeStageCheck({
+      loopResult: params.loopResult,
+      ticketWorktree: params.ticketWorktree,
+      ledgerFile: params.paths.ledgerFile,
+    }),
+  };
+}
+
+async function runOrchestratedTicketStage(params: {
   readonly runId: string;
   readonly stateRoot: string;
   readonly workDir: string;
   readonly worktreeParentDir: string;
   readonly baseSha: string;
+  readonly config: LinearModeConfig;
   readonly snapshot: FrozenRunSnapshot;
-}): {
-  readonly paths: RunStatePaths;
-  readonly store: CheckpointStore;
-  readonly ticketBranch: string;
-  readonly ticketWorktree: string;
-  readonly candidateHeadSha: string;
-  readonly changeset: readonly ChangesetFile[];
-  readonly check: SmokeStageCheck;
-} {
+}): Promise<OrchestratedTicketOutput> {
   const paths = resolveRunStatePaths({
     runId: params.runId,
     stateRoot: params.stateRoot,
@@ -628,304 +1362,125 @@ function runImplementationStage(params: {
     paths,
     now: () => "2026-12-04T15:05:00.000Z",
   });
-  initCheckpoint(store, { holderId: "smoke-coordinator", tier: "primary" });
+  initCheckpoint(store, {
+    holderId: "smoke-coordinator",
+    tier: "primary",
+    budget: createRunBudgetState({
+      limits: {
+        maxRunWallClockMs: 600_000,
+        maxRunSubagentSpawns: 12,
+        maxTicketWallClockMs: 120_000,
+        maxTicketSubagentSpawns: 12,
+      },
+      startedAtMs: 1_000,
+    }),
+  });
 
   const ticketBranch = "feat/t1-smoke";
   const ticketWorktree = join(params.worktreeParentDir, "t1-smoke");
-  runGit(params.workDir, [
-    "worktree",
-    "add",
-    "-b",
+  const verifierCheckouts = new Set<string>();
+  const state: {
+    candidateHeadSha: string;
+    changeset: readonly ChangesetFile[];
+    verifierOutcome?: SmokeVerifierOutcome;
+    allSiblingsIsolated: boolean;
+  } = {
+    candidateHeadSha: "",
+    changeset: [],
+    allSiblingsIsolated: true,
+  };
+  const smokeBaseEnv: Readonly<Record<string, string | undefined>> = {
+    PATH: process.env.PATH,
+    GH_TOKEN: "ghp_smoketesttoken1234567890",
+    GITHUB_TOKEN: "github_pat_smoketesttoken1234567890",
+    LINEAR_MODE_SMOKE: "1",
+  };
+  const coordinatorEnv = buildRoleEnv("Coordinator", smokeBaseEnv);
+  const workspace = createSmokeWorkspaceAdapter({
+    runId: params.runId,
+    workDir: params.workDir,
+    worktreeParentDir: params.worktreeParentDir,
     ticketBranch,
     ticketWorktree,
-    "main",
-  ]);
-  writeRepoFile(
-    ticketWorktree,
-    "src/greeting.ts",
-    'export function greet(name: string): string {\n  return `Hello, ${name}!`;\n}\n',
-  );
-  runGit(ticketWorktree, ["add", "src/greeting.ts"]);
-  runGit(ticketWorktree, ["commit", "-m", "feat: add greeting module"]);
-  runGit(ticketWorktree, ["push", "-u", "origin", ticketBranch]);
-  const candidateHeadSha = runGit(ticketWorktree, ["rev-parse", "HEAD"]);
-
-  const changeset: readonly ChangesetFile[] = [
-    { path: "src/greeting.ts", status: "added" },
-  ];
-  const preSideEffectRedLine = evaluateRedLines({
-    checkpoint: "pre_external_side_effect",
-    policy: params.snapshot.effectiveRedLine,
-    changeset,
+    verifierCheckouts,
   });
+  const { remote, prComments } = createGitBackedSingleTicketRemote({
+    workDir: params.workDir,
+    baseSha: params.baseSha,
+  });
+  const { transport, spawnedSpecs, dismissedHandles } =
+    createSmokeOrchestratorTransport({
+      runId: params.runId,
+      workDir: params.workDir,
+      ticketBranch,
+      paths,
+      verifierCheckouts,
+      state,
+    });
+
+  let loopResult: SingleTicketLoopResult;
+  try {
+    loopResult = await runSingleTicketLoop({
+      snapshot: params.snapshot,
+      config: params.config,
+      store,
+      expectedEpoch: 1,
+      creatorPaneId: "w1:p-smoke-coord",
+      baseEnv: smokeBaseEnv,
+      ticket: {
+        ticketId: "T-1",
+        title: "Add greeting module",
+        body: "Deliver vertical slice greeting module exporting greet(name: string).",
+        labels: ["feature"],
+        acceptanceCriteria: [
+          "Export greet(name) returning 'Hello, <name>!' in src/greeting.ts",
+        ],
+      },
+      ci: { mode: "required_checks", requiredChecks: ["smoke-tests"] },
+      timeouts: { ackTimeoutMs: 2_000, completionTimeoutMs: 10_000 },
+      transport,
+      remote,
+      workspace,
+      toolProbe: { isInstalled: () => false },
+      repoExplicitStandards: ["AGENTS.md"],
+      nowMs: () => 2_000,
+    });
+  } finally {
+    for (const dir of verifierCheckouts) {
+      removeWorktreeForceSafe(params.workDir, dir);
+    }
+    verifierCheckouts.clear();
+  }
+
+  if (loopResult.status !== "merged") {
+    throw new Error(
+      `runSingleTicketLoop did not merge cleanly: status=${loopResult.status}`,
+    );
+  }
+
+  const checks = buildOrchestratedChecks({
+    loopResult,
+    store,
+    paths,
+    baseSha: params.baseSha,
+    ticketBranch,
+    ticketWorktree,
+    spawnedSpecs,
+    dismissedCount: dismissedHandles.length,
+    coordinatorEnv,
+    verifierOutcome: state.verifierOutcome,
+    allSiblingsIsolated: state.allSiblingsIsolated,
+    prComments,
+  });
+
   return {
     paths,
     store,
     ticketBranch,
-    ticketWorktree,
-    candidateHeadSha,
-    changeset,
-    check: {
-      stage: "implementation",
-      ok: preSideEffectRedLine.allowed && candidateHeadSha !== params.baseSha,
-      detail: `branch=${ticketBranch}, headSha=${candidateHeadSha.slice(0, 12)}, redLineAllowed=${String(preSideEffectRedLine.allowed)}`,
-    },
-  };
-}
-
-function verifyCandidateCleanCheckout(params: {
-  readonly workDir: string;
-  readonly worktreeParentDir: string;
-  readonly candidateHeadSha: string;
-  readonly evidenceDir: string;
-}): { readonly verifiedSha: string; readonly evidenceFile: string } {
-  const verifierCheckout = join(params.worktreeParentDir, "verifier-clean-t1");
-  runGit(params.workDir, [
-    "worktree",
-    "add",
-    "--detach",
-    verifierCheckout,
-    params.candidateHeadSha,
-  ]);
-  const verifiedSha = runGit(verifierCheckout, ["rev-parse", "HEAD"]);
-  const verifiedSource = readFileSync(
-    join(verifierCheckout, "src/greeting.ts"),
-    "utf8",
-  );
-  const evidenceFile = join(params.evidenceDir, "t1-verifier-round1.log");
-  writeFileSync(
-    evidenceFile,
-    `checkoutSha=${verifiedSha}\nverifiedGreeting=${verifiedSource.includes("export function greet")}\n`,
-    "utf8",
-  );
-  runGit(params.workDir, ["worktree", "remove", "--force", verifierCheckout]);
-  return { verifiedSha, evidenceFile };
-}
-
-function summarizeVerifierRound(
-  acceptedAll: boolean,
-  v1: ReturnType<typeof recordSeatVerdict>,
-): { readonly passed: boolean; readonly statusLabel: string; readonly comment: string } {
-  if (!v1.accepted) {
-    return { passed: false, statusLabel: "rejected", comment: "" };
-  }
-  return {
-    passed: acceptedAll && v1.round.status === "passed",
-    statusLabel: v1.round.status,
-    comment: formatRedactedPrComment(v1.round),
-  };
-}
-
-function recordSmokeSeatVerdicts(params: {
-  readonly store: CheckpointStore;
-  readonly runId: string;
-  readonly candidateHeadSha: string;
-  readonly verifiedSha: string;
-  readonly evidenceFile: string;
-}): { readonly passed: boolean; readonly statusLabel: string; readonly comment: string } {
-  const r1 = recordSeatVerdict({
-    store: params.store,
-    expectedEpoch: 1,
-    verdict: {
-      runId: params.runId,
-      ticketId: "T-1",
-      round: 1,
-      headSha: params.candidateHeadSha,
-      seatId: "reviewer-1",
-      role: "Reviewer",
-      verdict: "PASS",
-      summary: "Spec contract and TypeScript boundaries verified cleanly.",
-      defects: [],
-    },
-  });
-  const r2 = recordSeatVerdict({
-    store: params.store,
-    expectedEpoch: 1,
-    verdict: {
-      runId: params.runId,
-      ticketId: "T-1",
-      round: 1,
-      headSha: params.candidateHeadSha,
-      seatId: "reviewer-2",
-      role: "Reviewer",
-      verdict: "PASS",
-      summary: "No ub-mode code smells or security issues detected.",
-      defects: [],
-    },
-  });
-  const v1 = recordSeatVerdict({
-    store: params.store,
-    expectedEpoch: 1,
-    verdict: {
-      runId: params.runId,
-      ticketId: "T-1",
-      round: 1,
-      headSha: params.candidateHeadSha,
-      seatId: "verifier-1",
-      role: "Verifier",
-      verdict: "PASS",
-      summary: "Clean detached checkout matched candidate SHA and passed assertion.",
-      defects: [],
-      evidence: {
-        checkoutSha: params.verifiedSha,
-        cleanCheckout: true,
-        commands: [
-          {
-            command: "git rev-parse HEAD && verify src/greeting.ts",
-            exitCode: 0,
-            artifactRefs: [params.evidenceFile],
-          },
-        ],
-      },
-    },
-  });
-  return summarizeVerifierRound(
-    [r1.accepted, r2.accepted, v1.accepted].every(Boolean),
-    v1,
-  );
-}
-
-function runReviewVerificationStage(params: {
-  readonly runId: string;
-  readonly store: CheckpointStore;
-  readonly paths: RunStatePaths;
-  readonly workDir: string;
-  readonly worktreeParentDir: string;
-  readonly candidateHeadSha: string;
-  readonly snapshotHash: string;
-}): { readonly evidenceFile: string; readonly check: SmokeStageCheck } {
-  const openedRound = openReviewRound({
-    store: params.store,
-    expectedEpoch: 1,
-    runId: params.runId,
-    ticketId: "T-1",
-    round: 1,
-    headSha: params.candidateHeadSha,
-    requiredSeats: [
-      { seatId: "reviewer-1", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
-      {
-        seatId: "reviewer-2",
-        role: "Reviewer",
-        cli: "claude",
-        model: "claude-opus-4-6",
-      },
-      { seatId: "verifier-1", role: "Verifier", cli: "codex", model: "gpt-5.4" },
-    ],
-    policyVersion: params.snapshotHash,
-  });
-  if (!openedRound.opened) {
-    throw new Error(`Failed to open review round: ${openedRound.reason}`);
-  }
-  const { verifiedSha, evidenceFile } = verifyCandidateCleanCheckout({
-    workDir: params.workDir,
-    worktreeParentDir: params.worktreeParentDir,
-    candidateHeadSha: params.candidateHeadSha,
-    evidenceDir: params.paths.evidenceDir,
-  });
-  const recorded = recordSmokeSeatVerdicts({
-    store: params.store,
-    runId: params.runId,
-    candidateHeadSha: params.candidateHeadSha,
-    verifiedSha,
-    evidenceFile,
-  });
-  return {
-    evidenceFile,
-    check: {
-      stage: "review_verification_ledger",
-      ok:
-        recorded.passed &&
-        recorded.comment.includes("Review & Verification Mirror"),
-      detail: `roundStatus=${recorded.statusLabel}, seats=3/3 PASS`,
-    },
-  };
-}
-
-async function runMergeGateCleanupStage(params: {
-  readonly runId: string;
-  readonly store: CheckpointStore;
-  readonly paths: RunStatePaths;
-  readonly workDir: string;
-  readonly ticketBranch: string;
-  readonly ticketWorktree: string;
-  readonly candidateHeadSha: string;
-  readonly baseSha: string;
-  readonly evidenceFile: string;
-  readonly changeset: readonly ChangesetFile[];
-  readonly snapshot: FrozenRunSnapshot;
-}): Promise<{ readonly landedSha: string; readonly check: SmokeStageCheck }> {
-  const mergeRemote = createGitBackedMergeRemote({
-    workDir: params.workDir,
-    headBranch: params.ticketBranch,
-    headSha: params.candidateHeadSha,
-    baseSha: params.baseSha,
-  });
-  const mergeResult = await executeMergeGate({
-    store: params.store,
-    expectedEpoch: 1,
-    prNumber: 1,
-    candidate: {
-      runId: params.runId,
-      ticketId: "T-1",
-      round: 1,
-      expectedHeadSha: params.candidateHeadSha,
-      expectedBaseBranch: "main",
-      expectedBaseRefOid: params.baseSha,
-    },
-    ci: { mode: "required_checks", requiredChecks: ["smoke-tests"] },
-    redLine: {
-      policy: params.snapshot.effectiveRedLine,
-      changeset: params.changeset,
-    },
-    remote: mergeRemote,
-  });
-  const reconciliation = await reconcileRemoteMerge({
-    runId: params.runId,
-    ticketId: "T-1",
-    prNumber: 1,
-    expectedBaseBranch: "main",
-    remote: mergeRemote,
-    maxPolls: 3,
-  });
-  if (reconciliation.status !== "merged") {
-    throw new Error(`Reconciliation failed: ${reconciliation.reason}`);
-  }
-  const landedSha = reconciliation.landedSha;
-  const cleanup = await runSafePostMergeCleanup({
-    runId: params.runId,
-    reconciliation,
-    paths: params.paths,
-    evidenceArtifactPaths: [params.evidenceFile],
-    branchName: params.ticketBranch,
-    worktreePath: params.ticketWorktree,
-    registeredWorktrees: [
-      { runId: params.runId, worktreePath: params.ticketWorktree, ticketId: "T-1" },
-    ],
-    executor: {
-      deleteRemoteBranch: (branch) => {
-        runGit(params.workDir, ["push", "origin", "--delete", branch]);
-        return { ok: true };
-      },
-      inspectWorktreeDirty: (wtPath) => inspectGitWorktreeDirty(wtPath),
-      removeWorktree: (wtPath) => {
-        runGit(params.workDir, ["worktree", "remove", wtPath]);
-        return { ok: true };
-      },
-    },
-  });
-  const ok =
-    mergeResult.status === "merge_submitted" &&
-    reconciliation.unlockDownstream &&
-    cleanup.ok &&
-    cleanup.ledgerIntact &&
-    cleanup.evidenceIntact;
-  return {
-    landedSha,
-    check: {
-      stage: "merge_gate_reconcile_cleanup",
-      ok,
-      detail: `landedSha=${landedSha.slice(0, 12)}, worktree=${cleanup.worktreeStatus}, ledgerIntact=${String(cleanup.ledgerIntact)}`,
-    },
+    candidateHeadSha: loopResult.headSha,
+    landedSha: loopResult.landedSha,
+    changeset: state.changeset,
+    ...checks,
   };
 }
 
@@ -966,8 +1521,8 @@ async function runAuditDigestNotifyStage(params: {
         ticketId: "T-1",
         prNumber: 1,
         status: "merged",
-        reviewSummary: "2/2 heterogeneous blind reviewers PASS",
-        verificationSummary: "Clean checkout SHA verification PASS",
+        reviewSummary: "2/2 heterogeneous blind read-only reviewers PASS",
+        verificationSummary: "Clean detached checkout Node verification PASS",
       },
     ],
     tradeoffs: [
@@ -997,6 +1552,9 @@ async function runAuditDigestNotifyStage(params: {
     },
   });
   const savedDigestPath = saveAuditDigest(params.paths, digest);
+  const parsedSaved = parseAuditDigest(
+    JSON.parse(readFileSync(savedDigestPath, "utf8")),
+  );
   let notificationSent = false;
   const delivered = await deliverAuditDigestAndNotify({
     digest,
@@ -1023,8 +1581,8 @@ async function runAuditDigestNotifyStage(params: {
     notificationSent,
     check: {
       stage: "audit_digest_notify",
-      ok: delivered.notified && existsSync(savedDigestPath),
-      detail: `specClosed=${String(digest.specClosed)}, herdrNotificationSent=${String(notificationSent)}`,
+      ok: delivered.notified && existsSync(savedDigestPath) && parsedSaved.ok,
+      detail: `specClosed=${String(digest.specClosed)}, schemaValidated=${String(parsedSaved.ok)}, herdrNotificationSent=${String(notificationSent)}`,
     },
   };
 }
@@ -1176,16 +1734,21 @@ function runRealCliSubcommandsStage(params: {
   };
 }
 
-function isLiveTabExerciseReady(
+function areLiveExercisesReady(
   inHerdrEnv: boolean,
   liveTabExercise: HerdrLiveTabExercise | undefined,
+  liveCardExercise: PatmatLiveCardExercise | undefined,
 ): boolean {
-  return (
-    inHerdrEnv &&
-    liveTabExercise !== undefined &&
-    liveTabExercise.matchedHeadSha &&
-    liveTabExercise.tabClosed
-  );
+  if (!inHerdrEnv || liveTabExercise === undefined || liveCardExercise === undefined) {
+    return false;
+  }
+  return [
+    liveTabExercise.matchedHeadSha,
+    liveTabExercise.tabClosed,
+    liveTabExercise.zeroLeakedTabs,
+    liveCardExercise.cardPosted,
+    liveCardExercise.verifiedInWho,
+  ].every(Boolean);
 }
 
 function evaluateLiveHerdrStage(params: {
@@ -1194,6 +1757,7 @@ function evaluateLiveHerdrStage(params: {
   readonly liveNotify: boolean;
   readonly cliProbes: HerdrPatmatProbeSummary;
   readonly liveTabExercise: HerdrLiveTabExercise | undefined;
+  readonly liveCardExercise: PatmatLiveCardExercise | undefined;
   readonly notificationSent: boolean;
 }): SmokeStageCheck {
   if (!params.requireLiveHerdr) {
@@ -1203,22 +1767,28 @@ function evaluateLiveHerdrStage(params: {
       detail: `offline/mock mode (requireLiveHerdr=false); herdrAvailable=${String(params.cliProbes.herdrAvailable)}, patmatAvailable=${String(params.cliProbes.patmatAvailable)}`,
     };
   }
-  const tabOk = isLiveTabExerciseReady(
+  const exercisesOk = areLiveExercisesReady(
     params.inHerdrEnv,
     params.liveTabExercise,
+    params.liveCardExercise,
   );
   const notifyOk = !params.liveNotify || params.notificationSent;
-  const liveOk =
-    params.cliProbes.herdrAvailable &&
-    params.cliProbes.patmatAvailable &&
-    tabOk &&
-    notifyOk;
+  const liveOk = [
+    params.cliProbes.herdrAvailable,
+    params.cliProbes.patmatAvailable,
+    exercisesOk,
+    notifyOk,
+  ].every(Boolean);
   const tabDetail =
-    params.liveTabExercise?.detail ?? "skipped (requires HERDR_ENV=1)";
+    params.liveTabExercise?.detail ??
+    "skipped (requires HERDR_ENV=1 and available herdr)";
+  const cardDetail =
+    params.liveCardExercise?.detail ??
+    "skipped (requires HERDR_ENV=1 and available patmat)";
   return {
     stage: "herdr_patmat_live",
     ok: liveOk,
-    detail: `herdrAvailable=${String(params.cliProbes.herdrAvailable)}, patmatAvailable=${String(params.cliProbes.patmatAvailable)}, herdrEnv=${String(params.inHerdrEnv)}, tabExercise=${tabDetail}, notificationSent=${String(params.notificationSent)}`,
+    detail: `herdrAvailable=${String(params.cliProbes.herdrAvailable)}, patmatAvailable=${String(params.cliProbes.patmatAvailable)}, herdrEnv=${String(params.inHerdrEnv)}, tabExercise=${tabDetail}, patmatCard=${cardDetail}, notificationSent=${String(params.notificationSent)}`,
   };
 }
 
@@ -1349,11 +1919,20 @@ function formatLiveTabLine(
   exercise: HerdrLiveTabExercise | undefined,
 ): string {
   if (exercise === undefined) {
-    return "Live Herdr tab/pane exercise skipped (requireLiveHerdr=false or HERDR_ENV !== 1)";
+    return "Live Herdr tab/pane exercise skipped (requireLiveHerdr=false, HERDR_ENV !== 1, or herdr unavailable)";
   }
   const paneRef = exercise.paneId ?? "n/a";
   const tabRef = exercise.tabId ?? "n/a";
-  return `herdr tab create -> herdr pane run (${paneRef}) "git rev-parse HEAD" -> herdr pane read (matchedHeadSha=${String(exercise.matchedHeadSha)}) -> herdr tab close (${tabRef}, closed=${String(exercise.tabClosed)})`;
+  return `herdr tab create -> herdr pane run (${paneRef}) "git rev-parse HEAD" -> herdr pane read (matchedHeadSha=${String(exercise.matchedHeadSha)}) -> herdr tab close (${tabRef}, closed=${String(exercise.tabClosed)}, zeroLeakedTabs=${String(exercise.zeroLeakedTabs)})`;
+}
+
+function formatLivePatmatCardLine(
+  exercise: PatmatLiveCardExercise | undefined,
+): string {
+  if (exercise === undefined) {
+    return "Live `patmat card` -> `patmat who --json` round-trip skipped (requireLiveHerdr=false, HERDR_ENV !== 1, or patmat unavailable)";
+  }
+  return `patmat card (marker=${exercise.marker}, posted=${String(exercise.cardPosted)}) -> patmat who --json (verified=${String(exercise.verifiedInWho)}, priorCardRestored=${String(exercise.priorCardRestored)})`;
 }
 
 function formatCliExerciseLine(
@@ -1372,7 +1951,9 @@ function formatYesNo(flag: boolean): string {
   return flag ? "yes" : "no";
 }
 
-function formatReportHeaderLines(report: SmokeVerificationReport): readonly string[] {
+function formatReportHeaderLines(
+  report: SmokeVerificationReport,
+): readonly string[] {
   const versionSuffix =
     report.herdrProbe.version !== undefined
       ? ` (${report.herdrProbe.version})`
@@ -1409,17 +1990,20 @@ export function formatSmokeReportMarkdown(
       "",
       "## Real Live Actions Executed",
       "",
+      "- Real `runSingleTicketLoop` orchestrator: `routeTicketPlaybook`, `dispatchSubagent`, `buildRoleSpawnSpec` / `buildRoleEnv` (verifying stripped `GH_TOKEN`/`GITHUB_TOKEN` on non-Coordinator roles and Reviewer read-only args), local Run Ledger blind Review, clean detached checkout Node execution of `greet('Linear Mode')`, `executeMergeGate`, `reconcileRemoteMerge`, and `runSafePostMergeCleanup`.",
       "- Real Git repository operations: bare origin init, clone, feature worktree branch/commit/push, detached clean-checkout verification, squash merge to `main`, remote branch deletion, and post-merge worktree cleanup.",
+      "- Real Preflight filesystem/git/env probes (`createGitPreflightRepoProbe`, `createFsSkillProbe`, `createFsWorktreeParentProbe`, `createEnvCredentialProbe`), `buildAuditDigest` + `parseAuditDigest` + `deliverAuditDigestAndNotify`, and `/linear-retro` context/Ratchet ADR supersede execution.",
       `- ${formatCliExerciseLine(report.cliExercise)}`,
       `- Real Herdr & \`patmat\` CLI probes: \`herdr --version\`, \`herdr status\`, \`patmat who --json\` (herdrAvailable=${String(report.herdrProbe.available)}, patmatAvailable=${String(report.patmatProbe.available)}).`,
       `- Live Herdr tab/pane round-trip: ${formatLiveTabLine(report.herdrProbe.liveTabExercise)}.`,
+      `- Live \`patmat\` card/roster round-trip: ${formatLivePatmatCardLine(report.patmatProbe.liveCardExercise)}.`,
       `- Real Herdr notification: \`herdr notification show\` (sent=${String(report.herdrProbe.notificationSent)}).`,
       "",
       "## Controlled Local Executors (Zero LLM Quota Spend / Zero Remote GitHub Writes)",
       "",
-      "- Preflight CLI connectivity probe (`cliTransport`) and branch protection probe ran via local deterministic stubs (zero LLM quota spend).",
-      "- Blind Review and clean-checkout Verification seat verdicts were produced locally against the real detached Git checkout SHA (zero LLM quota spend).",
-      "- PR snapshot and squash-merge remote adapter (`createGitBackedMergeRemote`) executed against the local bare `origin.git` repository (zero remote GitHub writes).",
+      "- Preflight CLI connectivity probe (`cliTransport`) and branch protection probe ran via local deterministic executors (zero LLM quota spend).",
+      "- Role executors for Researcher, Implementer, blind Reviewers, and clean-checkout Verifier ran deterministically inside the real `HerdrPatmatTransport` / `runSingleTicketLoop` pipeline (executing real Git commits and real Node `greet()` assertions with zero LLM quota spend).",
+      "- PR snapshot and squash-merge remote adapter (`createGitBackedSingleTicketRemote`) executed against the local bare `origin.git` repository (zero remote GitHub writes).",
       "",
     ].join("\n"),
   );
@@ -1474,6 +2058,7 @@ function buildSmokeReport(params: {
   readonly cliProbes: HerdrPatmatProbeSummary;
   readonly notificationSent: boolean;
   readonly liveTabExercise: HerdrLiveTabExercise | undefined;
+  readonly liveCardExercise: PatmatLiveCardExercise | undefined;
   readonly cliExercise: SmokeCliExerciseSummary;
   readonly baseSha: string;
   readonly candidateHeadSha: string;
@@ -1500,6 +2085,9 @@ function buildSmokeReport(params: {
     patmatProbe: {
       available: params.cliProbes.patmatAvailable,
       whoSummary: params.cliProbes.patmatWho,
+      ...(params.liveCardExercise !== undefined
+        ? { liveCardExercise: params.liveCardExercise }
+        : {}),
     },
     cliExercise: params.cliExercise,
     baseSha: params.baseSha,
@@ -1516,6 +2104,7 @@ function buildSmokeReport(params: {
 function resolveSmokeRuntimeConfig(options: RunSmokeOptions) {
   const env = options.env ?? process.env;
   return {
+    env,
     runner: options.runner ?? createExecSmokeRunner(),
     cliRunner: options.cliRunner ?? createExecSmokeRunner(),
     liveNotify: options.liveNotify !== false,
@@ -1537,6 +2126,22 @@ function maybeRunLiveTabExercise(
   return runLiveHerdrTabExercise(cfg.runner, workDir, baseSha);
 }
 
+function maybeRunLivePatmatCardExercise(
+  cfg: ReturnType<typeof resolveSmokeRuntimeConfig>,
+  cliProbes: HerdrPatmatProbeSummary,
+  runId: string,
+): PatmatLiveCardExercise | undefined {
+  if (!cfg.requireLiveHerdr || !cfg.inHerdrEnv || !cliProbes.patmatAvailable) {
+    return undefined;
+  }
+  return runLivePatmatCardExercise(
+    cfg.runner,
+    runId,
+    cliProbes.patmatWhoRaw,
+    cfg.env,
+  );
+}
+
 export async function runSmokeVerification(
   options: RunSmokeOptions = {},
 ): Promise<SmokeVerificationReport> {
@@ -1554,52 +2159,41 @@ export async function runSmokeVerification(
       workDir,
       baseSha,
     );
+    const liveCardExercise = maybeRunLivePatmatCardExercise(
+      cfg,
+      cliProbes,
+      runId,
+    );
     const worktreeParentDir = join(baseTempDir, "trusted-worktrees");
     const stateRoot = join(baseTempDir, "external-state");
     mkdirSync(worktreeParentDir, { recursive: true });
     mkdirSync(stateRoot, { recursive: true });
 
-    const preflight = await runPreflightStage(workDir, worktreeParentDir, baseSha);
+    const preflight = await runPreflightStage(
+      baseTempDir,
+      workDir,
+      worktreeParentDir,
+      baseSha,
+    );
     const startupGate = runStartupGateStage(
       specId,
       preflight.config,
       preflight.preflightReport,
     );
-    const impl = runImplementationStage({
+    const ticket = await runOrchestratedTicketStage({
       runId,
       stateRoot,
       workDir,
       worktreeParentDir,
       baseSha,
-      snapshot: startupGate.snapshot,
-    });
-    const review = runReviewVerificationStage({
-      runId,
-      store: impl.store,
-      paths: impl.paths,
-      workDir,
-      worktreeParentDir,
-      candidateHeadSha: impl.candidateHeadSha,
-      snapshotHash: startupGate.snapshot.snapshotHash,
-    });
-    const merge = await runMergeGateCleanupStage({
-      runId,
-      store: impl.store,
-      paths: impl.paths,
-      workDir,
-      ticketBranch: impl.ticketBranch,
-      ticketWorktree: impl.ticketWorktree,
-      candidateHeadSha: impl.candidateHeadSha,
-      baseSha,
-      evidenceFile: review.evidenceFile,
-      changeset: impl.changeset,
+      config: preflight.config,
       snapshot: startupGate.snapshot,
     });
     const audit = await runAuditDigestNotifyStage({
       runId,
       specId,
-      landedSha: merge.landedSha,
-      paths: impl.paths,
+      landedSha: ticket.landedSha,
+      paths: ticket.paths,
       liveNotify: cfg.liveNotify,
       herdrAvailable: cliProbes.herdrAvailable,
       runner: cfg.runner,
@@ -1611,9 +2205,9 @@ export async function runSmokeVerification(
       runId,
       specId,
       baseSha,
-      candidateHeadSha: impl.candidateHeadSha,
-      ticketBranch: impl.ticketBranch,
-      changeset: impl.changeset,
+      candidateHeadSha: ticket.candidateHeadSha,
+      ticketBranch: ticket.ticketBranch,
+      changeset: ticket.changeset,
     });
     const liveHerdrCheck = evaluateLiveHerdrStage({
       requireLiveHerdr: cfg.requireLiveHerdr,
@@ -1621,6 +2215,7 @@ export async function runSmokeVerification(
       liveNotify: cfg.liveNotify,
       cliProbes,
       liveTabExercise,
+      liveCardExercise,
       notificationSent: audit.notificationSent,
     });
     const retro = runRetroRatchetStage({
@@ -1628,16 +2223,16 @@ export async function runSmokeVerification(
       specId,
       stateRoot,
       workDir,
-      landedSha: merge.landedSha,
+      landedSha: ticket.landedSha,
       snapshot: startupGate.snapshot,
     });
 
     const stages: readonly SmokeStageCheck[] = [
       preflight.check,
       startupGate.check,
-      impl.check,
-      review.check,
-      merge.check,
+      ticket.implementationCheck,
+      ticket.reviewCheck,
+      ticket.mergeCheck,
       audit.check,
       cliStage.check,
       liveHerdrCheck,
@@ -1650,10 +2245,11 @@ export async function runSmokeVerification(
       cliProbes,
       notificationSent: audit.notificationSent,
       liveTabExercise,
+      liveCardExercise,
       cliExercise: cliStage.cliExercise,
       baseSha,
-      candidateHeadSha: impl.candidateHeadSha,
-      landedSha: merge.landedSha,
+      candidateHeadSha: ticket.candidateHeadSha,
+      landedSha: ticket.landedSha,
       stages,
       outputDir: options.outputDir,
     });
