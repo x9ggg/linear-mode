@@ -1342,9 +1342,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             deletedBranches.push(branchName);
             return { ok: true };
           },
-          inspectWorktreeDirty() {
-            return { dirty: false, entries: [] };
-          },
           removeWorktree(wtPath) {
             repo.removeWorktree(wtPath);
             return { ok: true };
@@ -1517,12 +1514,12 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       assert.equal(result.fixRoundsUsed, 1);
       assert.equal(result.headSha, round2Sha);
       assert.equal(result.unlockDownstream, true);
-      assert.equal(result.reconciliation.status, "merged");
-      assert.equal(result.cleanup.ok, true);
-      assert.equal(result.cleanup.worktreeRemoved, true);
-      assert.equal(result.cleanup.branchDeleted, true);
-      assert.equal(result.cleanup.ledgerIntact, true);
-      assert.equal(result.cleanup.evidenceIntact, true);
+      assert.equal(result.landing.status, "merged");
+      assert.equal(result.landing.cleanup?.ok, true);
+      assert.equal(result.landing.cleanup?.worktreeRemoved, true);
+      assert.equal(result.landing.cleanup?.branchDeleted, true);
+      assert.equal(result.landing.cleanup?.ledgerIntact, true);
+      assert.equal(result.landing.cleanup?.evidenceIntact, true);
 
       // Worktree is actually removed while external ledger & evidence survive!
       assert.equal(existsSync(ticketWorktreePath), false);
@@ -1680,7 +1677,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         verifyArtifactExists: (p) => existsSync(p),
         cleanupExecutor: {
           deleteRemoteBranch: () => ({ ok: true }),
-          inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
           removeWorktree: () => ({ ok: true }),
         },
       };
@@ -1812,7 +1808,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -1966,7 +1961,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -2103,7 +2097,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -2712,7 +2705,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                 }
                 return { ok: true };
               },
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -2982,9 +2974,9 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       if (dirtyRecovered.status === "merged") {
         assert.equal(dirtyRecovered.roundsExecuted, 2);
         assert.equal(dirtyRecovered.fixRoundsUsed, 1);
-        assert.equal(dirtyRecovered.cleanup.ok, true);
-        assert.equal(dirtyRecovered.cleanup.branchAttempts, 2);
-        assert.equal(dirtyRecovered.cleanup.evidenceIntact, true);
+        assert.equal(dirtyRecovered.landing.cleanup?.ok, true);
+        assert.equal(dirtyRecovered.landing.cleanup?.branchAttempts, 2);
+        assert.equal(dirtyRecovered.landing.cleanup?.evidenceIntact, true);
       }
 
       // Merge Gate rejected due to failing CI -> merge_blocked, downstream stays locked
@@ -2996,7 +2988,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         assert.equal(ciBlocked.prCreated, true);
         assert.equal(ciBlocked.routeToHumanQueue, true);
         assert.equal(ciBlocked.unlockDownstream, false);
-        assert.equal(ciBlocked.mergeResult?.status, "rejected");
+        assert.equal(ciBlocked.landing.status, "rejected");
       }
 
       // Merge Queue stays QUEUED -> merge_blocked (not treated as merged!)
@@ -3008,8 +3000,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       assert.equal(queuedBlocked.status, "merge_blocked");
       if (queuedBlocked.status === "merge_blocked") {
         assert.equal(queuedBlocked.unlockDownstream, false);
-        assert.equal(queuedBlocked.reconciliation?.status, "queued");
-        assert.equal(queuedBlocked.reconciliation?.polls, 2);
+        assert.equal(queuedBlocked.landing.status, "queued");
+        if (queuedBlocked.landing.status === "queued") {
+          assert.equal(queuedBlocked.landing.polls, 2);
+        }
       }
       assert.deepEqual(sleepLog, [1]);
 
@@ -3030,7 +3024,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       });
       assert.equal(remoteMergeFailed.status, "merge_blocked");
       if (remoteMergeFailed.status === "merge_blocked") {
-        assert.equal(remoteMergeFailed.mergeResult?.status, "merge_failed");
+        assert.equal(remoteMergeFailed.landing.status, "merge_failed");
         assert.ok(remoteMergeFailed.reason.includes("remote HTTP 500"));
       }
 
@@ -3042,7 +3036,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       });
       assert.equal(activeBreaker.status, "merge_blocked");
       if (activeBreaker.status === "merge_blocked") {
-        assert.equal(activeBreaker.mergeResult?.status, "rejected");
+        assert.equal(activeBreaker.landing.status, "rejected");
       }
 
       // Triggered Attack the Premise WITHOUT premiseAttacks -> premise_attack_required Circuit Breaker
@@ -3251,7 +3245,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -3506,7 +3499,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -3848,7 +3840,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -4058,7 +4049,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           }),
           cleanupExecutor: {
             deleteRemoteBranch: () => ({ ok: true }),
-            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
             removeWorktree: () => ({ ok: true }),
           },
         },
@@ -4184,7 +4174,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           }),
           cleanupExecutor: {
             deleteRemoteBranch: () => ({ ok: true }),
-            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
             removeWorktree: () => ({ ok: true }),
           },
         },
@@ -4384,7 +4373,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           }),
           cleanupExecutor: {
             deleteRemoteBranch: () => ({ ok: true }),
-            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
             removeWorktree: () => ({ ok: true }),
           },
         },
@@ -4597,7 +4585,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           }),
           cleanupExecutor: {
             deleteRemoteBranch: () => ({ ok: true }),
-            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
             removeWorktree: () => ({ ok: true }),
           },
         };
@@ -4787,7 +4774,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           }),
           cleanupExecutor: {
             deleteRemoteBranch: () => ({ ok: true }),
-            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
             removeWorktree: () => ({ ok: true }),
           },
         };
@@ -5381,7 +5367,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           }),
           cleanupExecutor: {
             deleteRemoteBranch: () => ({ ok: true }),
-            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
             removeWorktree: () => ({ ok: true }),
           },
         },
@@ -5512,7 +5497,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -5743,7 +5727,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -6002,7 +5985,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -6208,7 +6190,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             }),
             cleanupExecutor: {
               deleteRemoteBranch: () => ({ ok: true }),
-              inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
               removeWorktree: () => ({ ok: true }),
             },
           },
@@ -6409,7 +6390,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           }),
           cleanupExecutor: {
             deleteRemoteBranch: () => ({ ok: true }),
-            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
             removeWorktree: () => ({ ok: true }),
           },
         },
@@ -6428,7 +6408,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
     }
   });
 
-  it("forwards approvedHeadSha as expectedHeadSha to reconcileRemoteMerge so pending merge_pr intent settlement scopes strictly to the approved head SHA", async () => {
+  it("forwards approvedHeadSha as expectedHeadSha to landVerifiedPullRequest so pending merge_pr intent settlement scopes strictly to the approved head SHA", async () => {
     const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-reconcile-sha-"));
     try {
       const baseSha = "0".repeat(40);
@@ -6551,7 +6531,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         baseEnv: makeBaseEnv(),
         ticket: {
           ticketId: "t-sha",
-          title: "Forward approvedHeadSha to reconcileRemoteMerge",
+          title: "Forward approvedHeadSha to landVerifiedPullRequest",
           body: "body",
           acceptanceCriteria: ["AC1"],
         },
@@ -6579,7 +6559,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           }),
           cleanupExecutor: {
             deleteRemoteBranch: () => ({ ok: true }),
-            inspectWorktreeDirty: () => ({ dirty: false, entries: [] }),
             removeWorktree: () => ({ ok: true }),
           },
         },
@@ -6589,6 +6568,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       assert.equal(res.status, "merged");
       if (res.status === "merged") {
         assert.equal(res.landedSha, landedSha);
+        assert.equal(res.landing.status, "merged");
+        assert.equal(res.landing.intentOutcome, "reconciled");
       }
       assert.equal(statusPolls, 1);
 

@@ -595,6 +595,17 @@ function parseRedLinePolicy(
   };
 }
 
+export function validateRedLinePolicy(
+  input: unknown,
+): ParseResult<RedLinePolicy> {
+  const errors: ValidationIssue[] = [];
+  const value = parseRedLinePolicy(input, errors);
+  if (errors.length !== 0 || value === undefined) {
+    return { ok: false, errors };
+  }
+  return { ok: true, value };
+}
+
 export function parseConfig(input: unknown): ParseResult<LinearModeConfig> {
   const errors: ValidationIssue[] = [];
   if (!isPlainRecord(input)) {

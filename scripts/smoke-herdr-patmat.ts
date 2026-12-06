@@ -11,6 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   createSpawnLiveRunner,
+  gitStatusPorcelainZ,
   type LiveCommandResult,
   type LiveCommandRunner,
   runGitCommand,
@@ -34,10 +35,7 @@ import {
 } from "../src/dispatch/herdr-patmat.ts";
 import { isNonEmptyString, isPlainRecord } from "../src/domain/guards.ts";
 import type { LinearModeConfig } from "../src/domain/types.ts";
-import {
-  inspectGitWorktreeDirty,
-  type PullRequestSnapshot,
-} from "../src/gate/merge-gate.ts";
+import type { PullRequestSnapshot } from "../src/gate/merge-gate.ts";
 import type { ChangesetFile } from "../src/gate/redline.ts";
 import { queryRedactedRetroLedgerSummaries } from "../src/ledger/ledger.ts";
 import {
@@ -1226,14 +1224,17 @@ function createSmokeWorkspaceAdapter(params: {
       ]);
       params.verifierCheckouts.add(checkoutDir);
       const checkoutSha = runGit(checkoutDir, ["rev-parse", "HEAD"]);
-      const dirty = inspectGitWorktreeDirty(checkoutDir);
+      const status = gitStatusPorcelainZ(checkoutDir);
+      if (!status.ok) {
+        throw new Error(`git status failed in ${checkoutDir}: ${status.error}`);
+      }
       return {
         cwd: checkoutDir,
         checkoutState: {
           checkoutSha,
-          isClean: !dirty.dirty,
+          isClean: status.entries.length === 0,
           stagedFiles: [],
-          unstagedFiles: dirty.entries,
+          unstagedFiles: status.entries,
           untrackedFiles: [],
           isImplementerWorktree: false,
         },
@@ -1244,7 +1245,6 @@ function createSmokeWorkspaceAdapter(params: {
         runGit(params.workDir, ["push", "origin", "--delete", branch]);
         return { ok: true };
       },
-      inspectWorktreeDirty: (wtPath) => inspectGitWorktreeDirty(wtPath),
       removeWorktree(wtPath) {
         runGit(params.workDir, ["worktree", "remove", wtPath]);
         return { ok: true };
@@ -1562,22 +1562,22 @@ function buildMergeStageCheck(params: {
   readonly ledgerFile: string;
 }): SmokeStageCheck {
   const { loopResult } = params;
+  const cleanup = loopResult.landing.cleanup;
   const ok = [
-    loopResult.mergeResult.status === "merge_submitted",
-    loopResult.reconciliation.status === "merged",
-    loopResult.reconciliation.unlockDownstream,
-    loopResult.cleanup.ok,
-    loopResult.cleanup.worktreeRemoved,
-    loopResult.cleanup.branchDeleted,
-    loopResult.cleanup.ledgerIntact,
-    loopResult.cleanup.evidenceIntact,
+    loopResult.landing.status === "merged",
+    loopResult.landing.unlockDownstream,
+    cleanup?.ok === true,
+    cleanup?.worktreeRemoved === true,
+    cleanup?.branchDeleted === true,
+    cleanup?.ledgerIntact === true,
+    cleanup?.evidenceIntact === true,
     !existsSync(params.ticketWorktree),
     existsSync(params.ledgerFile),
   ].every(Boolean);
   return {
     stage: "merge_gate_reconcile_cleanup",
     ok,
-    detail: `landedSha=${loopResult.landedSha.slice(0, 12)}, worktree=${loopResult.cleanup.worktreeStatus}, ledgerIntact=${String(loopResult.cleanup.ledgerIntact)}, evidenceIntact=${String(loopResult.cleanup.evidenceIntact)}`,
+    detail: `landedSha=${loopResult.landedSha.slice(0, 12)}, worktree=${String(cleanup?.worktreeStatus)}, ledgerIntact=${String(cleanup?.ledgerIntact)}, evidenceIntact=${String(cleanup?.evidenceIntact)}`,
   };
 }
 
@@ -2333,7 +2333,7 @@ export function formatSmokeReportMarkdown(
       "",
       "## Real Live Actions Executed",
       "",
-      "- Real `runSingleTicketLoop` orchestrator: `routeTicketPlaybook`, `dispatchSubagent`, `buildRoleSpawnSpec` / `buildRoleEnv` (verifying stripped `GH_TOKEN`/`GITHUB_TOKEN` on non-Coordinator roles and Reviewer read-only args), local Run Ledger blind Review, clean detached checkout Node execution of `greet('Linear Mode')`, `executeMergeGate`, `reconcileRemoteMerge`, and `runSafePostMergeCleanup`.",
+      "- Real `runSingleTicketLoop` orchestrator: `routeTicketPlaybook`, `dispatchSubagent`, `buildRoleSpawnSpec` / `buildRoleEnv` (verifying stripped `GH_TOKEN`/`GITHUB_TOKEN` on non-Coordinator roles and Reviewer read-only args), local Run Ledger blind Review, clean detached checkout Node execution of `greet('Linear Mode')`, and `landVerifiedPullRequest`.",
       "- Real Git repository operations: bare origin init, clone, feature worktree branch/commit/push, detached clean-checkout verification, squash merge to `main`, remote branch deletion, and post-merge worktree cleanup.",
       "- Real Preflight filesystem/git/env checks (via `runPreflight` with `gitLsRemoteHeads`, skill discovery, trusted worktree parent, and env credentials), `buildAuditDigest` + `parseAuditDigest` + `deliverAuditDigestAndNotify`, and `/linear-retro` context/Ratchet ADR supersede execution.",
       `- ${formatCliExerciseLine(report.cliExercise)}`,

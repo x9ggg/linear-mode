@@ -49,6 +49,7 @@ import {
   parseConfig,
   parseRepoOverride,
   serializeCanonicalJson,
+  validateRedLinePolicy,
 } from "./internal/schema.ts";
 
 export {
@@ -58,6 +59,7 @@ export {
   parseRepoOverride,
   resolveTierCliArgs,
   serializeCanonicalJson,
+  validateRedLinePolicy,
   type ResolveTierCliArgsOptions,
   type TierCliArgsInput,
 };

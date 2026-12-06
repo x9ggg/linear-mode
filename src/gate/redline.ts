@@ -170,7 +170,7 @@ function appendPathSegment(
   segments.push(segment);
 }
 
-export function normalizeRepoPath(rawPath: string): string {
+function normalizeRepoPath(rawPath: string): string {
   const cleaned = rawPath
     .trim()
     .replaceAll("\\", "/")
@@ -196,7 +196,7 @@ function globTokenToRegex(token: string): string {
   return `\\${token}`;
 }
 
-export function matchGlobPath(pattern: string, filePath: string): boolean {
+function matchGlobPath(pattern: string, filePath: string): boolean {
   const normalizedPattern = normalizeRepoPath(pattern);
   const normalizedFile = normalizeRepoPath(filePath);
   const expanded = normalizedPattern.endsWith("/")
@@ -294,6 +294,15 @@ function checkProtectedPaths(
   }
 }
 
+function testStatelessPattern(pattern: RegExp, content: string): boolean {
+  if (!pattern.global && !pattern.sticky) {
+    return pattern.test(content);
+  }
+  return new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, "")).test(
+    content,
+  );
+}
+
 function matchAbsoluteRulePath(
   file: NormalizedChangesetFile,
   rule: AbsoluteHumanRule,
@@ -306,7 +315,10 @@ function matchAbsoluteRulePath(
       }
     }
   }
-  if (rule.contentPattern !== undefined && rule.contentPattern.test(file.diffContent)) {
+  if (
+    rule.contentPattern !== undefined &&
+    testStatelessPattern(rule.contentPattern, file.diffContent)
+  ) {
     return file.path;
   }
   return undefined;

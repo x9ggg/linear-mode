@@ -1,5 +1,3 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
 import type {
   BranchProtectionPolicy,
   CiCheckConclusion,
@@ -10,19 +8,7 @@ import type {
   RemoteMergeExecutionResult,
   RemotePrMergeStatus,
 } from "../adapters/github.ts";
-import {
-  type GitHelperOptions,
-  gitStatusPorcelainZ,
-} from "../adapters/live/runner.ts";
-import {
-  hasNonEmptyStrings,
-  isEnumString,
-  isNonEmptyString,
-  isNonNegativeInteger,
-  isPlainRecord,
-  isPositiveInteger,
-  isValidGitSha,
-} from "../domain/guards.ts";
+import { isValidGitSha } from "../domain/guards.ts";
 import type { CircuitBreakerScope, RedLinePolicy } from "../domain/types.ts";
 import {
   type RoundEvaluationResult,
@@ -40,19 +26,17 @@ import {
   type RemoteReconcileProbeResult,
   type RemoteWriteExecutionOutcome,
 } from "../state/intents.ts";
-import {
-  assertOutsideWorktrees,
-  type RunStatePaths,
-  StatePathError,
-} from "../state/paths.ts";
+import { runLandedPostMergeCleanup } from "./internal/cleanup.ts";
+import { parseMergeGateCliPayload } from "./internal/cli-payload.ts";
 import {
   type AbsoluteHumanRule,
   type ChangesetFile,
   evaluateRedLines,
-  RED_LINE_CATEGORIES,
   type RedLineEvaluationResult,
   type SpecRedLineAuthorization,
 } from "./redline.ts";
+
+export { parseMergeGateCliPayload };
 
 export type {
   BranchProtectionPolicy,
@@ -204,11 +188,10 @@ function checkLeaseAndCheckpoint(
   controlPlane: RunControlPlane,
   expectedEpoch: number,
   expectedRunId: string,
+  holderId = MERGE_GATE_LOCK_HOLDER,
 ): MergeGateRejection | undefined {
   try {
-    const activeCheck = controlPlane
-      .lease(expectedEpoch, MERGE_GATE_LOCK_HOLDER)
-      .checkActive();
+    const activeCheck = controlPlane.lease(expectedEpoch, holderId).checkActive();
     const checkpoint = activeCheck.checkpoint;
     if (checkpoint.runId !== expectedRunId) {
       return rejectGate(
@@ -531,717 +514,10 @@ export function evaluateMergeGate(
   };
 }
 
-export type MergePrRemoteRef = Extract<
-  RemoteArtifactRef,
-  { readonly kind: "merge_pr" }
->;
-
-export interface ExecuteMergeGateInput {
-  readonly controlPlane: RunControlPlane;
-  readonly expectedEpoch: number;
-  readonly prNumber: number;
-  readonly candidate: MergeGateCandidate;
-  readonly ci: CiGateConfig;
-  readonly redLine: MergeGateRedLineInput;
-  readonly circuitBreakers?: readonly CircuitBreakerSignal[];
-  readonly remote: MergeGateRemoteAdapter;
-}
-
-export type ExecuteMergeGateResult =
-  | {
-      readonly status: "rejected";
-      readonly code: MergeGateRejectionCode | "pr_not_found";
-      readonly reason: string;
-      readonly gate?: MergeGateRejection;
-      readonly unlockDownstream: false;
-      readonly safeToCleanup: false;
-    }
-  | {
-      readonly status: "unreconciled_pending_intent";
-      readonly prNumber: number;
-      readonly idempotencyKey: string;
-      readonly reason: string;
-      readonly unlockDownstream: false;
-      readonly safeToCleanup: false;
-    }
-  | {
-      readonly status: "queued";
-      readonly prNumber: number;
-      readonly headSha: string;
-      readonly idempotencyKey: string;
-      readonly unlockDownstream: false;
-      readonly safeToCleanup: false;
-    }
-  | {
-      readonly status: "merge_failed";
-      readonly prNumber: number;
-      readonly headSha: string;
-      readonly idempotencyKey: string;
-      readonly error: string;
-      readonly unlockDownstream: false;
-      readonly safeToCleanup: false;
-    }
-  | {
-      readonly status: "merge_submitted";
-      readonly prNumber: number;
-      readonly headSha: string;
-      readonly baseBranch: string;
-      readonly mergeCommitSha: string;
-      readonly idempotencyKey: string;
-      readonly intentOutcome: "executed" | "reused";
-      readonly unlockDownstream: false;
-      readonly safeToCleanup: false;
-    };
-
-function buildMergePrecondition(
-  prNumber: number,
-  candidate: MergeGateCandidate,
-): MergePrPrecondition {
-  return {
-    kind: "merge_pr",
-    ticketId: candidate.ticketId,
-    prNumber,
-    matchHeadCommit: candidate.expectedHeadSha,
-    baseBranch: candidate.expectedBaseBranch,
-    expectedBaseSha: candidate.expectedBaseRefOid,
-  };
-}
-
-function rejectExecution(
-  code: MergeGateRejectionCode | "pr_not_found",
-  reason: string,
-  gate?: MergeGateRejection,
-): ExecuteMergeGateResult {
-  return {
-    status: "rejected",
-    code,
-    reason,
-    ...(gate !== undefined ? { gate } : {}),
-    unlockDownstream: false,
-    safeToCleanup: false,
-  };
-}
-
-function buildMergeSubmitted(
-  prNumber: number,
-  headSha: string,
-  baseBranch: string,
-  mergeCommitSha: string,
-  idempotencyKey: string,
-  intentOutcome: "executed" | "reused",
-): ExecuteMergeGateResult {
-  return {
-    status: "merge_submitted",
-    prNumber,
-    headSha,
-    baseBranch,
-    mergeCommitSha,
-    idempotencyKey,
-    intentOutcome,
-    unlockDownstream: false,
-    safeToCleanup: false,
-  };
-}
-
-async function checkExistingMergeIntent(
-  input: ExecuteMergeGateInput,
-  precondition: MergePrPrecondition,
-  idempotencyKey: string,
-): Promise<ExecuteMergeGateResult | undefined> {
-  const existing = input.controlPlane.inspect.intent(idempotencyKey);
-  if (existing === undefined) {
-    return undefined;
-  }
-  if (existing.status === "pending") {
-    return {
-      status: "unreconciled_pending_intent",
-      prNumber: input.prNumber,
-      idempotencyKey,
-      reason: `Pending merge_pr intent "${idempotencyKey}" must be reconciled against remote PR state before retrying`,
-      unlockDownstream: false,
-      safeToCleanup: false,
-    };
-  }
-  if (existing.status === "committed" || existing.status === "reconciled") {
-    const reused = await input.controlPlane
-      .lease(input.expectedEpoch, MERGE_GATE_LOCK_HOLDER)
-      .executeExternalWrite<"merge_pr">({
-        precondition,
-        executeRemote: () => {
-          throw new Error("unreachable");
-        },
-      });
-    if (!reused.active) {
-      return rejectExecution("checkpoint_not_running", reused.reason);
-    }
-    if (reused.outcome === "executed" || reused.outcome === "reused") {
-      return buildMergeSubmitted(
-        input.prNumber,
-        input.candidate.expectedHeadSha,
-        input.candidate.expectedBaseBranch,
-        reused.remoteRef.mergeCommitSha,
-        idempotencyKey,
-        reused.outcome,
-      );
-    }
-    if (reused.outcome === "pending_unreconciled") {
-      return {
-        status: "unreconciled_pending_intent",
-        prNumber: input.prNumber,
-        idempotencyKey: reused.idempotencyKey,
-        reason: reused.reason,
-        unlockDownstream: false,
-        safeToCleanup: false,
-      };
-    }
-  }
-  return undefined;
-}
-
-async function invokeRemoteSquashMerge(
-  input: ExecuteMergeGateInput,
-  headSha: string,
-  idempotencyKey: string,
-): Promise<RemoteWriteExecutionOutcome<MergePrRemoteRef>> {
-  const result = await input.remote.mergePullRequest({
-    prNumber: input.prNumber,
-    method: "squash",
-    matchHeadCommit: headSha,
-    idempotencyKey,
-  });
-  if (!result.ok) {
-    return { kind: "rejected", reason: result.error };
-  }
-  if (result.state === "QUEUED") {
-    return { kind: "queued" };
-  }
-  return {
-    kind: "committed",
-    remoteRef: {
-      kind: "merge_pr",
-      prNumber: input.prNumber,
-      mergeCommitSha: result.mergeCommitSha,
-      state: "MERGED",
-    },
-  };
-}
-
-type MergeIntentResolution =
-  | { readonly landed: true; readonly mergeCommitSha: string }
-  | { readonly landed: false; readonly reason: string };
-
-function probePendingMerge(
-  prNumber: number,
-  resolution: MergeIntentResolution,
-): RemoteReconcileProbeResult {
-  if (resolution.landed) {
-    return {
-      found: true,
-      remoteRef: {
-        kind: "merge_pr",
-        prNumber,
-        mergeCommitSha: resolution.mergeCommitSha,
-        state: "MERGED",
-      },
-    };
-  }
-  return {
-    found: false,
-    reason: resolution.reason,
-  };
-}
-
-async function probeRemoteMergeStatusSafe(
-  remote: Pick<MergeGateRemoteAdapter, "getMergeStatus">,
-  prNumber: number,
-): Promise<RemotePrMergeStatus | undefined> {
-  try {
-    return await remote.getMergeStatus(prNumber);
-  } catch {
-    return undefined;
-  }
-}
-
-async function settleSpecificMergeIntent(
-  input: ExecuteMergeGateInput,
-  idempotencyKey: string,
-  resolution: MergeIntentResolution,
-): Promise<void> {
-  await input.controlPlane.lifecycle.reconcilePendingIntents({
-    expectedEpoch: input.expectedEpoch,
-    holderId: MERGE_GATE_LOCK_HOLDER,
-    filter: (entry) => entry.idempotencyKey === idempotencyKey,
-    reconciler: {
-      probe: () => probePendingMerge(input.prNumber, resolution),
-    },
-  });
-}
-
-function buildMergeFailed(
-  prNumber: number,
-  headSha: string,
-  idempotencyKey: string,
-  error: string,
-): ExecuteMergeGateResult {
-  return {
-    status: "merge_failed",
-    prNumber,
-    headSha,
-    idempotencyKey,
-    error,
-    unlockDownstream: false,
-    safeToCleanup: false,
-  };
-}
-
-async function settleRejectedMergedStatus(
-  input: ExecuteMergeGateInput,
-  gate: MergeGateApproval,
-  idempotencyKey: string,
-  remoteStatus: RemotePrMergeStatus,
-  remoteError: string,
-): Promise<ExecuteMergeGateResult> {
-  if (remoteStatus.headSha !== gate.headSha) {
-    await settleSpecificMergeIntent(input, idempotencyKey, {
-      landed: false,
-      reason: `Merge rejected; PR #${input.prNumber} merged different head "${remoteStatus.headSha}": ${remoteError}`,
-    });
-    return buildMergeFailed(input.prNumber, gate.headSha, idempotencyKey, remoteError);
-  }
-  if (
-    remoteStatus.baseBranch === gate.baseBranch &&
-    isValidGitSha(remoteStatus.mergeCommitSha)
-  ) {
-    await settleSpecificMergeIntent(input, idempotencyKey, {
-      landed: true,
-      mergeCommitSha: remoteStatus.mergeCommitSha,
-    });
-    return buildMergeSubmitted(
-      input.prNumber,
-      gate.headSha,
-      gate.baseBranch,
-      remoteStatus.mergeCommitSha,
-      idempotencyKey,
-      "reused",
-    );
-  }
-  return buildMergeFailed(input.prNumber, gate.headSha, idempotencyKey, remoteError);
-}
-
-async function handleMergeExecutionRejected(
-  input: ExecuteMergeGateInput,
-  gate: MergeGateApproval,
-  idempotencyKey: string,
-  remoteError: string,
-): Promise<ExecuteMergeGateResult> {
-  const remoteStatus = await probeRemoteMergeStatusSafe(
-    input.remote,
-    input.prNumber,
-  );
-  if (remoteStatus === undefined || remoteStatus.state === "QUEUED") {
-    return buildMergeFailed(input.prNumber, gate.headSha, idempotencyKey, remoteError);
-  }
-  if (remoteStatus.state === "MERGED") {
-    return settleRejectedMergedStatus(
-      input,
-      gate,
-      idempotencyKey,
-      remoteStatus,
-      remoteError,
-    );
-  }
-  await settleSpecificMergeIntent(input, idempotencyKey, {
-    landed: false,
-    reason: `Merge rejected while PR #${input.prNumber} remained ${remoteStatus.state}: ${remoteError}`,
-  });
-  return buildMergeFailed(input.prNumber, gate.headSha, idempotencyKey, remoteError);
-}
-
-async function runIdempotentMergeWrite(
-  input: ExecuteMergeGateInput,
-  precondition: MergePrPrecondition,
-  gate: MergeGateApproval,
-  idempotencyKey: string,
-): Promise<ExecuteMergeGateResult> {
-  const writeResult = await input.controlPlane
-    .lease(input.expectedEpoch, MERGE_GATE_LOCK_HOLDER)
-    .executeExternalWrite<"merge_pr">({
-      precondition,
-      executeRemote: (pendingIntent) =>
-        invokeRemoteSquashMerge(
-          input,
-          gate.headSha,
-          pendingIntent.idempotencyKey,
-        ),
-    });
-  if (!writeResult.active) {
-    return rejectExecution("checkpoint_not_running", writeResult.reason);
-  }
-  if (writeResult.outcome === "executed" || writeResult.outcome === "reused") {
-    return buildMergeSubmitted(
-      input.prNumber,
-      gate.headSha,
-      gate.baseBranch,
-      writeResult.remoteRef.mergeCommitSha,
-      idempotencyKey,
-      writeResult.outcome,
-    );
-  }
-  if (writeResult.outcome === "pending_unreconciled") {
-    return {
-      status: "unreconciled_pending_intent",
-      prNumber: input.prNumber,
-      idempotencyKey: writeResult.idempotencyKey,
-      reason: writeResult.reason,
-      unlockDownstream: false,
-      safeToCleanup: false,
-    };
-  }
-  if (writeResult.outcome === "queued") {
-    return {
-      status: "queued",
-      prNumber: input.prNumber,
-      headSha: gate.headSha,
-      idempotencyKey,
-      unlockDownstream: false,
-      safeToCleanup: false,
-    };
-  }
-  return handleMergeExecutionRejected(
-    input,
-    gate,
-    idempotencyKey,
-    writeResult.reason,
-  );
-}
-
-export async function executeMergeGate(
-  input: ExecuteMergeGateInput,
-): Promise<ExecuteMergeGateResult> {
-  const leaseError = checkLeaseAndCheckpoint(
-    input.controlPlane,
-    input.expectedEpoch,
-    input.candidate.runId,
-  );
-  if (leaseError !== undefined) {
-    return rejectExecution(leaseError.code, leaseError.reason, leaseError);
-  }
-
-  const precondition = buildMergePrecondition(input.prNumber, input.candidate);
-  const idempotencyKey = buildIdempotencyKey(input.candidate.runId, precondition);
-  const existingResult = await checkExistingMergeIntent(
-    input,
-    precondition,
-    idempotencyKey,
-  );
-  if (existingResult !== undefined) {
-    return existingResult;
-  }
-
-  const pr = await input.remote.getPullRequest(input.prNumber);
-  if (pr === undefined) {
-    return rejectExecution(
-      "pr_not_found",
-      `PR #${input.prNumber} was not found on remote`,
-    );
-  }
-
-  const gate = evaluateMergeGate({
-    controlPlane: input.controlPlane,
-    expectedEpoch: input.expectedEpoch,
-    candidate: input.candidate,
-    pr,
-    ci: input.ci,
-    redLine: input.redLine,
-    ...(input.circuitBreakers !== undefined
-      ? { circuitBreakers: input.circuitBreakers }
-      : {}),
-  });
-  if (!gate.allowed) {
-    return rejectExecution(gate.code, gate.reason, gate);
-  }
-
-  return runIdempotentMergeWrite(input, precondition, gate, idempotencyKey);
-}
-
-export interface ReconcileIntentFence {
-  readonly controlPlane: RunControlPlane;
-  readonly expectedEpoch: number;
-}
-
-export interface ReconcileRemoteMergeInput {
-  readonly runId: string;
-  readonly ticketId: string;
-  readonly prNumber: number;
-  readonly expectedBaseBranch: string;
-  readonly expectedHeadSha?: string;
-  readonly remote: Pick<MergeGateRemoteAdapter, "getMergeStatus">;
-  readonly maxPolls?: number;
-  readonly pollIntervalMs?: number;
-  readonly sleep?: (ms: number) => Promise<void>;
-  readonly intentFence?: ReconcileIntentFence;
-}
-
-export type ReconcileRemoteMergeFailureStatus =
-  | "dequeued"
-  | "closed_unmerged"
-  | "not_merged"
-  | "base_branch_mismatch"
-  | "head_sha_mismatch"
-  | "missing_landed_sha"
-  | "pr_not_found";
-
-export interface ReconciledMergedReceipt {
-  readonly status: "merged";
-  readonly runId: string;
-  readonly ticketId: string;
-  readonly prNumber: number;
-  readonly baseBranch: string;
-  readonly landedSha: string;
-  readonly unlockDownstream: true;
-  readonly safeToCleanup: true;
-  readonly polls: number;
-}
-
-export type ReconcileRemoteMergeResult =
-  | ReconciledMergedReceipt
-  | {
-      readonly status: "queued" | ReconcileRemoteMergeFailureStatus;
-      readonly runId: string;
-      readonly ticketId: string;
-      readonly prNumber: number;
-      readonly reason: string;
-      readonly unlockDownstream: false;
-      readonly safeToCleanup: false;
-      readonly polls: number;
-    };
-
-function buildNonMergedReconciliation(
-  input: ReconcileRemoteMergeInput,
-  status: "queued" | ReconcileRemoteMergeFailureStatus,
-  reason: string,
-  polls: number,
-): ReconcileRemoteMergeResult {
-  return {
-    status,
-    runId: input.runId,
-    ticketId: input.ticketId,
-    prNumber: input.prNumber,
-    reason,
-    unlockDownstream: false,
-    safeToCleanup: false,
-    polls,
-  };
-}
-
-function isPendingMergeForPr(
-  entry: PendingIntentRecord,
-  prNumber: number,
-  expectedHeadSha?: string,
-): boolean {
-  if (
-    entry.precondition.kind !== "merge_pr" ||
-    entry.precondition.prNumber !== prNumber
-  ) {
-    return false;
-  }
-  return (
-    expectedHeadSha === undefined ||
-    entry.precondition.matchHeadCommit === expectedHeadSha
-  );
-}
-
-async function settleMergeIntentIfPresent(
-  input: ReconcileRemoteMergeInput,
-  resolution: MergeIntentResolution,
-): Promise<void> {
-  if (input.intentFence === undefined) {
-    return;
-  }
-  const { controlPlane, expectedEpoch } = input.intentFence;
-  await controlPlane.lifecycle.reconcilePendingIntents({
-    expectedEpoch,
-    holderId: MERGE_GATE_LOCK_HOLDER,
-    filter: (entry) =>
-      isPendingMergeForPr(entry, input.prNumber, input.expectedHeadSha),
-    reconciler: {
-      probe: () => probePendingMerge(input.prNumber, resolution),
-    },
-  });
-}
-
-type MergeStatusStep =
-  | { readonly done: true; readonly result: ReconcileRemoteMergeResult }
-  | { readonly done: false; readonly pendingState: "OPEN" | "QUEUED" };
-
-async function evaluateMergedRemoteStatus(
-  input: ReconcileRemoteMergeInput,
-  remoteStatus: RemotePrMergeStatus,
-  polls: number,
-): Promise<ReconcileRemoteMergeResult> {
-  if (remoteStatus.baseBranch !== input.expectedBaseBranch) {
-    return buildNonMergedReconciliation(
-      input,
-      "base_branch_mismatch",
-      `PR #${input.prNumber} merged into "${remoteStatus.baseBranch}" instead of expected "${input.expectedBaseBranch}"`,
-      polls,
-    );
-  }
-  if (
-    input.expectedHeadSha !== undefined &&
-    remoteStatus.headSha !== input.expectedHeadSha
-  ) {
-    return buildNonMergedReconciliation(
-      input,
-      "head_sha_mismatch",
-      `PR #${input.prNumber} merged head SHA "${remoteStatus.headSha}" instead of expected "${input.expectedHeadSha}"`,
-      polls,
-    );
-  }
-  if (!isValidGitSha(remoteStatus.mergeCommitSha)) {
-    return buildNonMergedReconciliation(
-      input,
-      "missing_landed_sha",
-      `PR #${input.prNumber} reported MERGED without a valid landed mergeCommitSha`,
-      polls,
-    );
-  }
-  await settleMergeIntentIfPresent(input, {
-    landed: true,
-    mergeCommitSha: remoteStatus.mergeCommitSha,
-  });
-  return {
-    status: "merged",
-    runId: input.runId,
-    ticketId: input.ticketId,
-    prNumber: input.prNumber,
-    baseBranch: remoteStatus.baseBranch,
-    landedSha: remoteStatus.mergeCommitSha,
-    unlockDownstream: true,
-    safeToCleanup: true,
-    polls,
-  };
-}
-
-async function evaluateTerminalMergeStatus(
-  input: ReconcileRemoteMergeInput,
-  remoteStatus: RemotePrMergeStatus,
-  polls: number,
-): Promise<MergeStatusStep> {
-  if (remoteStatus.state === "MERGED") {
-    return {
-      done: true,
-      result: await evaluateMergedRemoteStatus(input, remoteStatus, polls),
-    };
-  }
-  if (remoteStatus.state === "DEQUEUED") {
-    const reason =
-      remoteStatus.dequeueReason !== undefined
-        ? remoteStatus.dequeueReason
-        : `PR #${input.prNumber} was dequeued from Merge Queue`;
-    await settleMergeIntentIfPresent(input, { landed: false, reason });
-    return {
-      done: true,
-      result: buildNonMergedReconciliation(input, "dequeued", reason, polls),
-    };
-  }
-  if (remoteStatus.state === "CLOSED") {
-    const reason = `PR #${input.prNumber} closed without merging`;
-    await settleMergeIntentIfPresent(input, { landed: false, reason });
-    return {
-      done: true,
-      result: buildNonMergedReconciliation(input, "closed_unmerged", reason, polls),
-    };
-  }
-  return { done: false, pendingState: remoteStatus.state };
-}
-
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-async function maybePauseBeforeNextPoll(
-  poll: number,
-  maxPolls: number,
-  pollIntervalMs: number,
-  sleep: ((ms: number) => Promise<void>) | undefined,
-): Promise<void> {
-  if (poll < maxPolls && pollIntervalMs > 0) {
-    const pause = sleep !== undefined ? sleep : defaultSleep;
-    await pause(pollIntervalMs);
-  }
-}
-
-function resolveReconcilePollingBounds(input: ReconcileRemoteMergeInput): {
-  readonly maxPolls: number;
-  readonly pollIntervalMs: number;
-} {
-  const maxPolls = input.maxPolls !== undefined ? input.maxPolls : 5;
-  const pollIntervalMs =
-    input.pollIntervalMs !== undefined ? input.pollIntervalMs : 0;
-  if (!Number.isSafeInteger(maxPolls) || maxPolls < 1) {
-    throw new RangeError(
-      `Invalid reconcileRemoteMerge maxPolls (${String(maxPolls)}): expected an integer >= 1`,
-    );
-  }
-  if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs < 0) {
-    throw new RangeError(
-      `Invalid reconcileRemoteMerge pollIntervalMs (${String(pollIntervalMs)}): expected an integer >= 0`,
-    );
-  }
-  return { maxPolls, pollIntervalMs };
-}
-
-export async function reconcileRemoteMerge(
-  input: ReconcileRemoteMergeInput,
-): Promise<ReconcileRemoteMergeResult> {
-  const { maxPolls, pollIntervalMs } = resolveReconcilePollingBounds(input);
-  let lastState: "OPEN" | "QUEUED" | undefined;
-
-  for (let poll = 1; poll <= maxPolls; poll++) {
-    const remoteStatus = await input.remote.getMergeStatus(input.prNumber);
-    if (remoteStatus === undefined) {
-      return buildNonMergedReconciliation(
-        input,
-        "pr_not_found",
-        `PR #${input.prNumber} was not found during remote reconciliation`,
-        poll,
-      );
-    }
-    const step = await evaluateTerminalMergeStatus(input, remoteStatus, poll);
-    if (step.done) {
-      return step.result;
-    }
-    lastState = step.pendingState;
-    await maybePauseBeforeNextPoll(poll, maxPolls, pollIntervalMs, input.sleep);
-  }
-
-  if (lastState === "QUEUED") {
-    return buildNonMergedReconciliation(
-      input,
-      "queued",
-      `PR #${input.prNumber} is still QUEUED in Merge Queue; downstream remains locked`,
-      maxPolls,
-    );
-  }
-  const openReason = `PR #${input.prNumber} remained OPEN after ${maxPolls} reconciliation poll(s)`;
-  if (lastState === "OPEN") {
-    await settleMergeIntentIfPresent(input, { landed: false, reason: openReason });
-  }
-  return buildNonMergedReconciliation(input, "not_merged", openReason, maxPolls);
-}
-
 export interface RegisteredWorktree {
   readonly runId: string;
   readonly worktreePath: string;
   readonly ticketId?: string;
-}
-
-export interface WorktreeDirtyInspection {
-  readonly dirty: boolean;
-  readonly entries: readonly string[];
 }
 
 export type CleanupActionOutcome =
@@ -1252,20 +528,12 @@ export interface PostMergeCleanupExecutor {
   deleteRemoteBranch(
     branchName: string,
   ): CleanupActionOutcome | Promise<CleanupActionOutcome>;
-  inspectWorktreeDirty(
-    worktreePath: string,
-  ): WorktreeDirtyInspection | Promise<WorktreeDirtyInspection>;
   removeWorktree(
     worktreePath: string,
   ): CleanupActionOutcome | Promise<CleanupActionOutcome>;
 }
 
-export interface SafePostMergeCleanupInput {
-  readonly runId: string;
-  readonly reconciliation: ReconcileRemoteMergeResult;
-  readonly controlPlane?: RunControlPlane;
-  readonly paths?: RunStatePaths;
-  readonly evidenceArtifactPaths?: readonly string[];
+export interface PostMergeCleanupRequest {
   readonly branchName?: string;
   readonly worktreePath?: string;
   readonly registeredWorktrees?: readonly RegisteredWorktree[];
@@ -1311,283 +579,86 @@ export interface SafePostMergeCleanupResult {
   readonly errors: readonly string[];
 }
 
-export function inspectGitWorktreeDirty(
-  worktreePath: string,
-  options: GitHelperOptions = {},
-): WorktreeDirtyInspection {
-  const res = gitStatusPorcelainZ(worktreePath, options);
-  if (!res.ok) {
-    throw new Error(`git status failed: ${res.error}`);
-  }
-  return {
-    dirty: res.entries.length > 0,
-    entries: res.entries,
-  };
+export interface LandVerifiedPullRequestInput {
+  readonly controlPlane: RunControlPlane;
+  readonly expectedEpoch: number;
+  readonly holderId?: string;
+  readonly prNumber: number;
+  readonly candidate: MergeGateCandidate;
+  readonly ci: CiGateConfig;
+  readonly redLine: MergeGateRedLineInput;
+  readonly circuitBreakers?: readonly CircuitBreakerSignal[];
+  readonly remote: MergeGateRemotePort;
+  readonly maxPolls?: number;
+  readonly pollIntervalMs?: number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly cleanup?: PostMergeCleanupRequest;
 }
 
-function canonicalizePath(targetPath: string): string {
-  const resolved = resolve(targetPath);
-  return existsSync(resolved) ? realpathSync(resolved) : resolved;
-}
-
-function isWorktreeRegisteredToRun(
-  runId: string,
-  worktreePath: string,
-  registered: readonly RegisteredWorktree[],
-): boolean {
-  const canonicalTarget = canonicalizePath(worktreePath);
-  return registered.some(
-    (entry) =>
-      entry.runId === runId &&
-      canonicalizePath(entry.worktreePath) === canonicalTarget,
-  );
-}
-
-function isStateOutsideWorktree(
-  controlPlane: RunControlPlane | undefined,
-  paths: RunStatePaths | undefined,
-  worktreePath: string,
-): boolean {
-  if (controlPlane !== undefined) {
-    return controlPlane.inspect.worktreeSafety([worktreePath]).safe;
-  }
-  if (paths === undefined) {
-    return true;
-  }
-  try {
-    assertOutsideWorktrees(paths.runDir, [worktreePath]);
-    return true;
-  } catch (error) {
-    if (error instanceof StatePathError) {
-      return false;
+export type LandVerifiedPullRequestResult =
+  | {
+      readonly status: "merged";
+      readonly landed: true;
+      readonly unlockDownstream: true;
+      readonly safeToCleanup: true;
+      readonly runId: string;
+      readonly ticketId: string;
+      readonly prNumber: number;
+      readonly headSha: string;
+      readonly baseBranch: string;
+      readonly landedSha: string;
+      readonly idempotencyKey: string;
+      readonly intentOutcome: "executed" | "reused" | "reconciled";
+      readonly polls: number;
+      readonly cleanup?: SafePostMergeCleanupResult;
     }
-    throw error;
-  }
-}
-
-async function runRetryableAction(
-  maxAttempts: number,
-  action: () => CleanupActionOutcome | Promise<CleanupActionOutcome>,
-): Promise<{ readonly ok: boolean; readonly attempts: number; readonly error?: string }> {
-  let lastError = "cleanup action failed";
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const outcome = await action();
-    if (outcome.ok) {
-      return { ok: true, attempts: attempt };
+  | {
+      readonly status: "queued";
+      readonly landed: false;
+      readonly unlockDownstream: false;
+      readonly safeToCleanup: false;
+      readonly runId: string;
+      readonly ticketId: string;
+      readonly prNumber: number;
+      readonly headSha: string;
+      readonly idempotencyKey: string;
+      readonly polls: number;
+      readonly reason: string;
     }
-    lastError = outcome.error;
-  }
-  return { ok: false, attempts: maxAttempts, error: lastError };
-}
-
-async function executeBranchCleanupStep(
-  branchName: string | undefined,
-  executor: PostMergeCleanupExecutor,
-  maxAttempts: number,
-  errors: string[],
-): Promise<{
-  readonly status: BranchCleanupStatus;
-  readonly deleted: boolean;
-  readonly attempts: number;
-}> {
-  if (branchName === undefined) {
-    return { status: "skipped_not_requested", deleted: false, attempts: 0 };
-  }
-  const outcome = await runRetryableAction(maxAttempts, () =>
-    executor.deleteRemoteBranch(branchName),
-  );
-  if (outcome.ok) {
-    return { status: "deleted", deleted: true, attempts: outcome.attempts };
-  }
-  errors.push(`branch(${branchName}): ${outcome.error}`);
-  return { status: "failed", deleted: false, attempts: outcome.attempts };
-}
-
-interface WorktreeStepOutcome {
-  readonly status: WorktreeCleanupStatus;
-  readonly removed: boolean;
-  readonly attempts: number;
-  readonly dirtyEntries: readonly string[];
-}
-
-async function executeWorktreeCleanupStep(
-  input: SafePostMergeCleanupInput,
-  maxAttempts: number,
-  errors: string[],
-): Promise<WorktreeStepOutcome> {
-  const worktreePath = input.worktreePath;
-  if (worktreePath === undefined) {
-    return {
-      status: "skipped_not_requested",
-      removed: false,
-      attempts: 0,
-      dirtyEntries: [],
+  | {
+      readonly status: "rejected";
+      readonly landed: false;
+      readonly unlockDownstream: false;
+      readonly safeToCleanup: false;
+      readonly runId: string;
+      readonly ticketId: string;
+      readonly prNumber: number;
+      readonly code: MergeGateRejectionCode | "pr_not_found";
+      readonly reason: string;
+      readonly gate?: MergeGateRejection;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly status:
+        | "merge_failed"
+        | "dequeued"
+        | "closed_unmerged"
+        | "not_merged"
+        | "base_branch_mismatch"
+        | "head_sha_mismatch"
+        | "missing_landed_sha"
+        | "pr_not_found";
+      readonly landed: false;
+      readonly unlockDownstream: false;
+      readonly safeToCleanup: false;
+      readonly runId: string;
+      readonly ticketId: string;
+      readonly prNumber: number;
+      readonly headSha: string;
+      readonly idempotencyKey: string;
+      readonly polls: number;
+      readonly reason: string;
     };
-  }
-  const registered =
-    input.registeredWorktrees !== undefined ? input.registeredWorktrees : [];
-  if (!isWorktreeRegisteredToRun(input.runId, worktreePath, registered)) {
-    return {
-      status: "skipped_unregistered",
-      removed: false,
-      attempts: 0,
-      dirtyEntries: [],
-    };
-  }
-  if (!isStateOutsideWorktree(input.controlPlane, input.paths, worktreePath)) {
-    return {
-      status: "skipped_contains_state",
-      removed: false,
-      attempts: 0,
-      dirtyEntries: [],
-    };
-  }
-  const dirtyCheck = await input.executor.inspectWorktreeDirty(worktreePath);
-  if (dirtyCheck.dirty) {
-    return {
-      status: "skipped_dirty",
-      removed: false,
-      attempts: 0,
-      dirtyEntries: dirtyCheck.entries,
-    };
-  }
-  const outcome = await runRetryableAction(maxAttempts, () =>
-    input.executor.removeWorktree(worktreePath),
-  );
-  if (outcome.ok) {
-    return {
-      status: "removed",
-      removed: true,
-      attempts: outcome.attempts,
-      dirtyEntries: [],
-    };
-  }
-  errors.push(`worktree(${worktreePath}): ${outcome.error}`);
-  return {
-    status: "failed",
-    removed: false,
-    attempts: outcome.attempts,
-    dirtyEntries: [],
-  };
-}
-
-function isReadableFile(filePath: string): boolean {
-  if (!existsSync(filePath)) {
-    return false;
-  }
-  readFileSync(filePath, "utf8");
-  return true;
-}
-
-function verifyExternalArtifacts(
-  paths: RunStatePaths | undefined,
-  evidenceArtifactPaths: readonly string[] | undefined,
-): { readonly ledgerIntact: boolean; readonly evidenceIntact: boolean } {
-  const ledgerIntact =
-    paths === undefined ? true : isReadableFile(paths.ledgerFile);
-  const evidenceDirOk = paths === undefined ? true : existsSync(paths.evidenceDir);
-  const evidenceFiles =
-    evidenceArtifactPaths !== undefined ? evidenceArtifactPaths : [];
-  const evidenceIntact =
-    evidenceDirOk && evidenceFiles.every((artifactPath) => isReadableFile(artifactPath));
-  return { ledgerIntact, evidenceIntact };
-}
-
-function isProtectedWorktreeStatus(status: WorktreeCleanupStatus): boolean {
-  return (
-    status === "skipped_unregistered" ||
-    status === "skipped_dirty" ||
-    status === "skipped_contains_state"
-  );
-}
-
-function classifyCleanupOutcome(
-  branchStatus: BranchCleanupStatus,
-  worktreeStatus: WorktreeCleanupStatus,
-  ledgerIntact: boolean,
-  evidenceIntact: boolean,
-): { readonly ok: boolean; readonly code: SafePostMergeCleanupCode; readonly retryable: boolean } {
-  if (branchStatus === "failed" || worktreeStatus === "failed") {
-    return { ok: false, code: "cleanup_failed", retryable: true };
-  }
-  if (!ledgerIntact || !evidenceIntact) {
-    return { ok: false, code: "artifacts_missing", retryable: false };
-  }
-  if (isProtectedWorktreeStatus(worktreeStatus)) {
-    return { ok: true, code: "worktree_protected", retryable: false };
-  }
-  return { ok: true, code: "cleaned", retryable: false };
-}
-
-export async function runSafePostMergeCleanup(
-  input: SafePostMergeCleanupInput,
-): Promise<SafePostMergeCleanupResult> {
-  const effectivePaths = input.paths ?? input.controlPlane?.inspect.paths;
-  if (input.reconciliation.status !== "merged") {
-    const artifacts = verifyExternalArtifacts(
-      effectivePaths,
-      input.evidenceArtifactPaths,
-    );
-    return {
-      ok: false,
-      code: "merge_not_verified",
-      retryable: true,
-      branchStatus: "skipped_unverified",
-      branchDeleted: false,
-      branchAttempts: 0,
-      worktreeStatus: "skipped_unverified",
-      worktreeRemoved: false,
-      worktreeAttempts: 0,
-      dirtyEntries: [],
-      ledgerIntact: artifacts.ledgerIntact,
-      evidenceIntact: artifacts.evidenceIntact,
-      errors: [
-        `Refused post-merge cleanup because reconciliation status is "${input.reconciliation.status}"`,
-      ],
-    };
-  }
-
-  const maxAttempts = input.maxAttempts !== undefined ? input.maxAttempts : 1;
-  const errors: string[] = [];
-
-  const branchStep = await executeBranchCleanupStep(
-    input.branchName,
-    input.executor,
-    maxAttempts,
-    errors,
-  );
-  const worktreeStep = await executeWorktreeCleanupStep(
-    input,
-    maxAttempts,
-    errors,
-  );
-  const artifacts = verifyExternalArtifacts(
-    effectivePaths,
-    input.evidenceArtifactPaths,
-  );
-  const summary = classifyCleanupOutcome(
-    branchStep.status,
-    worktreeStep.status,
-    artifacts.ledgerIntact,
-    artifacts.evidenceIntact,
-  );
-
-  return {
-    ok: summary.ok,
-    code: summary.code,
-    retryable: summary.retryable,
-    branchStatus: branchStep.status,
-    branchDeleted: branchStep.deleted,
-    branchAttempts: branchStep.attempts,
-    worktreeStatus: worktreeStep.status,
-    worktreeRemoved: worktreeStep.removed,
-    worktreeAttempts: worktreeStep.attempts,
-    dirtyEntries: worktreeStep.dirtyEntries,
-    ledgerIntact: artifacts.ledgerIntact,
-    evidenceIntact: artifacts.evidenceIntact,
-    errors,
-  };
-}
 
 export interface MergeGateCliPayload {
   readonly expectedEpoch: number;
@@ -1599,231 +670,697 @@ export interface MergeGateCliPayload {
   readonly trustedCheckSources?: readonly string[];
 }
 
-const PR_STATE_SET = new Set<string>(["OPEN", "QUEUED", "MERGED", "CLOSED"]);
-const CI_CONCLUSION_SET = new Set<string>([
-  "success",
-  "pass",
-  "failure",
-  "skipped",
-  "pending",
-  "cancelled",
-  "timed_out",
-  "neutral",
-]);
-const RED_LINE_CATEGORY_SET = new Set<string>(RED_LINE_CATEGORIES);
-const RED_LINE_ENFORCEMENT_SET = new Set<string>([
-  "allow",
-  "require_spec",
-  "always_human",
-]);
-const FILE_CHANGE_STATUS_SET = new Set<string>([
-  "added",
-  "modified",
-  "deleted",
-  "renamed",
-]);
-const BREAKER_SCOPE_SET = new Set<string>(["ticket", "cli_capability", "run"]);
+type MergePrRemoteRef = Extract<
+  RemoteArtifactRef,
+  { readonly kind: "merge_pr" }
+>;
 
-function isOptionalValue(
-  value: unknown,
-  check: (entry: unknown) => boolean,
-): boolean {
-  return value === undefined || check(value);
-}
+type LandingFailureStatus = Extract<
+  LandVerifiedPullRequestResult,
+  { readonly polls: number; readonly landed: false }
+>["status"];
 
-function isStringArrayOfNonEmptyStrings(value: unknown): boolean {
-  return Array.isArray(value) && value.every(isNonEmptyString);
-}
+type MergeIntentResolution =
+  | { readonly landed: true; readonly mergeCommitSha: string }
+  | { readonly landed: false; readonly reason: string };
 
-function isEnumArray(
-  value: unknown,
-  allowed: ReadonlySet<string>,
-): boolean {
-  return (
-    Array.isArray(value) &&
-    value.every((entry) => isEnumString(entry, allowed))
-  );
-}
+type ExecuteRemoteRejectionCause =
+  | { readonly kind: "pr_not_found"; readonly reason: string }
+  | { readonly kind: "gate"; readonly gate: MergeGateRejection }
+  | { readonly kind: "remote_error"; readonly error: string };
 
-function isMergeGateCandidateShape(value: unknown): value is MergeGateCandidate {
-  return (
-    isPlainRecord(value) &&
-    isPositiveInteger(value.round) &&
-    hasNonEmptyStrings(value, [
-      "runId",
-      "ticketId",
-      "expectedHeadSha",
-      "expectedBaseBranch",
-      "expectedBaseRefOid",
-    ])
-  );
-}
-
-function isCiCheckRunShape(value: unknown): boolean {
-  return (
-    isPlainRecord(value) &&
-    isNonEmptyString(value.name) &&
-    isEnumString(value.conclusion, CI_CONCLUSION_SET) &&
-    typeof value.trustedSource === "boolean" &&
-    isOptionalValue(value.source, isNonEmptyString)
-  );
-}
-
-function isBoolean(value: unknown): boolean {
-  return typeof value === "boolean";
-}
-
-function isBranchProtectionShape(value: unknown): boolean {
-  return (
-    isPlainRecord(value) &&
-    isNonNegativeInteger(value.requiredApprovals) &&
-    typeof value.allowSquashMerge === "boolean" &&
-    isOptionalValue(value.requireMergeQueue, isBoolean) &&
-    isOptionalValue(value.requiredChecks, isStringArrayOfNonEmptyStrings) &&
-    isOptionalValue(value.hasDedicatedApprovalBot, isBoolean)
-  );
-}
-
-function isPullRequestSnapshotShape(value: unknown): value is PullRequestSnapshot {
-  return (
-    isPlainRecord(value) &&
-    isPositiveInteger(value.prNumber) &&
-    hasNonEmptyStrings(value, [
-      "headBranch",
-      "headSha",
-      "baseBranch",
-      "baseRefOid",
-    ]) &&
-    isEnumString(value.state, PR_STATE_SET) &&
-    typeof value.mergeable === "boolean" &&
-    Array.isArray(value.checks) &&
-    value.checks.every(isCiCheckRunShape) &&
-    isOptionalValue(value.branchProtection, isBranchProtectionShape)
-  );
-}
-
-function isCiGateConfigShape(value: unknown): value is CiGateConfig {
-  return (
-    isPlainRecord(value) &&
-    (value.mode === "required_checks" || value.mode === "none") &&
-    isOptionalValue(value.requiredChecks, isStringArrayOfNonEmptyStrings) &&
-    isOptionalValue(value.noCiAccepted, (entry) => typeof entry === "boolean") &&
-    isOptionalValue(value.noCiReason, isNonEmptyString)
-  );
-}
-
-function isCategoryRulesShape(value: unknown): boolean {
-  return (
-    isPlainRecord(value) &&
-    RED_LINE_CATEGORIES.every((cat) =>
-      isEnumString(value[cat], RED_LINE_ENFORCEMENT_SET),
-    ) &&
-    Object.keys(value).every((key) => RED_LINE_CATEGORY_SET.has(key))
-  );
-}
-
-function isCustomRulesShape(value: unknown): boolean {
-  return (
-    isPlainRecord(value) &&
-    Object.entries(value).every(
-      ([key, val]) =>
-        isNonEmptyString(key) && isEnumString(val, RED_LINE_ENFORCEMENT_SET),
-    )
-  );
-}
-
-function isRedLinePolicyShape(value: unknown): value is RedLinePolicy {
-  return (
-    isPlainRecord(value) &&
-    typeof value.blockWorkflowChanges === "boolean" &&
-    isStringArrayOfNonEmptyStrings(value.absoluteProtectedPaths) &&
-    isCategoryRulesShape(value.categoryRules) &&
-    isCustomRulesShape(value.customRules)
-  );
-}
-
-function isChangesetMetadataValid(value: Record<string, unknown>): boolean {
-  return (
-    isOptionalValue(value.diffContent, (entry) => typeof entry === "string") &&
-    isOptionalValue(value.declaredCategories, (entry) =>
-      isEnumArray(entry, RED_LINE_CATEGORY_SET),
-    ) &&
-    isOptionalValue(value.matchedCustomRules, isStringArrayOfNonEmptyStrings)
-  );
-}
-
-function isChangesetFileShape(value: unknown): boolean {
-  if (
-    !isPlainRecord(value) ||
-    !isNonEmptyString(value.path) ||
-    !isEnumString(value.status, FILE_CHANGE_STATUS_SET)
-  ) {
-    return false;
+function assertBoundedInteger(name: string, value: number, min: number): number {
+  if (!Number.isSafeInteger(value) || value < min) {
+    throw new RangeError(
+      `Invalid landVerifiedPullRequest ${name} (${String(value)}): expected an integer >= ${String(min)}`,
+    );
   }
-  const validOldPath =
-    value.status === "renamed"
-      ? isNonEmptyString(value.oldPath)
-      : isOptionalValue(value.oldPath, isNonEmptyString);
-  return validOldPath && isChangesetMetadataValid(value);
+  return value;
 }
 
-function isSpecAuthorizationShape(value: unknown): boolean {
+function resolveLandingPollingBounds(input: LandVerifiedPullRequestInput): {
+  readonly maxPolls: number;
+  readonly pollIntervalMs: number;
+} {
+  const maxPolls = assertBoundedInteger("maxPolls", input.maxPolls ?? 5, 1);
+  const pollIntervalMs = assertBoundedInteger(
+    "pollIntervalMs",
+    input.pollIntervalMs ?? 0,
+    0,
+  );
+  if (input.cleanup?.maxAttempts !== undefined) {
+    assertBoundedInteger("cleanup.maxAttempts", input.cleanup.maxAttempts, 1);
+  }
+  return { maxPolls, pollIntervalMs };
+}
+
+function buildMergePrecondition(
+  prNumber: number,
+  candidate: MergeGateCandidate,
+): MergePrPrecondition {
+  return {
+    kind: "merge_pr",
+    ticketId: candidate.ticketId,
+    prNumber,
+    matchHeadCommit: candidate.expectedHeadSha,
+    baseBranch: candidate.expectedBaseBranch,
+    expectedBaseSha: candidate.expectedBaseRefOid,
+  };
+}
+
+function buildLandingRejected(
+  input: LandVerifiedPullRequestInput,
+  idempotencyKey: string,
+  code: MergeGateRejectionCode | "pr_not_found",
+  reason: string,
+  gate?: MergeGateRejection,
+): LandVerifiedPullRequestResult {
+  return {
+    status: "rejected",
+    landed: false,
+    unlockDownstream: false,
+    safeToCleanup: false,
+    runId: input.candidate.runId,
+    ticketId: input.candidate.ticketId,
+    prNumber: input.prNumber,
+    code,
+    reason,
+    ...(gate !== undefined ? { gate } : {}),
+    idempotencyKey,
+  };
+}
+
+function buildLandingFailure(
+  input: LandVerifiedPullRequestInput,
+  idempotencyKey: string,
+  status: LandingFailureStatus,
+  polls: number,
+  reason: string,
+): LandVerifiedPullRequestResult {
+  return {
+    status,
+    landed: false,
+    unlockDownstream: false,
+    safeToCleanup: false,
+    runId: input.candidate.runId,
+    ticketId: input.candidate.ticketId,
+    prNumber: input.prNumber,
+    headSha: input.candidate.expectedHeadSha,
+    idempotencyKey,
+    polls,
+    reason,
+  };
+}
+
+async function finalizeMergedLanding(
+  input: LandVerifiedPullRequestInput,
+  idempotencyKey: string,
+  baseBranch: string,
+  landedSha: string,
+  intentOutcome: "executed" | "reused" | "reconciled",
+  polls: number,
+): Promise<LandVerifiedPullRequestResult> {
+  const cleanup =
+    input.cleanup !== undefined
+      ? await runLandedPostMergeCleanup({
+          controlPlane: input.controlPlane,
+          candidate: input.candidate,
+          cleanup: input.cleanup,
+        })
+      : undefined;
+
+  return {
+    status: "merged",
+    landed: true,
+    unlockDownstream: true,
+    safeToCleanup: true,
+    runId: input.candidate.runId,
+    ticketId: input.candidate.ticketId,
+    prNumber: input.prNumber,
+    headSha: input.candidate.expectedHeadSha,
+    baseBranch,
+    landedSha,
+    idempotencyKey,
+    intentOutcome,
+    polls,
+    ...(cleanup !== undefined ? { cleanup } : {}),
+  };
+}
+
+function probePendingMerge(
+  prNumber: number,
+  resolution: MergeIntentResolution,
+): RemoteReconcileProbeResult {
+  if (resolution.landed) {
+    return {
+      found: true,
+      remoteRef: {
+        kind: "merge_pr",
+        prNumber,
+        mergeCommitSha: resolution.mergeCommitSha,
+        state: "MERGED",
+      },
+    };
+  }
+  return {
+    found: false,
+    reason: resolution.reason,
+  };
+}
+
+function isPendingMergeForPr(
+  entry: PendingIntentRecord,
+  prNumber: number,
+  expectedHeadSha: string,
+): boolean {
   return (
-    isPlainRecord(value) &&
-    hasNonEmptyStrings(value, ["specId", "specSnapshotHash"]) &&
-    isOptionalValue(value.authorizedCategories, (entry) =>
-      isEnumArray(entry, RED_LINE_CATEGORY_SET),
-    ) &&
-    isOptionalValue(value.authorizedCustomRules, isStringArrayOfNonEmptyStrings)
+    entry.precondition.kind === "merge_pr" &&
+    entry.precondition.prNumber === prNumber &&
+    entry.precondition.matchHeadCommit === expectedHeadSha
   );
 }
 
-function isAbsoluteHumanRuleShape(value: unknown): boolean {
-  return (
-    isPlainRecord(value) &&
-    hasNonEmptyStrings(value, ["id", "description"]) &&
-    isOptionalValue(value.pathPatterns, isStringArrayOfNonEmptyStrings) &&
-    isOptionalValue(value.contentPattern, (entry) => entry instanceof RegExp)
+async function settleSpecificMergeIntent(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  idempotencyKey: string,
+  resolution: MergeIntentResolution,
+): Promise<void> {
+  await input.controlPlane.lifecycle.reconcilePendingIntents({
+    expectedEpoch: input.expectedEpoch,
+    holderId,
+    filter: (entry) => entry.idempotencyKey === idempotencyKey,
+    reconciler: {
+      probe: () => probePendingMerge(input.prNumber, resolution),
+    },
+  });
+}
+
+async function settlePrMergeIntents(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  resolution: MergeIntentResolution,
+): Promise<void> {
+  await input.controlPlane.lifecycle.reconcilePendingIntents({
+    expectedEpoch: input.expectedEpoch,
+    holderId,
+    filter: (entry) =>
+      isPendingMergeForPr(
+        entry,
+        input.prNumber,
+        input.candidate.expectedHeadSha,
+      ),
+    reconciler: {
+      probe: () => probePendingMerge(input.prNumber, resolution),
+    },
+  });
+}
+
+async function probeRemoteMergeStatusSafe(
+  remote: MergeGateRemotePort,
+  prNumber: number,
+): Promise<RemotePrMergeStatus | undefined> {
+  try {
+    return await remote.getMergeStatus(prNumber);
+  } catch {
+    return undefined;
+  }
+}
+
+function mapMergeResultToRemoteOutcome(
+  prNumber: number,
+  mergeResult: RemoteMergeExecutionResult,
+  setRemoteError: (error: string) => void,
+): RemoteWriteExecutionOutcome<MergePrRemoteRef> {
+  if (!mergeResult.ok) {
+    setRemoteError(mergeResult.error);
+    return { kind: "rejected", reason: mergeResult.error };
+  }
+  if (mergeResult.state === "QUEUED") {
+    return { kind: "queued" };
+  }
+  return {
+    kind: "committed",
+    remoteRef: {
+      kind: "merge_pr",
+      prNumber,
+      mergeCommitSha: mergeResult.mergeCommitSha,
+      state: "MERGED",
+    },
+  };
+}
+
+async function settleRejectedMergedStatus(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  idempotencyKey: string,
+  remoteStatus: RemotePrMergeStatus,
+  remoteError: string,
+): Promise<LandVerifiedPullRequestResult> {
+  if (remoteStatus.headSha !== input.candidate.expectedHeadSha) {
+    await settleSpecificMergeIntent(input, holderId, idempotencyKey, {
+      landed: false,
+      reason: `Merge rejected; PR #${input.prNumber} merged different head "${remoteStatus.headSha}": ${remoteError}`,
+    });
+    return buildLandingFailure(
+      input,
+      idempotencyKey,
+      "merge_failed",
+      1,
+      remoteError,
+    );
+  }
+  if (
+    remoteStatus.baseBranch === input.candidate.expectedBaseBranch &&
+    isValidGitSha(remoteStatus.mergeCommitSha)
+  ) {
+    await settleSpecificMergeIntent(input, holderId, idempotencyKey, {
+      landed: true,
+      mergeCommitSha: remoteStatus.mergeCommitSha,
+    });
+    return finalizeMergedLanding(
+      input,
+      idempotencyKey,
+      remoteStatus.baseBranch,
+      remoteStatus.mergeCommitSha,
+      "reconciled",
+      1,
+    );
+  }
+  return buildLandingFailure(
+    input,
+    idempotencyKey,
+    "merge_failed",
+    1,
+    remoteError,
   );
 }
 
-function isMergeGateRedLineShape(value: unknown): value is MergeGateRedLineInput {
-  return (
-    isPlainRecord(value) &&
-    isRedLinePolicyShape(value.policy) &&
-    Array.isArray(value.changeset) &&
-    value.changeset.every(isChangesetFileShape) &&
-    isOptionalValue(value.specAuthorization, isSpecAuthorizationShape) &&
-    isOptionalValue(
-      value.absoluteHumanRules,
-      (entry) => Array.isArray(entry) && entry.every(isAbsoluteHumanRuleShape),
-    )
+async function handleMergeExecutionRejected(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  idempotencyKey: string,
+  remoteError: string,
+): Promise<LandVerifiedPullRequestResult> {
+  const remoteStatus = await probeRemoteMergeStatusSafe(
+    input.remote,
+    input.prNumber,
+  );
+  if (remoteStatus === undefined || remoteStatus.state === "QUEUED") {
+    return buildLandingFailure(
+      input,
+      idempotencyKey,
+      "merge_failed",
+      1,
+      remoteError,
+    );
+  }
+  if (remoteStatus.state === "MERGED") {
+    return settleRejectedMergedStatus(
+      input,
+      holderId,
+      idempotencyKey,
+      remoteStatus,
+      remoteError,
+    );
+  }
+  await settleSpecificMergeIntent(input, holderId, idempotencyKey, {
+    landed: false,
+    reason: `Merge rejected while PR #${input.prNumber} remained ${remoteStatus.state}: ${remoteError}`,
+  });
+  return buildLandingFailure(
+    input,
+    idempotencyKey,
+    "merge_failed",
+    1,
+    remoteError,
   );
 }
 
-function isCircuitBreakerSignalShape(value: unknown): boolean {
-  return (
-    isPlainRecord(value) &&
-    typeof value.active === "boolean" &&
-    isEnumString(value.scope, BREAKER_SCOPE_SET) &&
-    isNonEmptyString(value.reason) &&
-    isOptionalValue(value.ticketId, isNonEmptyString)
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function maybePauseBeforeNextPoll(
+  poll: number,
+  maxPolls: number,
+  pollIntervalMs: number,
+  sleep: ((ms: number) => Promise<void>) | undefined,
+): Promise<void> {
+  if (poll < maxPolls && pollIntervalMs > 0) {
+    const pause = sleep !== undefined ? sleep : defaultSleep;
+    await pause(pollIntervalMs);
+  }
+}
+
+async function evaluateMergedRemoteStatus(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  idempotencyKey: string,
+  remoteStatus: RemotePrMergeStatus,
+  intentOutcome: "executed" | "reused" | "reconciled",
+  polls: number,
+): Promise<LandVerifiedPullRequestResult> {
+  if (remoteStatus.baseBranch !== input.candidate.expectedBaseBranch) {
+    return buildLandingFailure(
+      input,
+      idempotencyKey,
+      "base_branch_mismatch",
+      polls,
+      `PR #${input.prNumber} merged into "${remoteStatus.baseBranch}" instead of expected "${input.candidate.expectedBaseBranch}"`,
+    );
+  }
+  if (remoteStatus.headSha !== input.candidate.expectedHeadSha) {
+    return buildLandingFailure(
+      input,
+      idempotencyKey,
+      "head_sha_mismatch",
+      polls,
+      `PR #${input.prNumber} merged head SHA "${remoteStatus.headSha}" instead of expected "${input.candidate.expectedHeadSha}"`,
+    );
+  }
+  if (!isValidGitSha(remoteStatus.mergeCommitSha)) {
+    return buildLandingFailure(
+      input,
+      idempotencyKey,
+      "missing_landed_sha",
+      polls,
+      `PR #${input.prNumber} reported MERGED without a valid landed mergeCommitSha`,
+    );
+  }
+  await settlePrMergeIntents(input, holderId, {
+    landed: true,
+    mergeCommitSha: remoteStatus.mergeCommitSha,
+  });
+  return finalizeMergedLanding(
+    input,
+    idempotencyKey,
+    remoteStatus.baseBranch,
+    remoteStatus.mergeCommitSha,
+    intentOutcome,
+    polls,
   );
 }
 
-export function isMergeGateCliPayload(raw: unknown): raw is MergeGateCliPayload {
-  return (
-    isPlainRecord(raw) &&
-    isPositiveInteger(raw.expectedEpoch) &&
-    isMergeGateCandidateShape(raw.candidate) &&
-    isPullRequestSnapshotShape(raw.pr) &&
-    isCiGateConfigShape(raw.ci) &&
-    isMergeGateRedLineShape(raw.redLine) &&
-    isOptionalValue(
-      raw.circuitBreakers,
-      (entry) =>
-        Array.isArray(entry) && entry.every(isCircuitBreakerSignalShape),
-    ) &&
-    isOptionalValue(raw.trustedCheckSources, isStringArrayOfNonEmptyStrings)
+type MergeStatusStep =
+  | { readonly done: true; readonly result: LandVerifiedPullRequestResult }
+  | { readonly done: false; readonly pendingState: "OPEN" | "QUEUED" };
+
+async function evaluateMergeStatusStep(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  idempotencyKey: string,
+  remoteStatus: RemotePrMergeStatus,
+  intentOutcome: "executed" | "reused" | "reconciled",
+  poll: number,
+): Promise<MergeStatusStep> {
+  if (remoteStatus.state === "MERGED") {
+    return {
+      done: true,
+      result: await evaluateMergedRemoteStatus(
+        input,
+        holderId,
+        idempotencyKey,
+        remoteStatus,
+        intentOutcome,
+        poll,
+      ),
+    };
+  }
+  if (remoteStatus.state === "DEQUEUED") {
+    const reason =
+      remoteStatus.dequeueReason !== undefined
+        ? remoteStatus.dequeueReason
+        : `PR #${input.prNumber} was dequeued from Merge Queue`;
+    await settlePrMergeIntents(input, holderId, { landed: false, reason });
+    return {
+      done: true,
+      result: buildLandingFailure(input, idempotencyKey, "dequeued", poll, reason),
+    };
+  }
+  if (remoteStatus.state === "CLOSED") {
+    const reason = `PR #${input.prNumber} closed without merging`;
+    await settlePrMergeIntents(input, holderId, { landed: false, reason });
+    return {
+      done: true,
+      result: buildLandingFailure(
+        input,
+        idempotencyKey,
+        "closed_unmerged",
+        poll,
+        reason,
+      ),
+    };
+  }
+  return { done: false, pendingState: remoteStatus.state };
+}
+
+async function reconcileAndVerifyLanding(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  idempotencyKey: string,
+  intentOutcome: "executed" | "reused" | "reconciled",
+  bounds: { readonly maxPolls: number; readonly pollIntervalMs: number },
+): Promise<LandVerifiedPullRequestResult> {
+  let lastState: "OPEN" | "QUEUED" | undefined;
+
+  for (let poll = 1; poll <= bounds.maxPolls; poll += 1) {
+    const remoteStatus = await input.remote.getMergeStatus(input.prNumber);
+    if (remoteStatus === undefined) {
+      return buildLandingFailure(
+        input,
+        idempotencyKey,
+        "pr_not_found",
+        poll,
+        `PR #${input.prNumber} was not found during remote reconciliation`,
+      );
+    }
+    const step = await evaluateMergeStatusStep(
+      input,
+      holderId,
+      idempotencyKey,
+      remoteStatus,
+      intentOutcome,
+      poll,
+    );
+    if (step.done) {
+      return step.result;
+    }
+    lastState = step.pendingState;
+    await maybePauseBeforeNextPoll(
+      poll,
+      bounds.maxPolls,
+      bounds.pollIntervalMs,
+      input.sleep,
+    );
+  }
+
+  if (lastState === "QUEUED") {
+    return buildLandingFailure(
+      input,
+      idempotencyKey,
+      "queued",
+      bounds.maxPolls,
+      `PR #${input.prNumber} is still QUEUED in Merge Queue; downstream remains locked`,
+    );
+  }
+  const openReason = `PR #${input.prNumber} remained OPEN after ${bounds.maxPolls} reconciliation poll(s)`;
+  if (lastState === "OPEN") {
+    await settlePrMergeIntents(input, holderId, {
+      landed: false,
+      reason: openReason,
+    });
+  }
+  return buildLandingFailure(
+    input,
+    idempotencyKey,
+    "not_merged",
+    bounds.maxPolls,
+    openReason,
   );
+}
+
+async function runLeaseFencedMergeRemote(
+  input: LandVerifiedPullRequestInput,
+  pendingIntentKey: string,
+  setCause: (cause: ExecuteRemoteRejectionCause) => void,
+): Promise<RemoteWriteExecutionOutcome<MergePrRemoteRef>> {
+  const pr = await input.remote.getPullRequest(input.prNumber);
+  if (pr === undefined) {
+    const reason = `PR #${input.prNumber} was not found on remote`;
+    setCause({ kind: "pr_not_found", reason });
+    return { kind: "rejected", reason, abortReason: `pr_not_found: ${reason}` };
+  }
+
+  const gate = evaluateMergeGate({
+    controlPlane: input.controlPlane,
+    expectedEpoch: input.expectedEpoch,
+    candidate: input.candidate,
+    pr,
+    ci: input.ci,
+    redLine: input.redLine,
+    ...(input.circuitBreakers !== undefined
+      ? { circuitBreakers: input.circuitBreakers }
+      : {}),
+  });
+  if (!gate.allowed) {
+    setCause({ kind: "gate", gate });
+    return {
+      kind: "rejected",
+      reason: gate.reason,
+      abortReason: `${gate.code}: ${gate.reason}`,
+    };
+  }
+
+  const mergeRes = await input.remote.mergePullRequest({
+    prNumber: input.prNumber,
+    method: "squash",
+    matchHeadCommit: gate.headSha,
+    idempotencyKey: pendingIntentKey,
+  });
+  return mapMergeResultToRemoteOutcome(input.prNumber, mergeRes, (error) => {
+    setCause({ kind: "remote_error", error });
+  });
+}
+
+function mapRejectedWriteResult(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  idempotencyKey: string,
+  cause: ExecuteRemoteRejectionCause | undefined,
+  fallbackReason: string,
+): Promise<LandVerifiedPullRequestResult> | LandVerifiedPullRequestResult {
+  if (cause?.kind === "pr_not_found") {
+    return buildLandingRejected(
+      input,
+      idempotencyKey,
+      "pr_not_found",
+      cause.reason,
+    );
+  }
+  if (cause?.kind === "gate") {
+    return buildLandingRejected(
+      input,
+      idempotencyKey,
+      cause.gate.code,
+      cause.gate.reason,
+      cause.gate,
+    );
+  }
+  const remoteError =
+    cause?.kind === "remote_error" ? cause.error : fallbackReason;
+  return handleMergeExecutionRejected(
+    input,
+    holderId,
+    idempotencyKey,
+    remoteError,
+  );
+}
+
+function resolveIntentOutcome(
+  outcome: "executed" | "reused" | "queued" | "pending_unreconciled",
+): "executed" | "reused" | "reconciled" {
+  if (outcome === "executed" || outcome === "reused") {
+    return outcome;
+  }
+  return "reconciled";
+}
+
+async function executeAndReconcileLanding(
+  input: LandVerifiedPullRequestInput,
+  holderId: string,
+  precondition: MergePrPrecondition,
+  idempotencyKey: string,
+  bounds: { readonly maxPolls: number; readonly pollIntervalMs: number },
+): Promise<LandVerifiedPullRequestResult> {
+  let rejectionCause: ExecuteRemoteRejectionCause | undefined;
+  const writeResult = await input.controlPlane
+    .lease(input.expectedEpoch, holderId)
+    .executeExternalWrite<"merge_pr">({
+      precondition,
+      executeRemote: (pendingIntent) =>
+        runLeaseFencedMergeRemote(
+          input,
+          pendingIntent.idempotencyKey,
+          (cause) => {
+            rejectionCause = cause;
+          },
+        ),
+    });
+
+  if (!writeResult.active) {
+    return buildLandingRejected(
+      input,
+      idempotencyKey,
+      "checkpoint_not_running",
+      writeResult.reason,
+    );
+  }
+
+  if (writeResult.outcome === "rejected") {
+    return mapRejectedWriteResult(
+      input,
+      holderId,
+      idempotencyKey,
+      rejectionCause,
+      writeResult.reason,
+    );
+  }
+
+  return reconcileAndVerifyLanding(
+    input,
+    holderId,
+    idempotencyKey,
+    resolveIntentOutcome(writeResult.outcome),
+    bounds,
+  );
+}
+
+export async function landVerifiedPullRequest(
+  input: LandVerifiedPullRequestInput,
+): Promise<LandVerifiedPullRequestResult> {
+  const bounds = resolveLandingPollingBounds(input);
+  const holderId = input.holderId ?? MERGE_GATE_LOCK_HOLDER;
+  const precondition = buildMergePrecondition(input.prNumber, input.candidate);
+  const idempotencyKey = buildIdempotencyKey(input.candidate.runId, precondition);
+
+  const leaseError = checkLeaseAndCheckpoint(
+    input.controlPlane,
+    input.expectedEpoch,
+    input.candidate.runId,
+    holderId,
+  );
+  if (leaseError !== undefined) {
+    return buildLandingRejected(
+      input,
+      idempotencyKey,
+      leaseError.code,
+      leaseError.reason,
+      leaseError,
+    );
+  }
+
+  try {
+    return await executeAndReconcileLanding(
+      input,
+      holderId,
+      precondition,
+      idempotencyKey,
+      bounds,
+    );
+  } catch (error) {
+    if (error instanceof StaleLeaseEpochError) {
+      const mapped = mapStaleLeaseError(error, input.candidate.runId);
+      return buildLandingRejected(
+        input,
+        idempotencyKey,
+        mapped.code,
+        mapped.reason,
+        mapped,
+      );
+    }
+    throw error;
+  }
 }
