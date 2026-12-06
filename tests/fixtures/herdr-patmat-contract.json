@@ -18,6 +18,26 @@
     "done",
     "unknown"
   ],
+  "herdrTabCreateRequiredFlags": [
+    "--cwd",
+    "--label",
+    "--env",
+    "--no-focus"
+  ],
+  "herdrAgentStartRequiredFlags": [
+    "--kind",
+    "--pane",
+    "--timeout"
+  ],
+  "herdrNotificationShowRequiredFlags": [
+    "--body",
+    "--sound"
+  ],
+  "herdrNotificationSounds": [
+    "none",
+    "done",
+    "request"
+  ],
   "sampleRosterEntry": {
     "agent": "agy",
     "agent_status": "idle",
@@ -37,6 +57,29 @@
       "short": "probe-contract"
     },
     "workspace_id": "w8"
+  },
+  "sampleHerdrTabCreate": {
+    "id": "cli:tab:create",
+    "result": {
+      "tab": {
+        "tab_id": "w8:t15"
+      },
+      "root_pane": {
+        "pane_id": "w8:p15"
+      }
+    }
+  },
+  "sampleHerdrAgentStart": {
+    "id": "cli:agent:start",
+    "result": {
+      "agent": {
+        "agent": "codex",
+        "agent_status": "idle",
+        "name": "probe-contract",
+        "pane_id": "w8:p15"
+      },
+      "type": "agent_info"
+    }
   },
   "sampleAgentWaitWorking": {
     "id": "cli:agent:wait",

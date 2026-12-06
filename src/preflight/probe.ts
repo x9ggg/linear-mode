@@ -9,7 +9,6 @@ import type {
 import { type GitHelperOptions, gitLsRemoteHeads } from "../adapters/live/runner.ts";
 import { resolveTierCliArgs } from "../dispatch/herdr-patmat.ts";
 import type {
-  AgentLifecycleState,
   LinearModeConfig,
   ModelTierConfig,
   ParentSessionContext,
@@ -18,6 +17,12 @@ import type {
   RoleTierPair,
 } from "../domain/types.ts";
 import { redactSensitiveText } from "../ledger/redaction.ts";
+import type {
+  AgentSession,
+  AgentWaitResult,
+  HerdrPatmatTransport,
+  ReclaimResult,
+} from "../transport/types.ts";
 
 export const DEFAULT_REQUIRED_SKILLS = [
   "grill-with-docs",
@@ -121,52 +126,6 @@ export interface PreflightWorktreeParentProbe {
   ): Promise<WorktreeParentInspection> | WorktreeParentInspection;
 }
 
-export interface CliProbeHandle {
-  readonly probeId: string;
-  readonly agentId: string;
-  readonly paneId: string;
-  readonly fullName: string;
-}
-
-export interface CliProbeSpawnRequest {
-  readonly probeId: string;
-  readonly cli: string;
-  readonly model: string;
-  readonly afkArgs: readonly string[];
-  readonly cwd: string;
-}
-
-export type CliProbeSpawnResult =
-  | { readonly ok: true; readonly handle: CliProbeHandle }
-  | { readonly ok: false; readonly error: string };
-
-export interface CliProbeWaitResult {
-  readonly state: AgentLifecycleState;
-  readonly timedOut: boolean;
-  readonly acked?: boolean;
-  readonly reply?: string;
-  readonly paneOutput?: string;
-}
-
-export interface CliProbeTransport {
-  spawnProbe(
-    request: CliProbeSpawnRequest,
-  ): Promise<CliProbeSpawnResult> | CliProbeSpawnResult;
-  sendProbePing(
-    handle: CliProbeHandle,
-    expectedReplyToken: string,
-  ): Promise<void> | void;
-  waitForAck(
-    handle: CliProbeHandle,
-    timeoutMs: number,
-  ): Promise<CliProbeWaitResult> | CliProbeWaitResult;
-  waitForReply(
-    handle: CliProbeHandle,
-    timeoutMs: number,
-  ): Promise<CliProbeWaitResult> | CliProbeWaitResult;
-  cleanupProbe(handle: CliProbeHandle): Promise<void> | void;
-}
-
 export interface PreflightTimeouts {
   readonly ackTimeoutMs: number;
   readonly replyTimeoutMs: number;
@@ -186,7 +145,7 @@ export interface RunPreflightOptions {
   readonly credentialProbe: PreflightCredentialProbe;
   readonly skillProbe: PreflightSkillProbe;
   readonly worktreeParentProbe: PreflightWorktreeParentProbe;
-  readonly cliTransport: CliProbeTransport;
+  readonly transport: HerdrPatmatTransport;
 }
 
 export type PreflightStatus = "ready" | "degraded" | "blocked";
@@ -688,18 +647,13 @@ function collectCapabilityTargets(
   return [...targets.values()];
 }
 
-function isTrustPromptBlocked(waitResult: CliProbeWaitResult): boolean {
-  return (
-    waitResult.state === "blocked" ||
-    (waitResult.paneOutput !== undefined &&
-      TRUST_PROMPT_PATTERN.test(waitResult.paneOutput))
-  );
+function formatProbePingInstruction(expectedToken: string): string {
+  return `Reply verbatim with ${expectedToken} and perform zero file edits.`;
 }
 
-type BoundedTransportOutcome<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly timedOut: true }
-  | { readonly ok: false; readonly timedOut: false; readonly error: string };
+function hasTrustPromptText(text: string | undefined): boolean {
+  return text !== undefined && TRUST_PROMPT_PATTERN.test(text);
+}
 
 function formatTransportError(error: unknown): string {
   return redactSensitiveText(
@@ -714,44 +668,7 @@ interface ProbeTargetSpec {
 }
 
 interface ProbeTargetContext extends ProbeTargetSpec {
-  readonly transport: CliProbeTransport;
-}
-
-async function runBoundedTransportOp<T>(
-  op: () => Promise<T> | T,
-  timeoutMs: number,
-  onLateResolve?: (value: T) => Promise<void> | void,
-): Promise<BoundedTransportOutcome<T>> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
-  const deadline = new Promise<BoundedTransportOutcome<T>>((resolveDeadline) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      resolveDeadline({ ok: false, timedOut: true });
-    }, timeoutMs);
-  });
-  const execution = Promise.resolve()
-    .then(op)
-    .then(
-      (value): BoundedTransportOutcome<T> => {
-        if (timedOut && onLateResolve !== undefined) {
-          void Promise.resolve()
-            .then(() => onLateResolve(value))
-            .catch(() => undefined);
-        }
-        return { ok: true, value };
-      },
-      (error: unknown): BoundedTransportOutcome<T> => ({
-        ok: false,
-        timedOut: false,
-        error: formatTransportError(error),
-      }),
-    );
-  try {
-    return await Promise.race([execution, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
+  readonly transport: HerdrPatmatTransport;
 }
 
 function buildCliProbeResult(
@@ -774,20 +691,44 @@ function buildCliProbeResult(
   };
 }
 
-function classifyAckWait(
-  ackResult: CliProbeWaitResult,
+function buildTrustBlockedResult(
   spec: ProbeTargetSpec,
-): CliCapabilityProbeResult | undefined {
-  const { target, cwd, timeouts } = spec;
-  if (isTrustPromptBlocked(ackResult)) {
-    return buildCliProbeResult(
-      spec,
-      "blocked_trust_prompt",
-      `CLI "${target.cli}" (${target.model}) blocked on directory trust confirmation prompt in "${cwd}" without expanding trust scope.`,
-      timeouts.ackTimeoutMs,
-    );
+  timeoutBoundMs: number,
+): CliCapabilityProbeResult {
+  const { target, cwd } = spec;
+  return buildCliProbeResult(
+    spec,
+    "blocked_trust_prompt",
+    `CLI "${target.cli}" (${target.model}) blocked on directory trust confirmation prompt in "${cwd}" without expanding trust scope.`,
+    timeoutBoundMs,
+  );
+}
+
+async function safeReadProbeOutput(
+  session: AgentSession,
+  lines: number,
+): Promise<string | undefined> {
+  try {
+    const res = await session.readOutput({ lines });
+    return res.ok ? res.text : undefined;
+  } catch {
+    return undefined;
   }
-  if (ackResult.timedOut || ackResult.acked === false) {
+}
+
+async function evaluateAckWait(
+  session: AgentSession,
+  ackWait: AgentWaitResult,
+  spec: ProbeTargetSpec,
+): Promise<CliCapabilityProbeResult | undefined> {
+  const { target, timeouts } = spec;
+  if (ackWait.ok && ackWait.satisfied) {
+    return undefined;
+  }
+  if (ackWait.blocked) {
+    return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
+  }
+  if (ackWait.timedOut || ackWait.ok) {
     return buildCliProbeResult(
       spec,
       "timeout_ack",
@@ -795,24 +736,25 @@ function classifyAckWait(
       timeouts.ackTimeoutMs,
     );
   }
-  return undefined;
+  const paneOutput = await safeReadProbeOutput(session, 40);
+  if (hasTrustPromptText(paneOutput)) {
+    return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
+  }
+  return buildCliProbeResult(
+    spec,
+    "spawn_failed",
+    `Failed while waiting for ACK from CLI "${target.cli}" (${target.model}): ${ackWait.message}`,
+    timeouts.ackTimeoutMs,
+  );
 }
 
-function classifyReplyWait(
-  replyResult: CliProbeWaitResult,
-  expectedToken: string,
+async function evaluateFailedReplyWait(
+  session: AgentSession,
+  replyWait: Extract<AgentWaitResult, { readonly ok: false }>,
   spec: ProbeTargetSpec,
-): CliCapabilityProbeResult {
-  const { target, cwd, timeouts } = spec;
-  if (isTrustPromptBlocked(replyResult)) {
-    return buildCliProbeResult(
-      spec,
-      "blocked_trust_prompt",
-      `CLI "${target.cli}" (${target.model}) blocked on directory trust confirmation prompt in "${cwd}" without expanding trust scope.`,
-      timeouts.replyTimeoutMs,
-    );
-  }
-  if (replyResult.timedOut) {
+): Promise<CliCapabilityProbeResult> {
+  const { target, timeouts } = spec;
+  if (replyWait.timedOut) {
     return buildCliProbeResult(
       spec,
       "timeout_reply",
@@ -820,9 +762,52 @@ function classifyReplyWait(
       timeouts.replyTimeoutMs,
     );
   }
+  const paneOutput = await safeReadProbeOutput(session, 80);
+  if (hasTrustPromptText(paneOutput)) {
+    return buildTrustBlockedResult(spec, timeouts.replyTimeoutMs);
+  }
+  return buildCliProbeResult(
+    spec,
+    "spawn_failed",
+    `Failed while waiting for reply from CLI "${target.cli}" (${target.model}): ${replyWait.message}`,
+    timeouts.replyTimeoutMs,
+  );
+}
+
+function hasExpectedReplyToken(
+  replyText: string | undefined,
+  paneOutput: string | undefined,
+  expectedToken: string,
+): boolean {
+  return (
+    (replyText !== undefined && replyText.includes(expectedToken)) ||
+    (paneOutput !== undefined && paneOutput.includes(expectedToken))
+  );
+}
+
+async function evaluateReplyWait(
+  session: AgentSession,
+  replyWait: AgentWaitResult,
+  expectedToken: string,
+  spec: ProbeTargetSpec,
+): Promise<CliCapabilityProbeResult> {
+  const { target, timeouts } = spec;
+  if (replyWait.blocked) {
+    return buildTrustBlockedResult(spec, timeouts.replyTimeoutMs);
+  }
+  if (!replyWait.ok) {
+    return evaluateFailedReplyWait(session, replyWait, spec);
+  }
+  if (hasTrustPromptText(replyWait.reply)) {
+    return buildTrustBlockedResult(spec, timeouts.replyTimeoutMs);
+  }
+  const paneOutput = await safeReadProbeOutput(session, 80);
+  if (hasTrustPromptText(paneOutput)) {
+    return buildTrustBlockedResult(spec, timeouts.replyTimeoutMs);
+  }
   if (
-    replyResult.reply === undefined ||
-    !replyResult.reply.includes(expectedToken)
+    !replyWait.satisfied ||
+    !hasExpectedReplyToken(replyWait.reply, paneOutput, expectedToken)
   ) {
     return buildCliProbeResult(
       spec,
@@ -839,154 +824,58 @@ function classifyReplyWait(
   );
 }
 
-async function sendProbePingBounded(
-  handle: CliProbeHandle,
-  expectedToken: string,
-  ctx: ProbeTargetContext,
-): Promise<CliCapabilityProbeResult | undefined> {
-  const { target, timeouts, transport } = ctx;
-  const outcome = await runBoundedTransportOp(
-    () => transport.sendProbePing(handle, expectedToken),
-    timeouts.ackTimeoutMs,
-  );
-  if (outcome.ok) {
-    return undefined;
-  }
-  if (outcome.timedOut) {
-    return buildCliProbeResult(
-      ctx,
-      "timeout_ack",
-      `CLI "${target.cli}" (${target.model}) timed out sending probe ping within ${timeouts.ackTimeoutMs}ms.`,
-      timeouts.ackTimeoutMs,
-    );
-  }
-  return buildCliProbeResult(
-    ctx,
-    "spawn_failed",
-    `Failed to send probe ping to CLI "${target.cli}" (${target.model}): ${outcome.error}`,
-    timeouts.ackTimeoutMs,
-  );
-}
-
-async function awaitProbeWaitStep(
-  op: () => Promise<CliProbeWaitResult> | CliProbeWaitResult,
-  stepLabel: "ACK" | "reply",
-  timeoutMs: number,
-  ctx: ProbeTargetContext,
-): Promise<
-  | { readonly ok: true; readonly waitResult: CliProbeWaitResult }
-  | { readonly ok: false; readonly failure: CliCapabilityProbeResult }
-> {
-  const outcome = await runBoundedTransportOp(op, timeoutMs);
-  if (outcome.ok) {
-    return { ok: true, waitResult: outcome.value };
-  }
-  if (outcome.timedOut) {
-    return { ok: true, waitResult: { state: "unknown", timedOut: true } };
-  }
-  return {
-    ok: false,
-    failure: buildCliProbeResult(
-      ctx,
-      "spawn_failed",
-      `Failed while waiting for ${stepLabel} from CLI "${ctx.target.cli}" (${ctx.target.model}): ${outcome.error}`,
-      timeoutMs,
-    ),
-  };
-}
-
 async function executeSpawnedProbe(
-  handle: CliProbeHandle,
+  session: AgentSession,
+  probeId: string,
   expectedToken: string,
   ctx: ProbeTargetContext,
 ): Promise<CliCapabilityProbeResult> {
-  const { timeouts, transport } = ctx;
-  const pingFailure = await sendProbePingBounded(handle, expectedToken, ctx);
-  if (pingFailure !== undefined) {
-    return pingFailure;
-  }
-
-  const ackStep = await awaitProbeWaitStep(
-    () => transport.waitForAck(handle, timeouts.ackTimeoutMs),
-    "ACK",
-    timeouts.ackTimeoutMs,
-    ctx,
-  );
-  if (!ackStep.ok) {
-    return ackStep.failure;
-  }
-  const ackFailure = classifyAckWait(ackStep.waitResult, ctx);
-  if (ackFailure !== undefined) {
-    return ackFailure;
-  }
-
-  const replyStep = await awaitProbeWaitStep(
-    () => transport.waitForReply(handle, timeouts.replyTimeoutMs),
-    "reply",
-    timeouts.replyTimeoutMs,
-    ctx,
-  );
-  if (!replyStep.ok) {
-    return replyStep.failure;
-  }
-  return classifyReplyWait(replyStep.waitResult, expectedToken, ctx);
-}
-
-function cleanupLateSpawnedHandle(
-  spawned: CliProbeSpawnResult,
-  ctx: ProbeTargetContext,
-): Promise<void> | undefined {
-  if (!spawned.ok) {
-    return undefined;
-  }
-  // Spawn resolved after ackTimeoutMs expired; reclaim in background and discard outcome.
-  return cleanupProbeBestEffort(
-    spawned.handle,
-    ctx.transport,
-    ctx.timeouts.ackTimeoutMs,
-  ).then(() => undefined);
-}
-
-async function spawnProbeSafely(
-  request: CliProbeSpawnRequest,
-  ctx: ProbeTargetContext,
-): Promise<
-  | { readonly ok: true; readonly handle: CliProbeHandle }
-  | { readonly ok: false; readonly result: CliCapabilityProbeResult }
-> {
-  const { target, timeouts, transport } = ctx;
-  const outcome = await runBoundedTransportOp(
-    () => transport.spawnProbe(request),
-    timeouts.ackTimeoutMs,
-    (spawned) => cleanupLateSpawnedHandle(spawned, ctx),
-  );
-  if (!outcome.ok) {
-    const reason = outcome.timedOut
-      ? `CLI "${target.cli}" (${target.model}) did not complete spawn within ${timeouts.ackTimeoutMs}ms.`
-      : `Failed to spawn CLI "${target.cli}" (${target.model}): ${outcome.error}`;
-    return {
-      ok: false,
-      result: buildCliProbeResult(
+  const { target, timeouts } = ctx;
+  try {
+    const askRes = await session.ask({
+      subject: `preflight-probe ${probeId}`,
+      body: formatProbePingInstruction(expectedToken),
+      timeoutMs: timeouts.ackTimeoutMs,
+    });
+    if (!askRes.ok) {
+      if (askRes.timedOut) {
+        return buildCliProbeResult(
+          ctx,
+          "timeout_ack",
+          `CLI "${target.cli}" (${target.model}) timed out sending probe ping within ${timeouts.ackTimeoutMs}ms.`,
+          timeouts.ackTimeoutMs,
+        );
+      }
+      return buildCliProbeResult(
         ctx,
         "spawn_failed",
-        reason,
+        `Failed to send probe ping to CLI "${target.cli}" (${target.model}): ${askRes.message}`,
         timeouts.ackTimeoutMs,
-      ),
-    };
+      );
+    }
+
+    const ackWait = await session.wait({
+      until: "active",
+      timeoutMs: timeouts.ackTimeoutMs,
+    });
+    const ackFailure = await evaluateAckWait(session, ackWait, ctx);
+    if (ackFailure !== undefined) {
+      return ackFailure;
+    }
+
+    const replyWait = await session.wait({
+      until: "settled",
+      timeoutMs: timeouts.replyTimeoutMs,
+    });
+    return await evaluateReplyWait(session, replyWait, expectedToken, ctx);
+  } catch (error) {
+    return buildCliProbeResult(
+      ctx,
+      "spawn_failed",
+      `Preflight probe failed for CLI "${target.cli}" (${target.model}): ${formatTransportError(error)}`,
+      timeouts.ackTimeoutMs,
+    );
   }
-  const spawned = outcome.value;
-  if (!spawned.ok) {
-    return {
-      ok: false,
-      result: buildCliProbeResult(
-        ctx,
-        "spawn_failed",
-        `Failed to spawn CLI "${target.cli}" (${target.model}): ${spawned.error}`,
-        timeouts.ackTimeoutMs,
-      ),
-    };
-  }
-  return { ok: true, handle: spawned.handle };
 }
 
 type ProbeCleanupOutcome =
@@ -1002,6 +891,19 @@ type ProbeCleanupFailure = Exclude<
 interface TargetProbeExecution {
   readonly result: CliCapabilityProbeResult;
   readonly cleanup?: ProbeCleanupOutcome;
+}
+
+function toCleanupOutcome(
+  reclaim: ReclaimResult,
+  timeoutMs: number,
+): ProbeCleanupOutcome {
+  if (reclaim.ok) {
+    return { status: "cleaned" };
+  }
+  if (reclaim.timedOut) {
+    return { status: "timed_out", timeoutMs };
+  }
+  return { status: "failed", error: redactSensitiveText(reclaim.reason) };
 }
 
 function buildCleanupFailedFinding(
@@ -1022,25 +924,6 @@ function buildCleanupFailedFinding(
   };
 }
 
-async function cleanupProbeBestEffort(
-  handle: CliProbeHandle,
-  transport: CliProbeTransport,
-  timeoutMs: number,
-): Promise<ProbeCleanupOutcome> {
-  // Best-effort bounded cleanup must never throw or hang sibling probes.
-  const outcome = await runBoundedTransportOp(
-    () => transport.cleanupProbe(handle),
-    timeoutMs,
-  );
-  if (outcome.ok) {
-    return { status: "cleaned" };
-  }
-  if (outcome.timedOut) {
-    return { status: "timed_out", timeoutMs };
-  }
-  return { status: "failed", error: outcome.error };
-}
-
 async function probeCapabilityTarget(
   ctx: ProbeTargetContext,
   probeIndex: number,
@@ -1048,32 +931,57 @@ async function probeCapabilityTarget(
   const { target, cwd, timeouts, transport } = ctx;
   const probeId = `preflight-${probeIndex}-${target.cli}`;
   const expectedToken = `PONG:${probeId}`;
-  const spawned = await spawnProbeSafely(
-    {
-      probeId,
-      cli: target.cli,
-      model: target.model,
-      afkArgs: target.afkArgs,
-      cwd,
-    },
-    ctx,
-  );
-  if (!spawned.ok) {
-    return { result: spawned.result };
-  }
+  let probeSettled = false;
+  let cleanup: ProbeCleanupOutcome | undefined;
 
-  let result: CliCapabilityProbeResult;
-  let cleanup: ProbeCleanupOutcome;
   try {
-    result = await executeSpawnedProbe(spawned.handle, expectedToken, ctx);
-  } finally {
-    cleanup = await cleanupProbeBestEffort(
-      spawned.handle,
-      transport,
-      timeouts.ackTimeoutMs,
+    const withResult = await transport.withAgent(
+      {
+        cli: target.cli,
+        model: target.model,
+        args: target.afkArgs,
+        name: probeId,
+        fullName: probeId,
+        role: "preflight-probe",
+        cwd,
+        timeoutMs: timeouts.ackTimeoutMs,
+      },
+      (session) => executeSpawnedProbe(session, probeId, expectedToken, ctx),
+      {
+        spawnTimeoutMs: timeouts.ackTimeoutMs,
+        reclaimTimeoutMs: timeouts.ackTimeoutMs,
+        onReclaim: (reclaim) => {
+          if (!probeSettled) {
+            cleanup = toCleanupOutcome(reclaim, timeouts.ackTimeoutMs);
+          }
+        },
+      },
     );
+    if (!withResult.ok) {
+      return {
+        result: buildCliProbeResult(
+          ctx,
+          "spawn_failed",
+          `Failed to spawn CLI "${target.cli}" (${target.model}): ${withResult.error.message}`,
+          timeouts.ackTimeoutMs,
+        ),
+      };
+    }
+    const finalCleanup =
+      cleanup ?? toCleanupOutcome(withResult.reclaim, timeouts.ackTimeoutMs);
+    return { result: withResult.value, cleanup: finalCleanup };
+  } catch (error) {
+    return {
+      result: buildCliProbeResult(
+        ctx,
+        "spawn_failed",
+        `Failed to spawn CLI "${target.cli}" (${target.model}): ${formatTransportError(error)}`,
+        timeouts.ackTimeoutMs,
+      ),
+    };
+  } finally {
+    probeSettled = true;
   }
-  return { result, cleanup };
 }
 
 function evaluateSingleRoleAvailability(
@@ -1179,7 +1087,7 @@ async function runCliConnectivityProbes(
       target,
       cwd: options.worktreeParentDir,
       timeouts: options.timeouts,
-      transport: options.cliTransport,
+      transport: options.transport,
     };
     const { result, cleanup } = await probeCapabilityTarget(ctx, i);
     cliProbes.push(result);

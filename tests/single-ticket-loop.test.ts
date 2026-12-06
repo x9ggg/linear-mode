@@ -11,11 +11,16 @@ import {
   dispatchSubagent,
   formatDispatchTaskTag,
   GITHUB_WRITE_TOKEN_ENV_VARS,
-  type HerdrPatmatTransport,
   resolveTierCliArgs,
-  type RoleSpawnSpec,
-  type SpawnedSubagentHandle,
 } from "../src/dispatch/herdr-patmat.ts";
+import {
+  createInMemoryTransport,
+  DEFAULT_IN_MEMORY_DAEMON_ENV,
+  type HerdrPatmatTransport,
+  type InMemoryAgentMessageContext,
+  type InMemoryTransportControl,
+  type SpawnAgentRequest,
+} from "../src/transport/index.ts";
 import {
   buildCapabilityMatrix,
   detectTransportMode,
@@ -49,8 +54,6 @@ import {
 import { ensureRunStateDirs } from "../src/state/paths.ts";
 import {
   createFakeGh,
-  createFakeHerdr,
-  createFakePatmat,
   createTempGitRepo,
 } from "./helpers/fakes.ts";
 
@@ -82,164 +85,177 @@ function makeBaseEnv(): Record<string, string | undefined> {
   };
 }
 
-function makeFakeTransport(options?: {
-  readonly ackMode?: "card" | "reply" | "wrong_tag" | "unacked" | "hang";
-  readonly completionMode?: "completed" | "failed" | "timeout" | "hang";
-  readonly spawnError?: string;
+type LoopAckMode =
+  | "card"
+  | "reply"
+  | "wrong_tag"
+  | "unacked"
+  | "hang"
+  | "blocked";
+type LoopCompletionMode = "completed" | "failed" | "timeout" | "hang";
+
+interface LoopTaskDecision {
+  readonly completionMode?: LoopCompletionMode;
   readonly replyBody?: string;
-}): {
+  readonly failureOutput?: string;
+}
+
+interface MakeLoopTestTransportOptions {
+  readonly ackMode?:
+    | LoopAckMode
+    | ((ctx: InMemoryAgentMessageContext) => LoopAckMode);
+  readonly completionMode?: LoopCompletionMode;
+  readonly spawnError?: string;
+  readonly spawnThrow?: unknown;
+  readonly replyBody?: string;
+  readonly failureOutput?: string;
+  readonly daemonEnv?: Readonly<Record<string, string | undefined>>;
+  readonly onTask?: (
+    ctx: InMemoryAgentMessageContext,
+    tag: string,
+  ) =>
+    | string
+    | LoopTaskDecision
+    | void
+    | Promise<string | LoopTaskDecision | void>;
+}
+
+function makeLoopTestTransport(options?: MakeLoopTestTransportOptions): {
   readonly transport: HerdrPatmatTransport;
-  readonly herdr: ReturnType<typeof createFakeHerdr>;
-  readonly patmat: ReturnType<typeof createFakePatmat>;
-  readonly spawnedSpecs: RoleSpawnSpec[];
-  readonly dismissedHandles: SpawnedSubagentHandle[];
-  readonly receivedTasks: {
+  readonly control: InMemoryTransportControl;
+  readonly spawnedPanes: readonly {
+    readonly request: SpawnAgentRequest;
+    readonly paneId: string;
+    readonly paneEnv: Readonly<Record<string, string | undefined>>;
+  }[];
+  readonly seenPrompts: readonly {
+    readonly role: string;
+    readonly seat: string;
     readonly subject: string;
     readonly body: string;
-    readonly formattedTag: string;
   }[];
 } {
-  const herdr = createFakeHerdr();
-  const patmat = createFakePatmat();
-  const spawnedSpecs: RoleSpawnSpec[] = [];
-  const dismissedHandles: SpawnedSubagentHandle[] = [];
-  const receivedTasks: {
+  const spawnedPanes: {
+    readonly request: SpawnAgentRequest;
+    readonly paneId: string;
+    readonly paneEnv: Readonly<Record<string, string | undefined>>;
+  }[] = [];
+  const seenPrompts: {
+    readonly role: string;
+    readonly seat: string;
     readonly subject: string;
     readonly body: string;
-    readonly formattedTag: string;
   }[] = [];
-  const ackMode = options?.ackMode ?? "card";
-  const completionMode = options?.completionMode ?? "completed";
 
-  const transport: HerdrPatmatTransport = {
-    spawn(spec) {
-      if (options?.spawnError !== undefined) {
-        throw new Error(options.spawnError);
-      }
-      spawnedSpecs.push(spec);
-      const agent = patmat.spawn({
-        kind: spec.cli,
-        name: spec.name,
-        fullName: spec.fullName,
-        cwd: spec.cwd,
-        role: spec.role,
-        creatorPaneId: spec.creatorPaneId,
-        args: spec.args,
-        env: spec.env,
+  const { transport, control } = createInMemoryTransport({
+    ...(options?.daemonEnv !== undefined
+      ? { daemonEnv: options.daemonEnv }
+      : {}),
+    onSpawn: (ctx) => {
+      spawnedPanes.push({
+        request: ctx.request,
+        paneId: ctx.handle.paneId,
+        paneEnv: ctx.paneEnv,
       });
-      herdr.agents.register({
-        id: agent.fullName,
-        kind: spec.cli,
-        paneId: agent.paneId,
-        state: "working",
-      });
-      return {
-        agentId: agent.fullName,
-        fullName: agent.fullName,
-        paneId: agent.paneId,
-        creatorPaneId: spec.creatorPaneId,
-      };
     },
-    sendTask(handle, message) {
-      receivedTasks.push({
-        subject: message.subject,
-        body: message.body,
-        formattedTag: message.formattedTag,
+    agentHandler: async (ctx) => {
+      const tagMatch = /\[linear-mode[^\]]+\]/.exec(ctx.body);
+      const tag = tagMatch?.[0] ?? "";
+      seenPrompts.push({
+        role: ctx.request.role,
+        seat: parseHandleSeat(ctx.handle.fullName),
+        subject: ctx.subject ?? "",
+        body: ctx.body,
       });
-      const askId = patmat.ask({
-        from: message.from,
-        target: handle.fullName,
-        subject: message.subject,
-        body: message.body,
-      });
-      if (ackMode === "card") {
-        patmat.card({
-          agent: handle.fullName,
-          doing: `ACK ${message.formattedTag}`,
-        });
-      } else if (ackMode === "reply") {
-        patmat.reply({
-          from: handle.fullName,
-          target: message.from,
-          re: askId,
-          body: `ACK ${message.formattedTag}`,
-        });
-      } else if (ackMode === "wrong_tag") {
-        patmat.card({
-          agent: handle.fullName,
-          doing: "ACK [linear-mode run=other ticket=99 attempt=1 seat=x]",
-        });
-      }
-      return { askId };
-    },
-    waitForAck(handle, expectedTag, askId, _timeoutMs) {
+
+      const ackMode =
+        typeof options?.ackMode === "function"
+          ? options.ackMode(ctx)
+          : (options?.ackMode ?? "card");
       if (ackMode === "hang") {
-        return new Promise(() => {});
+        return;
+      }
+      if (ackMode === "blocked") {
+        ctx.setState("blocked");
+        return;
       }
       if (ackMode === "unacked") {
-        return { acked: false, timedOut: true };
+        ctx.setState("working");
+        return;
       }
-      const agent = patmat.who().find((a) => a.fullName === handle.fullName);
-      if (agent && agent.doing.length > 0) {
-        return {
-          acked: true,
-          source: "patmat_card",
-          tagText: agent.doing,
-        };
+      if (ackMode === "wrong_tag") {
+        ctx.setCard({
+          doing: "ACK [linear-mode run=other ticket=99 attempt=1 seat=x]",
+        });
+        ctx.setState("done");
+        return;
       }
-      const reply = patmat.messages.find(
-        (m) => m.kind === "reply" && m.re === askId && m.from === handle.fullName,
-      );
-      if (reply) {
-        return {
-          acked: true,
-          source: "patmat_reply",
-          tagText: reply.body,
-        };
+      if (ackMode === "reply") {
+        ctx.setReply(`ACK ${tag}`);
+        ctx.setState("working");
+      } else {
+        ctx.setCard({ doing: `ACK ${tag}` });
+        ctx.setState("working");
       }
-      return { acked: false, timedOut: true, tagText: expectedTag };
-    },
-    waitForCompletion(handle, _askId, _timeoutMs) {
-      if (completionMode === "hang") {
-        return new Promise(() => {});
+
+      const rawDecision = options?.onTask?.(ctx, tag);
+      const decision =
+        rawDecision !== undefined &&
+        typeof rawDecision === "object" &&
+        "then" in rawDecision
+          ? await rawDecision
+          : rawDecision;
+
+      const normalized: LoopTaskDecision =
+        typeof decision === "string"
+          ? { replyBody: decision }
+          : (decision ?? {});
+      const completionMode =
+        normalized.completionMode ?? options?.completionMode ?? "completed";
+      if (completionMode === "hang" || completionMode === "timeout") {
+        return;
       }
-      if (completionMode === "timeout") {
-        return { completed: false, timedOut: true, state: "working" };
+      if (ackMode === "reply" || completionMode === "failed") {
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
       }
       if (completionMode === "failed") {
-        herdr.agents.setState(handle.agentId, "blocked");
-        return {
-          completed: false,
-          timedOut: false,
-          state: "blocked",
-          error: "subagent exited with non-zero status",
-        };
+        const errText =
+          normalized.failureOutput ??
+          options?.failureOutput ??
+          "subagent exited with non-zero status";
+        ctx.appendOutput(errText);
+        ctx.setReply(errText);
+        ctx.setState("blocked");
+        return;
       }
-      herdr.agents.setState(handle.agentId, "done");
-      return {
-        completed: true,
-        timedOut: false,
-        state: "done",
-        replyBody: options?.replyBody ?? JSON.stringify({ ok: true }),
-      };
+      const finalReply =
+        normalized.replyBody ??
+        options?.replyBody ??
+        JSON.stringify({ ok: true });
+      ctx.setReply(finalReply);
+      ctx.setState("done");
     },
-    dismiss(handle) {
-      dismissedHandles.push(handle);
-      patmat.dismiss({
-        callerPaneId: handle.creatorPaneId,
-        fullName: handle.fullName,
-      });
-      herdr.panes.close(handle.paneId);
-    },
-  };
+  });
+
+  if (options?.spawnThrow !== undefined) {
+    control.setSpawnBehavior(() => {
+      throw options.spawnThrow;
+    });
+  } else if (options?.spawnError !== undefined) {
+    control.setSpawnBehavior({
+      mode: "fail_step1",
+      code: "spawn_failed",
+      message: options.spawnError,
+    });
+  }
 
   return {
     transport,
-    herdr,
-    patmat,
-    spawnedSpecs,
-    dismissedHandles,
-    receivedTasks,
+    control,
+    spawnedPanes,
+    seenPrompts,
   };
 }
 
@@ -567,7 +583,7 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
   });
 
   it("rejects non-positive or infinite timeouts before spawning any subagent", async () => {
-    const fake = makeFakeTransport();
+    const fake = makeLoopTestTransport();
     const spec = buildRoleSpawnSpec({
       role: "Implementer",
       cli: "codex",
@@ -596,7 +612,7 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       assert.equal(result.ok, false);
       assert.equal(result.status, "invalid_timeout");
     }
-    assert.equal(fake.spawnedSpecs.length, 0);
+    assert.equal(fake.control.getSpawnedRequests().length, 0);
   });
 
   it("tags dispatch, verifies immediate ACK via patmat card or reply, and cleans up handle", async () => {
@@ -611,7 +627,7 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       baseEnv,
     });
 
-    const cardFake = makeFakeTransport({
+    const cardFake = makeLoopTestTransport({
       ackMode: "card",
       replyBody: '{"verdict":"PASS"}',
     });
@@ -628,19 +644,23 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       assert.equal(cardRes.ackSource, "patmat_card");
       assert.equal(cardRes.replyBody, '{"verdict":"PASS"}');
       assert.equal(cardRes.state, "done");
-      const firstTask = requireDefined(cardFake.receivedTasks[0], "first task");
+      const firstTask = requireDefined(cardFake.control.getMessages()[0], "first task");
       assert.equal(
-        firstTask.subject.includes(spec.formattedTag),
+        (firstTask.subject ?? "").includes(spec.formattedTag),
         true,
       );
       assert.equal(
         firstTask.body.includes(spec.formattedTag),
         true,
       );
+      const paneEnv = cardFake.control.getPaneEnv(cardRes.handle.paneId);
+      assert.equal(paneEnv?.GH_TOKEN, undefined);
+      assert.equal(paneEnv?.PATH, DEFAULT_IN_MEMORY_DAEMON_ENV.PATH);
     }
-    assert.equal(cardFake.dismissedHandles.length, 1);
+    assert.equal(cardFake.control.getSpawnedRequests().length, 1);
+    assert.deepEqual(cardFake.control.getOpenPanes(), []);
 
-    const replyFake = makeFakeTransport({
+    const replyFake = makeLoopTestTransport({
       ackMode: "reply",
       replyBody: '{"ok":true}',
     });
@@ -655,10 +675,12 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
     assert.equal(replyRes.ok, true);
     if (replyRes.ok) {
       assert.equal(replyRes.ackSource, "patmat_reply");
+      assert.equal(replyRes.replyBody, '{"ok":true}');
     }
+    assert.deepEqual(replyFake.control.getOpenPanes(), []);
   });
 
-  it("returns explicit delivery_unacked when ACK is missing, tag-mismatched, or exceeds bounded timeout", async () => {
+  it("returns explicit delivery_unacked when ACK is missing, tag-mismatched, blocked, or exceeds bounded timeout", async () => {
     const spec = buildRoleSpawnSpec({
       role: "Implementer",
       cli: "codex",
@@ -669,8 +691,8 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       baseEnv: makeBaseEnv(),
     });
 
-    for (const ackMode of ["unacked", "wrong_tag", "hang"] as const) {
-      const fake = makeFakeTransport({ ackMode });
+    for (const ackMode of ["unacked", "wrong_tag", "blocked", "hang"] as const) {
+      const fake = makeLoopTestTransport({ ackMode });
       const res = await dispatchSubagent({
         spec,
         from: "coordinator",
@@ -682,17 +704,20 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       assert.equal(res.ok, false, `ackMode=${ackMode} must fail`);
       assert.equal(res.status, "delivery_unacked", `ackMode=${ackMode}`);
       if (!res.ok) {
+        const expectedSnippet =
+          ackMode === "hang"
+            ? "Timed out waiting for"
+            : ackMode === "blocked"
+              ? "blocked before ACK"
+              : "matching task tag";
         assert.equal(
-          res.reason.includes(
-            ackMode === "wrong_tag"
-              ? "matching task tag"
-              : "before bounded ACK timeout",
-          ),
+          res.reason.includes(expectedSnippet),
           true,
           `ackMode=${ackMode} reason=${res.reason}`,
         );
       }
-      assert.equal(fake.dismissedHandles.length, 1);
+      assert.equal(fake.control.getSpawnedRequests().length, 1);
+      assert.deepEqual(fake.control.getOpenPanes(), []);
     }
   });
 
@@ -707,7 +732,7 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
       baseEnv: makeBaseEnv(),
     });
 
-    const spawnFail = makeFakeTransport({ spawnError: "pane limit exceeded" });
+    const spawnFail = makeLoopTestTransport({ spawnError: "pane limit exceeded" });
     const spawnRes = await dispatchSubagent({
       spec,
       from: "coordinator",
@@ -718,8 +743,9 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
     });
     assert.equal(spawnRes.ok, false);
     assert.equal(spawnRes.status, "spawn_failed");
+    assert.deepEqual(spawnFail.control.getOpenPanes(), []);
 
-    const hangComp = makeFakeTransport({ completionMode: "hang" });
+    const hangComp = makeLoopTestTransport({ completionMode: "hang" });
     const hangRes = await dispatchSubagent({
       spec,
       from: "coordinator",
@@ -730,9 +756,10 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
     });
     assert.equal(hangRes.ok, false);
     assert.equal(hangRes.status, "completion_timeout");
-    assert.equal(hangComp.dismissedHandles.length, 1);
+    assert.equal(hangComp.control.getSpawnedRequests().length, 1);
+    assert.deepEqual(hangComp.control.getOpenPanes(), []);
 
-    const execFail = makeFakeTransport({ completionMode: "failed" });
+    const execFail = makeLoopTestTransport({ completionMode: "failed" });
     const failRes = await dispatchSubagent({
       spec,
       from: "coordinator",
@@ -743,7 +770,8 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
     });
     assert.equal(failRes.ok, false);
     assert.equal(failRes.status, "execution_failed");
-    assert.equal(execFail.dismissedHandles.length, 1);
+    assert.equal(execFail.control.getSpawnedRequests().length, 1);
+    assert.deepEqual(execFail.control.getOpenPanes(), []);
   });
 });
 
@@ -1247,8 +1275,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
 
       const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
       const remote = gh.remote;
-      const herdr = createFakeHerdr();
-      const patmat = createFakePatmat();
 
       let ticketWorktreePath = "";
       let ticketBranchName = "";
@@ -1298,98 +1324,28 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         },
       };
 
-      const spawnedSpecs: RoleSpawnSpec[] = [];
-      const seenPrompts: {
-        readonly role: string;
-        readonly seat: string;
-        readonly subject: string;
-        readonly body: string;
-      }[] = [];
       let currentCandidateSha = "";
       let round1Sha = "";
       let round2Sha = "";
       let evidenceFileRound2 = "";
 
-      const transport: HerdrPatmatTransport = {
-        spawn(spec) {
-          spawnedSpecs.push(spec);
-          const agent = patmat.spawn({
-            kind: spec.cli,
-            name: spec.name,
-            fullName: spec.fullName,
-            cwd: spec.cwd,
-            role: spec.role,
-            creatorPaneId: spec.creatorPaneId,
-            args: spec.args,
-            env: spec.env,
-          });
-          herdr.agents.register({
-            id: agent.fullName,
-            kind: spec.cli,
-            paneId: agent.paneId,
-            state: "working",
-          });
-          return {
-            agentId: agent.fullName,
-            fullName: agent.fullName,
-            paneId: agent.paneId,
-            creatorPaneId: spec.creatorPaneId,
-          };
-        },
-        sendTask(handle, message) {
-          const askId = patmat.ask({
-            from: message.from,
-            target: handle.fullName,
-            subject: message.subject,
-            body: message.body,
-          });
-          patmat.card({
-            agent: handle.fullName,
-            doing: `ACK ${message.formattedTag}`,
-          });
-          const spec = requireDefined(
-            spawnedSpecs.find((s) => s.fullName === handle.fullName),
-            `spawn spec for ${handle.fullName}`,
-          );
-          seenPrompts.push({
-            role: spec.role,
-            seat: spec.taskTag.seat,
-            subject: message.subject,
-            body: message.body,
-          });
-          return { askId };
-        },
-        waitForAck(handle) {
-          const agent = patmat.who().find((a) => a.fullName === handle.fullName);
-          return {
-            acked: true,
-            source: "patmat_card",
-            tagText: agent?.doing ?? "",
-          };
-        },
-        waitForCompletion(handle) {
-          const spec = requireDefined(
-            spawnedSpecs.find((s) => s.fullName === handle.fullName),
-            `spawn spec for ${handle.fullName}`,
-          );
-          herdr.agents.setState(handle.agentId, "done");
+      const loopTransport = makeLoopTestTransport({
+        onTask(ctx) {
+          const { role } = ctx.request;
+          const attempt = parseHandleAttempt(ctx.handle.fullName);
+          const seatId = parseHandleSeat(ctx.handle.fullName);
 
-          if (spec.role === "Researcher") {
+          if (role === "Researcher") {
             const notesPath = join(paths.evidenceDir, "research-notes.md");
             writeFileSync(notesPath, "# Research Notes\nInterface design ready.\n", "utf8");
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                researchNotesPath: notesPath,
-                interfaceDesignSummary: "Pure router + dispatch transport + loop",
-              }),
-            };
+            return JSON.stringify({
+              researchNotesPath: notesPath,
+              interfaceDesignSummary: "Pure router + dispatch transport + loop",
+            });
           }
 
-          if (spec.role === "Implementer") {
-            if (spec.taskTag.attempt === 1) {
+          if (role === "Implementer") {
+            if (attempt === 1) {
               round1Sha = repo.commitFile(
                 "src/feature.ts",
                 "export const answer = 41;\n",
@@ -1397,23 +1353,18 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
                 ticketWorktreePath,
               );
               currentCandidateSha = round1Sha;
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: ticketBranchName,
-                  headSha: round1Sha,
-                  changeset: [
-                    { status: "added", path: "src/feature.ts", diffContent: "+export const answer = 41;" },
-                  ],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [
-                    { action: "implement_initial", reason: "Delivered initial TDD vertical slice" },
-                  ],
-                }),
-              };
+              return JSON.stringify({
+                headBranch: ticketBranchName,
+                headSha: round1Sha,
+                changeset: [
+                  { status: "added", path: "src/feature.ts", diffContent: "+export const answer = 41;" },
+                ],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [
+                  { action: "implement_initial", reason: "Delivered initial TDD vertical slice" },
+                ],
+              });
             }
             round2Sha = repo.commitFile(
               "src/feature.ts",
@@ -1422,116 +1373,88 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
               ticketWorktreePath,
             );
             currentCandidateSha = round2Sha;
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                headBranch: ticketBranchName,
-                headSha: round2Sha,
-                changeset: [
-                  { status: "modified", path: "src/feature.ts", diffContent: "+export const answer = 42;" },
-                ],
-                unslopCompleted: true,
-                redundantCommentsCleaned: true,
-                actionLog: [
-                  { action: "fix_round_1", reason: "Fixed blocking defect def-1 from Round 1" },
-                ],
-              }),
-            };
+            return JSON.stringify({
+              headBranch: ticketBranchName,
+              headSha: round2Sha,
+              changeset: [
+                { status: "modified", path: "src/feature.ts", diffContent: "+export const answer = 42;" },
+              ],
+              unslopCompleted: true,
+              redundantCommentsCleaned: true,
+              actionLog: [
+                { action: "fix_round_1", reason: "Fixed blocking defect def-1 from Round 1" },
+              ],
+            });
           }
 
-          const round = spec.taskTag.attempt;
-          if (spec.role === "Reviewer") {
-            if (round === 1 && spec.taskTag.seat === "rev-openai") {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId,
-                  round: 1,
-                  headSha: currentCandidateSha,
-                  seatId: spec.taskTag.seat,
-                  role: "Reviewer",
-                  verdict: "FAIL",
-                  summary: "Found off-by-one answer (41 instead of 42); leaked GH_TOKEN=ghp_should_redact_12345678",
-                  defects: [
-                    {
-                      id: "def-1",
-                      gate: "spec_fit",
-                      premise: "answer returns 41",
-                      severity: "blocking",
-                      summary: "Expected answer to equal 42",
-                      filePath: "src/feature.ts",
-                      line: 1,
-                      recommendation: "Update answer to 42",
-                    },
-                  ],
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+          if (role === "Reviewer") {
+            if (attempt === 1 && seatId === "rev-openai") {
+              return JSON.stringify({
                 runId,
                 ticketId,
-                round,
+                round: 1,
                 headSha: currentCandidateSha,
-                seatId: spec.taskTag.seat,
+                seatId,
                 role: "Reviewer",
-                verdict: "PASS",
-                summary: `Round ${round} static review passed cleanly`,
-                defects: [],
-              }),
-            };
-          }
-
-          const evidencePath = join(paths.evidenceDir, `round-${round}-verify.log`);
-          if (round === 2) {
-            mkdirSync(dirname(evidencePath), { recursive: true });
-            writeFileSync(evidencePath, `round=${round} sha=${currentCandidateSha} OK\n`, "utf8");
-            evidenceFileRound2 = evidencePath;
-          }
-          return {
-            completed: true,
-            timedOut: false,
-            state: "done",
-            replyBody: JSON.stringify({
-              runId,
-              ticketId,
-              round,
-              headSha: currentCandidateSha,
-              seatId: spec.taskTag.seat,
-              role: "Verifier",
-              verdict: "PASS",
-              summary: `Clean checkout verification passed on round ${round}`,
-              defects: [],
-              evidence: {
-                checkoutSha: currentCandidateSha,
-                cleanCheckout: true,
-                commands: [
+                verdict: "FAIL",
+                summary: "Found off-by-one answer (41 instead of 42); leaked GH_TOKEN=ghp_should_redact_12345678",
+                defects: [
                   {
-                    command: "node --test tests/feature.test.ts",
-                    exitCode: 0,
-                    artifactRefs: [evidencePath],
+                    id: "def-1",
+                    gate: "spec_fit",
+                    premise: "answer returns 41",
+                    severity: "blocking",
+                    summary: "Expected answer to equal 42",
+                    filePath: "src/feature.ts",
+                    line: 1,
+                    recommendation: "Update answer to 42",
                   },
                 ],
-              },
-            }),
-          };
-        },
-        dismiss(handle) {
-          patmat.dismiss({
-            callerPaneId: handle.creatorPaneId,
-            fullName: handle.fullName,
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId,
+              round: attempt,
+              headSha: currentCandidateSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: `Round ${attempt} static review passed cleanly`,
+              defects: [],
+            });
+          }
+
+          const evidencePath = join(paths.evidenceDir, `round-${attempt}-verify.log`);
+          if (attempt === 2) {
+            mkdirSync(dirname(evidencePath), { recursive: true });
+            writeFileSync(evidencePath, `round=${attempt} sha=${currentCandidateSha} OK\n`, "utf8");
+            evidenceFileRound2 = evidencePath;
+          }
+          return JSON.stringify({
+            runId,
+            ticketId,
+            round: attempt,
+            headSha: currentCandidateSha,
+            seatId,
+            role: "Verifier",
+            verdict: "PASS",
+            summary: `Clean checkout verification passed on round ${attempt}`,
+            defects: [],
+            evidence: {
+              checkoutSha: currentCandidateSha,
+              cleanCheckout: true,
+              commands: [
+                {
+                  command: "node --test tests/feature.test.ts",
+                  exitCode: 0,
+                  artifactRefs: [evidencePath],
+                },
+              ],
+            },
           });
-          herdr.panes.close(handle.paneId);
         },
-      };
+      });
 
       const result = await runSingleTicketLoop({
         snapshot,
@@ -1549,7 +1472,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
         timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 500 },
-        transport,
+        transport: loopTransport.transport,
         remote,
         workspace,
         toolProbe: { isInstalled: (tool) => tool !== "mutator" },
@@ -1600,22 +1523,35 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       assert.equal(firstComment.includes("ghp_should_redact_12345678"), false);
       assert.equal(firstComment.includes("[REDACTED:"), true);
 
-      // Trust boundaries enforced on EVERY subagent spawn
-      for (const spec of spawnedSpecs) {
-        assert.equal(spec.gitHubWriteTokensStripped, true);
-        assert.equal("GH_TOKEN" in spec.env, false);
-        assert.equal("GITHUB_TOKEN" in spec.env, false);
-        if (spec.role === "Reviewer") {
-          assert.equal(spec.readOnlySandbox, true);
-          assert.ok(spec.readOnlySandboxArgs.length > 0);
+      // Trust boundaries enforced on EVERY subagent spawn (including real pane GH_TOKEN stripping)
+      assert.deepEqual(loopTransport.control.getOpenPanes(), []);
+      for (const spawned of loopTransport.spawnedPanes) {
+        assert.equal(spawned.request.env?.unset?.includes("GH_TOKEN"), true);
+        assert.equal(spawned.request.env?.unset?.includes("GITHUB_TOKEN"), true);
+        assert.equal(spawned.paneEnv.GH_TOKEN, undefined);
+        assert.equal(spawned.paneEnv.GITHUB_TOKEN, undefined);
+        assert.equal(
+          loopTransport.control.getPaneEnv(spawned.paneId)?.GH_TOKEN,
+          undefined,
+        );
+        assert.equal(spawned.paneEnv.PATH, DEFAULT_IN_MEMORY_DAEMON_ENV.PATH);
+        if (spawned.request.role === "Reviewer") {
+          const args = spawned.request.args ?? [];
+          assert.equal(
+            args.includes("read-only") || args.includes("plan"),
+            true,
+          );
         } else {
-          assert.equal(spec.readOnlySandbox, false);
+          assert.equal(
+            (spawned.request.args ?? []).includes("read-only"),
+            false,
+          );
         }
       }
 
       // Round 2 Reviewer prompt carries prior regression checklist without sibling reviewer IDs
       const round2AnthropicPrompt = requireDefined(
-        seenPrompts.find(
+        loopTransport.seenPrompts.find(
           (p) => p.role === "Reviewer" && p.seat === "rev-anthropic" && p.body.includes("attempt=2"),
         ),
         "round 2 rev-anthropic prompt",
@@ -1637,7 +1573,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           `https://github.com/x9ggg/linear-mode/pull/${result.prNumber}`,
         );
       }
-      const implPrompts = seenPrompts.filter((p) => p.role === "Implementer");
+      const implPrompts = loopTransport.seenPrompts.filter((p) => p.role === "Implementer");
       assert.equal(implPrompts.length, 2);
       assert.ok(
         requireDefined(implPrompts[0], "first impl prompt").subject.includes(
@@ -1675,61 +1611,35 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
 
       const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
       const remote = gh.remote;
-      const spawnedRoles: string[] = [];
       const reportPath = join(paths.evidenceDir, "investigation-report.md");
 
-      const transport: HerdrPatmatTransport = {
-        spawn(spec) {
-          spawnedRoles.push(spec.role);
-          return {
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p20",
-            creatorPaneId: spec.creatorPaneId,
-          };
-        },
-        sendTask() {
-          return { askId: "ask-inv" };
-        },
-        waitForAck(_handle, expectedTag) {
-          return { acked: true, source: "patmat_card", tagText: `ACK ${expectedTag}` };
-        },
-        waitForCompletion(handle) {
-          if (handle.fullName.includes(":researcher:")) {
+      const loopTransport = makeLoopTestTransport({
+        onTask(ctx) {
+          if (ctx.handle.fullName.includes(":researcher:")) {
             writeFileSync(reportPath, "# Cache Eviction Findings\n", "utf8");
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                researchNotesPath: reportPath,
-                interfaceDesignSummary: "No code changes required; recommendation documented",
-                hasCodeChanges: false,
-                artifacts: [
-                  {
-                    id: "art-cache-study",
-                    path: reportPath,
-                    summary: "Measured eviction latency across 3 workloads",
-                    verifiableRefs: ["bench/cache-trace.json"],
-                  },
-                ],
-                evidenceMapping: {
-                  "Measure baseline cache hit rate": ["art-cache-study"],
+            return JSON.stringify({
+              researchNotesPath: reportPath,
+              interfaceDesignSummary: "No code changes required; recommendation documented",
+              hasCodeChanges: false,
+              artifacts: [
+                {
+                  id: "art-cache-study",
+                  path: reportPath,
+                  summary: "Measured eviction latency across 3 workloads",
+                  verifiableRefs: ["bench/cache-trace.json"],
                 },
-              }),
-            };
+              ],
+              evidenceMapping: {
+                "Measure baseline cache hit rate": ["art-cache-study"],
+              },
+            });
           }
-          return {
-            completed: true,
-            timedOut: false,
-            state: "done",
-            replyBody: JSON.stringify({
-              approved: true,
-              summary: "Verified cache study artifact exists and satisfies criterion",
-            }),
-          };
+          return JSON.stringify({
+            approved: true,
+            summary: "Verified cache study artifact exists and satisfies criterion",
+          });
         },
-      };
+      });
 
       const workspace: SingleTicketWorkspaceAdapter = {
         repoDir: "/tmp/mock-inv-repo",
@@ -1764,7 +1674,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         },
         ci: { mode: "none", noCiAccepted: true },
         timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 500 },
-        transport,
+        transport: loopTransport.transport,
         remote,
         workspace,
         toolProbe: { isInstalled: () => false },
@@ -1776,7 +1686,11 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         assert.equal(result.closure.canCloseWithoutPr, true);
         assert.equal(result.unlockDownstream, true);
       }
-      assert.deepEqual(spawnedRoles, ["Researcher", "Verifier"]);
+      assert.deepEqual(
+        loopTransport.control.getSpawnedRequests().map((r) => r.role),
+        ["Researcher", "Verifier"],
+      );
+      assert.deepEqual(loopTransport.control.getOpenPanes(), []);
       assert.equal(gh.recordedCreatedPrNumbers.length, 0);
       assert.equal(gh.recordedMergeCommands.length, 0);
       assert.equal(gh.recordedClosedTicketIssues.length, 1);
@@ -1808,48 +1722,30 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
         const remote = gh.remote;
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p30",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-rl" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion(handle) {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "notes.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
+        const { transport } = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "notes.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                headBranch: "ticket/t-rl",
-                headSha: "1".repeat(40),
-                changeset: [
-                  {
-                    status: "modified",
-                    path: "secrets/prod.env",
-                    diffContent: "+API_KEY=bad",
-                  },
-                ],
-                unslopCompleted: true,
-                redundantCommentsCleaned: true,
-                actionLog: [{ action: "edit", reason: "touch secret" }],
-              }),
-            };
+            return JSON.stringify({
+              headBranch: "ticket/t-rl",
+              headSha: "1".repeat(40),
+              changeset: [
+                {
+                  status: "modified",
+                  path: "secrets/prod.env",
+                  diffContent: "+API_KEY=bad",
+                },
+              ],
+              unslopCompleted: true,
+              redundantCommentsCleaned: true,
+              actionLog: [{ action: "edit", reason: "touch secret" }],
+            });
           },
-        };
+        });
 
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -1925,114 +1821,84 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         let currentSha = requireDefined(shas[0], "initial sha");
         let sawPremiseAttackPrompt = false;
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p31",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask(_h, msg) {
-            if (msg.body.includes("ATTACK_THE_PREMISE_REQUIRED")) {
+        const { transport } = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.body.includes("ATTACK_THE_PREMISE_REQUIRED")) {
               sawPremiseAttackPrompt = true;
             }
-            return { askId: "ask-fix" };
-          },
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion(handle) {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "notes.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "notes.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            if (handle.fullName.includes(":implementer:")) {
-              const attempt = parseHandleAttempt(handle.fullName);
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              const attempt = parseHandleAttempt(ctx.handle.fullName);
               currentSha = requireDefined(shas[attempt - 1], `sha for attempt ${attempt}`);
               const needsAttack = attempt === 4;
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: "ticket/t-maxfix",
-                  headSha: currentSha,
-                  changeset: [{ status: "modified", path: "src/app.ts" }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: `attempt-${attempt}`, reason: "fix attempt" }],
-                  ...(needsAttack
-                    ? {
-                        premiseAttacks: [
-                          {
-                            gate: "spec_fit",
-                            premise: "shared mutex solves deadlock",
-                            premiseStatement: "Using a shared mutex across writers causes inversion",
-                            removalAction: "Replaced shared mutex with isolated per-worker queues",
-                            recordedAt: "2026-12-04T14:36:00.000Z",
-                          },
-                        ],
-                      }
-                    : {}),
-                }),
-              };
+              return JSON.stringify({
+                headBranch: "ticket/t-maxfix",
+                headSha: currentSha,
+                changeset: [{ status: "modified", path: "src/app.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: `attempt-${attempt}`, reason: "fix attempt" }],
+                ...(needsAttack
+                  ? {
+                      premiseAttacks: [
+                        {
+                          gate: "spec_fit",
+                          premise: "shared mutex solves deadlock",
+                          premiseStatement: "Using a shared mutex across writers causes inversion",
+                          removalAction: "Replaced shared mutex with isolated per-worker queues",
+                          recordedAt: "2026-12-04T14:36:00.000Z",
+                        },
+                      ],
+                    }
+                  : {}),
+              });
             }
-            const round = parseHandleAttempt(handle.fullName);
-            const seatId = parseHandleSeat(handle.fullName);
+            const round = parseHandleAttempt(ctx.handle.fullName);
+            const seatId = parseHandleSeat(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: "t-maxfix",
-                  round,
-                  headSha: currentSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "Tests pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: currentSha,
-                    cleanCheckout: true,
-                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: "t-maxfix",
                 round,
                 headSha: currentSha,
                 seatId,
-                role: "Reviewer",
-                verdict: "FAIL",
-                summary: "Deadlock premise remains",
-                defects: [
-                  {
-                    id: `d-${round}`,
-                    gate: "spec_fit",
-                    premise: "shared mutex solves deadlock",
-                    severity: "blocking",
-                    summary: "Still deadlocks under contention",
-                  },
-                ],
-              }),
-            };
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "Tests pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: currentSha,
+                  cleanCheckout: true,
+                  commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId: "t-maxfix",
+              round,
+              headSha: currentSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "FAIL",
+              summary: "Deadlock premise remains",
+              defects: [
+                {
+                  id: `d-${round}`,
+                  gate: "spec_fit",
+                  premise: "shared mutex solves deadlock",
+                  severity: "blocking",
+                  summary: "Still deadlocks under contention",
+                },
+              ],
+            });
           },
-        };
+        });
 
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -2104,84 +1970,56 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         const remote = gh.remote;
         const candidateSha = "e".repeat(40);
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p32",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-cand" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion(handle) {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "notes.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
+        const { transport } = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "notes.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            if (handle.fullName.includes(":implementer:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: "ticket/t-cand",
-                  headSha: candidateSha,
-                  changeset: [{ status: "added", path: "src/ok.ts" }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: "impl", reason: "ok" }],
-                }),
-              };
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              return JSON.stringify({
+                headBranch: "ticket/t-cand",
+                headSha: candidateSha,
+                changeset: [{ status: "added", path: "src/ok.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "impl", reason: "ok" }],
+              });
             }
-            const seatId = parseHandleSeat(handle.fullName);
+            const seatId = parseHandleSeat(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: "t-cand",
-                  round: 1,
-                  headSha: candidateSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: candidateSha,
-                    cleanCheckout: true,
-                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: "t-cand",
                 round: 1,
                 headSha: candidateSha,
                 seatId,
-                role: "Reviewer",
+                role: "Verifier",
                 verdict: "PASS",
                 summary: "pass",
                 defects: [],
-              }),
-            };
+                evidence: {
+                  checkoutSha: candidateSha,
+                  cleanCheckout: true,
+                  commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId: "t-cand",
+              round: 1,
+              headSha: candidateSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "pass",
+              defects: [],
+            });
           },
-        };
+        });
 
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha, {
@@ -2260,20 +2098,16 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
     assert.equal(spec.name, "custom-ver");
 
     // Non-Error throw from spawn
+    const nonErrorThrowTransport = makeLoopTestTransport({
+      spawnThrow: "raw-string-spawn-failure",
+    });
     const nonErrorThrowRes = await dispatchSubagent({
       spec,
       from: "coordinator",
       subject: "Verify",
       prompt: "Run",
       timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
-      transport: {
-        spawn() {
-          throw "raw-string-spawn-failure";
-        },
-        sendTask: () => ({ askId: "a1" }),
-        waitForAck: () => ({ acked: true, tagText: spec.formattedTag }),
-        waitForCompletion: () => ({ completed: true, timedOut: false, state: "done" }),
-      },
+      transport: nonErrorThrowTransport.transport,
     });
     assert.equal(nonErrorThrowRes.ok, false);
     if (!nonErrorThrowRes.ok) {
@@ -2281,8 +2115,11 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       assert.ok(nonErrorThrowRes.reason.includes("raw-string-spawn-failure"));
     }
 
-    // dismissOnFinish: false skips dismiss; omitted ack source defaults to patmat_reply; omitted replyBody defaults to ""
-    let dismissed = false;
+    // dismissOnFinish: false skips reclaim; patmat_reply ACK; empty replyBody defaults to ""
+    const keepOpenTransport = makeLoopTestTransport({
+      ackMode: "reply",
+      replyBody: "",
+    });
     const keepOpenRes = await dispatchSubagent({
       spec,
       from: "coordinator",
@@ -2290,52 +2127,35 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       prompt: "Run",
       timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
       dismissOnFinish: false,
-      transport: {
-        spawn: () => ({
-          agentId: spec.fullName,
-          fullName: spec.fullName,
-          paneId: "w1:p99",
-          creatorPaneId: spec.creatorPaneId,
-        }),
-        sendTask: () => ({ askId: "a2" }),
-        waitForAck: () => ({ acked: true, tagText: spec.formattedTag }),
-        waitForCompletion: () => ({ completed: true, timedOut: false, state: "done" }),
-        dismiss: () => {
-          dismissed = true;
-        },
-      },
+      transport: keepOpenTransport.transport,
     });
     assert.equal(keepOpenRes.ok, true);
     if (keepOpenRes.ok) {
       assert.equal(keepOpenRes.ackSource, "patmat_reply");
       assert.equal(keepOpenRes.replyBody, "");
+      assert.deepEqual(keepOpenTransport.control.getOpenPanes(), [
+        keepOpenRes.handle.paneId,
+      ]);
     }
-    assert.equal(dismissed, false);
 
     // Failed completion without explicit error string falls back to final state
+    const noErrorMsgTransport = makeLoopTestTransport({
+      completionMode: "failed",
+    });
     const noErrorMsgFail = await dispatchSubagent({
       spec,
       from: "coordinator",
       subject: "Verify",
       prompt: "Run",
       timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
-      transport: {
-        spawn: () => ({
-          agentId: spec.fullName,
-          fullName: spec.fullName,
-          paneId: "w1:p98",
-          creatorPaneId: spec.creatorPaneId,
-        }),
-        sendTask: () => ({ askId: "a3" }),
-        waitForAck: () => ({ acked: true, source: "patmat_card", tagText: spec.formattedTag }),
-        waitForCompletion: () => ({ completed: false, timedOut: false, state: "blocked" }),
-      },
+      transport: noErrorMsgTransport.transport,
     });
     assert.equal(noErrorMsgFail.ok, false);
     if (!noErrorMsgFail.ok) {
       assert.equal(noErrorMsgFail.status, "execution_failed");
       assert.ok(noErrorMsgFail.reason.includes("blocked"));
     }
+    assert.deepEqual(noErrorMsgTransport.control.getOpenPanes(), []);
   });
 
   it("validates playbook router boundary errors, corrupt route files, optional mode edge inputs, and artifact validation", () => {
@@ -2701,132 +2521,101 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         let verifierCheckedCount = 0;
         let branchDeleteCalls = 0;
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p50",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-edge" }),
-          waitForAck(handle, tag) {
+        const { transport } = makeLoopTestTransport({
+          ackMode: (ctx) => {
             if (
               overrides.researcherReply === "unacked" &&
-              handle.fullName.includes(":researcher:")
+              ctx.handle.fullName.includes(":researcher:")
             ) {
-              return { acked: false, timedOut: true };
+              return "unacked";
             }
             if (
               overrides.investigationVerifierReply === "unacked" &&
-              handle.fullName.includes(":ver-clean:")
+              ctx.handle.fullName.includes(":ver-clean:")
             ) {
-              return { acked: false, timedOut: true };
+              return "unacked";
             }
-            return { acked: true, source: "patmat_card", tagText: tag };
+            return "card";
           },
-          waitForCompletion(handle) {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody:
-                  overrides.researcherReply && overrides.researcherReply !== "unacked"
-                    ? overrides.researcherReply
-                    : JSON.stringify({
-                        researchNotesPath: "notes.md",
-                        interfaceDesignSummary: "design",
-                      }),
-              };
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return overrides.researcherReply && overrides.researcherReply !== "unacked"
+                ? overrides.researcherReply
+                : JSON.stringify({
+                    researchNotesPath: "notes.md",
+                    interfaceDesignSummary: "design",
+                  });
             }
             if (
               overrides.ticket?.nonCodeInvestigation &&
-              handle.fullName.includes(":ver-clean:")
+              ctx.handle.fullName.includes(":ver-clean:")
             ) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody:
-                  overrides.investigationVerifierReply &&
-                  overrides.investigationVerifierReply !== "unacked"
-                    ? overrides.investigationVerifierReply
-                    : JSON.stringify({ approved: false, summary: "missing evidence" }),
-              };
+              return overrides.investigationVerifierReply &&
+                overrides.investigationVerifierReply !== "unacked"
+                ? overrides.investigationVerifierReply
+                : JSON.stringify({ approved: false, summary: "missing evidence" });
             }
-            if (handle.fullName.includes(":implementer:")) {
-              const attempt = parseHandleAttempt(handle.fullName);
-              const replyBody =
-                typeof overrides.implementerReply === "function"
-                  ? overrides.implementerReply(attempt)
-                  : overrides.implementerReply ??
-                    JSON.stringify({
-                      headBranch: "ticket/t-edge",
-                      headSha: goodSha,
-                      changeset: [{ status: "added", path: "src/edge.ts" }],
-                      unslopCompleted: true,
-                      redundantCommentsCleaned: true,
-                      actionLog: [{ action: "impl", reason: "ok" }],
-                    });
-              return { completed: true, timedOut: false, state: "done", replyBody };
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              const attempt = parseHandleAttempt(ctx.handle.fullName);
+              return typeof overrides.implementerReply === "function"
+                ? overrides.implementerReply(attempt)
+                : overrides.implementerReply ??
+                  JSON.stringify({
+                    headBranch: "ticket/t-edge",
+                    headSha: goodSha,
+                    changeset: [{ status: "added", path: "src/edge.ts" }],
+                    unslopCompleted: true,
+                    redundantCommentsCleaned: true,
+                    actionLog: [{ action: "impl", reason: "ok" }],
+                  });
             }
-            const round = parseHandleAttempt(handle.fullName);
-            const seatId = parseHandleSeat(handle.fullName);
+            const round = parseHandleAttempt(ctx.handle.fullName);
+            const seatId = parseHandleSeat(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
               const relEvidence = "evidence/rel-verify.log";
               if (overrides.writeRelativeEvidence) {
                 writeFileSync(join(paths.runDir, relEvidence), "OK\n", "utf8");
               }
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: overrides.ticket?.ticketId ?? "t-edge",
-                  round,
-                  headSha: goodSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: goodSha,
-                    cleanCheckout: true,
-                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [relEvidence] }],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: overrides.ticket?.ticketId ?? "t-edge",
                 round,
                 headSha: goodSha,
                 seatId,
-                role: "Reviewer",
-                verdict: overrides.failReviewerAlways ? "FAIL" : "PASS",
-                summary: overrides.failReviewerAlways ? "repeated defect" : "pass",
-                defects: overrides.failReviewerAlways
-                  ? [
-                      {
-                        id: `d-${round}`,
-                        gate: "spec_fit",
-                        premise: "same broken premise",
-                        severity: "blocking",
-                        summary: "still broken",
-                      },
-                    ]
-                  : [],
-              }),
-            };
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: goodSha,
+                  cleanCheckout: true,
+                  commands: [{ command: "node --test", exitCode: 0, artifactRefs: [relEvidence] }],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId: overrides.ticket?.ticketId ?? "t-edge",
+              round,
+              headSha: goodSha,
+              seatId,
+              role: "Reviewer",
+              verdict: overrides.failReviewerAlways ? "FAIL" : "PASS",
+              summary: overrides.failReviewerAlways ? "repeated defect" : "pass",
+              defects: overrides.failReviewerAlways
+                ? [
+                    {
+                      id: `d-${round}`,
+                      gate: "spec_fit",
+                      premise: "same broken premise",
+                      severity: "blocking",
+                      summary: "still broken",
+                    },
+                  ]
+                : [],
+            });
           },
-        };
+        });
 
         return runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha, overrides.snapshot),
@@ -3327,91 +3116,62 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         const remote = gh.remote;
         let implementerCalls = 0;
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p70",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-tf" }),
-          waitForAck(handle, tag) {
-            if (opts.unackSeat !== undefined && handle.fullName.includes(`:${opts.unackSeat}:`)) {
-              return { acked: false, timedOut: true };
+        const { transport } = makeLoopTestTransport({
+          ackMode: (ctx) =>
+            opts.unackSeat !== undefined && ctx.handle.fullName.includes(`:${opts.unackSeat}:`)
+              ? "unacked"
+              : "card",
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "notes.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            return { acked: true, source: "patmat_card", tagText: tag };
-          },
-          waitForCompletion(handle) {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "notes.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
-            }
-            if (handle.fullName.includes(":implementer:")) {
+            if (ctx.handle.fullName.includes(":implementer:")) {
               implementerCalls += 1;
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: "ticket/t-tf",
-                  headSha: goodSha,
-                  changeset: [{ status: "added", path: "src/tf.ts" }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: "impl", reason: "ok" }],
-                }),
-              };
+              return JSON.stringify({
+                headBranch: "ticket/t-tf",
+                headSha: goodSha,
+                changeset: [{ status: "added", path: "src/tf.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "impl", reason: "ok" }],
+              });
             }
-            const seatId = parseHandleSeat(handle.fullName);
-            const round = parseHandleAttempt(handle.fullName);
+            const seatId = parseHandleSeat(ctx.handle.fullName);
+            const round = parseHandleAttempt(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: "t-tf",
-                  round,
-                  headSha: goodSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: goodSha,
-                    cleanCheckout: true,
-                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: "t-tf",
                 round,
                 headSha: goodSha,
                 seatId,
-                role: "Reviewer",
+                role: "Verifier",
                 verdict: "PASS",
                 summary: "pass",
                 defects: [],
-              }),
-            };
+                evidence: {
+                  checkoutSha: goodSha,
+                  cleanCheckout: true,
+                  commands: [{ command: "node --test", exitCode: 0, artifactRefs: ["ev.log"] }],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId: "t-tf",
+              round,
+              headSha: goodSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "pass",
+              defects: [],
+            });
           },
-        };
+        });
 
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -3538,135 +3298,95 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
 
         const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
         const remote = gh.remote;
-        const spawned: RoleSpawnSpec[] = [];
         const evidenceFile = join(paths.evidenceDir, "ver-tier.log");
         writeFileSync(evidenceFile, "PASS\n", "utf8");
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => {
-            spawned.push(spec);
-            return {
-              agentId: `${spec.fullName}|${spec.cli}|${spec.model}`,
-              fullName: spec.fullName,
-              paneId: "w1:p80",
-              creatorPaneId: spec.creatorPaneId,
-            };
-          },
-          sendTask: () => ({ askId: "ask-tier" }),
-          waitForAck: (_handle, tag) => ({
-            acked: true,
-            source: "patmat_card",
-            tagText: tag,
-          }),
-          waitForCompletion(handle) {
-            const [, cli] = handle.agentId.split("|");
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "notes.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
+        const loopTransport = makeLoopTestTransport({
+          onTask(ctx) {
+            const { cli } = ctx.request;
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "notes.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            if (handle.fullName.includes(":implementer:")) {
-              const attempt = parseHandleAttempt(handle.fullName);
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              const attempt = parseHandleAttempt(ctx.handle.fullName);
               if (opts.failPrimaryImplementer && cli === "codex") {
                 return {
-                  completed: false,
-                  timedOut: false,
-                  state: "blocked",
-                  error: "Error: insufficient_quota (usage_limit_reached)",
+                  completionMode: "failed",
+                  failureOutput: "Error: insufficient_quota (usage_limit_reached)",
                 };
               }
               if (opts.failSecondaryImplementer && cli === "claude") {
                 return {
-                  completed: false,
-                  timedOut: false,
-                  state: "blocked",
-                  error: "secondary also failed",
+                  completionMode: "failed",
+                  failureOutput: "secondary also failed",
                 };
               }
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: "ticket/t-tier",
-                  headSha: attempt === 1 ? shaR1 : shaR2,
-                  changeset: [{ status: "modified", path: "src/tier.ts" }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: `impl-${cli}-a${attempt}`, reason: "ok" }],
-                }),
-              };
+              return JSON.stringify({
+                headBranch: "ticket/t-tier",
+                headSha: attempt === 1 ? shaR1 : shaR2,
+                changeset: [{ status: "modified", path: "src/tier.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: `impl-${cli}-a${attempt}`, reason: "ok" }],
+              });
             }
-            const seatId = parseHandleSeat(handle.fullName);
-            const round = parseHandleAttempt(handle.fullName);
+            const seatId = parseHandleSeat(ctx.handle.fullName);
+            const round = parseHandleAttempt(ctx.handle.fullName);
             const activeSha = round === 1 ? shaR1 : shaR2;
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: "t-tier",
-                  round,
-                  headSha: activeSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: activeSha,
-                    cleanCheckout: true,
-                    commands: [
-                      {
-                        command: "node --test",
-                        exitCode: 0,
-                        artifactRefs: [evidenceFile],
-                      },
-                    ],
-                  },
-                }),
-              };
-            }
-            const shouldFail =
-              opts.failReviewerRound1 === true &&
-              round === 1 &&
-              seatId === "rev-openai";
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: "t-tier",
                 round,
                 headSha: activeSha,
                 seatId,
-                role: "Reviewer",
-                verdict: shouldFail ? "FAIL" : "PASS",
-                summary: shouldFail ? "needs fix" : "pass",
-                defects: shouldFail
-                  ? [
-                      {
-                        id: "d-1",
-                        gate: "spec_fit",
-                        premise: "p-1",
-                        severity: "blocking",
-                        summary: "fix edge case",
-                      },
-                    ]
-                  : [],
-              }),
-            };
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: activeSha,
+                  cleanCheckout: true,
+                  commands: [
+                    {
+                      command: "node --test",
+                      exitCode: 0,
+                      artifactRefs: [evidenceFile],
+                    },
+                  ],
+                },
+              });
+            }
+            const shouldFail =
+              opts.failReviewerRound1 === true &&
+              round === 1 &&
+              seatId === "rev-openai";
+            return JSON.stringify({
+              runId,
+              ticketId: "t-tier",
+              round,
+              headSha: activeSha,
+              seatId,
+              role: "Reviewer",
+              verdict: shouldFail ? "FAIL" : "PASS",
+              summary: shouldFail ? "needs fix" : "pass",
+              defects: shouldFail
+                ? [
+                    {
+                      id: "d-1",
+                      gate: "spec_fit",
+                      premise: "p-1",
+                      severity: "blocking",
+                      summary: "fix edge case",
+                    },
+                  ]
+                : [],
+            });
           },
-        };
+        });
 
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -3683,7 +3403,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
           timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
+          transport: loopTransport.transport,
           remote,
           workspace: {
             repoDir: "/tmp/mock-tier-repo",
@@ -3720,7 +3440,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             : {}),
         });
 
-        return { result, controlPlane, spawned };
+        return { result, controlPlane, spawned: loopTransport.control.getSpawnedRequests() };
       }
 
       // 1. activeTiers routes Implementer directly to secondary tier (claude-sonnet-4-6)
@@ -3739,7 +3459,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       });
       assert.equal(seatResolved.result.status, "merged");
       const revOpenAiSpec = seatResolved.spawned.find(
-        (s) => s.taskTag.seat === "rev-openai",
+        (s) => parseHandleSeat(s.fullName) === "rev-openai",
       );
       assert.equal(revOpenAiSpec?.cli, "grok");
       assert.equal(revOpenAiSpec?.model, "grok-4");
@@ -3786,7 +3506,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       }
       const implSpawns = fallbackMerged.spawned.filter((s) => s.role === "Implementer");
       assert.deepEqual(
-        implSpawns.map((s) => `${s.taskTag.attempt}:${s.cli}`),
+        implSpawns.map((s) => `${parseHandleAttempt(s.fullName)}:${s.cli}`),
         ["1:codex", "1:claude", "2:claude"],
       );
       const switchedTicketBudget = fallbackMerged.controlPlane.inspect.checkpoint().budget?.tickets["t-tier"];
@@ -3869,70 +3589,47 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         const evidenceFile = join(paths.evidenceDir, "parse-ver.log");
         writeFileSync(evidenceFile, "PASS\n", "utf8");
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p90",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-p" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion(handle) {
-            if (handle.fullName.includes(":researcher:")) {
-              return { completed: true, timedOut: false, state: "done", replyBody: researcherReply };
+        const { transport } = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return researcherReply;
             }
-            if (handle.fullName.includes(":implementer:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: implementerReply ?? "{}",
-              };
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              return implementerReply ?? "{}";
             }
-            const seatId = parseHandleSeat(handle.fullName);
-            const round = parseHandleAttempt(handle.fullName);
+            const seatId = parseHandleSeat(ctx.handle.fullName);
+            const round = parseHandleAttempt(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: "t-parse",
-                  round,
-                  headSha: goodSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: goodSha,
-                    cleanCheckout: true,
-                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] }],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: "t-parse",
                 round,
                 headSha: goodSha,
                 seatId,
-                role: "Reviewer",
+                role: "Verifier",
                 verdict: "PASS",
                 summary: "pass",
                 defects: [],
-              }),
-            };
+                evidence: {
+                  checkoutSha: goodSha,
+                  cleanCheckout: true,
+                  commands: [{ command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] }],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId: "t-parse",
+              round,
+              headSha: goodSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "pass",
+              defects: [],
+            });
           },
-        };
+        });
 
         return runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -4145,20 +3842,9 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
         timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        transport: {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p91",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-cr" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => ({
-            completed: true,
-            timedOut: false,
-            state: "done",
-            replyBody: handle.fullName.includes(":researcher:")
+        transport: makeLoopTestTransport({
+          onTask: (ctx) =>
+            ctx.handle.fullName.includes(":researcher:")
               ? validResearcher
               : JSON.stringify({
                   ...baseImpl,
@@ -4170,8 +3856,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
                     },
                   ],
                 }),
-          }),
-        },
+        }).transport,
         remote: customRuleRemote,
         workspace: {
           repoDir: "/tmp/mock-cr-repo",
@@ -4232,95 +3917,72 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
         timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        transport: {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p92",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-ea" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
-              return { completed: true, timedOut: false, state: "done", replyBody: validResearcher };
+        transport: makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return validResearcher;
             }
-            if (handle.fullName.includes(":implementer:")) {
-              const attempt = parseHandleAttempt(handle.fullName);
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  ...baseImpl,
-                  ...(attempt === 4
-                    ? {
-                        premiseAttacks: [
-                          {
-                            gate: "spec_fit",
-                            premise: "same premise",
-                            premiseStatement: "Wrong premise",
-                            removalAction: "Removed",
-                            imbalanceActors: [],
-                            recordedAt: "2026-12-04T15:52:00.000Z",
-                          },
-                        ],
-                      }
-                    : {}),
-                }),
-              };
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              const attempt = parseHandleAttempt(ctx.handle.fullName);
+              return JSON.stringify({
+                ...baseImpl,
+                ...(attempt === 4
+                  ? {
+                      premiseAttacks: [
+                        {
+                          gate: "spec_fit",
+                          premise: "same premise",
+                          premiseStatement: "Wrong premise",
+                          removalAction: "Removed",
+                          imbalanceActors: [],
+                          recordedAt: "2026-12-04T15:52:00.000Z",
+                        },
+                      ],
+                    }
+                  : {}),
+              });
             }
-            const seatId = parseHandleSeat(handle.fullName);
-            const round = parseHandleAttempt(handle.fullName);
+            const seatId = parseHandleSeat(ctx.handle.fullName);
+            const round = parseHandleAttempt(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId: "run-p-empty-actors",
-                  ticketId: "t-ea",
-                  round,
-                  headSha: goodSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: goodSha,
-                    cleanCheckout: true,
-                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [emptyActorsEvidence] }],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId: "run-p-empty-actors",
                 ticketId: "t-ea",
                 round,
                 headSha: goodSha,
                 seatId,
-                role: "Reviewer",
-                verdict: "FAIL",
-                summary: "repeated",
-                defects: [
-                  {
-                    id: `d-${round}`,
-                    gate: "spec_fit",
-                    premise: "same premise",
-                    severity: "blocking",
-                    summary: "broken",
-                  },
-                ],
-              }),
-            };
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: goodSha,
+                  cleanCheckout: true,
+                  commands: [{ command: "node --test", exitCode: 0, artifactRefs: [emptyActorsEvidence] }],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId: "run-p-empty-actors",
+              ticketId: "t-ea",
+              round,
+              headSha: goodSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "FAIL",
+              summary: "repeated",
+              defects: [
+                {
+                  id: `d-${round}`,
+                  gate: "spec_fit",
+                  premise: "same premise",
+                  severity: "blocking",
+                  summary: "broken",
+                },
+              ],
+            });
           },
-        },
+        }).transport,
         remote: emptyActorsRemote,
         workspace: {
           repoDir: "/tmp/mock-ea-repo",
@@ -4416,8 +4078,65 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       const evidencePath = join(paths.evidenceDir, "inherit-ver.log");
       writeFileSync(evidencePath, "PASS\n", "utf8");
 
-      const spawnedSpecs: RoleSpawnSpec[] = [];
       let implCalls = 0;
+      const inheritTransport = makeLoopTestTransport({
+        onTask(ctx) {
+          if (ctx.handle.fullName.includes(":researcher:")) {
+            return JSON.stringify({
+              researchNotesPath: "docs/research/t-inherit.md",
+              interfaceDesignSummary: "Clean interface",
+            });
+          }
+          if (ctx.handle.fullName.includes(":implementer:")) {
+            implCalls += 1;
+            if (implCalls === 1) {
+              return {
+                completionMode: "failed",
+                failureOutput: "Error: insufficient_quota (usage_limit_reached)",
+              };
+            }
+            return JSON.stringify({
+              headBranch: "ticket/t-inherit",
+              headSha,
+              changeset: [{ path: "src/app.ts", status: "modified" }],
+              unslopCompleted: true,
+              redundantCommentsCleaned: true,
+              actionLog: [{ action: "implement", reason: "done" }],
+            });
+          }
+          if (ctx.handle.fullName.includes(":rev-1:")) {
+            return JSON.stringify({
+              runId: "run-inherit-parent",
+              ticketId: "t-inherit",
+              round: 1,
+              headSha,
+              seatId: "rev-1",
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "Looks good",
+              defects: [],
+            });
+          }
+          return JSON.stringify({
+            runId: "run-inherit-parent",
+            ticketId: "t-inherit",
+            round: 1,
+            headSha,
+            seatId: "ver-1",
+            role: "Verifier",
+            verdict: "PASS",
+            summary: "Tests pass",
+            defects: [],
+            evidence: {
+              checkoutSha: headSha,
+              cleanCheckout: true,
+              commands: [
+                { command: "node --test", exitCode: 0, artifactRefs: [evidencePath] },
+              ],
+            },
+          });
+        },
+      });
 
       const res = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, baseSha, {
@@ -4463,97 +4182,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             },
           }),
         },
-        transport: {
-          spawn: (spec) => {
-            spawnedSpecs.push(spec);
-            return {
-              agentId: spec.fullName,
-              fullName: spec.fullName,
-              paneId: `w1:p-${spawnedSpecs.length}`,
-              creatorPaneId: spec.creatorPaneId,
-            };
-          },
-          sendTask: () => ({ askId: `ask-${spawnedSpecs.length}` }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/t-inherit.md",
-                  interfaceDesignSummary: "Clean interface",
-                }),
-              };
-            }
-            if (handle.fullName.includes(":implementer:")) {
-              implCalls += 1;
-              if (implCalls === 1) {
-                return {
-                  completed: false,
-                  timedOut: false,
-                  state: "blocked",
-                  error: "Error: insufficient_quota (usage_limit_reached)",
-                };
-              }
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: "ticket/t-inherit",
-                  headSha,
-                  changeset: [{ path: "src/app.ts", status: "modified" }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: "implement", reason: "done" }],
-                }),
-              };
-            }
-            if (handle.fullName.includes(":rev-1:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId: "run-inherit-parent",
-                  ticketId: "t-inherit",
-                  round: 1,
-                  headSha,
-                  seatId: "rev-1",
-                  role: "Reviewer",
-                  verdict: "PASS",
-                  summary: "Looks good",
-                  defects: [],
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                runId: "run-inherit-parent",
-                ticketId: "t-inherit",
-                round: 1,
-                headSha,
-                seatId: "ver-1",
-                role: "Verifier",
-                verdict: "PASS",
-                summary: "Tests pass",
-                defects: [],
-                evidence: {
-                  checkoutSha: headSha,
-                  cleanCheckout: true,
-                  commands: [
-                    { command: "node --test", exitCode: 0, artifactRefs: [evidencePath] },
-                  ],
-                },
-              }),
-            };
-          },
-        },
+        transport: inheritTransport.transport,
         remote,
         workspace: {
           repoDir: "/tmp/mock-inherit-repo",
@@ -4584,6 +4213,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
 
       assert.equal(res.status, "candidate_pr_ready");
 
+      const spawnedSpecs = inheritTransport.control.getSpawnedRequests();
       // Researcher (primary inherit-parent)
       const resSpec = requireDefined(
         spawnedSpecs.find((s) => s.role === "Researcher"),
@@ -4989,36 +4619,19 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const { controlPlane } = setupNoBudgetRun(runId);
         const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
         const remote = gh.remote;
-        const spawnedRoles: string[] = [];
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => {
-            spawnedRoles.push(spec.role);
-            return {
-              agentId: spec.fullName,
-              fullName: spec.fullName,
-              paneId: "w1:p10",
-              creatorPaneId: spec.creatorPaneId,
-            };
-          },
-          sendTask: () => ({ askId: "ask-1" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
+        const loopTransport = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
               pauseRun(controlPlane, "Human requested pause after research");
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/p.md",
-                  interfaceDesignSummary: "summary",
-                }),
-              };
+              return JSON.stringify({
+                researchNotesPath: "docs/research/p.md",
+                interfaceDesignSummary: "summary",
+              });
             }
-            throw new Error(`Unexpected dispatch after pause: ${handle.fullName}`);
+            throw new Error(`Unexpected dispatch after pause: ${ctx.handle.fullName}`);
           },
-        };
+        });
 
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -5035,7 +4648,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
           timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
+          transport: loopTransport.transport,
           remote,
           workspace: makeSimpleWorkspace(runId),
           toolProbe: { isInstalled: () => true },
@@ -5049,7 +4662,10 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           assert.equal(res.routeToHumanQueue, false);
           assert.ok(res.reason.includes("Human requested pause after research"));
         }
-        assert.deepEqual(spawnedRoles, ["Researcher"]);
+        assert.deepEqual(
+          loopTransport.control.getSpawnedRequests().map((r) => r.role),
+          ["Researcher"],
+        );
       }
 
       // 1b. Completed / failed checkpoint without budget halts cleanly as stopped before any dispatch
@@ -5059,22 +4675,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         markRunStatus(controlPlane, terminalStatus);
         const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
         const remote = gh.remote;
-        let spawns = 0;
-
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => {
-            spawns += 1;
-            return {
-              agentId: spec.fullName,
-              fullName: spec.fullName,
-              paneId: "w1:p11",
-              creatorPaneId: spec.creatorPaneId,
-            };
-          },
-          sendTask: () => ({ askId: "ask-1" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: () => ({ completed: true, timedOut: false, state: "done", replyBody: "{}" }),
-        };
+        const loopTransport = makeLoopTestTransport({ replyBody: "{}" });
 
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -5091,7 +4692,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
           timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
+          transport: loopTransport.transport,
           remote,
           workspace: makeSimpleWorkspace(runId),
           toolProbe: { isInstalled: () => true },
@@ -5103,7 +4704,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           assert.equal(res.code, "run_not_running");
           assert.equal(res.unlockDownstream, false);
         }
-        assert.equal(spawns, 0);
+        assert.equal(loopTransport.control.getSpawnedRequests().length, 0);
       }
 
       // 1c. Stale Lease Epoch without budget throws StaleLeaseEpochError before Implementer dispatch
@@ -5112,40 +4713,23 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const { controlPlane } = setupNoBudgetRun(runId);
         const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
         const remote = gh.remote;
-        const spawnedRoles: string[] = [];
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => {
-            spawnedRoles.push(spec.role);
-            return {
-              agentId: spec.fullName,
-              fullName: spec.fullName,
-              paneId: "w1:p12",
-              creatorPaneId: spec.creatorPaneId,
-            };
-          },
-          sendTask: () => ({ askId: "ask-1" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
+        const loopTransport = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
               controlPlane.lifecycle.bumpLeaseEpoch({
                 nextHolderId: "coord-secondary",
                 tier: "secondary",
                 expectedCurrentEpoch: 1,
               });
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/e.md",
-                  interfaceDesignSummary: "summary",
-                }),
-              };
+              return JSON.stringify({
+                researchNotesPath: "docs/research/e.md",
+                interfaceDesignSummary: "summary",
+              });
             }
-            throw new Error(`Unexpected dispatch after epoch bump: ${handle.fullName}`);
+            throw new Error(`Unexpected dispatch after epoch bump: ${ctx.handle.fullName}`);
           },
-        };
+        });
 
         await assert.rejects(
           () =>
@@ -5164,14 +4748,17 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
               },
               ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
               timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-              transport,
+              transport: loopTransport.transport,
               remote,
               workspace: makeSimpleWorkspace(runId),
               toolProbe: { isInstalled: () => true },
             }),
           StaleLeaseEpochError,
         );
-        assert.deepEqual(spawnedRoles, ["Researcher"]);
+        assert.deepEqual(
+          loopTransport.control.getSpawnedRequests().map((r) => r.role),
+          ["Researcher"],
+        );
       }
 
       // 2a. Fenced closeTicketIssue: paused or stale epoch after investigation Verifier approves MUST NOT close issue
@@ -5182,36 +4769,23 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const remote = gh.remote;
         const closedIssues = gh.recordedClosedTicketIssues;
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p13",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-inv" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/inv.md",
-                  interfaceDesignSummary: "investigation only",
-                  hasCodeChanges: false,
-                  artifacts: [
-                    {
-                      id: "art-1",
-                      path: "docs/research/inv.md",
-                      summary: "findings",
-                      verifiableRefs: ["ref-1"],
-                    },
-                  ],
-                  evidenceMapping: { AC1: ["art-1"] },
-                }),
-              };
+        const { transport } = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "docs/research/inv.md",
+                interfaceDesignSummary: "investigation only",
+                hasCodeChanges: false,
+                artifacts: [
+                  {
+                    id: "art-1",
+                    path: "docs/research/inv.md",
+                    summary: "findings",
+                    verifiableRefs: ["ref-1"],
+                  },
+                ],
+                evidenceMapping: { AC1: ["art-1"] },
+              });
             }
             if (mode === "pause") {
               pauseRun(controlPlane, "Paused before closing investigation issue");
@@ -5222,14 +4796,9 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
                 expectedCurrentEpoch: 1,
               });
             }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({ approved: true, summary: "verified" }),
-            };
+            return JSON.stringify({ approved: true, summary: "verified" });
           },
-        };
+        });
 
         const runInv = () =>
           runSingleTicketLoop({
@@ -5280,29 +4849,16 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           },
         };
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p14",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-upd" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/u.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
+        const { transport } = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "docs/research/u.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            if (handle.fullName.includes(":implementer:")) {
-              const isFix = handle.fullName.endsWith(":a2");
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              const isFix = ctx.handle.fullName.endsWith(":a2");
               if (isFix) {
                 if (mode === "pause") {
                   pauseRun(controlPlane, "Paused right before updatePullRequestHead");
@@ -5314,76 +4870,60 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
                   });
                 }
               }
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: `ticket/${runId}`,
-                  headSha: isFix ? shaR2 : shaR1,
-                  changeset: [{ status: "modified", path: "src/app.ts" }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: "impl", reason: "ok" }],
-                }),
-              };
+              return JSON.stringify({
+                headBranch: `ticket/${runId}`,
+                headSha: isFix ? shaR2 : shaR1,
+                changeset: [{ status: "modified", path: "src/app.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "impl", reason: "ok" }],
+              });
             }
-            const parts = handle.fullName.split(":");
-            const seatId = parts[2] ?? "";
+            const seatId = parseHandleSeat(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: `t-upd-${mode}`,
-                  round: 1,
-                  headSha: shaR1,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: shaR1,
-                    cleanCheckout: true,
-                    commands: [
-                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
-                    ],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: `t-upd-${mode}`,
                 round: 1,
                 headSha: shaR1,
                 seatId,
-                role: "Reviewer",
-                verdict: seatId === "rev-openai" ? "FAIL" : "PASS",
-                summary: seatId === "rev-openai" ? "needs fix" : "pass",
-                defects:
-                  seatId === "rev-openai"
-                    ? [
-                        {
-                          id: "d-1",
-                          gate: "spec_fit",
-                          premise: "p-1",
-                          severity: "blocking",
-                          summary: "fix required",
-                        },
-                      ]
-                    : [],
-              }),
-            };
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: shaR1,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                  ],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId: `t-upd-${mode}`,
+              round: 1,
+              headSha: shaR1,
+              seatId,
+              role: "Reviewer",
+              verdict: seatId === "rev-openai" ? "FAIL" : "PASS",
+              summary: seatId === "rev-openai" ? "needs fix" : "pass",
+              defects:
+                seatId === "rev-openai"
+                  ? [
+                      {
+                        id: "d-1",
+                        gate: "spec_fit",
+                        premise: "p-1",
+                        severity: "blocking",
+                        summary: "fix required",
+                      },
+                    ]
+                  : [],
+            });
           },
-        };
+        });
 
         const runFix = () =>
           runSingleTicketLoop({
@@ -5438,92 +4978,64 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           },
         };
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p15",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-stage" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/st.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
+        const { transport } = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "docs/research/st.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            if (handle.fullName.includes(":implementer:")) {
+            if (ctx.handle.fullName.includes(":implementer:")) {
               if (stage === "before_create_pr") {
                 pauseRun(controlPlane, "Paused right before createPullRequest");
               }
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: `ticket/${runId}`,
-                  headSha: shaR1,
-                  changeset: [{ status: "added", path: "src/st.ts" }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: "impl", reason: "ok" }],
-                }),
-              };
+              return JSON.stringify({
+                headBranch: `ticket/${runId}`,
+                headSha: shaR1,
+                changeset: [{ status: "added", path: "src/st.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "impl", reason: "ok" }],
+              });
             }
-            const seatId = parseHandleSeat(handle.fullName);
+            const seatId = parseHandleSeat(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
               if (stage === "before_comment_pr") {
                 pauseRun(controlPlane, "Paused right before commentPullRequest");
               }
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: `t-${stage}`,
-                  round: 1,
-                  headSha: shaR1,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: shaR1,
-                    cleanCheckout: true,
-                    commands: [
-                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
-                    ],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: `t-${stage}`,
                 round: 1,
                 headSha: shaR1,
                 seatId,
-                role: "Reviewer",
+                role: "Verifier",
                 verdict: "PASS",
                 summary: "pass",
                 defects: [],
-              }),
-            };
+                evidence: {
+                  checkoutSha: shaR1,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                  ],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId: `t-${stage}`,
+              round: 1,
+              headSha: shaR1,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "pass",
+              defects: [],
+            });
           },
-        };
+        });
 
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -5594,86 +5106,58 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         },
       };
 
-      const transport: HerdrPatmatTransport = {
-        spawn: (spec) => ({
-          agentId: spec.fullName,
-          fullName: spec.fullName,
-          paneId: "w1:p20",
-          creatorPaneId: spec.creatorPaneId,
-        }),
-        sendTask: () => ({ askId: "ask-dyn" }),
-        waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-        waitForCompletion: (handle) => {
-          if (handle.fullName.includes(":researcher:")) {
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                researchNotesPath: "docs/research/dyn.md",
-                interfaceDesignSummary: "dynamic base design",
-              }),
-            };
+      const { transport } = makeLoopTestTransport({
+        onTask(ctx) {
+          if (ctx.handle.fullName.includes(":researcher:")) {
+            return JSON.stringify({
+              researchNotesPath: "docs/research/dyn.md",
+              interfaceDesignSummary: "dynamic base design",
+            });
           }
-          if (handle.fullName.includes(":implementer:")) {
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                headBranch: "ticket/t-dyn",
-                headSha,
-                changeset: [{ status: "added", path: "src/dyn.ts" }],
-                unslopCompleted: true,
-                redundantCommentsCleaned: true,
-                actionLog: [{ action: "impl", reason: "ok" }],
-              }),
-            };
+          if (ctx.handle.fullName.includes(":implementer:")) {
+            return JSON.stringify({
+              headBranch: "ticket/t-dyn",
+              headSha,
+              changeset: [{ status: "added", path: "src/dyn.ts" }],
+              unslopCompleted: true,
+              redundantCommentsCleaned: true,
+              actionLog: [{ action: "impl", reason: "ok" }],
+            });
           }
-          const seatId = handle.fullName.split(":")[2] ?? "";
+          const seatId = parseHandleSeat(ctx.handle.fullName);
           if (seatId.startsWith("ver-")) {
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                runId,
-                ticketId: "t-dyn",
-                round: 1,
-                headSha,
-                seatId,
-                role: "Verifier",
-                verdict: "PASS",
-                summary: "pass",
-                defects: [],
-                evidence: {
-                  checkoutSha: headSha,
-                  cleanCheckout: true,
-                  commands: [
-                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
-                  ],
-                },
-              }),
-            };
-          }
-          return {
-            completed: true,
-            timedOut: false,
-            state: "done",
-            replyBody: JSON.stringify({
+            return JSON.stringify({
               runId,
               ticketId: "t-dyn",
               round: 1,
               headSha,
               seatId,
-              role: "Reviewer",
+              role: "Verifier",
               verdict: "PASS",
               summary: "pass",
               defects: [],
-            }),
-          };
+              evidence: {
+                checkoutSha: headSha,
+                cleanCheckout: true,
+                commands: [
+                  { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                ],
+              },
+            });
+          }
+          return JSON.stringify({
+            runId,
+            ticketId: "t-dyn",
+            round: 1,
+            headSha,
+            seatId,
+            role: "Reviewer",
+            verdict: "PASS",
+            summary: "pass",
+            defects: [],
+          });
         },
-      };
+      });
 
       const res = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, startupBaseSha, { baseBranch: "main" }),
@@ -5756,87 +5240,59 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
         const remote = gh.remote;
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p30",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-vlock" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: async (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/vl.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
+        const { transport } = makeLoopTestTransport({
+          async onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "docs/research/vl.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            if (handle.fullName.includes(":implementer:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: `ticket/${ticketId}`,
-                  headSha,
-                  changeset: [{ status: "added", path: `src/${ticketId}.ts` }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: "impl", reason: "ok" }],
-                }),
-              };
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              return JSON.stringify({
+                headBranch: `ticket/${ticketId}`,
+                headSha,
+                changeset: [{ status: "added", path: `src/${ticketId}.ts` }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "impl", reason: "ok" }],
+              });
             }
-            const seatId = handle.fullName.split(":")[2] ?? "";
+            const seatId = parseHandleSeat(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
               await new Promise((resolve) => setTimeout(resolve, delayMs));
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId,
-                  round: 1,
-                  headSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: headSha,
-                    cleanCheckout: true,
-                    commands: [
-                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
-                    ],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId,
                 round: 1,
                 headSha,
                 seatId,
-                role: "Reviewer",
+                role: "Verifier",
                 verdict: "PASS",
                 summary: "pass",
                 defects: [],
-              }),
-            };
+                evidence: {
+                  checkoutSha: headSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                  ],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId,
+              round: 1,
+              headSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "pass",
+              defects: [],
+            });
           },
-        };
+        });
 
         return runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha, { serializeVerification: true }),
@@ -5939,133 +5395,94 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           readonly healthReason?: string;
         }[] = [];
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: `${spec.fullName}|${spec.cli}`,
-            fullName: spec.fullName,
-            paneId: "w1:p40",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-health" }),
-          waitForAck: (handle, tag) => {
-            const cli = handle.agentId.split("|")[1] ?? "";
-            if (
-              opts.primaryMode === "delivery_unacked" &&
-              handle.fullName.includes(":implementer:") &&
-              cli === "codex"
-            ) {
-              return { acked: false, timedOut: true };
+        const loopTransport = makeLoopTestTransport({
+          ackMode: (ctx) =>
+            opts.primaryMode === "delivery_unacked" &&
+            ctx.handle.fullName.includes(":implementer:") &&
+            ctx.request.cli === "codex"
+              ? "unacked"
+              : "card",
+          onTask(ctx) {
+            const { cli } = ctx.request;
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "docs/research/h.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            return { acked: true, source: "patmat_card", tagText: tag };
-          },
-          waitForCompletion: (handle) => {
-            const cli = handle.agentId.split("|")[1] ?? "";
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/h.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
-            }
-            if (handle.fullName.includes(":implementer:") && cli === "codex") {
+            if (ctx.handle.fullName.includes(":implementer:") && cli === "codex") {
               if (opts.primaryMode === "timeout") {
-                return { completed: false, timedOut: true, state: "unknown" };
+                return { completionMode: "timeout" };
               }
               if (opts.primaryMode === "quota_error") {
                 return {
-                  completed: false,
-                  timedOut: false,
-                  state: "blocked",
-                  error: "insufficient_quota: usage_limit_reached",
+                  completionMode: "failed",
+                  failureOutput: "insufficient_quota: usage_limit_reached",
                 };
               }
               if (opts.primaryMode === "ordinary_error") {
                 return {
-                  completed: false,
-                  timedOut: false,
-                  state: "blocked",
-                  error: "TypeError: cannot read properties of undefined in parser.ts",
+                  completionMode: "failed",
+                  failureOutput:
+                    "TypeError: cannot read properties of undefined in parser.ts",
                 };
               }
               if (opts.primaryMode === "app_429_rate_limit_error") {
                 return {
-                  completed: false,
-                  timedOut: false,
-                  state: "blocked",
-                  error:
+                  completionMode: "failed",
+                  failureOutput:
                     '[app] mock-server HTTP/1.1 429 {"type":"rate_limit_error","message":"rate limit reached"}',
                 };
               }
               return {
-                completed: false,
-                timedOut: false,
-                state: "blocked",
-                error: "HTTP/1.1 429 Too Many Requests from mock-server",
+                completionMode: "failed",
+                failureOutput: "HTTP/1.1 429 Too Many Requests from mock-server",
               };
             }
-            if (handle.fullName.includes(":implementer:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: `ticket/${runId}`,
-                  headSha,
-                  changeset: [{ status: "added", path: "src/h.ts" }],
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: "impl", reason: "secondary completed" }],
-                }),
-              };
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              return JSON.stringify({
+                headBranch: `ticket/${runId}`,
+                headSha,
+                changeset: [{ status: "added", path: "src/h.ts" }],
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: "impl", reason: "secondary completed" }],
+              });
             }
-            const seatId = handle.fullName.split(":")[2] ?? "";
+            const seatId = parseHandleSeat(ctx.handle.fullName);
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: "t-health",
-                  round: 1,
-                  headSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: headSha,
-                    cleanCheckout: true,
-                    commands: [
-                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
-                    ],
-                  },
-                }),
-              };
-            }
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: "t-health",
                 round: 1,
                 headSha,
                 seatId,
-                role: "Reviewer",
+                role: "Verifier",
                 verdict: "PASS",
                 summary: "pass",
                 defects: [],
-              }),
-            };
+                evidence: {
+                  checkoutSha: headSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                  ],
+                },
+              });
+            }
+            return JSON.stringify({
+              runId,
+              ticketId: "t-health",
+              round: 1,
+              headSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "PASS",
+              summary: "pass",
+              defects: [],
+            });
           },
-        };
+        });
 
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -6082,7 +5499,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
           timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
+          transport: loopTransport.transport,
           remote,
           ...(opts.observeHealth !== undefined
             ? { observeSubagentHealth: opts.observeHealth }
@@ -6504,101 +5921,72 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           },
         };
 
-        const transport: HerdrPatmatTransport = {
-          spawn: (spec) => ({
-            agentId: spec.fullName,
-            fullName: spec.fullName,
-            paneId: "w1:p55",
-            creatorPaneId: spec.creatorPaneId,
-          }),
-          sendTask: () => ({ askId: "ask-cs" }),
-          waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-          waitForCompletion: (handle) => {
-            if (handle.fullName.includes(":researcher:")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  researchNotesPath: "docs/research/cs.md",
-                  interfaceDesignSummary: "design",
-                }),
-              };
+        const loopTransport = makeLoopTestTransport({
+          onTask(ctx) {
+            if (ctx.handle.fullName.includes(":researcher:")) {
+              return JSON.stringify({
+                researchNotesPath: "docs/research/cs.md",
+                interfaceDesignSummary: "design",
+              });
             }
-            if (handle.fullName.includes(":implementer:")) {
-              const isFix = handle.fullName.endsWith(":a2");
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  headBranch: `ticket/${runId}`,
-                  headSha: isFix ? shaR2 : shaR1,
-                  changeset: isFix ? opts.round2Changeset : opts.round1Changeset,
-                  unslopCompleted: true,
-                  redundantCommentsCleaned: true,
-                  actionLog: [{ action: isFix ? "fix" : "impl", reason: "ok" }],
-                }),
-              };
+            if (ctx.handle.fullName.includes(":implementer:")) {
+              const isFix = ctx.handle.fullName.endsWith(":a2");
+              return JSON.stringify({
+                headBranch: `ticket/${runId}`,
+                headSha: isFix ? shaR2 : shaR1,
+                changeset: isFix ? opts.round2Changeset : opts.round1Changeset,
+                unslopCompleted: true,
+                redundantCommentsCleaned: true,
+                actionLog: [{ action: isFix ? "fix" : "impl", reason: "ok" }],
+              });
             }
-            const parts = handle.fullName.split(":");
-            const seatId = parts[2] ?? "";
-            const round = Number((parts[3] ?? "a1").slice(1));
+            const seatId = parseHandleSeat(ctx.handle.fullName);
+            const round = parseHandleAttempt(ctx.handle.fullName);
             const activeSha = round === 1 ? shaR1 : shaR2;
             if (seatId.startsWith("ver-")) {
-              return {
-                completed: true,
-                timedOut: false,
-                state: "done",
-                replyBody: JSON.stringify({
-                  runId,
-                  ticketId: "t-cs",
-                  round,
-                  headSha: activeSha,
-                  seatId,
-                  role: "Verifier",
-                  verdict: "PASS",
-                  summary: "pass",
-                  defects: [],
-                  evidence: {
-                    checkoutSha: activeSha,
-                    cleanCheckout: true,
-                    commands: [
-                      { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
-                    ],
-                  },
-                }),
-              };
-            }
-            const failRound1 = round === 1 && seatId === "rev-openai";
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
+              return JSON.stringify({
                 runId,
                 ticketId: "t-cs",
                 round,
                 headSha: activeSha,
                 seatId,
-                role: "Reviewer",
-                verdict: failRound1 ? "FAIL" : "PASS",
-                summary: failRound1 ? "needs fix" : "pass",
-                defects: failRound1
-                  ? [
-                      {
-                        id: "d-cs-1",
-                        gate: "spec_fit",
-                        premise: "p-cs",
-                        severity: "blocking",
-                        summary: "fix required",
-                      },
-                    ]
-                  : [],
-              }),
-            };
+                role: "Verifier",
+                verdict: "PASS",
+                summary: "pass",
+                defects: [],
+                evidence: {
+                  checkoutSha: activeSha,
+                  cleanCheckout: true,
+                  commands: [
+                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                  ],
+                },
+              });
+            }
+            const failRound1 = round === 1 && seatId === "rev-openai";
+            return JSON.stringify({
+              runId,
+              ticketId: "t-cs",
+              round,
+              headSha: activeSha,
+              seatId,
+              role: "Reviewer",
+              verdict: failRound1 ? "FAIL" : "PASS",
+              summary: failRound1 ? "needs fix" : "pass",
+              defects: failRound1
+                ? [
+                    {
+                      id: "d-cs-1",
+                      gate: "spec_fit",
+                      premise: "p-cs",
+                      severity: "blocking",
+                      summary: "fix required",
+                    },
+                  ]
+                : [],
+            });
           },
-        };
+        });
 
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
@@ -6615,7 +6003,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
           timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
+          transport: loopTransport.transport,
           remote,
           ...(opts.resolveChangeset !== undefined
             ? { resolveChangeset: opts.resolveChangeset }
@@ -6785,35 +6173,22 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       const remote = gh.remote;
       const closedIssues = gh.recordedClosedTicketIssues;
 
-      const transport: HerdrPatmatTransport = {
-        spawn: (spec) => ({
-          agentId: spec.fullName,
-          fullName: spec.fullName,
-          paneId: "w1:p60",
-          creatorPaneId: spec.creatorPaneId,
+      const { transport } = makeLoopTestTransport({
+        replyBody: JSON.stringify({
+          researchNotesPath: "docs/research/nover.md",
+          interfaceDesignSummary: "findings",
+          hasCodeChanges: false,
+          artifacts: [
+            {
+              id: "art-1",
+              path: "docs/research/nover.md",
+              summary: "findings",
+              verifiableRefs: ["ref-1"],
+            },
+          ],
+          evidenceMapping: { AC1: ["art-1"] },
         }),
-        sendTask: () => ({ askId: "ask-nover" }),
-        waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
-        waitForCompletion: () => ({
-          completed: true,
-          timedOut: false,
-          state: "done",
-          replyBody: JSON.stringify({
-            researchNotesPath: "docs/research/nover.md",
-            interfaceDesignSummary: "findings",
-            hasCodeChanges: false,
-            artifacts: [
-              {
-                id: "art-1",
-                path: "docs/research/nover.md",
-                summary: "findings",
-                verifiableRefs: ["ref-1"],
-              },
-            ],
-            evidenceMapping: { AC1: ["art-1"] },
-          }),
-        }),
-      };
+      });
 
       const res = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(emptyVerifierConfig, baseSha),
@@ -6934,90 +6309,58 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         },
       };
 
-      const transport: HerdrPatmatTransport = {
-        spawn: (spec) => ({
-          agentId: spec.fullName,
-          fullName: spec.fullName,
-          paneId: "w1:p70",
-          creatorPaneId: spec.creatorPaneId,
-        }),
-        sendTask: () => ({ askId: "ask-sha" }),
-        waitForAck: (_h, tag) => ({
-          acked: true,
-          source: "patmat_card",
-          tagText: tag,
-        }),
-        waitForCompletion: (handle) => {
-          if (handle.fullName.includes(":researcher:")) {
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                researchNotesPath: "docs/research/sha.md",
-                interfaceDesignSummary: "design",
-              }),
-            };
+      const { transport } = makeLoopTestTransport({
+        onTask(ctx) {
+          if (ctx.handle.fullName.includes(":researcher:")) {
+            return JSON.stringify({
+              researchNotesPath: "docs/research/sha.md",
+              interfaceDesignSummary: "design",
+            });
           }
-          if (handle.fullName.includes(":implementer:")) {
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                headBranch: "ticket/t-sha",
-                headSha: approvedSha,
-                changeset: [{ status: "added", path: "src/sha.ts" }],
-                unslopCompleted: true,
-                redundantCommentsCleaned: true,
-                actionLog: [{ action: "impl", reason: "approved head" }],
-              }),
-            };
+          if (ctx.handle.fullName.includes(":implementer:")) {
+            return JSON.stringify({
+              headBranch: "ticket/t-sha",
+              headSha: approvedSha,
+              changeset: [{ status: "added", path: "src/sha.ts" }],
+              unslopCompleted: true,
+              redundantCommentsCleaned: true,
+              actionLog: [{ action: "impl", reason: "approved head" }],
+            });
           }
-          const seatId = parseHandleSeat(handle.fullName);
+          const seatId = parseHandleSeat(ctx.handle.fullName);
           if (seatId.startsWith("ver-")) {
-            return {
-              completed: true,
-              timedOut: false,
-              state: "done",
-              replyBody: JSON.stringify({
-                runId,
-                ticketId: "t-sha",
-                round: 1,
-                headSha: approvedSha,
-                seatId,
-                role: "Verifier",
-                verdict: "PASS",
-                summary: "pass",
-                defects: [],
-                evidence: {
-                  checkoutSha: approvedSha,
-                  cleanCheckout: true,
-                  commands: [
-                    { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
-                  ],
-                },
-              }),
-            };
-          }
-          return {
-            completed: true,
-            timedOut: false,
-            state: "done",
-            replyBody: JSON.stringify({
+            return JSON.stringify({
               runId,
               ticketId: "t-sha",
               round: 1,
               headSha: approvedSha,
               seatId,
-              role: "Reviewer",
+              role: "Verifier",
               verdict: "PASS",
               summary: "pass",
               defects: [],
-            }),
-          };
+              evidence: {
+                checkoutSha: approvedSha,
+                cleanCheckout: true,
+                commands: [
+                  { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                ],
+              },
+            });
+          }
+          return JSON.stringify({
+            runId,
+            ticketId: "t-sha",
+            round: 1,
+            headSha: approvedSha,
+            seatId,
+            role: "Reviewer",
+            verdict: "PASS",
+            summary: "pass",
+            defects: [],
+          });
         },
-      };
+      });
 
       const res = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, baseSha),

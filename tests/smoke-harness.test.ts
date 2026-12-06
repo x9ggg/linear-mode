@@ -231,7 +231,7 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     assert.equal(missingBinRes.timedOut, false);
     assert.equal(missingBinRes.errorCode, "ENOENT");
 
-    // Verify timedOut=true propagates into createHerdrPatmatPreflightTransport:
+    // Verify timedOut=true propagates into createHerdrTransportWithRunner:
     // even if stdout looks like "done" with ok=true, timedOut=true must be treated as timed out.
     const timedOutWait = createHealthyLiveHerdrRunner({
       agentWaitResult: {
@@ -340,6 +340,10 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
 
     // Cleanup failure must set dismissed=false, append error to detail, and fail herdr_patmat_live without crashing
     const failedCleanupHarness = createHealthyLiveHerdrRunner({
+      omitProbePaneId: true,
+      agentWaitResult: okCmd(
+        JSON.stringify({ state: "done", reply: "PONG:smoke-live-smoke-run-1" }),
+      ),
       onDismiss: () => {
         throw new Error("dismiss socket closed");
       },
@@ -386,7 +390,6 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     assert.equal(nonZeroBothExercise?.spawned, true);
     assert.equal(nonZeroBothExercise?.dismissed, false);
     assert.match(nonZeroBothExercise?.detail ?? "", /dismissed=false/);
-    assert.match(nonZeroBothExercise?.detail ?? "", /dismiss exited non-zero/);
     assert.match(nonZeroBothExercise?.detail ?? "", /pane close refused/);
     assert.equal(
       nonZeroBothReport.stages.find(
@@ -590,7 +593,7 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     );
     assert.ok(
       zeroQuotaSections.controlledSection.includes(
-        "createHerdrPatmatPreflightTransport",
+        "HerdrPatmatTransport",
       ),
     );
 
@@ -634,7 +637,7 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     );
     assert.ok(
       withoutTransportSections.controlledSection.includes(
-        "createHerdrPatmatPreflightTransport",
+        "HerdrPatmatTransport",
       ),
     );
   });

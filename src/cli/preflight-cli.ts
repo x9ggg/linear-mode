@@ -1,13 +1,11 @@
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { createGhRemoteAdapter } from "../adapters/live/gh-remote.ts";
-import { createHerdrPatmatPreflightTransport } from "../adapters/live/herdr-patmat-probe.ts";
 import type { LiveCommandRunner } from "../adapters/live/runner.ts";
 import { loadConfigFile } from "../config/setup.ts";
 import { isNonEmptyString, isPlainRecord } from "../domain/guards.ts";
 import type { LinearModeConfig } from "../domain/types.ts";
 import {
-  type CliProbeTransport,
   createEnvCredentialProbe,
   createFsSkillProbe,
   createFsWorktreeParentProbe,
@@ -19,6 +17,9 @@ import {
   type PreflightWorktreeParentProbe,
   runPreflight,
 } from "../preflight/probe.ts";
+import { createHerdrPatmatTransport } from "../transport/herdr-adapter.ts";
+import { createHerdrTransportWithRunner } from "../transport/internal/herdr-driver.ts";
+import type { HerdrPatmatTransport } from "../transport/types.ts";
 import {
   type CliIo,
   type CliPreflightDeps,
@@ -40,7 +41,7 @@ interface PreflightParsedArgs {
   readonly ackTimeoutMs: number;
   readonly replyTimeoutMs: number;
   readonly deps: CliPreflightDeps;
-  readonly cliTransport: CliProbeTransport;
+  readonly transport: HerdrPatmatTransport;
 }
 
 function resolveWorktreeParentProbe(
@@ -152,16 +153,19 @@ function parsePreflightArgs(
       error: `Invalid config file "${validated.configPath}": ${JSON.stringify(parsedConfig.errors)}`,
     };
   }
-  const cliTransport =
-    deps.cliTransport !== undefined
-      ? deps.cliTransport
-      : createHerdrPatmatPreflightTransport(
-          {
-            env: resolveEnv(io),
+  const env = resolveEnv(io);
+  const transport =
+    deps.transport !== undefined
+      ? deps.transport
+      : io.liveCommandRunner !== undefined
+        ? createHerdrTransportWithRunner(
+            { env, defaultTimeoutMs: validated.ackTimeoutMs },
+            io.liveCommandRunner,
+          )
+        : createHerdrPatmatTransport({
+            env,
             defaultTimeoutMs: validated.ackTimeoutMs,
-          },
-          io.liveCommandRunner,
-        );
+          });
   const repoDirFlag = flags.values.get("--repo-dir");
   const baseBranchFlag = flags.values.get("--base-branch");
   return {
@@ -176,7 +180,7 @@ function parsePreflightArgs(
       ackTimeoutMs: validated.ackTimeoutMs,
       replyTimeoutMs: validated.replyTimeoutMs,
       deps,
-      cliTransport,
+      transport,
     },
   };
 }
@@ -342,7 +346,7 @@ export async function handlePreflight(
     },
     ...remoteProbes,
     ...localProbes,
-    cliTransport: parsed.args.cliTransport,
+    transport: parsed.args.transport,
   });
   const output = flags.booleans.has("--json")
     ? JSON.stringify(report, null, 2)

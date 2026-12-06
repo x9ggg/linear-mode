@@ -40,6 +40,24 @@ import {
 import { createFsWorktreeParentProbe } from "../src/preflight/probe.ts";
 import { runSmokeVerification } from "../scripts/smoke-herdr-patmat.ts";
 import type { LiveCommandRunner } from "../src/adapters/live/runner.ts";
+import { createInMemoryTransport } from "../src/transport/index.ts";
+
+function makeRetroPreflightTransport(mode: "ready" | "fail_spawn") {
+  const { transport, control } = createInMemoryTransport({
+    agentHandler: (ctx) => {
+      const match = /PONG:[^\s.]+/.exec(ctx.body);
+      ctx.setState("working");
+      if (match !== null) {
+        ctx.setReply(match[0]);
+      }
+      ctx.setState("done");
+    },
+  });
+  if (mode === "fail_spawn") {
+    control.setSpawnBehavior({ mode: "fail_step1", message: "spawn blocked" });
+  }
+  return transport;
+}
 
 const SHA_1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 const SHA_2 = "f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d";
@@ -1666,25 +1684,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
               },
             }),
           },
-          cliTransport: {
-            spawnProbe: (req) => ({
-              ok: true,
-              handle: {
-                probeId: req.probeId,
-                agentId: `ag-${req.probeId}`,
-                paneId: `p-${req.probeId}`,
-                fullName: req.probeId,
-              },
-            }),
-            sendProbePing: () => {},
-            waitForAck: () => ({ state: "working", timedOut: false, acked: true }),
-            waitForReply: (handle) => ({
-              state: "done",
-              timedOut: false,
-              reply: `PONG:${handle.probeId}`,
-            }),
-            cleanupProbe: () => {},
-          },
+          transport: makeRetroPreflightTransport("ready"),
         },
       });
       const preflightRes = await runCli(
@@ -2026,13 +2026,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       // Live preflight WITHOUT --trusted-parent and WITHOUT injected worktreeParentProbe MUST fail with clear usage error
       const noTrustedCap = createCapturedIo({
         preflightDeps: {
-          cliTransport: {
-            spawnProbe: () => ({ ok: false, error: "unused" }),
-            sendProbePing: () => {},
-            waitForAck: () => ({ state: "unknown", timedOut: true }),
-            waitForReply: () => ({ state: "unknown", timedOut: true }),
-            cleanupProbe: () => {},
-          },
+          transport: makeRetroPreflightTransport("fail_spawn"),
         },
       });
       const noTrustedRes = await runCli(
@@ -3584,13 +3578,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       // Preflight blocked with default probes + omitted io.cwd/io.env + explicit --repo-dir -> exit 1 (100% local, no network)
       const blockedCap = createCapturedIo({
         preflightDeps: {
-          cliTransport: {
-            spawnProbe: () => ({ ok: false, error: "spawn blocked" }),
-            sendProbePing: () => {},
-            waitForAck: () => ({ state: "unknown", timedOut: true }),
-            waitForReply: () => ({ state: "unknown", timedOut: true }),
-            cleanupProbe: () => {},
-          },
+          transport: makeRetroPreflightTransport("fail_spawn"),
         },
       });
       const blockedRes = await runCli(
@@ -3632,13 +3620,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
         cwd: gitRepo.workDir,
         env: {},
         preflightDeps: {
-          cliTransport: {
-            spawnProbe: () => ({ ok: false, error: "spawn blocked" }),
-            sendProbePing: () => {},
-            waitForAck: () => ({ state: "unknown", timedOut: true }),
-            waitForReply: () => ({ state: "unknown", timedOut: true }),
-            cleanupProbe: () => {},
-          },
+          transport: makeRetroPreflightTransport("fail_spawn"),
         },
       });
       const cwdFallbackRes = await runCli(

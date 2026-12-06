@@ -5,6 +5,15 @@ import type {
   ReasoningBudget,
   RoleName,
 } from "../domain/types.ts";
+import type {
+  AgentHandle,
+  AgentSession,
+  AgentWaitResult,
+  EnvPatch,
+  HerdrPatmatTransport,
+  SpawnAgentRequest,
+  SpawnAgentResult,
+} from "../transport/types.ts";
 
 export const GITHUB_WRITE_TOKEN_ENV_VARS = [
   "GH_TOKEN",
@@ -135,68 +144,12 @@ export interface RoleSpawnSpec {
   readonly readOnlySandboxArgs: readonly string[];
   readonly gitHubWriteTokensStripped: boolean;
   readonly env: Readonly<Record<string, string>>;
+  readonly envPatch: EnvPatch;
 }
 
 export interface DispatchTimeouts {
   readonly ackTimeoutMs: number;
   readonly completionTimeoutMs: number;
-}
-
-export interface SpawnedSubagentHandle {
-  readonly agentId: string;
-  readonly fullName: string;
-  readonly paneId: string;
-  readonly creatorPaneId: string;
-}
-
-export type AckReceiptResult =
-  | {
-      readonly acked: true;
-      readonly source?: "patmat_card" | "patmat_reply";
-      readonly tagText?: string;
-    }
-  | {
-      readonly acked: false;
-      readonly timedOut?: boolean;
-      readonly tagText?: string;
-    };
-
-export interface SubagentCompletionResult {
-  readonly completed: boolean;
-  readonly timedOut: boolean;
-  readonly state: AgentLifecycleState;
-  readonly replyBody?: string;
-  readonly error?: string;
-}
-
-export interface DispatchTaskMessage {
-  readonly from: string;
-  readonly subject: string;
-  readonly body: string;
-  readonly taskTag: DispatchTaskTag;
-  readonly formattedTag: string;
-}
-
-export interface HerdrPatmatTransport {
-  spawn(
-    spec: RoleSpawnSpec,
-  ): Promise<SpawnedSubagentHandle> | SpawnedSubagentHandle;
-  sendTask(
-    handle: SpawnedSubagentHandle,
-    message: DispatchTaskMessage,
-  ): Promise<{ readonly askId: string }> | { readonly askId: string };
-  waitForAck(
-    handle: SpawnedSubagentHandle,
-    expectedTag: string,
-    askId: string,
-    timeoutMs: number,
-  ): Promise<AckReceiptResult> | AckReceiptResult;
-  waitForCompletion(
-    handle: SpawnedSubagentHandle,
-    askId: string,
-    timeoutMs: number,
-  ): Promise<SubagentCompletionResult> | SubagentCompletionResult;
-  dismiss?(handle: SpawnedSubagentHandle): Promise<void> | void;
 }
 
 export interface DispatchSubagentInput {
@@ -223,7 +176,7 @@ export type DispatchSubagentResult =
       readonly taskTag: DispatchTaskTag;
       readonly formattedTag: string;
       readonly spawnSpec: RoleSpawnSpec;
-      readonly handle: SpawnedSubagentHandle;
+      readonly handle: AgentHandle;
       readonly askId: string;
       readonly ackSource: "patmat_card" | "patmat_reply";
       readonly state: AgentLifecycleState;
@@ -235,7 +188,7 @@ export type DispatchSubagentResult =
       readonly taskTag: DispatchTaskTag;
       readonly formattedTag: string;
       readonly spawnSpec: RoleSpawnSpec;
-      readonly handle?: SpawnedSubagentHandle;
+      readonly handle?: AgentHandle;
       readonly askId?: string;
       readonly reason: string;
     };
@@ -432,6 +385,11 @@ export function buildRoleSpawnSpec(
     : `${input.role.toLowerCase()}-${input.taskTag.seat}`;
   const fullName = `${input.taskTag.runId}:${input.taskTag.ticketId}:${input.taskTag.seat}:a${input.taskTag.attempt}`;
 
+  const envPatch: EnvPatch =
+    input.role === "Coordinator"
+      ? {}
+      : { unset: [...GITHUB_WRITE_TOKEN_ENV_VARS] };
+
   return {
     role: input.role,
     cli: input.cli,
@@ -447,6 +405,7 @@ export function buildRoleSpawnSpec(
     readOnlySandboxArgs,
     gitHubWriteTokensStripped: input.role !== "Coordinator",
     env: buildRoleEnv(input.role, input.baseEnv),
+    envPatch,
   };
 }
 
@@ -454,12 +413,16 @@ function isValidTimeoutMs(value: number): boolean {
   return Number.isFinite(value) && value > 0;
 }
 
+function formatDispatchError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function buildFailureResult(
   spec: RoleSpawnSpec,
   status: DispatchFailureStatus,
   reason: string,
   extra?: {
-    readonly handle?: SpawnedSubagentHandle;
+    readonly handle?: AgentHandle;
     readonly askId?: string;
   },
 ): DispatchSubagentResult {
@@ -475,137 +438,226 @@ function buildFailureResult(
   };
 }
 
-async function raceWithTimeout<T>(
-  operation: () => Promise<T> | T,
-  timeoutMs: number,
-  onTimeout: () => T,
-): Promise<T> {
-  let timerId: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<T>((resolveTimeout) => {
-    timerId = setTimeout(() => {
-      resolveTimeout(onTimeout());
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([Promise.resolve().then(operation), timeoutPromise]);
-  } finally {
-    clearTimeout(timerId);
-  }
-}
-
-function verifyAckReceipt(
-  receipt: AckReceiptResult,
-  expectedTag: string,
-): { readonly valid: true; readonly source: "patmat_card" | "patmat_reply" } | { readonly valid: false; readonly reason: string } {
-  if (!receipt.acked) {
-    return {
-      valid: false,
-      reason: `Subagent did not ACK dispatch ${expectedTag} before bounded ACK timeout`,
-    };
-  }
-  if (receipt.tagText === undefined || !receipt.tagText.includes(expectedTag)) {
-    return {
-      valid: false,
-      reason: `Subagent ACK did not contain matching task tag ${expectedTag}`,
-    };
-  }
+function buildSpawnAgentRequest(
+  spec: RoleSpawnSpec,
+  ackTimeoutMs: number,
+): SpawnAgentRequest {
   return {
-    valid: true,
-    source: receipt.source !== undefined ? receipt.source : "patmat_reply",
+    cli: spec.cli,
+    model: spec.model,
+    args: spec.args,
+    name: spec.name,
+    fullName: spec.fullName,
+    role: spec.role,
+    cwd: spec.cwd,
+    creatorPaneId: spec.creatorPaneId,
+    env: spec.envPatch,
+    timeoutMs: ackTimeoutMs,
   };
 }
 
-function classifyCompletion(
-  spec: RoleSpawnSpec,
-  handle: SpawnedSubagentHandle,
-  askId: string,
-  ackSource: "patmat_card" | "patmat_reply",
-  completion: SubagentCompletionResult,
-  timeoutMs: number,
-): DispatchSubagentResult {
-  if (completion.completed) {
-    return {
-      ok: true,
-      status: "completed",
-      taskTag: spec.taskTag,
-      formattedTag: spec.formattedTag,
-      spawnSpec: spec,
-      handle,
-      askId,
-      ackSource,
-      state: completion.state,
-      replyBody:
-        completion.replyBody !== undefined ? completion.replyBody : "",
-    };
+async function readRosterDoing(
+  session: AgentSession,
+): Promise<string | undefined> {
+  const rosterRes = await session.rosterEntry();
+  if (!rosterRes.ok || rosterRes.entry === undefined) {
+    return undefined;
   }
-  if (completion.timedOut) {
-    return buildFailureResult(
-      spec,
-      "completion_timeout",
-      `Subagent "${handle.fullName}" exceeded bounded completion timeout (${timeoutMs}ms)`,
-      { handle, askId },
-    );
-  }
-  const detail =
-    completion.error !== undefined
-      ? completion.error
-      : `final state "${completion.state}"`;
-  return buildFailureResult(
-    spec,
-    "execution_failed",
-    `Subagent "${handle.fullName}" failed execution: ${detail}`,
-    { handle, askId },
-  );
+  return rosterRes.entry.doing ?? rosterRes.entry.tokens?.doing;
 }
 
-async function runSpawnedLifecycle(
-  input: DispatchSubagentInput,
-  handle: SpawnedSubagentHandle,
-): Promise<DispatchSubagentResult> {
-  const { spec, timeouts, transport } = input;
-  const taggedSubject = `${spec.formattedTag} ${input.subject}`;
-  const taggedBody = `${spec.formattedTag}\n${input.prompt}`;
-  const { askId } = await transport.sendTask(handle, {
-    from: input.from,
-    subject: taggedSubject,
-    body: taggedBody,
-    taskTag: spec.taskTag,
-    formattedTag: spec.formattedTag,
-  });
+async function hasTagInOutput(
+  session: AgentSession,
+  expectedTag: string,
+): Promise<boolean> {
+  const outputRes = await session.readOutput({ lines: 40 });
+  return outputRes.ok && outputRes.text.includes(expectedTag);
+}
 
-  const ackReceipt = await raceWithTimeout<AckReceiptResult>(
-    () =>
-      transport.waitForAck(
-        handle,
-        spec.formattedTag,
-        askId,
-        timeouts.ackTimeoutMs,
-      ),
-    timeouts.ackTimeoutMs,
-    () => ({ acked: false }),
-  );
-  const ackCheck = verifyAckReceipt(ackReceipt, spec.formattedTag);
-  if (!ackCheck.valid) {
-    return buildFailureResult(spec, "delivery_unacked", ackCheck.reason, {
+async function verifyFormattedTagAck(
+  session: AgentSession,
+  expectedTag: string,
+  ackReply: string | undefined,
+): Promise<
+  | { readonly valid: true; readonly source: "patmat_card" | "patmat_reply" }
+  | { readonly valid: false; readonly reason: string }
+> {
+  const doing = await readRosterDoing(session);
+  if (doing !== undefined && doing.includes(expectedTag)) {
+    return { valid: true, source: "patmat_card" };
+  }
+  if (ackReply !== undefined && ackReply.includes(expectedTag)) {
+    return { valid: true, source: "patmat_reply" };
+  }
+  if (await hasTagInOutput(session, expectedTag)) {
+    return { valid: true, source: "patmat_reply" };
+  }
+  return {
+    valid: false,
+    reason: `Subagent ACK did not contain matching task tag ${expectedTag}`,
+  };
+}
+
+async function resolveSessionReplyOrOutput(
+  session: AgentSession,
+  reply: string | undefined,
+): Promise<string> {
+  if (reply !== undefined && reply !== "") {
+    return reply;
+  }
+  const outputRes = await session.readOutput();
+  return outputRes.ok ? outputRes.text : "";
+}
+
+async function buildAckWaitFailure(
+  spec: RoleSpawnSpec,
+  session: AgentSession,
+  askId: string,
+  ackWait: AgentWaitResult,
+): Promise<DispatchSubagentResult> {
+  const { handle } = session;
+  if (!ackWait.ok) {
+    return buildFailureResult(spec, "delivery_unacked", ackWait.message, {
       handle,
       askId,
     });
   }
-
-  const completion = await raceWithTimeout(
-    () =>
-      transport.waitForCompletion(handle, askId, timeouts.completionTimeoutMs),
-    timeouts.completionTimeoutMs,
-    () => ({ completed: false, timedOut: true, state: "unknown" as const }),
-  );
-  return classifyCompletion(
+  if (ackWait.blocked) {
+    const output = await resolveSessionReplyOrOutput(session, ackWait.reply);
+    const suffix = output !== "" ? `: ${output}` : "";
+    return buildFailureResult(
+      spec,
+      "delivery_unacked",
+      `Subagent "${handle.fullName}" blocked before ACK for ${spec.formattedTag}${suffix}`,
+      { handle, askId },
+    );
+  }
+  return buildFailureResult(
     spec,
+    "delivery_unacked",
+    `Subagent did not ACK dispatch ${spec.formattedTag} before bounded ACK timeout`,
+    { handle, askId },
+  );
+}
+
+async function buildCompletionOutcome(
+  spec: RoleSpawnSpec,
+  session: AgentSession,
+  askId: string,
+  ackSource: "patmat_card" | "patmat_reply",
+  doneWait: AgentWaitResult,
+  completionTimeoutMs: number,
+): Promise<DispatchSubagentResult> {
+  const { handle } = session;
+  if (!doneWait.ok && doneWait.timedOut) {
+    return buildFailureResult(
+      spec,
+      "completion_timeout",
+      `Subagent "${handle.fullName}" exceeded bounded completion timeout (${completionTimeoutMs}ms)`,
+      { handle, askId },
+    );
+  }
+  if (!doneWait.ok) {
+    return buildFailureResult(
+      spec,
+      "execution_failed",
+      `Subagent "${handle.fullName}" failed execution: ${doneWait.message}`,
+      { handle, askId },
+    );
+  }
+  const output = await resolveSessionReplyOrOutput(session, doneWait.reply);
+  if (!doneWait.satisfied) {
+    const suffix = output !== "" ? `: ${output}` : "";
+    return buildFailureResult(
+      spec,
+      "execution_failed",
+      `Subagent "${handle.fullName}" failed execution: final state "${doneWait.state}"${suffix}`,
+      { handle, askId },
+    );
+  }
+  return {
+    ok: true,
+    status: "completed",
+    taskTag: spec.taskTag,
+    formattedTag: spec.formattedTag,
+    spawnSpec: spec,
     handle,
     askId,
-    ackCheck.source,
-    completion,
+    ackSource,
+    state: doneWait.state,
+    replyBody: output,
+  };
+}
+
+async function runSessionLifecycle(
+  input: DispatchSubagentInput,
+  session: AgentSession,
+): Promise<DispatchSubagentResult> {
+  const { spec, timeouts } = input;
+  const { handle } = session;
+  const taggedSubject = `${spec.formattedTag} ${input.subject}`;
+  const taggedBody = `${spec.formattedTag}\n${input.prompt}`;
+  const askRes = await session.ask({
+    from: input.from,
+    subject: taggedSubject,
+    body: taggedBody,
+    timeoutMs: timeouts.ackTimeoutMs,
+  });
+  if (!askRes.ok) {
+    return buildFailureResult(spec, "delivery_unacked", askRes.message, {
+      handle,
+    });
+  }
+
+  const ackWait = await session.wait({
+    until: "active",
+    timeoutMs: timeouts.ackTimeoutMs,
+  });
+  if (!ackWait.ok || !ackWait.satisfied) {
+    return buildAckWaitFailure(spec, session, askRes.askId, ackWait);
+  }
+
+  const tagCheck = await verifyFormattedTagAck(
+    session,
+    spec.formattedTag,
+    ackWait.reply,
+  );
+  if (!tagCheck.valid) {
+    return buildFailureResult(spec, "delivery_unacked", tagCheck.reason, {
+      handle,
+      askId: askRes.askId,
+    });
+  }
+
+  const doneWait = await session.wait({
+    until: "settled",
+    timeoutMs: timeouts.completionTimeoutMs,
+  });
+  return buildCompletionOutcome(
+    spec,
+    session,
+    askRes.askId,
+    tagCheck.source,
+    doneWait,
     timeouts.completionTimeoutMs,
   );
+}
+
+async function spawnSessionDirect(
+  transport: HerdrPatmatTransport,
+  request: SpawnAgentRequest,
+): Promise<
+  | { readonly ok: true; readonly session: AgentSession }
+  | { readonly ok: false; readonly message: string }
+> {
+  try {
+    const res = await transport.spawn(request);
+    return res.ok
+      ? { ok: true, session: res.session }
+      : { ok: false, message: res.message };
+  } catch (error) {
+    return { ok: false, message: formatDispatchError(error) };
+  }
 }
 
 export async function dispatchSubagent(
@@ -622,23 +674,44 @@ export async function dispatchSubagent(
     );
   }
 
-  let handle: SpawnedSubagentHandle;
-  try {
-    handle = await input.transport.spawn(input.spec);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return buildFailureResult(
-      input.spec,
-      "spawn_failed",
-      `Failed to spawn subagent "${input.spec.fullName}": ${message}`,
-    );
+  const spawnRequest = buildSpawnAgentRequest(
+    input.spec,
+    input.timeouts.ackTimeoutMs,
+  );
+  if (input.dismissOnFinish === false) {
+    const spawned = await spawnSessionDirect(input.transport, spawnRequest);
+    if (!spawned.ok) {
+      return buildFailureResult(
+        input.spec,
+        "spawn_failed",
+        `Failed to spawn subagent "${input.spec.fullName}": ${spawned.message}`,
+      );
+    }
+    return runSessionLifecycle(input, spawned.session);
   }
 
   try {
-    return await runSpawnedLifecycle(input, handle);
-  } finally {
-    if (input.dismissOnFinish !== false && input.transport.dismiss) {
-      await input.transport.dismiss(handle);
+    const withResult = await input.transport.withAgent(
+      spawnRequest,
+      (session) => runSessionLifecycle(input, session),
+      {
+        spawnTimeoutMs: input.timeouts.ackTimeoutMs,
+        reclaimTimeoutMs: input.timeouts.ackTimeoutMs,
+      },
+    );
+    if (!withResult.ok) {
+      return buildFailureResult(
+        input.spec,
+        "spawn_failed",
+        `Failed to spawn subagent "${input.spec.fullName}": ${withResult.error.message}`,
+      );
     }
+    return withResult.value;
+  } catch (error) {
+    return buildFailureResult(
+      input.spec,
+      "spawn_failed",
+      `Failed to spawn subagent "${input.spec.fullName}": ${formatDispatchError(error)}`,
+    );
   }
 }

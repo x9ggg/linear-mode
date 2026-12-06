@@ -16,9 +16,8 @@ import {
   type DispatchSubagentResult,
   type DispatchTimeouts,
   dispatchSubagent,
-  type HerdrPatmatTransport,
-  type SpawnedSubagentHandle,
 } from "../dispatch/herdr-patmat.ts";
+import type { AgentHandle, HerdrPatmatTransport } from "../transport/types.ts";
 import {
   optionalRedactedField,
   redactNullableText,
@@ -272,14 +271,14 @@ export interface ExecuteCoordinatorSoftHandoffOptions {
     readonly leaseEpoch: number;
     readonly handoff: SoftHandoffPackage;
     readonly checkpoint: RunCheckpoint;
-  }) => Promise<SpawnedSubagentHandle> | SpawnedSubagentHandle;
+  }) => Promise<AgentHandle> | AgentHandle;
 }
 
 export interface CoordinatorSoftHandoffResult {
   readonly ok: true;
   readonly handoff: SoftHandoffPackage;
   readonly checkpoint: RunCheckpoint;
-  readonly secondaryHandle: SpawnedSubagentHandle;
+  readonly secondaryHandle: AgentHandle;
 }
 
 function resolveBaseSha(

@@ -8,13 +8,13 @@ import {
   deliverAuditDigestAndNotify,
   type EvidenceInventoryEntry,
   formatAuditDigestMarkdown,
-  type HerdrNotifier,
   type HumanQueueCategory,
   type HumanQueueItem,
   type MergedPrSummary,
   type SpecLifecycleStatus,
   type TicketVerdictSummary,
 } from "../audit/digest.ts";
+import type { NotificationPort } from "../transport/types.ts";
 import type { DegradedAuditSection } from "../dispatch/native-fallback.ts";
 import {
   isNonEmptyString,
@@ -318,7 +318,7 @@ export interface RunMultiTicketSchedulerOptions {
     readonly integratedBaseSha: string;
     readonly evidenceSummary: string;
   }) => void | Promise<void>;
-  readonly notifier?: HerdrNotifier;
+  readonly notifier?: NotificationPort;
   readonly now?: () => string;
   readonly controlPlane?: RunControlPlane;
   readonly expectedEpoch?: number;

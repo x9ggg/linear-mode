@@ -8,8 +8,8 @@ import {
   type DispatchSubagentResult,
   type DispatchTimeouts,
   dispatchSubagent,
-  type HerdrPatmatTransport,
 } from "../dispatch/herdr-patmat.ts";
+import type { HerdrPatmatTransport } from "../transport/types.ts";
 import {
   type CapabilityMatrixDeclaration,
   dispatchNativeSubagent,
