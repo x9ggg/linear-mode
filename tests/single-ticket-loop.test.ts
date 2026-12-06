@@ -3314,6 +3314,9 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           readonly failPrimaryImplementer?: boolean;
           readonly failSecondaryImplementer?: boolean;
           readonly failReviewerRound1?: boolean;
+          readonly worktreePath?: string;
+          readonly failPrimaryImplementerReclaim?: boolean;
+          readonly failPrimaryImplementerSpawn?: boolean;
         },
       ) {
         const controlPlane = openRunControlPlane({
@@ -3341,6 +3344,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         const remote = gh.remote;
         const evidenceFile = join(paths.evidenceDir, "ver-tier.log");
         writeFileSync(evidenceFile, "PASS\n", "utf8");
+        let primaryImplPaneId: string | undefined;
+        let reclaimPortCalls = 0;
 
         const loopTransport = makeLoopTestTransport({
           onTask(ctx) {
@@ -3354,6 +3359,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             if (ctx.handle.fullName.includes(":implementer:")) {
               const attempt = parseHandleAttempt(ctx.handle.fullName);
               if (opts.failPrimaryImplementer && cli === "codex") {
+                primaryImplPaneId = ctx.handle.paneId;
                 return {
                   completionMode: "failed",
                   failureOutput: "Error: insufficient_quota (usage_limit_reached)",
@@ -3429,6 +3435,40 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           },
         });
 
+        if (opts.failPrimaryImplementerSpawn) {
+          loopTransport.control.setSpawnBehavior((req) =>
+            req.role === "Implementer" && req.cli === "codex"
+              ? { mode: "fail_step1", code: "spawn_failed", message: "primary spawn failed" }
+              : { mode: "ok" },
+          );
+          loopTransport.control.setDismissBehavior({
+            ok: false,
+            timedOut: false,
+            message: "not spawned",
+          });
+        }
+        if (opts.failPrimaryImplementerReclaim) {
+          loopTransport.control.setDismissBehavior(({ fullName }) =>
+            fullName.includes(":implementer:") && fullName.endsWith(":a1")
+              ? { ok: false, timedOut: false, message: "dismiss failed" }
+              : { ok: true },
+          );
+          loopTransport.control.setPaneCloseBehavior((paneId) =>
+            paneId === primaryImplPaneId
+              ? { ok: false, timedOut: false, message: "pane close failed" }
+              : { ok: true },
+          );
+        }
+
+        const trackedTransport: HerdrPatmatTransport = {
+          ...loopTransport.transport,
+          reclaim: async (req) => {
+            reclaimPortCalls += 1;
+            return loopTransport.transport.reclaim(req);
+          },
+        };
+
+        const ticketWorktreePath = opts.worktreePath ?? "/tmp/wt-tier";
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
@@ -3444,14 +3484,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
           timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport: loopTransport.transport,
+          transport: trackedTransport,
           remote,
           workspace: {
             repoDir: "/tmp/mock-tier-repo",
             prepareTicketWorktree: () => ({
-              worktreePath: "/tmp/wt-tier",
+              worktreePath: ticketWorktreePath,
               branchName: "ticket/t-tier",
-              registeredWorktree: { runId, worktreePath: "/tmp/wt-tier" },
+              registeredWorktree: { runId, worktreePath: ticketWorktreePath },
             }),
             prepareVerifierCheckout: ({ headSha }) => ({
               cwd: "/tmp/ver-tier",
@@ -3481,7 +3521,13 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             : {}),
         });
 
-        return { result, controlPlane, spawned: loopTransport.control.getSpawnedRequests() };
+        return {
+          result,
+          controlPlane,
+          spawned: loopTransport.control.getSpawnedRequests(),
+          seenPrompts: loopTransport.seenPrompts,
+          reclaimPortCalls,
+        };
       }
 
       // 1. activeTiers routes Implementer directly to secondary tier (claude-sonnet-4-6)
@@ -3599,6 +3645,99 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       assert.equal(fallbackFailed.result.status, "circuit_breaker");
       if (fallbackFailed.result.status === "circuit_breaker") {
         assert.equal(fallbackFailed.result.code, "secondary_dispatch_failed");
+      }
+
+      // 6. hard_takeover via runSingleTicketLoop forwards primaryFailure.handle & priorReclaim
+      //    (reusing ok priorReclaim without double-reclaim, and falling back to worktree isolation when priorReclaim.ok is false)
+      const hardRepo = createTempGitRepo();
+      try {
+        const oldWtDir = join(hardRepo.rootDir, "wt-loop-old");
+        const freshWtDir = join(hardRepo.rootDir, "wt-loop-fresh");
+        hardRepo.createWorktree(oldWtDir, "ticket/t-tier-old", hardRepo.defaultBranch);
+        hardRepo.createWorktree(freshWtDir, "ticket/t-tier-fresh", hardRepo.defaultBranch);
+        writeFileSync(join(oldWtDir, "dirty.txt"), "uncommitted\n", "utf8");
+
+        const priorOkScenario = await runTierScenario("run-tier-hard-prior-ok", {
+          failPrimaryImplementer: true,
+          worktreePath: oldWtDir,
+          tierFallback: {
+            buildMode: (trigger) => {
+              assert.ok(trigger.failure.handle?.paneId);
+              assert.equal(trigger.failure.reclaim?.ok, true);
+              return {
+                track: "hard_takeover",
+                exhaustionReason: trigger.failure.reason,
+                isolateAndAllocateWorktree: () => {
+                  throw new Error("should not run worktree fallback when priorReclaim succeeded");
+                },
+              };
+            },
+          },
+        });
+        assert.equal(priorOkScenario.result.status, "merged");
+        assert.equal(priorOkScenario.reclaimPortCalls, 0);
+        const priorOkSecSpawn = priorOkScenario.spawned.find(
+          (s) => s.role === "Implementer" && s.cli === "claude",
+        );
+        assert.equal(priorOkSecSpawn?.cwd, oldWtDir);
+        const priorOkPrompt = priorOkScenario.seenPrompts.find(
+          (p) => p.role === "Implementer" && p.body.includes("mode=hard_takeover"),
+        );
+        assert.ok(priorOkPrompt?.body.includes("dirty.txt"));
+
+        const priorFailScenario = await runTierScenario("run-tier-hard-prior-fail", {
+          failPrimaryImplementer: true,
+          failPrimaryImplementerReclaim: true,
+          worktreePath: oldWtDir,
+          tierFallback: {
+            buildMode: (trigger) => {
+              assert.ok(trigger.failure.handle?.paneId);
+              assert.equal(trigger.failure.reclaim?.ok, false);
+              return {
+                track: "hard_takeover",
+                exhaustionReason: trigger.failure.reason,
+                isolateAndAllocateWorktree: ({ oldWorkspaceDir }) => {
+                  assert.equal(oldWorkspaceDir, oldWtDir);
+                  return { ok: true, newWorkspaceDir: freshWtDir };
+                },
+              };
+            },
+          },
+        });
+        assert.equal(priorFailScenario.result.status, "merged");
+        assert.equal(priorFailScenario.reclaimPortCalls, 0);
+        const priorFailSecSpawn = priorFailScenario.spawned.find(
+          (s) => s.role === "Implementer" && s.cli === "claude",
+        );
+        assert.equal(priorFailSecSpawn?.cwd, freshWtDir);
+        const priorFailPrompt = priorFailScenario.seenPrompts.find(
+          (p) => p.role === "Implementer" && p.body.includes("mode=hard_takeover"),
+        );
+        assert.ok(priorFailPrompt?.body.includes("isolated_workspace_dir"));
+
+        const spawnFailedScenario = await runTierScenario("run-tier-hard-spawn-fail", {
+          failPrimaryImplementerSpawn: true,
+          worktreePath: oldWtDir,
+          tierFallback: {
+            shouldFallback: (trigger) => trigger.role === "Implementer",
+            buildMode: (trigger) => {
+              assert.equal(trigger.failure.handle, undefined);
+              assert.equal(trigger.failure.reclaim, undefined);
+              return {
+                track: "hard_takeover",
+                exhaustionReason: trigger.failure.reason,
+                isolateAndAllocateWorktree: () => ({
+                  ok: true,
+                  newWorkspaceDir: freshWtDir,
+                }),
+              };
+            },
+          },
+        });
+        assert.equal(spawnFailedScenario.result.status, "merged");
+        assert.equal(spawnFailedScenario.reclaimPortCalls, 1);
+      } finally {
+        hardRepo.cleanup();
       }
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });

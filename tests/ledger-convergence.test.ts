@@ -10,9 +10,6 @@ import {
 } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs } from "../src/state/paths.ts";
 import {
-  optionalRedactedField,
-  optionalRedactedObject,
-  redactNullableText,
   redactSensitiveText,
   redactStringList,
 } from "../src/ledger/redaction.ts";
@@ -329,7 +326,7 @@ describe("Deterministic redaction filter", () => {
     assert.equal(redactSensitiveText(redacted), redacted);
   });
 
-  it("redacts string lists, nullable text, and optional fields cleanly with non-mutation", () => {
+  it("redacts string lists cleanly with non-mutation", () => {
     const rawList = [
       "Checking /Users/alice/repo/file.ts",
       "GITHUB_TOKEN=ghp_1234567890abcdef",
@@ -347,29 +344,6 @@ describe("Deterministic redaction filter", () => {
     ]);
     assert.deepEqual(redactStringList([]), []);
     assert.deepEqual(redactStringList(redactedList), redactedList);
-
-    assert.equal(redactNullableText(null), null);
-    assert.equal(
-      redactNullableText("token ghp_1234567890abcdef at /Users/alice/app"),
-      "token [REDACTED:TOKEN] at [REDACTED:PATH]",
-    );
-    assert.deepEqual(optionalRedactedField("ticketId", undefined), {});
-    assert.deepEqual(
-      optionalRedactedField("ticketId", "T-1 /Users/alice/work"),
-      { ticketId: "T-1 [REDACTED:PATH]" },
-    );
-    assert.deepEqual(
-      optionalRedactedObject("nested", undefined, (item: { readonly v: string }) => item),
-      {},
-    );
-    assert.deepEqual(
-      optionalRedactedObject(
-        "nested",
-        { v: "GH_TOKEN=ghp_1234567890abcdef" },
-        (item) => ({ v: redactSensitiveText(item.v) }),
-      ),
-      { nested: { v: "GH_TOKEN=[REDACTED:ENV]" } },
-    );
   });
 
   it("blocks prefix-spoofing redaction bypasses and skips redaction only for exact canonical tokens", () => {

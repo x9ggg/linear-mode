@@ -1253,6 +1253,23 @@ function buildUnrecoveredDispatchFailure(
   return { ok: false, code: result.status, reason: result.reason };
 }
 
+function extractOrphanedWriterMeta(
+  failure: Extract<DispatchSubagentResult, { readonly ok: false }>,
+) {
+  const { handle, spawnSpec, reclaim } = failure;
+  if (handle === undefined) {
+    return {
+      fullName: spawnSpec.fullName,
+      ...(reclaim !== undefined ? { priorReclaim: reclaim } : {}),
+    };
+  }
+  return {
+    fullName: handle.fullName,
+    ...(isNonEmptyString(handle.paneId) ? { paneId: handle.paneId } : {}),
+    ...(reclaim !== undefined ? { priorReclaim: reclaim } : {}),
+  };
+}
+
 async function attemptSubagentTierFallback(
   ctx: LoopContext,
   params: DispatchManagedRoleParams,
@@ -1303,6 +1320,7 @@ async function attemptSubagentTierFallback(
     workspaceDir: params.cwd,
     baseRef: ctx.targetBaseBranch,
     creatorPaneId: ctx.options.creatorPaneId,
+    orphanedWriter: extractOrphanedWriterMeta(primaryFailure),
     baseEnv: ctx.options.baseEnv,
     timeouts: ctx.options.timeouts,
     transport,

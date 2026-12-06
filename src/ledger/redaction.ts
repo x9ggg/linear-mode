@@ -1,3 +1,5 @@
+import { isPlainRecord } from "../domain/guards.ts";
+
 const CANONICAL_REDACTED_TOKEN_PATTERN = /^\[REDACTED:[A-Z_]+\]$/;
 
 const SECRET_ENV_ASSIGNMENT_PATTERN =
@@ -46,29 +48,61 @@ export function redactStringList(
   return values.map((entry) => redactSensitiveText(entry));
 }
 
-export function redactNullableText(value: string | null): string | null {
-  return value !== null ? redactSensitiveText(value) : null;
+function redactArrayValue(
+  items: readonly unknown[],
+  seen: WeakSet<object>,
+): unknown {
+  if (seen.has(items)) {
+    return "[Circular]";
+  }
+  seen.add(items);
+  try {
+    return items.map((item) => redactJsonValueInternal(item, seen));
+  } finally {
+    seen.delete(items);
+  }
 }
 
-export function optionalRedactedField<K extends string>(
-  key: K,
-  value: string | undefined,
-): Partial<Record<K, string>> {
-  const result: Partial<Record<K, string>> = {};
-  if (value !== undefined) {
-    result[key] = redactSensitiveText(value);
+function redactRecordValue(
+  record: Record<string, unknown>,
+  seen: WeakSet<object>,
+): unknown {
+  if (seen.has(record)) {
+    return "[Circular]";
   }
-  return result;
+  seen.add(record);
+  try {
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(record)) {
+      if (entry === undefined || key === "__proto__") {
+        continue;
+      }
+      result[key] = redactJsonValueInternal(entry, seen);
+    }
+    return result;
+  } finally {
+    seen.delete(record);
+  }
 }
 
-export function optionalRedactedObject<K extends string, T>(
-  key: K,
-  value: T | undefined,
-  redact: (item: T) => T,
-): Partial<Record<K, T>> {
-  const result: Partial<Record<K, T>> = {};
-  if (value !== undefined) {
-    result[key] = redact(value);
+function redactJsonValueInternal(
+  value: unknown,
+  seen: WeakSet<object>,
+): unknown {
+  if (typeof value === "string") {
+    return redactSensitiveText(value);
   }
-  return result;
+  if (Array.isArray(value)) {
+    return redactArrayValue(value, seen);
+  }
+  if (isPlainRecord(value)) {
+    return redactRecordValue(value, seen);
+  }
+  return value;
+}
+
+export function redactJsonValue<T>(value: T): T;
+export function redactJsonValue(value: unknown): unknown;
+export function redactJsonValue(value: unknown): unknown {
+  return redactJsonValueInternal(value, new WeakSet<object>());
 }
