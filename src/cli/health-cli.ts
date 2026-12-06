@@ -264,7 +264,9 @@ function synthesizeHardHandoffFromRecord(
     nextSteps: optional.nextSteps,
     artifactPointers: optional.artifactPointers,
     writerIsolation: parseWriterIsolationField(rec.writerIsolation),
-    runGit: io.runGit,
+    ...(io.liveCommandRunner !== undefined
+      ? { runner: io.liveCommandRunner }
+      : {}),
     createdAt: optionalNonEmptyStringField(rec, "createdAt", "handoff"),
   });
 }

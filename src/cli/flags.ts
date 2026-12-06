@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { CliProbe } from "../adapters/cli-probe.ts";
-import type { LiveCommandRunner } from "../adapters/live-cli.ts";
+import type { LiveCommandRunner } from "../adapters/live/runner.ts";
 import type { MergeGateRemoteAdapter } from "../gate/merge-gate.ts";
 import {
   isNonEmptyString,
@@ -15,7 +15,6 @@ import type {
   PreflightSkillProbe,
   PreflightWorktreeParentProbe,
 } from "../preflight/probe.ts";
-import type { GitCommandRunner } from "../resilience/handoff.ts";
 import type { ModelTierLevel } from "../state/checkpoint.ts";
 
 export interface CliPreflightDeps {
@@ -36,7 +35,6 @@ export interface CliIo {
   readonly preflightDeps?: CliPreflightDeps;
   readonly liveCommandRunner?: LiveCommandRunner;
   readonly mergeGateRemote?: MergeGateRemoteAdapter;
-  readonly runGit?: GitCommandRunner;
   readonly readTextFile?: (filePath: string) => string;
   readonly sleep?: (ms: number) => Promise<void>;
 }

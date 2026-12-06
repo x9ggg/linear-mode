@@ -13,23 +13,33 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
-  createExecSmokeRunner,
   formatSmokeReportMarkdown,
   parseHerdrTabCreateIds,
   parseSmokeArgs,
   runSmokeVerification,
-  type SmokeCommandRunner,
 } from "../scripts/smoke-herdr-patmat.ts";
 import {
-  createGhBranchProtectionProbe,
-  createGhMergeGateRemoteAdapter,
-  createHerdrPatmatPreflightTransport,
+  type BranchProtectionQueryResult,
+  type MergeGateRemotePort,
+} from "../src/adapters/github.ts";
+import {
+  createGhRemoteAdapter,
+  isValidRepoSlug,
+} from "../src/adapters/live/gh-remote.ts";
+import { createHerdrPatmatPreflightTransport } from "../src/adapters/live/herdr-patmat-probe.ts";
+import {
   createSpawnLiveRunner,
-  GhBranchProtectionError,
+  DEFAULT_LIVE_COMMAND_TIMEOUT_MS,
+  gitLsRemoteHeads,
+  gitMergeBase,
+  gitRevParse,
+  gitStatusPorcelainZ,
   type LiveCommandOptions,
   type LiveCommandResult,
   type LiveCommandRunner,
-} from "../src/adapters/live-cli.ts";
+  runGitCommand,
+  summarizeCommandFailure,
+} from "../src/adapters/live/runner.ts";
 import { type CliIo, formatCliHelp, runCli } from "../src/cli.ts";
 import {
   buildDefaultConfigFromClis,
@@ -39,18 +49,22 @@ import {
 import { isPlainRecord } from "../src/domain/guards.ts";
 import {
   executeMergeGate,
-  type MergeGateRemoteAdapter,
   reconcileRemoteMerge,
 } from "../src/gate/merge-gate.ts";
 import { openReviewRound, recordSeatVerdict } from "../src/ledger/ledger.ts";
 import {
+  type CliProbeTransport,
   createEnvCredentialProbe,
   createFsWorktreeParentProbe,
   runPreflight,
 } from "../src/preflight/probe.ts";
 import { openRunControlPlane } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
-import { createFakeCliProbe, createTempGitRepo } from "./helpers/fakes.ts";
+import {
+  createFakeCliProbe,
+  createFakeGh,
+  createTempGitRepo,
+} from "./helpers/fakes.ts";
 
 const SHA_BASE = "1111111111111111111111111111111111111111";
 const SHA_HEAD = "2222222222222222222222222222222222222222";
@@ -380,9 +394,21 @@ function buildValidMergeGatePayload(runId: string, prNumber = 42) {
   };
 }
 
-describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)", () => {
-  it("runs spawnSync with bounded timeouts, env/cwd/stdin forwarding, exit errors, ENOENT, and ETIMEDOUT", () => {
+describe("Live stateless subprocess runner & adapters (runner.ts, gh-remote.ts, herdr-patmat-probe.ts)", () => {
+  it("runs spawnSync with bounded timeouts, rejects invalid timeouts, redacts failures, and forwards env/cwd/stdin", () => {
+    assert.equal(DEFAULT_LIVE_COMMAND_TIMEOUT_MS, 10_000);
+    for (const badTimeout of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(() => createSpawnLiveRunner(badTimeout), RangeError);
+    }
+
     const runner = createSpawnLiveRunner(5000);
+    for (const badOptTimeout of [0, -5, Number.NaN]) {
+      assert.throws(
+        () => runner(process.execPath, ["-e", ""], { timeoutMs: badOptTimeout }),
+        RangeError,
+      );
+    }
+
     const tempDir = createTempDir("linear-live-spawn-");
     try {
       const okRes = runner(
@@ -427,12 +453,115 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
       assert.equal(timeoutRes.ok, false);
       assert.equal(timeoutRes.timedOut, true);
       assert.equal(timeoutRes.errorCode, "ETIMEDOUT");
+
+      // Failure redaction & fallback messages
+      const redactedMsg = summarizeCommandFailure(
+        failCmd("fatal: auth ghp_secret1234567890abcdef123456 rejected"),
+      );
+      assert.equal(redactedMsg.includes("ghp_secret1234567890abcdef123456"), false);
+      assert.match(redactedMsg, /\[REDACTED/);
+      assert.equal(
+        summarizeCommandFailure(failCmd("   ", { timedOut: true })),
+        "command timed out",
+      );
+      assert.equal(
+        summarizeCommandFailure(failCmd("", { exitCode: 7 })),
+        "exited with code 7",
+      );
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
 
-  it("createGhBranchProtectionProbe inspects approvals, checks, merge queue, allow_squash_merge, 404 unprotected, and structured auth/command errors", async () => {
+  it("runner Git helpers (runGitCommand, gitLsRemoteHeads, gitStatusPorcelainZ, gitRevParse, gitMergeBase) work on real temp repos and handle errors/timeouts", () => {
+    const repo = createTempGitRepo({ defaultBranch: "main" });
+    try {
+      const initialSha = repo.headSha();
+      assert.ok(initialSha !== null);
+
+      const lsHeads = gitLsRemoteHeads(repo.workDir, "origin");
+      assert.equal(lsHeads.ok, true);
+      if (lsHeads.ok) {
+        assert.equal(lsHeads.refs.get("main"), initialSha);
+      }
+
+      const rawGit = runGitCommand(repo.workDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      assert.equal(rawGit.ok, true);
+      assert.equal(rawGit.stdout.trim(), "main");
+
+      const cleanStatus = gitStatusPorcelainZ(repo.workDir);
+      assert.equal(cleanStatus.ok, true);
+      if (cleanStatus.ok) {
+        assert.deepEqual(cleanStatus.entries, []);
+      }
+
+      mkdirSync(join(repo.workDir, "nested"), { recursive: true });
+      writeFileSync(join(repo.workDir, "nested", "café file.txt"), "hello", "utf8");
+      const allStatus = gitStatusPorcelainZ(repo.workDir, { untrackedMode: "all" });
+      assert.equal(allStatus.ok, true);
+      if (allStatus.ok) {
+        assert.ok(allStatus.entries.some((e) => e.includes("nested/café file.txt")));
+      }
+      const normalStatus = gitStatusPorcelainZ(repo.workDir, { untrackedMode: "normal" });
+      assert.equal(normalStatus.ok, true);
+      if (normalStatus.ok) {
+        assert.ok(normalStatus.entries.some((e) => e.includes("nested/")));
+      }
+
+      const secondSha = repo.commitFile("file2.txt", "v2\n", "feat: second commit");
+      const revHead = gitRevParse(repo.workDir, ["HEAD"]);
+      assert.deepEqual(revHead, { ok: true, value: secondSha });
+
+      const mergeBase = gitMergeBase(repo.workDir, initialSha, secondSha);
+      assert.deepEqual(mergeBase, { ok: true, value: initialSha });
+
+      const missingRef = gitRevParse(repo.workDir, ["nonexistent-ref-xyz"]);
+      assert.equal(missingRef.ok, false);
+      if (!missingRef.ok) {
+        assert.equal(missingRef.timedOut, false);
+        assert.ok(missingRef.error.length > 0);
+      }
+
+      const emptyOutRes = gitRevParse(repo.workDir, ["HEAD"], {
+        runner: () => okCmd("   \n"),
+      });
+      assert.deepEqual(emptyOutRes, {
+        ok: false,
+        error: "git command returned empty output",
+        timedOut: false,
+      });
+
+      const timedOutMergeBase = gitMergeBase(repo.workDir, initialSha, secondSha, {
+        runner: () => failCmd("", { timedOut: true }),
+      });
+      assert.deepEqual(timedOutMergeBase, {
+        ok: false,
+        error: "command timed out",
+        timedOut: true,
+      });
+
+      const failedStatus = gitStatusPorcelainZ(repo.workDir, {
+        runner: () => failCmd("fatal: ghp_token1234567890abcdef12345"),
+      });
+      assert.equal(failedStatus.ok, false);
+      if (!failedStatus.ok) {
+        assert.equal(failedStatus.timedOut, false);
+        assert.equal(
+          failedStatus.error.includes("ghp_token1234567890abcdef12345"),
+          false,
+        );
+      }
+
+      const failedLsRemote = gitLsRemoteHeads(repo.workDir, "origin", {
+        runner: () => failCmd("network down"),
+      });
+      assert.equal(failedLsRemote.ok, false);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("createGhRemoteAdapter.getBranchProtection returns canonical BranchProtectionQueryResult and maps cleanly in runPreflight", async () => {
     const calls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
     const runner: LiveCommandRunner = (cmd, args) => {
       calls.push({ cmd, args: [...args] });
@@ -457,6 +586,14 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
           JSON.stringify({
             allow_squash_merge: true,
             required_pull_request_reviews: { required_approving_review_count: 0 },
+          }),
+        );
+      }
+      if (endpoint === "repos/acme/bot-ok/branches/main/protection") {
+        return okCmd(
+          JSON.stringify({
+            allow_squash_merge: true,
+            required_pull_request_reviews: { required_approving_review_count: 1 },
           }),
         );
       }
@@ -511,141 +648,238 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
       return failCmd("", { exitCode: 1, timedOut: true });
     };
 
-    const protectedProbe = createGhBranchProtectionProbe("acme/app", runner, {
-      hasDedicatedApprovalBot: false,
-      timeoutMs: 3000,
-    });
-    const policy = await protectedProbe.getBranchProtection("", "release/v1");
-    assert.deepEqual(policy, {
-      requiredApprovals: 2,
-      allowSquashMerge: false,
-      requireMergeQueue: true,
-      requiredChecks: ["ci/build", "ci/test", "lint"],
-      hasDedicatedApprovalBot: false,
+    const protectedProbe = createGhRemoteAdapter(
+      { repoId: "acme/app", hasDedicatedApprovalBot: false, timeoutMs: 3000 },
+      runner,
+    );
+    const protectedRes = await protectedProbe.getBranchProtection("", "release/v1");
+    assert.deepEqual(protectedRes, {
+      status: "protected",
+      policy: {
+        requiredApprovals: 2,
+        allowSquashMerge: false,
+        requireMergeQueue: true,
+        requiredChecks: ["ci/build", "ci/test", "lint"],
+        hasDedicatedApprovalBot: false,
+      },
     });
 
     // Inline allow_squash_merge skips extra repo endpoint call
     const inlineCountBefore = calls.length;
-    const inlinePolicy = await createGhBranchProtectionProbe(
-      "acme/inline",
+    const inlineRes = await createGhRemoteAdapter(
+      { repoId: "acme/inline" },
       runner,
     ).getBranchProtection("acme/inline", "main");
-    assert.equal(inlinePolicy?.allowSquashMerge, true);
-    assert.equal(inlinePolicy?.requiredApprovals, 0);
+    assert.equal(inlineRes.status, "protected");
+    if (inlineRes.status === "protected") {
+      assert.equal(inlineRes.policy.allowSquashMerge, true);
+      assert.equal(inlineRes.policy.requiredApprovals, 0);
+    }
     assert.equal(calls.length - inlineCountBefore, 1);
 
     // Unprotected 404 STILL queries repos/<repo> to inspect allow_squash_merge
-    const unprotected = await createGhBranchProtectionProbe(
-      "acme/unprotected",
+    const unprotected = await createGhRemoteAdapter(
+      { repoId: "acme/unprotected" },
       runner,
     ).getBranchProtection("acme/unprotected", "main");
     assert.deepEqual(unprotected, {
-      requiredApprovals: 0,
-      allowSquashMerge: true,
+      status: "unprotected",
+      policy: {
+        requiredApprovals: 0,
+        allowSquashMerge: true,
+      },
     });
 
-    const unprotectedNoSquash = await createGhBranchProtectionProbe(
-      "acme/unprotected-nosquash",
+    const unprotectedNoSquash = await createGhRemoteAdapter(
+      { repoId: "acme/unprotected-nosquash", hasDedicatedApprovalBot: true },
       runner,
-      { hasDedicatedApprovalBot: true },
     ).getBranchProtection("acme/unprotected-nosquash", "main");
     assert.deepEqual(unprotectedNoSquash, {
-      requiredApprovals: 0,
-      allowSquashMerge: false,
-      hasDedicatedApprovalBot: true,
+      status: "unprotected",
+      policy: {
+        requiredApprovals: 0,
+        allowSquashMerge: false,
+        hasDedicatedApprovalBot: true,
+      },
     });
 
-    // Non-auth repo error, invalid JSON, and missing boolean allow_squash_merge MUST fail closed!
-    assert.throws(
-      () =>
-        createGhBranchProtectionProbe("acme/repo-500", runner).getBranchProtection(
-          "acme/repo-500",
-          "main",
-        ),
-      (err: unknown) =>
-        err instanceof GhBranchProtectionError &&
-        err.code === "command_failed" &&
-        err.finding.code === "remote_unreachable",
-    );
-    assert.throws(
-      () =>
-        createGhBranchProtectionProbe("acme/repo-bad-json", runner).getBranchProtection(
-          "acme/repo-bad-json",
-          "main",
-        ),
-      (err: unknown) =>
-        err instanceof GhBranchProtectionError &&
-        err.code === "invalid_response" &&
-        err.finding.code === "remote_unreachable",
-    );
-    assert.throws(
-      () =>
-        createGhBranchProtectionProbe("acme/repo-no-bool", runner).getBranchProtection(
-          "acme/repo-no-bool",
-          "main",
-        ),
-      (err: unknown) =>
-        err instanceof GhBranchProtectionError &&
-        err.code === "invalid_response" &&
-        err.finding.code === "remote_unreachable",
-    );
+    // Non-auth repo error, invalid JSON, and missing boolean allow_squash_merge fail closed cleanly
+    const repo500 = await createGhRemoteAdapter(
+      { repoId: "acme/repo-500" },
+      runner,
+    ).getBranchProtection("acme/repo-500", "main");
+    assert.equal(repo500.status, "command_failed");
 
-    // 401, 403, not-logged-in, and repo-endpoint 403 throw structured GhBranchProtectionError("auth_failed")
+    const repoBadJson = await createGhRemoteAdapter(
+      { repoId: "acme/repo-bad-json" },
+      runner,
+    ).getBranchProtection("acme/repo-bad-json", "main");
+    assert.equal(repoBadJson.status, "invalid_response");
+
+    const repoNoBool = await createGhRemoteAdapter(
+      { repoId: "acme/repo-no-bool" },
+      runner,
+    ).getBranchProtection("acme/repo-no-bool", "main");
+    assert.equal(repoNoBool.status, "invalid_response");
+
+    // 401, 403, not-logged-in, and repo-endpoint 403 return structured auth_failed
     for (const [slug, expectedStatus] of [
       ["acme/unauth", 401],
       ["acme/forbidden", 403],
       ["acme/notlogged", undefined],
       ["acme/repo-auth-fail", 403],
     ] as const) {
-      assert.throws(
-        () =>
-          createGhBranchProtectionProbe(slug, runner).getBranchProtection(
-            slug,
-            "main",
-          ),
-        (err: unknown) => {
-          if (!(err instanceof GhBranchProtectionError)) {
-            return false;
-          }
-          assert.equal(err.code, "auth_failed");
-          assert.equal(err.statusCode, expectedStatus);
-          assert.equal(err.finding.code, "missing_credential");
-          assert.equal(err.finding.severity, "blocking");
-          return true;
-        },
-      );
+      const authRes = await createGhRemoteAdapter(
+        { repoId: slug },
+        runner,
+      ).getBranchProtection(slug, "main");
+      assert.equal(authRes.status, "auth_failed");
+      if (authRes.status === "auth_failed") {
+        assert.equal(authRes.statusCode, expectedStatus);
+      }
     }
 
-    // Invalid JSON -> invalid_response; timeout -> command_failed; invalid repo slug -> invalid_repo_id
-    assert.throws(
-      () =>
-        createGhBranchProtectionProbe("acme/badjson", runner).getBranchProtection(
-          "acme/badjson",
-          "main",
+    // Invalid JSON -> invalid_response; timeout -> command_failed (timedOut); invalid repo slug -> command_failed
+    const badJsonRes = await createGhRemoteAdapter(
+      { repoId: "acme/badjson" },
+      runner,
+    ).getBranchProtection("acme/badjson", "main");
+    assert.equal(badJsonRes.status, "invalid_response");
+
+    const timeoutRes = await createGhRemoteAdapter(
+      { repoId: "acme/timeout" },
+      runner,
+    ).getBranchProtection("acme/timeout", "main");
+    assert.equal(timeoutRes.status, "command_failed");
+    if (timeoutRes.status === "command_failed") {
+      assert.equal(timeoutRes.timedOut, true);
+    }
+
+    assert.equal(isValidRepoSlug("bad..repo/x"), false);
+    assert.equal(isValidRepoSlug("acme/app"), true);
+    const invalidSlugCallsBefore = calls.length;
+    const invalidSlugRes = await createGhRemoteAdapter(
+      {},
+      runner,
+    ).getBranchProtection("bad..repo/x", "main");
+    assert.equal(invalidSlugRes.status, "command_failed");
+    assert.equal(calls.length, invalidSlugCallsBefore);
+
+    // Behavioral mapping through runPreflight for all BranchProtectionQueryResult outcomes
+    const worktreeDir = createTempDir("linear-bp-preflight-");
+    try {
+      const cfg = buildDefaultConfigFromClis([
+        {
+          cli: "codex",
+          path: "/usr/bin/codex",
+          vendor: "openai",
+          defaultModel: "gpt-5.4",
+        },
+      ]);
+      const replyTokens = new Map<string, string>();
+      const cliTransport: CliProbeTransport = {
+        spawnProbe: (req) => ({
+          ok: true,
+          handle: {
+            probeId: req.probeId,
+            agentId: "a-1",
+            paneId: "p-1",
+            fullName: "probe-1",
+          },
+        }),
+        sendProbePing: (handle, token) => {
+          replyTokens.set(handle.probeId, token);
+        },
+        waitForAck: () => ({ state: "idle", timedOut: false, acked: true }),
+        waitForReply: (handle) => ({
+          state: "done",
+          timedOut: false,
+          reply: replyTokens.get(handle.probeId) ?? "",
+        }),
+        cleanupProbe: () => {},
+      };
+      const basePreflightParams = {
+        baseBranch: "main",
+        config: cfg,
+        worktreeParentDir: worktreeDir,
+        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 500 },
+        repoProbe: {
+          inspectRemote: () => ({
+            ok: true as const,
+            isEmpty: false,
+            branches: ["main"],
+            baseBranchSha: SHA_BASE,
+          }),
+        },
+        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
+        skillProbe: { check: () => ({ found: true, version: "1.0" }) },
+        worktreeParentProbe: createFsWorktreeParentProbe([worktreeDir]),
+        cliTransport,
+      };
+
+      const authReport = await runPreflight({
+        ...basePreflightParams,
+        repoId: "acme/unauth",
+        branchProtectionProbe: createGhRemoteAdapter({ repoId: "acme/unauth" }, runner),
+      });
+      assert.equal(authReport.status, "blocked");
+      assert.ok(authReport.findings.some((f) => f.code === "missing_credential"));
+
+      const unreachableReport = await runPreflight({
+        ...basePreflightParams,
+        repoId: "acme/timeout",
+        branchProtectionProbe: createGhRemoteAdapter({ repoId: "acme/timeout" }, runner),
+      });
+      assert.equal(unreachableReport.status, "blocked");
+      assert.ok(unreachableReport.findings.some((f) => f.code === "remote_unreachable"));
+
+      const invalidRespReport = await runPreflight({
+        ...basePreflightParams,
+        repoId: "acme/badjson",
+        branchProtectionProbe: createGhRemoteAdapter({ repoId: "acme/badjson" }, runner),
+      });
+      assert.equal(invalidRespReport.status, "blocked");
+      assert.ok(invalidRespReport.findings.some((f) => f.code === "remote_unreachable"));
+
+      const noSquashReport = await runPreflight({
+        ...basePreflightParams,
+        repoId: "acme/unprotected-nosquash",
+        branchProtectionProbe: createGhRemoteAdapter(
+          { repoId: "acme/unprotected-nosquash" },
+          runner,
         ),
-      (err: unknown) =>
-        err instanceof GhBranchProtectionError && err.code === "invalid_response",
-    );
-    assert.throws(
-      () =>
-        createGhBranchProtectionProbe("acme/timeout", runner).getBranchProtection(
-          "acme/timeout",
-          "main",
+      });
+      assert.equal(noSquashReport.status, "degraded");
+      assert.ok(
+        noSquashReport.findings.some(
+          (f) => f.code === "branch_protection_squash_disabled",
         ),
-      (err: unknown) =>
-        err instanceof GhBranchProtectionError &&
-        err.code === "command_failed" &&
-        err.finding.code === "remote_unreachable",
-    );
-    assert.throws(
-      () =>
-        createGhBranchProtectionProbe("bad..repo/x", runner).getBranchProtection(
-          "bad..repo/x",
-          "main",
+      );
+
+      const approvalReport = await runPreflight({
+        ...basePreflightParams,
+        repoId: "acme/bot-ok",
+        branchProtectionProbe: createGhRemoteAdapter({ repoId: "acme/bot-ok" }, runner),
+      });
+      assert.equal(approvalReport.status, "degraded");
+      assert.ok(
+        approvalReport.findings.some(
+          (f) => f.code === "branch_protection_requires_external_approval",
         ),
-      (err: unknown) =>
-        err instanceof GhBranchProtectionError && err.code === "invalid_repo_id",
-    );
+      );
+
+      const botReadyReport = await runPreflight({
+        ...basePreflightParams,
+        repoId: "acme/bot-ok",
+        branchProtectionProbe: createGhRemoteAdapter(
+          { repoId: "acme/bot-ok", hasDedicatedApprovalBot: true },
+          runner,
+        ),
+      });
+      assert.equal(botReadyReport.status, "ready");
+    } finally {
+      rmSync(worktreeDir, { recursive: true, force: true });
+    }
   });
 
   it("createHerdrPatmatPreflightTransport performs spawn -> ask -> ACK -> reply -> cleanup and handles failures, trust prompts, and timeouts", async () => {
@@ -731,7 +965,12 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
             baseBranchSha: SHA_BASE,
           }),
         },
-        branchProtectionProbe: { getBranchProtection: () => undefined },
+        branchProtectionProbe: {
+          getBranchProtection: () => ({
+            status: "unprotected",
+            policy: { requiredApprovals: 0, allowSquashMerge: true },
+          }),
+        },
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
         skillProbe: { check: () => ({ found: true, version: "1.0" }) },
         worktreeParentProbe: createFsWorktreeParentProbe([worktreeDir]),
@@ -1027,7 +1266,12 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
             baseBranchSha: SHA_BASE,
           }),
         },
-        branchProtectionProbe: { getBranchProtection: () => undefined },
+        branchProtectionProbe: {
+          getBranchProtection: () => ({
+            status: "unprotected",
+            policy: { requiredApprovals: 0, allowSquashMerge: true },
+          }),
+        },
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
         skillProbe: { check: () => ({ found: true, version: "1.0" }) },
         worktreeParentProbe: createFsWorktreeParentProbe([wtDir2]),
@@ -1066,7 +1310,12 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
             baseBranchSha: SHA_BASE,
           }),
         },
-        branchProtectionProbe: { getBranchProtection: () => undefined },
+        branchProtectionProbe: {
+          getBranchProtection: () => ({
+            status: "unprotected",
+            policy: { requiredApprovals: 0, allowSquashMerge: true },
+          }),
+        },
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
         skillProbe: { check: () => ({ found: true, version: "1.0" }) },
         worktreeParentProbe: createFsWorktreeParentProbe([wtDir2]),
@@ -2019,7 +2268,7 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.deepEqual(largeTimeoutCalls, [{ timeoutMs: 3_000 }]);
   });
 
-  it("createGhMergeGateRemoteAdapter uses valid gh pr view --json fields, GraphQL mergeQueueEntry lookup, and MERGED/QUEUED/DEQUEUED/CLOSED/OPEN reconciliation", async () => {
+  it("createGhRemoteAdapter uses valid gh pr view --json fields, GraphQL mergeQueueEntry lookup, and MERGED/QUEUED/DEQUEUED/CLOSED/OPEN reconciliation", async () => {
     let prMerged = false;
     let mergeBehavior: "merged" | "queued_stdout" | "queued_status" | "fail" | "no_sha" =
       "merged";
@@ -2166,9 +2415,10 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
       return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
     };
 
-    const adapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
-      trustedCheckSources: ["github-actions"],
-    });
+    const adapter = createGhRemoteAdapter(
+      { repoDir: "/tmp/repo", trustedCheckSources: ["github-actions"] },
+      runner,
+    );
 
     // getPullRequest parses checks, trusted sources, and branchProtection external approval ceiling
     const snapshot = await adapter.getPullRequest(42);
@@ -2185,7 +2435,7 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.equal(snapshot.checks[1]?.trustedSource, false);
     assert.equal(snapshot.checks[2]?.conclusion, "failure");
     assert.equal(snapshot.checks[2]?.trustedSource, false);
-    assert.equal(snapshot.branchProtection?.requiredApprovingReviewCount, 1);
+    assert.equal(snapshot.branchProtection?.requiredApprovals, 1);
 
     // 404 -> undefined; errors -> throw
     assert.equal(await adapter.getPullRequest(404), undefined);
@@ -2359,35 +2609,51 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     assert.equal((await adapter.getMergeStatus(42))?.state, "OPEN");
 
     // Injected branchProtectionProbe with dedicated bot & omitted trustedCheckSources fails closed (all checks untrusted!)
-    const botAdapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
-      repoId: "acme/repo",
-      hasDedicatedApproverBot: true,
-      branchProtectionProbe: {
-        getBranchProtection: () => ({
-          requiredApprovals: 1,
-          allowSquashMerge: true,
-        }),
+    const botAdapter = createGhRemoteAdapter(
+      {
+        repoDir: "/tmp/repo",
+        repoId: "acme/repo",
+        hasDedicatedApprovalBot: true,
+        branchProtectionProbe: {
+          getBranchProtection: (): BranchProtectionQueryResult => ({
+            status: "protected",
+            policy: {
+              requiredApprovals: 1,
+              allowSquashMerge: true,
+            },
+          }),
+        },
       },
-    });
+      runner,
+    );
     statusOverride = undefined;
     mergeBehavior = "merged";
     const botSnap = await botAdapter.getPullRequest(42);
     if (botSnap === undefined) {
       throw new Error("Expected PullRequestSnapshot for botAdapter PR #42");
     }
-    assert.equal(botSnap.branchProtection?.hasDedicatedApproverBot, true);
+    assert.equal(botSnap.branchProtection?.hasDedicatedApprovalBot, true);
     assert.ok(botSnap.checks.length > 0);
     assert.ok(botSnap.checks.every((check) => check.trustedSource === false));
 
-    // Injected branchProtectionProbe returning undefined -> branchProtection omitted; PR without url/repoId skips probe
-    const undefProbeAdapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
-      repoId: "acme/repo",
-      branchProtectionProbe: {
-        getBranchProtection: () => undefined,
+    // Injected branchProtectionProbe returning failure fails closed; PR without url/repoId skips probe
+    const failingProbeAdapter = createGhRemoteAdapter(
+      {
+        repoDir: "/tmp/repo",
+        repoId: "acme/repo",
+        branchProtectionProbe: {
+          getBranchProtection: (): BranchProtectionQueryResult => ({
+            status: "command_failed",
+            message: "branch protection probe unavailable",
+          }),
+        },
       },
-    });
-    const undefBpSnap = await undefProbeAdapter.getPullRequest(42);
-    assert.equal(undefBpSnap?.branchProtection, undefined);
+      runner,
+    );
+    await assert.rejects(
+      async () => await failingProbeAdapter.getPullRequest(42),
+      /branch protection probe unavailable/,
+    );
 
     statusOverride = {
       number: 42,
@@ -2399,24 +2665,31 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
       mergeable: true,
       statusCheckRollup: [],
     };
-    const noRepoBpSnap = await createGhMergeGateRemoteAdapter(
-      "/tmp/repo",
+    const noRepoBpSnap = await createGhRemoteAdapter(
+      { repoDir: "/tmp/repo" },
       runner,
     ).getPullRequest(42);
     assert.equal(noRepoBpSnap?.branchProtection, undefined);
     statusOverride = undefined;
 
     // Empty trustedCheckSources also fails closed and causes executeMergeGate to reject with ci_untrusted_source
-    const emptyTrustAdapter = createGhMergeGateRemoteAdapter("/tmp/repo", runner, {
-      repoId: "acme/repo",
-      trustedCheckSources: [],
-      branchProtectionProbe: {
-        getBranchProtection: () => ({
-          requiredApprovals: 0,
-          allowSquashMerge: true,
-        }),
+    const emptyTrustAdapter = createGhRemoteAdapter(
+      {
+        repoDir: "/tmp/repo",
+        repoId: "acme/repo",
+        trustedCheckSources: [],
+        branchProtectionProbe: {
+          getBranchProtection: (): BranchProtectionQueryResult => ({
+            status: "unprotected",
+            policy: {
+              requiredApprovals: 0,
+              allowSquashMerge: true,
+            },
+          }),
+        },
       },
-    });
+      runner,
+    );
     const trustStateRoot = createTempDir("linear-gh-untrusted-");
     try {
       const { controlPlane } = seedPassingRunLedger({
@@ -3035,7 +3308,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.equal(evalRes.exitCode, 0);
       assert.equal(remoteTouched, false);
 
-      // 2. --execute via default createGhMergeGateRemoteAdapter (driven by liveCommandRunner)
+      // 2. --execute via default createGhRemoteAdapter (driven by liveCommandRunner)
       let mergedFlag = false;
       const ghRunner: LiveCommandRunner = (cmd, args) => {
         if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
@@ -3240,7 +3513,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         JSON.stringify(buildValidMergeGatePayload("run-mg-queued", 43)),
         "utf8",
       );
-      const queuedRemote: MergeGateRemoteAdapter = {
+      const queuedRemote: MergeGateRemotePort = {
         getPullRequest: () => ({
           prNumber: 43,
           headBranch: "feat/t-1",
@@ -3287,7 +3560,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
 
       // 3b. Invalid numeric flags (--max-polls / --poll-interval-ms) fail at CLI boundary before executing merge
       let mergeCalledOnBadFlag = false;
-      const badFlagRemote: MergeGateRemoteAdapter = {
+      const badFlagRemote: MergeGateRemotePort = {
         getPullRequest: () => undefined,
         mergePullRequest: () => {
           mergeCalledOnBadFlag = true;
@@ -3319,7 +3592,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.equal(mergeCalledOnBadFlag, false);
 
       // 4. --execute on existing pending intent reconciles pr_not_found -> exitCode 1
-      const missingRemote: MergeGateRemoteAdapter = {
+      const missingRemote: MergeGateRemotePort = {
         getPullRequest: () => undefined,
         mergePullRequest: () => ({ ok: false, error: "unused" }),
         getMergeStatus: () => undefined,
@@ -4207,7 +4480,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           getStringField(fileRemoteEntries[0], "summary").includes("[REDACTED:"),
       );
 
-      // 2b. --fetch-remote-pr fetches live PR status via createGhMergeGateRemoteAdapter (and combines with file evidence)
+      // 2b. --fetch-remote-pr fetches live PR status via createGhRemoteAdapter (and combines with file evidence)
       let failGhRetro = false;
       const retroGhRunner: LiveCommandRunner = (cmd, args) => {
         if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
@@ -4376,7 +4649,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
 });
 
 describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (scripts/smoke-herdr-patmat.ts)", () => {
-  it("parses smoke CLI flags, Herdr tab/pane JSON shapes, and runs createExecSmokeRunner cleanly", () => {
+  it("parses smoke CLI flags, Herdr tab/pane JSON shapes, and runs createSpawnLiveRunner cleanly", () => {
     assert.deepEqual(parseSmokeArgs([]), {
       liveNotify: true,
       requireLiveHerdr: true,
@@ -4418,7 +4691,7 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
     );
     assert.deepEqual(parseHerdrTabCreateIds("not-json"), {});
 
-    const execRunner = createExecSmokeRunner();
+    const execRunner = createSpawnLiveRunner();
     const okExec = execRunner(process.execPath, [
       "-e",
       "process.stdout.write('smoke-runner-ok')",
@@ -4432,11 +4705,12 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
   });
 
   it("exercises all 5 real node bin/linear-mode.ts subcommands in runSmokeVerification and reports live vs controlled boundaries", async () => {
-    const offlineRunner: SmokeCommandRunner = () => ({
+    const offlineRunner: LiveCommandRunner = () => ({
       ok: false,
       exitCode: 1,
       stdout: "",
       stderr: "offline",
+      timedOut: false,
     });
     const report = await runSmokeVerification({
       runner: offlineRunner,
@@ -4462,15 +4736,15 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
 
     // Failing / invalid-JSON cliRunner surfaces cleanly in cli_subcommands stage
     let callIdx = 0;
-    const brokenCliRunner: SmokeCommandRunner = () => {
+    const brokenCliRunner: LiveCommandRunner = () => {
       callIdx += 1;
       if (callIdx === 1) {
-        return { ok: false, exitCode: 1, stdout: "", stderr: "cli failed" };
+        return { ok: false, exitCode: 1, stdout: "", stderr: "cli failed", timedOut: false };
       }
       if (callIdx === 2) {
-        return { ok: true, exitCode: 0, stdout: "not-json", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "not-json", stderr: "", timedOut: false };
       }
-      return { ok: true, exitCode: 0, stdout: "{}", stderr: "" };
+      return { ok: true, exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
     };
     const failedCliReport = await runSmokeVerification({
       runner: offlineRunner,
@@ -4492,12 +4766,12 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       liveNotify: false,
       runner: (cmd, args) => {
         if (cmd === "herdr" && (args[0] === "--version" || args[0] === "status")) {
-          return { ok: true, exitCode: 0, stdout: "herdr 1.0.0\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "herdr 1.0.0\n", stderr: "", timedOut: false };
         }
         if (cmd === "patmat" && args[0] === "who") {
-          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "", timedOut: false };
         }
-        return { ok: false, exitCode: 1, stdout: "", stderr: "tab create failed" };
+        return { ok: false, exitCode: 1, stdout: "", stderr: "tab create failed", timedOut: false };
       },
     });
     assert.equal(failedTabCreateReport.ok, false);
@@ -4801,7 +5075,7 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       }
       return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
     };
-    const remote = createGhMergeGateRemoteAdapter("/tmp/repo", runner);
+    const remote = createGhRemoteAdapter({ repoDir: "/tmp/repo" }, runner);
     const rec = await reconcileRemoteMerge({
       runId: "run-rec-1",
       ticketId: "T-1",
@@ -4815,5 +5089,566 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       assert.equal(rec.landedSha, SHA_MERGED);
       assert.equal(rec.polls, 2);
     }
+  });
+
+  it("createGhRemoteAdapter implements createPullRequest, updatePullRequestHead, commentPullRequest, closePullRequest, and maintains parity with createFakeGh().remote", async () => {
+    interface SimPr {
+      readonly number: number;
+      title: string;
+      body: string;
+      headBranch: string;
+      headSha: string;
+      baseBranch: string;
+      baseSha: string;
+      state: "OPEN" | "QUEUED" | "MERGED" | "CLOSED";
+      mergeable: boolean;
+      mergeCommitSha?: string;
+      comments: string[];
+    }
+    const simPrs = new Map<number, SimPr>();
+    let nextSimPr = 1;
+    let simMode:
+      | "normal"
+      | "create_fail"
+      | "create_bad_out"
+      | "create_json_out"
+      | "edit_fail"
+      | "view_mismatch"
+      | "view_bad_json"
+      | "comment_fail"
+      | "close_fail" = "normal";
+    const recordedCalls: {
+      readonly args: readonly string[];
+      readonly input?: string;
+    }[] = [];
+
+    const simRunner: LiveCommandRunner = (cmd, args, opts) => {
+      assert.equal(cmd, "gh");
+      recordedCalls.push({
+        args: [...args],
+        ...(opts?.input !== undefined ? { input: opts.input } : {}),
+      });
+      if (args[0] === "pr" && args[1] === "create") {
+        if (simMode === "create_fail") {
+          return failCmd("ghp_create_secret_1234567890abcd forbidden");
+        }
+        if (simMode === "create_bad_out") {
+          return okCmd("created without url");
+        }
+        const num = nextSimPr++;
+        const title = args[args.indexOf("--title") + 1] ?? "";
+        const headBranch = args[args.indexOf("--head") + 1] ?? "";
+        const baseBranch = args[args.indexOf("--base") + 1] ?? "";
+        const body = opts?.input ?? "";
+        const url = `https://github.com/acme/repo/pull/${num}`;
+        simPrs.set(num, {
+          number: num,
+          title,
+          body,
+          headBranch,
+          headSha: SHA_HEAD,
+          baseBranch,
+          baseSha: SHA_BASE,
+          state: "OPEN",
+          mergeable: true,
+          comments: [],
+        });
+        if (simMode === "create_json_out") {
+          return okCmd(JSON.stringify({ number: num, url }));
+        }
+        return okCmd(`${url}\n`);
+      }
+      if (args[0] === "pr" && args[1] === "edit") {
+        if (simMode === "edit_fail") {
+          return failCmd("edit rejected");
+        }
+        const prNum = Number(args[2]);
+        const pr = simPrs.get(prNum);
+        if (!pr) {
+          return failCmd("not found");
+        }
+        const titleIdx = args.indexOf("--title");
+        if (titleIdx >= 0 && args[titleIdx + 1] !== undefined) {
+          pr.title = args[titleIdx + 1] ?? pr.title;
+        }
+        const baseIdx = args.indexOf("--base");
+        if (baseIdx >= 0 && args[baseIdx + 1] !== undefined) {
+          pr.baseBranch = args[baseIdx + 1] ?? pr.baseBranch;
+        }
+        if (args.includes("--body-file") && opts?.input !== undefined) {
+          pr.body = opts.input;
+        }
+        return okCmd("edited\n");
+      }
+      if (args[0] === "pr" && args[1] === "view") {
+        const prNum = Number(args[2]);
+        const pr = simPrs.get(prNum);
+        if (!pr) {
+          return failCmd("Could not resolve to a PullRequest");
+        }
+        if (simMode === "view_bad_json") {
+          return okCmd("{bad");
+        }
+        if (simMode === "view_mismatch") {
+          return okCmd(
+            JSON.stringify({
+              headRefName: pr.headBranch,
+              headRefOid: "0000000000000000000000000000000000000000",
+            }),
+          );
+        }
+        return okCmd(
+          JSON.stringify({
+            number: pr.number,
+            url: `https://github.com/acme/repo/pull/${pr.number}`,
+            headRefName: pr.headBranch,
+            headRefOid: pr.headSha,
+            baseRefName: pr.baseBranch,
+            baseRefOid: pr.baseSha,
+            state: pr.state,
+            mergeable: pr.mergeable ? "MERGEABLE" : "CONFLICTING",
+            mergeCommit:
+              pr.mergeCommitSha !== undefined ? { oid: pr.mergeCommitSha } : null,
+            statusCheckRollup: [
+              {
+                name: "ci/test",
+                conclusion: "SUCCESS",
+                app: { slug: "github-actions" },
+              },
+            ],
+          }),
+        );
+      }
+      if (args[0] === "pr" && args[1] === "comment") {
+        if (simMode === "comment_fail") {
+          return failCmd("comment denied");
+        }
+        const prNum = Number(args[2]);
+        const pr = simPrs.get(prNum);
+        if (!pr) {
+          return failCmd("not found");
+        }
+        pr.comments.push(opts?.input ?? "");
+        return okCmd("commented\n");
+      }
+      if (args[0] === "pr" && args[1] === "close") {
+        if (simMode === "close_fail") {
+          return failCmd("close denied");
+        }
+        const prNum = Number(args[2]);
+        const pr = simPrs.get(prNum);
+        if (!pr) {
+          return failCmd("not found");
+        }
+        const commentIdx = args.indexOf("--comment");
+        if (commentIdx >= 0 && args[commentIdx + 1] !== undefined) {
+          pr.comments.push(args[commentIdx + 1] ?? "");
+        }
+        pr.state = "CLOSED";
+        return okCmd("closed\n");
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        const prNum = Number(args[2]);
+        const pr = simPrs.get(prNum);
+        if (!pr) {
+          return failCmd("not found");
+        }
+        pr.state = "MERGED";
+        pr.mergeCommitSha = SHA_MERGED;
+        return okCmd("merged\n");
+      }
+      if (args[0] === "api" && args[1] === "graphql") {
+        return okCmd(
+          JSON.stringify({
+            data: { repository: { pullRequest: { mergeQueueEntry: null } } },
+          }),
+        );
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/repo/branches/main/protection") {
+        return okCmd(
+          JSON.stringify({
+            allow_squash_merge: true,
+            required_pull_request_reviews: { required_approving_review_count: 1 },
+          }),
+        );
+      }
+      return failCmd(`unexpected ${args.join(" ")}`);
+    };
+
+    const liveAdapter = createGhRemoteAdapter(
+      {
+        repoDir: "/tmp/repo",
+        repoId: "acme/repo",
+        trustedCheckSources: ["github-actions"],
+        hasDedicatedApprovalBot: true,
+      },
+      simRunner,
+    );
+    const fakeGh = createFakeGh({
+      defaultChecks: [
+        {
+          name: "ci/test",
+          conclusion: "success",
+          source: "github-actions",
+        },
+      ],
+      trustedCheckSources: ["github-actions"],
+      hasDedicatedApprovalBot: true,
+    });
+    fakeGh.setBranchProtection("main", {
+      requiredApprovals: 1,
+      allowSquashMerge: true,
+      requireMergeQueue: false,
+      requiredChecks: [],
+    });
+
+    // 1. Parity across createPullRequest -> getPullRequest -> commentPullRequest -> updatePullRequestHead -> mergePullRequest -> closePullRequest
+    const createInput = {
+      ticketId: "T-17",
+      title: "feat: unify gh remote",
+      body: "Summary",
+      headBranch: "feat/t-17",
+      headSha: SHA_HEAD,
+      baseBranch: "main",
+      baseSha: SHA_BASE,
+      idempotencyKey: "idem-17",
+    };
+    const liveCreated = await liveAdapter.createPullRequest(createInput);
+    const fakeCreated = await fakeGh.remote.createPullRequest(createInput);
+    assert.equal(liveCreated.prNumber, 1);
+    assert.equal(fakeCreated.prNumber, 1);
+    assert.equal(liveCreated.headSha, fakeCreated.headSha);
+    assert.ok(simPrs.get(1)?.body.includes("<!-- idempotency-key:idem-17 -->"));
+    assert.ok(fakeGh.viewPr(1)?.body.includes("<!-- idempotency-key:idem-17 -->"));
+
+    const liveSnap = await liveAdapter.getPullRequest(1);
+    const fakeSnap = await fakeGh.remote.getPullRequest(1);
+    assert.deepEqual(liveSnap, fakeSnap);
+    assert.equal(liveSnap?.branchProtection?.hasDedicatedApprovalBot, true);
+
+    await liveAdapter.commentPullRequest(1, "Round 1 verdict");
+    await fakeGh.remote.commentPullRequest(1, "Round 1 verdict");
+    assert.deepEqual(simPrs.get(1)?.comments, ["Round 1 verdict"]);
+    assert.deepEqual(fakeGh.viewPr(1)?.comments, ["Round 1 verdict"]);
+
+    // Verify updatePullRequestHead with title/body/baseBranch + head SHA verification
+    const sha2 = "4444444444444444444444444444444444444444";
+    const simPr1 = simPrs.get(1);
+    if (simPr1) {
+      simPr1.headSha = sha2;
+    }
+    await liveAdapter.updatePullRequestHead({
+      prNumber: 1,
+      headBranch: "feat/t-17",
+      headSha: sha2,
+      title: "feat: updated title",
+      body: "Updated body",
+      baseBranch: "main",
+    });
+    await fakeGh.remote.updatePullRequestHead({
+      prNumber: 1,
+      headBranch: "feat/t-17",
+      headSha: sha2,
+      title: "feat: updated title",
+      body: "Updated body",
+      baseBranch: "main",
+    });
+    assert.equal(simPrs.get(1)?.title, "feat: updated title");
+    assert.equal(fakeGh.viewPr(1)?.title, "feat: updated title");
+    assert.equal(simPrs.get(1)?.body, "Updated body");
+    assert.equal(fakeGh.viewPr(1)?.body, "Updated body");
+
+    // Verify mergePullRequest bypasses requiredApprovals=1 when hasDedicatedApprovalBot=true
+    const liveMerged = await liveAdapter.mergePullRequest({
+      prNumber: 1,
+      method: "squash",
+      matchHeadCommit: sha2,
+      idempotencyKey: "merge-17",
+    });
+    const fakeMerged = await fakeGh.remote.mergePullRequest({
+      prNumber: 1,
+      method: "squash",
+      matchHeadCommit: sha2,
+      idempotencyKey: "merge-17",
+    });
+    assert.equal(liveMerged.ok, true);
+    assert.equal(fakeMerged.ok, true);
+    if (liveMerged.ok && fakeMerged.ok) {
+      assert.equal(liveMerged.state, "MERGED");
+      assert.equal(fakeMerged.state, "MERGED");
+    }
+
+    // 2. createPullRequest JSON output & duplicate idempotency-key preservation
+    simMode = "create_json_out";
+    const jsonCreated = await liveAdapter.createPullRequest({
+      ...createInput,
+      body: "Body\n\n<!-- idempotency-key:idem-17 -->",
+    });
+    assert.equal(jsonCreated.prNumber, 2);
+    const pr2Body = simPrs.get(2)?.body ?? "";
+    assert.equal(
+      pr2Body.indexOf("<!-- idempotency-key:idem-17 -->"),
+      pr2Body.lastIndexOf("<!-- idempotency-key:idem-17 -->"),
+    );
+
+    // 3. closePullRequest with --comment and --delete-branch
+    simMode = "normal";
+    await liveAdapter.closePullRequest({
+      prNumber: 2,
+      comment: "Closing superseded PR",
+      deleteBranch: true,
+    });
+    await fakeGh.remote.createPullRequest(createInput);
+    await fakeGh.remote.closePullRequest({
+      prNumber: 2,
+      comment: "Closing superseded PR",
+      deleteBranch: true,
+    });
+    assert.equal(simPrs.get(2)?.state, "CLOSED");
+    assert.equal(fakeGh.viewPr(2)?.state, "CLOSED");
+    assert.ok(
+      recordedCalls.some(
+        (c) =>
+          c.args[0] === "pr" &&
+          c.args[1] === "close" &&
+          c.args.includes("--comment") &&
+          c.args.includes("--delete-branch"),
+      ),
+    );
+
+    // 4. Error & fail-closed boundaries & JSON/URL fallback variants on lifecycle methods
+    simMode = "create_fail";
+    assert.throws(
+      () => liveAdapter.createPullRequest(createInput),
+      (err: unknown) =>
+        err instanceof Error &&
+        !err.message.includes("ghp_create_secret_1234567890abcd"),
+    );
+    simMode = "create_bad_out";
+    assert.throws(() => liveAdapter.createPullRequest(createInput), /valid PR number/);
+
+    // parseCreatePrJson variants: number-only JSON, url-only JSON, invalid JSON fields
+    const numOnlyCreate = createGhRemoteAdapter(
+      { repoId: "acme/repo" },
+      () => okCmd(JSON.stringify({ number: 11 })),
+    ).createPullRequest(createInput);
+    assert.deepEqual(numOnlyCreate, { prNumber: 11, headSha: SHA_HEAD });
+
+    const urlOnlyCreate = createGhRemoteAdapter(
+      { repoId: "acme/repo" },
+      () => okCmd(JSON.stringify({ url: "https://github.com/acme/repo/pull/12" })),
+    ).createPullRequest(createInput);
+    assert.deepEqual(urlOnlyCreate, {
+      prNumber: 12,
+      headSha: SHA_HEAD,
+      url: "https://github.com/acme/repo/pull/12",
+    });
+
+    assert.throws(
+      () =>
+        createGhRemoteAdapter(
+          { repoId: "acme/repo" },
+          () => okCmd(JSON.stringify({ number: 0, url: "not-a-pr-url" })),
+        ).createPullRequest(createInput),
+      /valid PR number/,
+    );
+    assert.throws(
+      () =>
+        createGhRemoteAdapter(
+          { repoId: "acme/repo" },
+          () => okCmd("https://github.com/acme/repo/pull/0"),
+        ).createPullRequest(createInput),
+      /valid PR number/,
+    );
+
+    simMode = "edit_fail";
+    assert.throws(
+      () =>
+        liveAdapter.updatePullRequestHead({
+          prNumber: 1,
+          headBranch: "feat/t-17",
+          headSha: sha2,
+          title: "boom",
+        }),
+      /gh pr edit failed/,
+    );
+    simMode = "view_mismatch";
+    assert.throws(
+      () =>
+        liveAdapter.updatePullRequestHead({
+          prNumber: 1,
+          headBranch: "feat/t-17",
+          headSha: sha2,
+        }),
+      /head mismatch/,
+    );
+    simMode = "view_bad_json";
+    assert.throws(
+      () =>
+        liveAdapter.updatePullRequestHead({
+          prNumber: 1,
+          headBranch: "feat/t-17",
+          headSha: sha2,
+        }),
+      /invalid JSON/,
+    );
+
+    // verifyPrHeadMatch: gh pr view command failure & missing head fields ("unknown@unknown")
+    assert.throws(
+      () =>
+        createGhRemoteAdapter(
+          { repoId: "acme/repo" },
+          () => failCmd("pr view failed"),
+        ).updatePullRequestHead({
+          prNumber: 1,
+          headBranch: "feat/t-17",
+          headSha: sha2,
+        }),
+      /gh pr view failed while verifying PR #1 head/,
+    );
+    assert.throws(
+      () =>
+        createGhRemoteAdapter(
+          { repoId: "acme/repo" },
+          () => okCmd(JSON.stringify({})),
+        ).updatePullRequestHead({
+          prNumber: 1,
+          headBranch: "feat/t-17",
+          headSha: sha2,
+        }),
+      /got unknown@unknown/,
+    );
+    simMode = "comment_fail";
+    assert.throws(
+      () => liveAdapter.commentPullRequest(1, "msg"),
+      /gh pr comment failed/,
+    );
+    simMode = "close_fail";
+    assert.throws(
+      () => liveAdapter.closePullRequest({ prNumber: 1 }),
+      /gh pr close failed/,
+    );
+
+    // FakeGh fail-closed parity on unknown PR numbers
+    assert.throws(
+      () =>
+        fakeGh.remote.updatePullRequestHead({
+          prNumber: 999,
+          headBranch: "x",
+          headSha: sha2,
+        }),
+      /PR #999 not found/,
+    );
+    assert.throws(
+      () => fakeGh.remote.commentPullRequest(999, "msg"),
+      /PR #999 not found/,
+    );
+    assert.throws(
+      () => fakeGh.remote.closePullRequest({ prNumber: 999 }),
+      /PR #999 not found/,
+    );
+
+    // 5. Differential parity regressions:
+    // 5a. FakeGh.remote.mergePullRequest rejects already CLOSED and already MERGED PRs
+    const closedMergeRes = await fakeGh.remote.mergePullRequest({
+      prNumber: 2,
+      method: "squash",
+      matchHeadCommit: SHA_HEAD,
+      idempotencyKey: "merge-closed-2",
+    });
+    assert.deepEqual(closedMergeRes, {
+      ok: false,
+      error: "Pull request #2 is already CLOSED",
+    });
+    const mergedAgainRes = await fakeGh.remote.mergePullRequest({
+      prNumber: 1,
+      method: "squash",
+      matchHeadCommit: sha2,
+      idempotencyKey: "merge-merged-1",
+    });
+    assert.deepEqual(mergedAgainRes, {
+      ok: false,
+      error: "Pull request #1 is already MERGED",
+    });
+
+    // 5b. Dequeued GraphQL mergeQueueEntry states (UNMERGEABLE/DEQUEUED/REMOVED):
+    //     getPullRequest returns state: "OPEN" (not "QUEUED") while getMergeStatus returns state: "DEQUEUED",
+    //     matching FakeGh.setPrDequeue parity.
+    for (const mqState of ["UNMERGEABLE", "DEQUEUED", "REMOVED"] as const) {
+      const dqRunner: LiveCommandRunner = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+          return okCmd(
+            JSON.stringify({
+              number: 77,
+              url: "https://github.com/acme/repo/pull/77",
+              headRefName: "feat/t-dq",
+              headRefOid: SHA_HEAD,
+              baseRefName: "main",
+              baseRefOid: SHA_BASE,
+              state: "OPEN",
+              mergeable: "MERGEABLE",
+              mergeCommit: null,
+              statusCheckRollup: [],
+            }),
+          );
+        }
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+          return okCmd(
+            JSON.stringify({
+              data: {
+                repository: {
+                  pullRequest: {
+                    mergeQueueEntry: { state: mqState, position: 1 },
+                  },
+                },
+              },
+            }),
+          );
+        }
+        if (cmd === "gh" && args[0] === "api") {
+          return failCmd("gh: Branch not protected (HTTP 404)");
+        }
+        return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
+      };
+      const dqLive = createGhRemoteAdapter(
+        {
+          repoId: "acme/repo",
+          branchProtectionProbe: {
+            getBranchProtection: () => ({
+              status: "unprotected",
+              policy: { requiredApprovals: 0, allowSquashMerge: true },
+            }),
+          },
+        },
+        dqRunner,
+      );
+      const liveDqSnap = await dqLive.getPullRequest(77);
+      const liveDqStatus = await dqLive.getMergeStatus(77);
+      assert.equal(liveDqSnap?.state, "OPEN", `getPullRequest for ${mqState}`);
+      assert.equal(liveDqStatus?.state, "DEQUEUED", `getMergeStatus for ${mqState}`);
+      assert.equal(
+        liveDqStatus?.dequeueReason,
+        `Merge Queue entry state: ${mqState}`,
+      );
+    }
+
+    const dqFakeGh = createFakeGh();
+    const dqFakePr = dqFakeGh.createPr({
+      title: "Dequeued PR",
+      body: "body",
+      headBranch: "feat/t-dq",
+      headSha: SHA_HEAD,
+      baseBranch: "main",
+      baseSha: SHA_BASE,
+    });
+    dqFakeGh.setPrDequeue(dqFakePr.number, "Merge Queue entry state: UNMERGEABLE");
+    assert.equal((await dqFakeGh.remote.getPullRequest(dqFakePr.number))?.state, "OPEN");
+    assert.deepEqual(await dqFakeGh.remote.getMergeStatus(dqFakePr.number), {
+      prNumber: dqFakePr.number,
+      state: "DEQUEUED",
+      baseBranch: "main",
+      headSha: SHA_HEAD,
+      dequeueReason: "Merge Queue entry state: UNMERGEABLE",
+    });
   });
 });

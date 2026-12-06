@@ -12,11 +12,9 @@ import {
   inspectGitWorktreeDirty,
   isMergeGateCliPayload,
   type MergeGateRemoteAdapter,
-  type MergePrCommand,
   type PostMergeCleanupExecutor,
   type PullRequestSnapshot,
   reconcileRemoteMerge,
-  type RemotePrMergeStatus,
   runSafePostMergeCleanup,
 } from "../src/gate/merge-gate.ts";
 import {
@@ -948,8 +946,7 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
       gh.commentPr(fakePr.number, "LGTM PASS rev-codex rev-claude ver-1");
       fakePr.approvals = 2;
 
-      const forgedRemote = createRemoteAdapterFromFakeGh(gh);
-      const forgedSnapshot = await forgedRemote.adapter.getPullRequest(fakePr.number);
+      const forgedSnapshot = await gh.remote.getPullRequest(fakePr.number);
       assert.ok(forgedSnapshot !== undefined);
       const forgedEval = evaluateMergeGate({
         ...incompleteLedgerFixture.baseInput,
@@ -966,13 +963,13 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
         candidate: incompleteLedgerFixture.baseInput.candidate,
         ci: incompleteLedgerFixture.baseInput.ci,
         redLine: incompleteLedgerFixture.baseInput.redLine,
-        remote: forgedRemote.adapter,
+        remote: gh.remote,
       });
       assert.equal(forgedExec.status, "rejected");
       if (forgedExec.status === "rejected") {
         assert.equal(forgedExec.code, "ledger_missing_seat");
       }
-      assert.equal(forgedRemote.mergeCommands.length, 0);
+      assert.equal(gh.recordedMergeCommands.length, 0);
 
       // 1. Run ID mismatch
       const runMismatch = evaluateMergeGate({
@@ -1387,7 +1384,7 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
         ...fixture.baseInput,
         pr: {
           ...fixture.baseInput.pr,
-          branchProtection: { requiredApprovingReviewCount: 1 },
+          branchProtection: { requiredApprovals: 1, allowSquashMerge: true },
         },
       });
       assert.equal(haltedImplicitNoBot.allowed, false);
@@ -1401,8 +1398,9 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
         pr: {
           ...fixture.baseInput.pr,
           branchProtection: {
-            requiredApprovingReviewCount: 2,
-            hasDedicatedApproverBot: false,
+            requiredApprovals: 2,
+            allowSquashMerge: true,
+            hasDedicatedApprovalBot: false,
           },
         },
       });
@@ -1418,33 +1416,41 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
         pr: {
           ...fixture.baseInput.pr,
           branchProtection: {
-            requiredApprovingReviewCount: 2,
-            hasDedicatedApproverBot: true,
+            requiredApprovals: 2,
+            allowSquashMerge: true,
+            hasDedicatedApprovalBot: true,
           },
         },
       });
       assert.equal(withDedicatedBot.allowed, true);
 
-      // Zero or omitted required external approvals -> allowed
+      // Zero required external approvals -> allowed
       const zeroApprovals = evaluateMergeGate({
         ...fixture.baseInput,
         pr: {
           ...fixture.baseInput.pr,
-          branchProtection: { requiredApprovingReviewCount: 0 },
+          branchProtection: { requiredApprovals: 0, allowSquashMerge: true },
         },
       });
       assert.equal(zeroApprovals.allowed, true);
 
-      const omittedApprovals = evaluateMergeGate({
+      const unprotectedApprovals = evaluateMergeGate({
         ...fixture.baseInput,
         pr: {
           ...fixture.baseInput.pr,
-          branchProtection: {},
+          branchProtection: { requiredApprovals: 0, allowSquashMerge: true },
         },
       });
-      assert.equal(omittedApprovals.allowed, true);
+      assert.equal(unprotectedApprovals.allowed, true);
 
       // executeMergeGate halts before any remote merge call when branchProtection requires external approval
+      gh.setBranchProtection("main", {
+        requiredApprovals: 1,
+        allowSquashMerge: true,
+        requireMergeQueue: false,
+        requiredChecks: [],
+        hasDedicatedApprovalBot: false,
+      });
       const pr = gh.createPr({
         title: "Ticket #6 protected branch",
         body: "body",
@@ -1457,23 +1463,6 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
         { name: "ci/test", conclusion: "success", trustedSource: true },
         { name: "ci/lint", conclusion: "success", trustedSource: true },
       ]);
-      const baseRemote = createRemoteAdapterFromFakeGh(gh);
-      const protectedRemote: MergeGateRemoteAdapter = {
-        ...baseRemote.adapter,
-        async getPullRequest(prNumber) {
-          const snapshot = await baseRemote.adapter.getPullRequest(prNumber);
-          if (snapshot === undefined) {
-            return undefined;
-          }
-          return {
-            ...snapshot,
-            branchProtection: {
-              requiredApprovingReviewCount: 1,
-              hasDedicatedApproverBot: false,
-            },
-          };
-        },
-      };
       const execHalted = await executeMergeGate({
         controlPlane: fixture.controlPlane,
         expectedEpoch: 1,
@@ -1481,109 +1470,19 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: protectedRemote,
+        remote: gh.remote,
       });
       assert.equal(execHalted.status, "rejected");
       if (execHalted.status === "rejected") {
         assert.equal(execHalted.code, "external_approval_required");
         assert.equal(execHalted.gate?.routeToHumanQueue, true);
       }
-      assert.equal(baseRemote.mergeCommands.length, 0);
+      assert.equal(gh.recordedMergeCommands.length, 0);
     } finally {
       fixture.cleanup();
     }
   });
 });
-
-function createRemoteAdapterFromFakeGh(
-  gh: ReturnType<typeof createFakeGh>,
-  overrides: {
-    readonly onMerge?: (cmd: MergePrCommand) => void;
-    readonly statusSequence?: readonly (RemotePrMergeStatus | undefined)[];
-  } = {},
-): {
-  readonly adapter: MergeGateRemoteAdapter;
-  readonly mergeCommands: MergePrCommand[];
-  getPrCalls: number;
-  statusCalls: number;
-} {
-  const mergeCommands: MergePrCommand[] = [];
-  const state = { getPrCalls: 0, statusCalls: 0 };
-
-  const adapter: MergeGateRemoteAdapter = {
-    getPullRequest(prNumber) {
-      state.getPrCalls += 1;
-      const pr = gh.viewPr(prNumber);
-      if (!pr) return undefined;
-      return {
-        prNumber: pr.number,
-        headBranch: pr.headBranch,
-        headSha: pr.headSha,
-        baseBranch: pr.baseBranch,
-        baseRefOid: gh.getBaseSha(pr.baseBranch) ?? pr.baseSha,
-        state: pr.state,
-        mergeable: pr.mergeable,
-        checks: pr.checks.map((c) => ({
-          name: c.name,
-          conclusion: c.conclusion,
-          trustedSource: c.trustedSource ?? true,
-        })),
-      };
-    },
-    mergePullRequest(command) {
-      mergeCommands.push(command);
-      overrides.onMerge?.(command);
-      const res = gh.mergePr(command.prNumber, {
-        method: command.method,
-        matchHeadCommit: command.matchHeadCommit,
-      });
-      if (!res.ok) {
-        return { ok: false, error: res.error ?? "merge failed" };
-      }
-      if (res.state === "QUEUED") {
-        return { ok: true, state: "QUEUED" };
-      }
-      const pr = gh.viewPr(command.prNumber);
-      if (pr === undefined || pr.mergeCommitSha === undefined) {
-        return { ok: false, error: "missing mergeCommitSha after fake merge" };
-      }
-      return {
-        ok: true,
-        state: "MERGED",
-        mergeCommitSha: pr.mergeCommitSha,
-      };
-    },
-    getMergeStatus(prNumber) {
-      state.statusCalls += 1;
-      if (overrides.statusSequence !== undefined) {
-        const idx = Math.min(state.statusCalls - 1, overrides.statusSequence.length - 1);
-        return overrides.statusSequence[idx];
-      }
-      const pr = gh.viewPr(prNumber);
-      if (!pr) return undefined;
-      return {
-        prNumber: pr.number,
-        state: pr.state,
-        baseBranch: pr.baseBranch,
-        headSha: pr.headSha,
-        ...(pr.mergeCommitSha !== undefined
-          ? { mergeCommitSha: pr.mergeCommitSha }
-          : {}),
-      };
-    },
-  };
-
-  return {
-    adapter,
-    mergeCommands,
-    get getPrCalls() {
-      return state.getPrCalls;
-    },
-    get statusCalls() {
-      return state.statusCalls;
-    },
-  };
-}
 
 describe("SHA-bound Merge Gate execution, pending_intent fence, and remote reconciliation", () => {
   it("never invokes remote merge on any gate rejection and skips remote PR lookup on stale Lease Epoch", async () => {
@@ -1605,7 +1504,6 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
 
       // Base drift -> getPullRequest runs, mergePullRequest NEVER runs
       gh.advanceBase("main", "eeeeeeee00000001111111222222233333334444");
-      const remote1 = createRemoteAdapterFromFakeGh(gh);
       const drifted = await executeMergeGate({
         controlPlane: fixture.controlPlane,
         expectedEpoch: 1,
@@ -1613,7 +1511,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote1.adapter,
+        remote: gh.remote,
       });
       assert.equal(drifted.status, "rejected");
       if (drifted.status === "rejected") {
@@ -1622,7 +1520,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       }
       assert.equal(drifted.unlockDownstream, false);
       assert.equal(drifted.safeToCleanup, false);
-      assert.equal(remote1.mergeCommands.length, 0);
+      assert.equal(gh.recordedMergeCommands.length, 0);
 
       // Active Circuit Breaker passed to executeMergeGate -> rejected with zero remote merge calls
       const cbBlocked = await executeMergeGate({
@@ -1635,7 +1533,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         circuitBreakers: [
           { active: true, scope: "run", reason: "global credentials revoked" },
         ],
-        remote: remote1.adapter,
+        remote: gh.remote,
       });
       assert.equal(cbBlocked.status, "rejected");
       if (cbBlocked.status === "rejected") {
@@ -1643,7 +1541,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       }
       assert.equal(cbBlocked.unlockDownstream, false);
       assert.equal(cbBlocked.safeToCleanup, false);
-      assert.equal(remote1.mergeCommands.length, 0);
+      assert.equal(gh.recordedMergeCommands.length, 0);
 
       // Missing PR -> rejected cleanly, zero merge calls
       const missingPr = await executeMergeGate({
@@ -1653,7 +1551,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote1.adapter,
+        remote: gh.remote,
       });
       assert.equal(missingPr.status, "rejected");
       if (missingPr.status === "rejected") {
@@ -1662,14 +1560,14 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       }
       assert.equal(missingPr.unlockDownstream, false);
       assert.equal(missingPr.safeToCleanup, false);
-      assert.equal(remote1.mergeCommands.length, 0);
+      assert.equal(gh.recordedMergeCommands.length, 0);
 
       // Stale Lease Epoch -> rejected BEFORE ANY remote call (getPrCalls === 0!)
       fixture.controlPlane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "coord-secondary",
         tier: "secondary",
       });
-      const remote2 = createRemoteAdapterFromFakeGh(gh);
+      const remote2 = gh.asRemote();
       const stale = await executeMergeGate({
         controlPlane: fixture.controlPlane,
         expectedEpoch: 1,
@@ -1677,7 +1575,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote2.adapter,
+        remote: remote2,
       });
       assert.equal(stale.status, "rejected");
       if (stale.status === "rejected") {
@@ -1686,7 +1584,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       assert.equal(stale.unlockDownstream, false);
       assert.equal(stale.safeToCleanup, false);
       assert.equal(remote2.getPrCalls, 0);
-      assert.equal(remote2.mergeCommands.length, 0);
+      assert.equal(gh.recordedMergeCommands.length, 0);
     } finally {
       fixture.cleanup();
     }
@@ -1709,7 +1607,6 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         { name: "ci/lint", conclusion: "success", trustedSource: true },
       ]);
 
-      const remote = createRemoteAdapterFromFakeGh(gh);
       const first = await executeMergeGate({
         controlPlane: fixture.controlPlane,
         expectedEpoch: 1,
@@ -1717,7 +1614,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote.adapter,
+        remote: gh.remote,
       });
 
       assert.equal(first.status, "merge_submitted");
@@ -1727,9 +1624,9 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         assert.equal(first.unlockDownstream, false); // Not unlocked until remote reconciliation!
         assert.equal(first.safeToCleanup, false);
       }
-      assert.equal(remote.mergeCommands.length, 1);
-      assert.equal(remote.mergeCommands[0]?.method, "squash");
-      assert.equal(remote.mergeCommands[0]?.matchHeadCommit, fixture.headSha);
+      assert.equal(gh.recordedMergeCommands.length, 1);
+      assert.equal(gh.recordedMergeCommands[0]?.method, "squash");
+      assert.equal(gh.recordedMergeCommands[0]?.matchHeadCommit, fixture.headSha);
 
       // Repeating executeMergeGate reuses settled intent with ZERO duplicate remote merge call!
       const repeat = await executeMergeGate({
@@ -1739,7 +1636,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote.adapter,
+        remote: gh.remote,
       });
       assert.equal(repeat.status, "merge_submitted");
       if (repeat.status === "merge_submitted") {
@@ -1747,7 +1644,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         assert.equal(repeat.unlockDownstream, false);
         assert.equal(repeat.safeToCleanup, false);
       }
-      assert.equal(remote.mergeCommands.length, 1);
+      assert.equal(gh.recordedMergeCommands.length, 1);
 
       // Post-merge remote reconciliation with intentFence when already committed leaves journal committed
       const reconciled = await reconcileRemoteMerge({
@@ -1755,7 +1652,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: pr.number,
         expectedBaseBranch: "main",
-        remote: remote.adapter,
+        remote: gh.remote,
         intentFence: { controlPlane: fixture.controlPlane, expectedEpoch: 1 },
       });
       assert.equal(reconciled.status, "merged");
@@ -1789,11 +1686,10 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         { name: "ci/lint", conclusion: "success", trustedSource: true },
       ]);
 
-      const remote = createRemoteAdapterFromFakeGh(gh);
       const crashingRemote: MergeGateRemoteAdapter = {
-        ...remote.adapter,
+        ...gh.remote,
         mergePullRequest: async (cmd) => {
-          await remote.adapter.mergePullRequest(cmd);
+          await gh.remote.mergePullRequest(cmd);
           throw new Error("Simulated crash after remote merge before journal commit");
         },
       };
@@ -1819,12 +1715,12 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote.adapter,
+        remote: gh.remote,
       });
       assert.equal(blockedReplay.status, "unreconciled_pending_intent");
       assert.equal(blockedReplay.unlockDownstream, false);
       assert.equal(blockedReplay.safeToCleanup, false);
-      assert.equal(remote.mergeCommands.length, 1);
+      assert.equal(gh.recordedMergeCommands.length, 1);
 
       // Reconciling settles the pending intent to "reconciled" and confirms landed MERGED SHA
       const reconciled = await reconcileRemoteMerge({
@@ -1832,7 +1728,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: pr.number,
         expectedBaseBranch: "main",
-        remote: remote.adapter,
+        remote: gh.remote,
         intentFence: { controlPlane: fixture.controlPlane, expectedEpoch: 1 },
       });
       assert.equal(reconciled.status, "merged");
@@ -1847,13 +1743,13 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote.adapter,
+        remote: gh.remote,
       });
       assert.equal(reusedAfterReconcile.status, "merge_submitted");
       if (reusedAfterReconcile.status === "merge_submitted") {
         assert.equal(reusedAfterReconcile.intentOutcome, "reused");
       }
-      assert.equal(remote.mergeCommands.length, 1);
+      assert.equal(gh.recordedMergeCommands.length, 1);
 
       // Remote merge failure (e.g. branch protection rejects squash) returns merge_failed cleanly
       const fixture2 = createPassingMergeGateFixture();
@@ -1877,7 +1773,6 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           { name: "ci/test", conclusion: "success", trustedSource: true },
           { name: "ci/lint", conclusion: "success", trustedSource: true },
         ]);
-        const remote2 = createRemoteAdapterFromFakeGh(gh2);
         const failed = await executeMergeGate({
           controlPlane: fixture2.controlPlane,
           expectedEpoch: 1,
@@ -1885,7 +1780,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           candidate: fixture2.baseInput.candidate,
           ci: fixture2.baseInput.ci,
           redLine: fixture2.baseInput.redLine,
-          remote: remote2.adapter,
+          remote: gh2.remote,
         });
         assert.equal(failed.status, "merge_failed");
         assert.equal(failed.unlockDownstream, false);
@@ -1906,7 +1801,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           candidate: fixture2.baseInput.candidate,
           ci: fixture2.baseInput.ci,
           redLine: fixture2.baseInput.redLine,
-          remote: remote2.adapter,
+          remote: gh2.remote,
         });
         assert.equal(retriedAfterRejection.status, "merge_submitted");
       } finally {
@@ -2204,7 +2099,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         { name: "ci/lint", conclusion: "success", trustedSource: true },
       ]);
 
-      const remote = createRemoteAdapterFromFakeGh(gh);
+      const remote = gh.remote;
       const execRes = await executeMergeGate({
         controlPlane: fixture.controlPlane,
         expectedEpoch: 1,
@@ -2212,7 +2107,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote.adapter,
+        remote,
       });
 
       assert.equal(execRes.status, "queued");
@@ -2228,7 +2123,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: pr.number,
         expectedBaseBranch: "main",
-        remote: remote.adapter,
+        remote,
         intentFence: { controlPlane: fixture.controlPlane, expectedEpoch: 1 },
         maxPolls: 2,
         pollIntervalMs: 1,
@@ -2250,7 +2145,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: pr.number,
         expectedBaseBranch: "main",
-        remote: remote.adapter,
+        remote,
         maxPolls: 2,
         sleep: async (ms) => {
           zeroSleeps.push(ms);
@@ -2264,7 +2159,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: pr.number,
         expectedBaseBranch: "main",
-        remote: remote.adapter,
+        remote,
         maxPolls: 2,
         pollIntervalMs: 0,
         sleep: async (ms) => {
@@ -2281,7 +2176,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: pr.number,
         expectedBaseBranch: "main",
-        remote: remote.adapter,
+        remote,
         maxPolls: 2,
         pollIntervalMs: 15,
       });
@@ -2296,7 +2191,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
             ticketId: fixture.ticketId,
             prNumber: pr.number,
             expectedBaseBranch: "main",
-            remote: remote.adapter,
+            remote,
             maxPolls: Number.NaN,
           }),
         RangeError,
@@ -2308,7 +2203,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
             ticketId: fixture.ticketId,
             prNumber: pr.number,
             expectedBaseBranch: "main",
-            remote: remote.adapter,
+            remote,
             maxPolls: 1,
             pollIntervalMs: -5,
           }),
@@ -2323,7 +2218,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: pr.number,
         expectedBaseBranch: "main",
-        remote: remote.adapter,
+        remote,
         intentFence: { controlPlane: fixture.controlPlane, expectedEpoch: 1 },
       });
       assert.equal(merged.status, "merged");
@@ -2356,7 +2251,6 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           { name: "ci/test", conclusion: "success", trustedSource: true },
           { name: "ci/lint", conclusion: "success", trustedSource: true },
         ]);
-        const dqExecRemote = createRemoteAdapterFromFakeGh(ghDequeue);
         const dqSubmitted = await executeMergeGate({
           controlPlane: dequeueFixture.controlPlane,
           expectedEpoch: 1,
@@ -2364,12 +2258,12 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           candidate: dequeueFixture.baseInput.candidate,
           ci: dequeueFixture.baseInput.ci,
           redLine: dequeueFixture.baseInput.redLine,
-          remote: dqExecRemote.adapter,
+          remote: ghDequeue.remote,
         });
         assert.equal(dqSubmitted.status, "queued");
 
         // Reconciling a DIFFERENT PR does not settle dqPr's pending intent
-        const otherPrRemote = createRemoteAdapterFromFakeGh(ghDequeue, {
+        const otherPrRemote = ghDequeue.asRemote({
           statusSequence: [
             {
               prNumber: 999,
@@ -2385,7 +2279,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           ticketId: dequeueFixture.ticketId,
           prNumber: 999,
           expectedBaseBranch: "main",
-          remote: otherPrRemote.adapter,
+          remote: otherPrRemote,
           intentFence: { controlPlane: dequeueFixture.controlPlane, expectedEpoch: 1 },
         });
         assert.equal(
@@ -2393,7 +2287,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           "pending",
         );
 
-        const dequeuedRemote = createRemoteAdapterFromFakeGh(ghDequeue, {
+        const dequeuedRemote = ghDequeue.asRemote({
           statusSequence: [
             {
               prNumber: dqPr.number,
@@ -2415,7 +2309,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           ticketId: dequeueFixture.ticketId,
           prNumber: dqPr.number,
           expectedBaseBranch: "main",
-          remote: dequeuedRemote.adapter,
+          remote: dequeuedRemote,
           intentFence: { controlPlane: dequeueFixture.controlPlane, expectedEpoch: 1 },
           maxPolls: 3,
         });
@@ -2446,7 +2340,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           candidate: dequeueFixture.baseInput.candidate,
           ci: dequeueFixture.baseInput.ci,
           redLine: dequeueFixture.baseInput.redLine,
-          remote: dqExecRemote.adapter,
+          remote: ghDequeue.remote,
         });
         assert.equal(retriedMerge.status, "merge_submitted");
       } finally {
@@ -2475,7 +2369,6 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           { name: "ci/test", conclusion: "success", trustedSource: true },
           { name: "ci/lint", conclusion: "success", trustedSource: true },
         ]);
-        const clExec = createRemoteAdapterFromFakeGh(ghClosed);
         await executeMergeGate({
           controlPlane: closedFixture.controlPlane,
           expectedEpoch: 1,
@@ -2483,10 +2376,10 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           candidate: closedFixture.baseInput.candidate,
           ci: closedFixture.baseInput.ci,
           redLine: closedFixture.baseInput.redLine,
-          remote: clExec.adapter,
+          remote: ghClosed.remote,
         });
 
-        const defaultDequeueRemote = createRemoteAdapterFromFakeGh(ghClosed, {
+        const defaultDequeueRemote = ghClosed.asRemote({
           statusSequence: [
             {
               prNumber: 888,
@@ -2501,14 +2394,14 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           ticketId: closedFixture.ticketId,
           prNumber: 888,
           expectedBaseBranch: "main",
-          remote: defaultDequeueRemote.adapter,
+          remote: defaultDequeueRemote,
         });
         assert.equal(defaultDequeued.status, "dequeued");
         if (defaultDequeued.status === "dequeued") {
           assert.match(defaultDequeued.reason, /dequeued from Merge Queue/);
         }
 
-        const closedRemoteWithFence = createRemoteAdapterFromFakeGh(ghClosed, {
+        const closedRemoteWithFence = ghClosed.asRemote({
           statusSequence: [
             {
               prNumber: clPr.number,
@@ -2523,7 +2416,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
           ticketId: closedFixture.ticketId,
           prNumber: clPr.number,
           expectedBaseBranch: "main",
-          remote: closedRemoteWithFence.adapter,
+          remote: closedRemoteWithFence,
           intentFence: { controlPlane: closedFixture.controlPlane, expectedEpoch: 1 },
         });
         assert.equal(closedWithFence.status, "closed_unmerged");
@@ -2536,7 +2429,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       }
 
       // Edge reconciliation rejections: wrong baseBranch, missing landedSha, CLOSED, OPEN timeout, PR not found
-      const baseMismatchRemote = createRemoteAdapterFromFakeGh(gh, {
+      const baseMismatchRemote = gh.asRemote({
         statusSequence: [
           {
             prNumber: 80,
@@ -2552,12 +2445,12 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: 80,
         expectedBaseBranch: "main",
-        remote: baseMismatchRemote.adapter,
+        remote: baseMismatchRemote,
       });
       assert.equal(baseMismatch.status, "base_branch_mismatch");
       assert.equal(baseMismatch.unlockDownstream, false);
 
-      const missingShaRemote = createRemoteAdapterFromFakeGh(gh, {
+      const missingShaRemote = gh.asRemote({
         statusSequence: [
           {
             prNumber: 81,
@@ -2572,12 +2465,12 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: 81,
         expectedBaseBranch: "main",
-        remote: missingShaRemote.adapter,
+        remote: missingShaRemote,
       });
       assert.equal(missingSha.status, "missing_landed_sha");
       assert.equal(missingSha.unlockDownstream, false);
 
-      const closedRemote = createRemoteAdapterFromFakeGh(gh, {
+      const closedRemote = gh.asRemote({
         statusSequence: [
           {
             prNumber: 82,
@@ -2592,12 +2485,12 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: 82,
         expectedBaseBranch: "main",
-        remote: closedRemote.adapter,
+        remote: closedRemote,
       });
       assert.equal(closed.status, "closed_unmerged");
       assert.equal(closed.unlockDownstream, false);
 
-      const openRemote = createRemoteAdapterFromFakeGh(gh, {
+      const openRemote = gh.asRemote({
         statusSequence: [
           {
             prNumber: 83,
@@ -2612,14 +2505,14 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: 83,
         expectedBaseBranch: "main",
-        remote: openRemote.adapter,
+        remote: openRemote,
         maxPolls: 1,
       });
       assert.equal(stillOpen.status, "not_merged");
       assert.equal(stillOpen.unlockDownstream, false);
       assert.equal(openRemote.statusCalls, 1);
 
-      const notFoundRemote = createRemoteAdapterFromFakeGh(gh, {
+      const notFoundRemote = gh.asRemote({
         statusSequence: [undefined],
       });
       const notFound = await reconcileRemoteMerge({
@@ -2627,7 +2520,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: 84,
         expectedBaseBranch: "main",
-        remote: notFoundRemote.adapter,
+        remote: notFoundRemote,
       });
       assert.equal(notFound.status, "pr_not_found");
       assert.equal(notFound.unlockDownstream, false);
@@ -2661,7 +2554,6 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       ]);
 
       // Queue PR #1 -> leaves a pending merge_pr intent for PR #1 in journal
-      const remote = createRemoteAdapterFromFakeGh(gh);
       const queuedPr1 = await executeMergeGate({
         controlPlane: fixture.controlPlane,
         expectedEpoch: 1,
@@ -2669,7 +2561,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: remote.adapter,
+        remote: gh.remote,
       });
       assert.equal(queuedPr1.status, "queued");
       if (queuedPr1.status !== "queued") {
@@ -2721,7 +2613,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: fixture.ticketId,
         prNumber: pr1.number,
         expectedBaseBranch: "main",
-        remote: remote.adapter,
+        remote: gh.remote,
         intentFence: { controlPlane: fixture.controlPlane, expectedEpoch: 1 },
       });
       assert.equal(mergedPr1.status, "merged");
@@ -2741,7 +2633,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       );
 
       // Also verify DEQUEUED settlement of PR #2 does NOT abort unrelated Ticket #3 create_pr intent
-      const dequeuePr2Remote = createRemoteAdapterFromFakeGh(gh, {
+      const dequeuePr2Remote = gh.asRemote({
         statusSequence: [
           {
             prNumber: 202,
@@ -2757,7 +2649,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         ticketId: "ticket-parallel-2",
         prNumber: 202,
         expectedBaseBranch: "main",
-        remote: dequeuePr2Remote.adapter,
+        remote: dequeuePr2Remote,
         intentFence: { controlPlane: fixture.controlPlane, expectedEpoch: 1 },
       });
       assert.equal(dequeuedPr2.status, "dequeued");
@@ -2802,7 +2694,6 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         { name: "ci/lint", conclusion: "success", trustedSource: true },
       ]);
 
-      const queuedRemote = createRemoteAdapterFromFakeGh(gh);
       const queued = await executeMergeGate({
         controlPlane: fixture.controlPlane,
         expectedEpoch: 1,
@@ -2810,7 +2701,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         candidate: fixture.baseInput.candidate,
         ci: fixture.baseInput.ci,
         redLine: fixture.baseInput.redLine,
-        remote: queuedRemote.adapter,
+        remote: gh.remote,
       });
       assert.equal(queued.status, "queued");
       if (queued.status !== "queued") {
@@ -2819,7 +2710,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
 
       const unapprovedHeadSha = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
       const landedSha = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1";
-      const mismatchRemote = createRemoteAdapterFromFakeGh(gh, {
+      const mismatchRemote = gh.asRemote({
         statusSequence: [
           {
             prNumber: pr.number,
@@ -2837,7 +2728,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         prNumber: pr.number,
         expectedBaseBranch: "main",
         expectedHeadSha: fixture.headSha,
-        remote: mismatchRemote.adapter,
+        remote: mismatchRemote,
         intentFence: { controlPlane: fixture.controlPlane, expectedEpoch: 1 },
       });
       assert.equal(mismatched.status, "head_sha_mismatch");
@@ -2853,7 +2744,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
       assert.equal(journalAfterMismatch.intents[0]?.status, "pending");
 
       // Matching expectedHeadSha reconciles cleanly and settles the pending merge intent
-      const matchedRemote = createRemoteAdapterFromFakeGh(gh, {
+      const matchedRemote = gh.asRemote({
         statusSequence: [
           {
             prNumber: pr.number,
@@ -2870,7 +2761,7 @@ describe("SHA-bound Merge Gate execution, pending_intent fence, and remote recon
         prNumber: pr.number,
         expectedBaseBranch: "main",
         expectedHeadSha: fixture.headSha,
-        remote: matchedRemote.adapter,
+        remote: matchedRemote,
         intentFence: { controlPlane: fixture.controlPlane, expectedEpoch: 1 },
       });
       assert.equal(matched.status, "merged");
@@ -3232,8 +3123,9 @@ describe("Merge Gate CLI payload boundary validation (isMergeGateCliPayload)", (
           },
         ],
         branchProtection: {
-          requiredApprovingReviewCount: 1,
-          hasDedicatedApproverBot: true,
+          requiredApprovals: 1,
+          allowSquashMerge: true,
+          hasDedicatedApprovalBot: true,
         },
       },
       ci: {
@@ -3309,17 +3201,44 @@ describe("Merge Gate CLI payload boundary validation (isMergeGateCliPayload)", (
       ["non-boolean pr.mergeable", { ...validBase, pr: { ...validBase.pr, mergeable: "yes" } }],
       ["non-object pr.branchProtection", { ...validBase, pr: { ...validBase.pr, branchProtection: "strict" } }],
       [
-        "negative pr.branchProtection.requiredApprovingReviewCount",
+        "missing pr.branchProtection.requiredApprovals",
         {
           ...validBase,
-          pr: { ...validBase.pr, branchProtection: { requiredApprovingReviewCount: -1 } },
+          pr: { ...validBase.pr, branchProtection: { allowSquashMerge: true } },
         },
       ],
       [
-        "non-boolean pr.branchProtection.hasDedicatedApproverBot",
+        "negative pr.branchProtection.requiredApprovals",
         {
           ...validBase,
-          pr: { ...validBase.pr, branchProtection: { hasDedicatedApproverBot: "yes" } },
+          pr: {
+            ...validBase.pr,
+            branchProtection: { requiredApprovals: -1, allowSquashMerge: true },
+          },
+        },
+      ],
+      [
+        "non-boolean pr.branchProtection.allowSquashMerge",
+        {
+          ...validBase,
+          pr: {
+            ...validBase.pr,
+            branchProtection: { requiredApprovals: 0, allowSquashMerge: "yes" },
+          },
+        },
+      ],
+      [
+        "non-boolean pr.branchProtection.hasDedicatedApprovalBot",
+        {
+          ...validBase,
+          pr: {
+            ...validBase.pr,
+            branchProtection: {
+              requiredApprovals: 0,
+              allowSquashMerge: true,
+              hasDedicatedApprovalBot: "yes",
+            },
+          },
         },
       ],
       ["non-object check item", { ...validBase, pr: { ...validBase.pr, checks: [null] } }],

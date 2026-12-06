@@ -1,4 +1,4 @@
-import { createGhMergeGateRemoteAdapter } from "../adapters/live-cli.ts";
+import { createGhRemoteAdapter } from "../adapters/live/gh-remote.ts";
 import type { MergedPrSummary } from "../audit/digest.ts";
 import type { RemotePrMergeStatus } from "../gate/merge-gate.ts";
 import {
@@ -105,10 +105,14 @@ async function fetchRemoteEvidenceForMergedPrs(
   const remote =
     io.mergeGateRemote !== undefined
       ? io.mergeGateRemote
-      : createGhMergeGateRemoteAdapter(repoDir, io.liveCommandRunner, {
-          env: resolveEnv(io),
-          ...(repoId !== undefined ? { repoId } : {}),
-        });
+      : createGhRemoteAdapter(
+          {
+            repoDir,
+            env: resolveEnv(io),
+            ...(repoId !== undefined ? { repoId } : {}),
+          },
+          io.liveCommandRunner,
+        );
   const entries: RetroRemoteEvidenceEntry[] = [];
   for (const pr of mergedPrs) {
     const status = await remote.getMergeStatus(pr.prNumber);

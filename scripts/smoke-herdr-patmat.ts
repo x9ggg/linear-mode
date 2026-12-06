@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -10,11 +9,14 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createHerdrPatmatPreflightTransport } from "../src/adapters/live/herdr-patmat-probe.ts";
 import {
-  createHerdrPatmatPreflightTransport,
   createSpawnLiveRunner,
+  type LiveCommandResult,
   type LiveCommandRunner,
-} from "../src/adapters/live-cli.ts";
+  runGitCommand,
+  summarizeCommandFailure,
+} from "../src/adapters/live/runner.ts";
 import {
   type AuditDigest,
   buildAuditDigest,
@@ -90,30 +92,10 @@ import {
   type RunStatePaths,
 } from "../src/state/paths.ts";
 
-export interface SmokeCommandResult {
-  readonly ok: boolean;
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly timedOut?: boolean;
-  readonly errorCode?: string;
-}
-
-export type SmokeCommandRunner = (
-  command: string,
-  args: readonly string[],
-  options?: {
-    readonly cwd?: string;
-    readonly env?: Readonly<Record<string, string | undefined>>;
-    readonly timeoutMs?: number;
-    readonly input?: string;
-  },
-) => SmokeCommandResult;
-
 export interface RunSmokeOptions {
   readonly outputDir?: string;
-  readonly runner?: SmokeCommandRunner;
-  readonly cliRunner?: SmokeCommandRunner;
+  readonly runner?: LiveCommandRunner;
+  readonly cliRunner?: LiveCommandRunner;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly liveNotify?: boolean;
   readonly requireLiveHerdr?: boolean;
@@ -243,17 +225,12 @@ const LINEAR_MODE_BIN_PATH = resolve(
   "linear-mode.ts",
 );
 
-export function createExecSmokeRunner(): SmokeCommandRunner {
-  const liveRunner = createSpawnLiveRunner(10_000);
-  return (command, args, options = {}) => liveRunner(command, args, options);
-}
-
 function runGit(cwd: string, args: readonly string[]): string {
-  return execFileSync("git", [...args], {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+  const res = runGitCommand(cwd, args);
+  if (!res.ok) {
+    throw new Error(summarizeCommandFailure(res));
+  }
+  return res.stdout.trim();
 }
 
 function writeRepoFile(
@@ -360,13 +337,13 @@ export function parseHerdrTabCreateIds(stdout: string): {
   };
 }
 
-function summarizeRunnerError(result: SmokeCommandResult): string {
+function summarizeRunnerError(result: LiveCommandResult): string {
   const detail = redactSensitiveText(result.stderr || result.stdout).trim();
   return detail !== "" ? detail : "unknown error";
 }
 
 function executeHerdrPaneRoundTrip(
-  runner: SmokeCommandRunner,
+  runner: LiveCommandRunner,
   tabId: string,
   paneId: string,
   expectedSha: string,
@@ -396,14 +373,14 @@ function executeHerdrPaneRoundTrip(
 }
 
 function closeHerdrTabSafe(
-  runner: SmokeCommandRunner,
+  runner: LiveCommandRunner,
   tabId: string | undefined,
 ): boolean {
   return tabId !== undefined ? runner("herdr", ["tab", "close", tabId]).ok : false;
 }
 
 function verifyZeroLeakedTab(
-  runner: SmokeCommandRunner,
+  runner: LiveCommandRunner,
   tabId: string | undefined,
   paneId: string | undefined,
   tabClosed: boolean,
@@ -421,7 +398,7 @@ function verifyZeroLeakedTab(
 }
 
 function runLiveHerdrTabExercise(
-  runner: SmokeCommandRunner,
+  runner: LiveCommandRunner,
   workDir: string,
   expectedSha: string,
 ): HerdrLiveTabExercise {
@@ -554,7 +531,7 @@ function hasCardMarkerInWho(whoStdout: string, marker: string): boolean {
 }
 
 function restorePriorPatmatCard(
-  runner: SmokeCommandRunner,
+  runner: LiveCommandRunner,
   prior: PatmatCardSnapshot | undefined,
 ): boolean {
   if (prior === undefined) {
@@ -572,7 +549,7 @@ function restorePriorPatmatCard(
 }
 
 function runLivePatmatCardExercise(
-  runner: SmokeCommandRunner,
+  runner: LiveCommandRunner,
   runId: string,
   initialWhoStdout: string,
   env: Readonly<Record<string, string | undefined>>,
@@ -619,13 +596,13 @@ function runLivePatmatCardExercise(
   };
 }
 
-function formatProbeText(result: SmokeCommandResult): string {
+function formatProbeText(result: LiveCommandResult): string {
   const text = (result.ok ? result.stdout : result.stderr).trim();
   return redactSensitiveText(text !== "" ? text : "unavailable");
 }
 
 function probeHerdrAndPatmat(
-  runner: SmokeCommandRunner,
+  runner: LiveCommandRunner,
 ): HerdrPatmatProbeSummary {
   const ver = runner("herdr", ["--version"]);
   const status = runner("herdr", ["status"]);
@@ -697,25 +674,49 @@ function buildSmokeMergeStatus(
   };
 }
 
-function createGitBackedSingleTicketRemote(params: {
+interface LocalSmokePrState {
+  prState: PullRequestSnapshot["state"];
+  prCreated: boolean;
+  headBranch: string;
+  headSha: string;
+  mergeCommitSha: string | undefined;
+}
+
+function closeLocalSmokePr(
+  state: LocalSmokePrState,
+  prNumber: number,
+  comment: string | undefined,
+  prComments: string[],
+): void {
+  if (state.prCreated && prNumber === 1 && state.prState !== "MERGED") {
+    state.prState = "CLOSED";
+  }
+  if (comment !== undefined) {
+    prComments.push(comment);
+  }
+}
+
+export function createGitBackedSingleTicketRemote(params: {
   readonly workDir: string;
   readonly baseSha: string;
 }): {
   readonly remote: SingleTicketRemoteAdapter;
   readonly prComments: readonly string[];
 } {
-  let prState: PullRequestSnapshot["state"] = "OPEN";
-  let prCreated = false;
-  let headBranch = "";
-  let headSha = "";
-  let mergeCommitSha: string | undefined;
+  const state: LocalSmokePrState = {
+    prState: "OPEN",
+    prCreated: false,
+    headBranch: "",
+    headSha: "",
+    mergeCommitSha: undefined,
+  };
   const prComments: string[] = [];
 
   const remote: SingleTicketRemoteAdapter = {
     createPullRequest(input) {
-      prCreated = true;
-      headBranch = input.headBranch;
-      headSha = input.headSha;
+      state.prCreated = true;
+      state.headBranch = input.headBranch;
+      state.headSha = input.headSha;
       return {
         prNumber: 1,
         headSha: input.headSha,
@@ -723,36 +724,52 @@ function createGitBackedSingleTicketRemote(params: {
       };
     },
     updatePullRequestHead(input) {
-      headBranch = input.headBranch;
-      headSha = input.headSha;
+      state.headBranch = input.headBranch;
+      state.headSha = input.headSha;
     },
     commentPullRequest(_prNumber, body) {
       prComments.push(body);
     },
+    closePullRequest(input) {
+      closeLocalSmokePr(state, input.prNumber, input.comment, prComments);
+    },
     getPullRequest(prNumber) {
-      if (!prCreated || prNumber !== 1) {
+      if (!state.prCreated || prNumber !== 1) {
         return undefined;
       }
       return buildSmokePrSnapshot(
-        { headBranch, headSha, baseSha: params.baseSha },
-        prState,
+        {
+          headBranch: state.headBranch,
+          headSha: state.headSha,
+          baseSha: params.baseSha,
+        },
+        state.prState,
       );
     },
     mergePullRequest(command) {
-      if (command.prNumber !== 1 || command.matchHeadCommit !== headSha) {
+      if (command.prNumber !== 1 || command.matchHeadCommit !== state.headSha) {
         return { ok: false, error: "PR number or head SHA mismatch" };
       }
-      mergeCommitSha = runLocalSquashMerge(
+      state.mergeCommitSha = runLocalSquashMerge(
         params.workDir,
-        headBranch,
+        state.headBranch,
         command.matchHeadCommit,
       );
-      prState = "MERGED";
-      return { ok: true, state: "MERGED", mergeCommitSha };
+      state.prState = "MERGED";
+      return {
+        ok: true,
+        state: "MERGED",
+        mergeCommitSha: state.mergeCommitSha,
+      };
     },
     getMergeStatus(prNumber) {
-      return prCreated
-        ? buildSmokeMergeStatus(prNumber, headSha, prState, mergeCommitSha)
+      return state.prCreated
+        ? buildSmokeMergeStatus(
+            prNumber,
+            state.headSha,
+            state.prState,
+            state.mergeCommitSha,
+          )
         : undefined;
     },
   };
@@ -862,20 +879,6 @@ function createSmokeHerdrPreflightRunner(): {
   return { runner, stats: state.stats };
 }
 
-function adaptSmokeRunnerToLive(runner: SmokeCommandRunner): LiveCommandRunner {
-  return (command, args, options) => {
-    const res = runner(command, args, options);
-    return {
-      ok: res.ok,
-      exitCode: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      timedOut: res.timedOut === true,
-      ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
-    };
-  };
-}
-
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -908,12 +911,12 @@ async function runLivePatmatTransportExercise(params: {
   readonly model?: string;
   readonly probeCwd: string;
   readonly runId: string;
-  readonly runner: SmokeCommandRunner;
+  readonly runner: LiveCommandRunner;
   readonly env: Readonly<Record<string, string | undefined>>;
 }): Promise<PatmatLiveTransportExercise> {
   const transport = createHerdrPatmatPreflightTransport(
     { env: params.env, defaultTimeoutMs: 30_000 },
-    adaptSmokeRunnerToLive(params.runner),
+    params.runner,
   );
   const probeId = `smoke-live-${params.runId}`;
   const expectedToken = `PONG:${probeId}`;
@@ -1007,8 +1010,11 @@ async function runPreflightStage(
     repoProbe: createGitPreflightRepoProbe(workDir),
     branchProtectionProbe: {
       getBranchProtection: () => ({
-        requiredApprovals: 0,
-        allowSquashMerge: true,
+        status: "unprotected",
+        policy: {
+          requiredApprovals: 0,
+          allowSquashMerge: true,
+        },
       }),
     },
     credentialProbe: createEnvCredentialProbe({
@@ -1153,7 +1159,7 @@ function executeSmokeVerifierNodeCheck(
   const moduleUrl = pathToFileURL(join(checkoutDir, "src/greeting.ts")).href;
   const script =
     "import(process.argv[1]).then((m) => { const out = m.greet('Linear Mode'); if (out !== 'Hello, Linear Mode!') process.exit(2); process.stdout.write(out); });";
-  const nodeRes = createExecSmokeRunner()(
+  const nodeRes = createSpawnLiveRunner()(
     process.execPath,
     ["-e", script, moduleUrl],
     { cwd: checkoutDir, timeoutMs: 10_000 },
@@ -1757,7 +1763,7 @@ async function runAuditDigestNotifyStage(params: {
   readonly paths: RunStatePaths;
   readonly liveNotify: boolean;
   readonly herdrAvailable: boolean;
-  readonly runner: SmokeCommandRunner;
+  readonly runner: LiveCommandRunner;
 }): Promise<{
   readonly digest: AuditDigest;
   readonly delivered: DeliverAuditDigestResult;
@@ -1854,7 +1860,7 @@ async function runAuditDigestNotifyStage(params: {
 }
 
 function runSingleCliSmokeCheck(
-  cliRunner: SmokeCommandRunner,
+  cliRunner: LiveCommandRunner,
   subcommand: string,
   args: readonly string[],
   env: Readonly<Record<string, string | undefined>>,
@@ -1889,7 +1895,7 @@ function runSingleCliSmokeCheck(
 }
 
 function runRealCliSubcommandsStage(params: {
-  readonly cliRunner: SmokeCommandRunner;
+  readonly cliRunner: LiveCommandRunner;
   readonly baseTempDir: string;
   readonly stateRoot: string;
   readonly runId: string;
@@ -2562,10 +2568,11 @@ function buildSmokeReport(params: {
 
 function resolveSmokeRuntimeConfig(options: RunSmokeOptions) {
   const env = options.env ?? process.env;
+  const defaultRunner = createSpawnLiveRunner();
   return {
     env,
-    runner: options.runner ?? createExecSmokeRunner(),
-    cliRunner: options.cliRunner ?? createExecSmokeRunner(),
+    runner: options.runner ?? defaultRunner,
+    cliRunner: options.cliRunner ?? defaultRunner,
     liveNotify: options.liveNotify !== false,
     requireLiveHerdr: options.requireLiveHerdr ?? options.runner === undefined,
     livePatmatCli: options.livePatmatCli,

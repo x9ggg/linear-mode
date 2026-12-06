@@ -1,7 +1,11 @@
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createSpawnLiveRunner,
+  type LiveCommandResult,
+  type LiveCommandRunner,
+} from "../src/adapters/live/runner.ts";
 
 export interface HerdrPatmatContractSpec {
   readonly schemaVersion: string;
@@ -10,22 +14,10 @@ export interface HerdrPatmatContractSpec {
   readonly herdrAgentWaitStates: readonly string[];
 }
 
-export interface ContractCommandOutput {
-  readonly ok: boolean;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly errorCode?: string;
-}
-
-export type ContractCommandRunner = (
-  command: string,
-  args: readonly string[],
-) => ContractCommandOutput;
-
 export interface LiveContractCheckOptions {
   readonly requireLive?: boolean;
   readonly contract?: HerdrPatmatContractSpec;
-  readonly runner?: ContractCommandRunner;
+  readonly runner?: LiveCommandRunner;
 }
 
 export interface LiveContractCheckResult {
@@ -161,31 +153,7 @@ export function validatePatmatWhoContract(stdout: string): readonly string[] {
   return parsed.flatMap((entry, index) => validateRosterEntryShape(entry, index));
 }
 
-function readSpawnErrorCode(error: Error | undefined): string | undefined {
-  if (error === undefined || !("code" in error)) {
-    return undefined;
-  }
-  return typeof error.code === "string" ? error.code : undefined;
-}
-
-export function createDefaultContractRunner(): ContractCommandRunner {
-  return (command, args) => {
-    const res = spawnSync(command, [...args], {
-      encoding: "utf8",
-      timeout: 5_000,
-    });
-    const errorCode = readSpawnErrorCode(res.error);
-    const stderr = res.stderr || res.error?.message || "";
-    return {
-      ok: res.error === undefined && res.status === 0,
-      stdout: res.stdout || "",
-      stderr,
-      ...(errorCode !== undefined ? { errorCode } : {}),
-    };
-  };
-}
-
-function isUnavailableError(output: ContractCommandOutput): boolean {
+function isUnavailableError(output: LiveCommandResult): boolean {
   if (output.errorCode === "ENOENT" || output.errorCode === "EPERM") {
     return true;
   }
@@ -229,7 +197,7 @@ function buildOutcome(
 
 function checkCommandResult(
   label: string,
-  output: ContractCommandOutput,
+  output: LiveCommandResult,
   validate: (stdout: string) => readonly string[],
 ): readonly string[] {
   if (!output.ok) {
@@ -243,7 +211,7 @@ export function runLiveContractCheck(
   options: LiveContractCheckOptions = {},
 ): LiveContractCheckResult {
   const contract = options.contract ?? loadHerdrPatmatContract();
-  const runner = options.runner ?? createDefaultContractRunner();
+  const runner = options.runner ?? createSpawnLiveRunner(5_000);
   const requireLive = options.requireLive === true;
 
   const patmatHelp = runner("patmat", ["help"]);

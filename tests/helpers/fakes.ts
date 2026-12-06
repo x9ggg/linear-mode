@@ -4,6 +4,20 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { CliCommandResult, CliProbe } from "../../src/adapters/cli-probe.ts";
+import type {
+  BranchProtectionPolicy,
+  BranchProtectionQueryResult,
+  CiCheckConclusion,
+  ClosePullRequestInput,
+  CreatePullRequestInput,
+  CreatePullRequestResult,
+  GitHubRemotePort,
+  MergePrCommand,
+  PullRequestSnapshot,
+  RemoteMergeExecutionResult,
+  RemotePrMergeStatus,
+  UpdatePullRequestHeadInput,
+} from "../../src/adapters/github.ts";
 import type { AgentLifecycleState } from "../../src/domain/types.ts";
 
 function runGit(cwd: string, args: readonly string[]): string {
@@ -404,8 +418,9 @@ export interface FakeGhIssue {
 
 export interface FakeGhCheckRun {
   readonly name: string;
-  readonly conclusion: "success" | "failure" | "skipped" | "pending";
+  readonly conclusion: CiCheckConclusion;
   readonly trustedSource?: boolean;
+  readonly source?: string;
 }
 
 export interface FakeGhBranchProtection {
@@ -413,15 +428,58 @@ export interface FakeGhBranchProtection {
   readonly allowSquashMerge: boolean;
   readonly requireMergeQueue: boolean;
   readonly requiredChecks: readonly string[];
+  readonly hasDedicatedApprovalBot?: boolean;
 }
+
+export type FakeGhBranchProtectionError = Extract<
+  BranchProtectionQueryResult,
+  { readonly status: "auth_failed" | "command_failed" | "invalid_response" }
+>;
+
+export interface FakeGhOptions {
+  readonly defaultChecks?: readonly FakeGhCheckRun[];
+  readonly trustedCheckSources?: readonly string[];
+  readonly hasDedicatedApprovalBot?: boolean;
+  readonly allowSquashMerge?: boolean;
+  readonly defaultBaseSha?: string;
+}
+
+export interface FakeGhClosedTicketIssue {
+  readonly ticketId: string;
+  readonly reason: string;
+  readonly artifactIds: readonly string[];
+}
+
+export interface FakeGhRemoteOverrides {
+  readonly onMerge?: (
+    command: MergePrCommand,
+  ) => RemoteMergeExecutionResult | undefined | void;
+  readonly forceMergeError?: string;
+  readonly statusSequence?: readonly (RemotePrMergeStatus | undefined)[];
+  readonly omitCloseTicketIssue?: boolean;
+  readonly onCreatePullRequest?: (
+    input: CreatePullRequestInput,
+  ) => CreatePullRequestResult | undefined | void;
+  readonly defaultChecks?: readonly FakeGhCheckRun[];
+}
+
+export type FakeGhRemotePort = GitHubRemotePort & {
+  closeTicketIssue(input: FakeGhClosedTicketIssue): void;
+};
+
+export type FakeGhControlledRemotePort = GitHubRemotePort & {
+  closeTicketIssue?(input: FakeGhClosedTicketIssue): void;
+  readonly getPrCalls: number;
+  readonly statusCalls: number;
+};
 
 export interface FakeGhPr {
   readonly number: number;
-  readonly title: string;
-  readonly body: string;
-  readonly headBranch: string;
+  title: string;
+  body: string;
+  headBranch: string;
   headSha: string;
-  readonly baseBranch: string;
+  baseBranch: string;
   baseSha: string;
   state: "OPEN" | "QUEUED" | "MERGED" | "CLOSED";
   mergeable: boolean;
@@ -453,6 +511,11 @@ export interface FakeGh {
   closeIssue(number: number): void;
   setBranchProtection(branch: string, policy: FakeGhBranchProtection): void;
   getBranchProtection(branch: string): FakeGhBranchProtection | undefined;
+  setRepoAllowSquashMerge(allow: boolean): void;
+  setBranchProtectionError(
+    branch: string,
+    error: FakeGhBranchProtectionError | undefined,
+  ): void;
   createPr(options: {
     readonly title: string;
     readonly body: string;
@@ -468,45 +531,418 @@ export interface FakeGh {
   advanceBase(branch: string, newBaseSha: string): void;
   getBaseSha(branch: string): string | undefined;
   setPrMergeable(prNumber: number, mergeable: boolean): void;
+  setPrDequeue(prNumber: number, reason: string): void;
   mergePr(
     prNumber: number,
     options: { readonly method: "squash" | "merge"; readonly matchHeadCommit: string },
   ): { readonly ok: boolean; readonly error?: string; readonly state?: FakeGhPr["state"] };
   completeMergeQueue(prNumber: number, mergeCommitSha: string): void;
+  readonly recordedMergeCommands: readonly MergePrCommand[];
+  readonly recordedCreatedPrNumbers: readonly number[];
+  readonly recordedClosedTicketIssues: readonly FakeGhClosedTicketIssue[];
+  readonly remote: FakeGhRemotePort;
+  asRemote(overrides?: FakeGhRemoteOverrides): FakeGhControlledRemotePort;
 }
 
-export function createFakeGh(): FakeGh {
+function normalizeFakeTrustedSources(
+  sources: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (sources === undefined) {
+    return undefined;
+  }
+  return sources.map((entry) => entry.trim()).filter((entry) => entry !== "");
+}
+
+function resolveFakeCheckTrusted(
+  check: FakeGhCheckRun,
+  trustedSources: readonly string[] | undefined,
+): boolean {
+  if (trustedSources !== undefined) {
+    if (check.trustedSource === false || trustedSources.length === 0) {
+      return false;
+    }
+    return check.source !== undefined && trustedSources.includes(check.source);
+  }
+  return check.trustedSource ?? true;
+}
+
+export function createFakeGh(options: FakeGhOptions = {}): FakeGh {
   const issues = new Map<number, FakeGhIssue>();
   const prs = new Map<number, FakeGhPr>();
   const branchProtection = new Map<string, FakeGhBranchProtection>();
+  const branchProtectionErrors = new Map<string, FakeGhBranchProtectionError>();
   const branchHeads = new Map<string, string>();
+  const dequeuedReasons = new Map<number, string>();
+  const recordedMergeCommands: MergePrCommand[] = [];
+  const recordedCreatedPrNumbers: number[] = [];
+  const recordedClosedTicketIssues: FakeGhClosedTicketIssue[] = [];
+  const trustedSources = normalizeFakeTrustedSources(options.trustedCheckSources);
+  let repoAllowSquashMerge = options.allowSquashMerge ?? true;
   let nextNumber = 1;
 
+  function queryBranchProtection(
+    _repoId: string,
+    branch: string,
+  ): BranchProtectionQueryResult {
+    const bpError = branchProtectionErrors.get(branch);
+    if (bpError !== undefined) {
+      return bpError;
+    }
+    const policy = branchProtection.get(branch);
+    if (policy === undefined) {
+      return {
+        status: "unprotected",
+        policy: {
+          requiredApprovals: 0,
+          allowSquashMerge: repoAllowSquashMerge,
+          ...(options.hasDedicatedApprovalBot !== undefined
+            ? { hasDedicatedApprovalBot: options.hasDedicatedApprovalBot }
+            : {}),
+        },
+      };
+    }
+    const hasDedicatedApprovalBot =
+      policy.hasDedicatedApprovalBot ?? options.hasDedicatedApprovalBot;
+    const resolvedPolicy: BranchProtectionPolicy = {
+      requiredApprovals: policy.requiredApprovals,
+      allowSquashMerge: policy.allowSquashMerge,
+      ...(policy.requireMergeQueue ? { requireMergeQueue: true } : {}),
+      ...(policy.requiredChecks.length > 0
+        ? { requiredChecks: [...policy.requiredChecks] }
+        : {}),
+      ...(hasDedicatedApprovalBot !== undefined
+        ? { hasDedicatedApprovalBot }
+        : {}),
+    };
+    return {
+      status: "protected",
+      policy: resolvedPolicy,
+    };
+  }
+
+  function createPrRecord(prOptions: {
+    readonly title: string;
+    readonly body: string;
+    readonly headBranch: string;
+    readonly headSha: string;
+    readonly baseBranch: string;
+    readonly baseSha: string;
+  }): FakeGhPr {
+    if (!branchHeads.has(prOptions.baseBranch)) {
+      branchHeads.set(
+        prOptions.baseBranch,
+        prOptions.baseSha || options.defaultBaseSha || prOptions.baseSha,
+      );
+    }
+    const pr: FakeGhPr = {
+      number: nextNumber++,
+      title: prOptions.title,
+      body: prOptions.body,
+      headBranch: prOptions.headBranch,
+      headSha: prOptions.headSha,
+      baseBranch: prOptions.baseBranch,
+      baseSha: prOptions.baseSha,
+      state: "OPEN",
+      mergeable: true,
+      approvals: 0,
+      comments: [],
+      checks: [],
+    };
+    prs.set(pr.number, pr);
+    return pr;
+  }
+
+  function mergePrInternal(
+    prNumber: number,
+    mergeOptions: {
+      readonly method: "squash" | "merge";
+      readonly matchHeadCommit: string;
+    },
+  ): {
+    readonly ok: boolean;
+    readonly error?: string;
+    readonly state?: FakeGhPr["state"];
+  } {
+    const pr = prs.get(prNumber);
+    if (!pr) {
+      return { ok: false, error: `PR #${prNumber} not found` };
+    }
+    if (pr.state === "CLOSED" || pr.state === "MERGED") {
+      return {
+        ok: false,
+        error: `Pull request #${prNumber} is already ${pr.state}`,
+      };
+    }
+    if (pr.headSha !== mergeOptions.matchHeadCommit) {
+      return {
+        ok: false,
+        error: `Head SHA mismatch: expected ${mergeOptions.matchHeadCommit}, actual ${pr.headSha}`,
+      };
+    }
+    if (!pr.mergeable) {
+      return { ok: false, error: `PR #${prNumber} has merge conflicts` };
+    }
+    const protection = branchProtection.get(pr.baseBranch);
+    const effectiveAllowSquash = protection
+      ? protection.allowSquashMerge
+      : repoAllowSquashMerge;
+    if (mergeOptions.method === "squash" && !effectiveAllowSquash) {
+      return {
+        ok: false,
+        error: "Squash merge is disabled by branch protection",
+      };
+    }
+    const effectiveBot =
+      protection?.hasDedicatedApprovalBot ?? options.hasDedicatedApprovalBot;
+    if (
+      protection &&
+      effectiveBot !== true &&
+      pr.approvals < protection.requiredApprovals
+    ) {
+      return { ok: false, error: "Required external approvals not met" };
+    }
+    if (protection?.requireMergeQueue) {
+      pr.state = "QUEUED";
+      dequeuedReasons.delete(prNumber);
+      return { ok: true, state: "QUEUED" };
+    }
+    const landedSha = createHash("sha1")
+      .update(`merged-${pr.number}-${pr.headSha}`)
+      .digest("hex");
+    pr.state = "MERGED";
+    pr.mergeCommitSha = landedSha;
+    dequeuedReasons.delete(prNumber);
+    branchHeads.set(pr.baseBranch, landedSha);
+    return { ok: true, state: "MERGED" };
+  }
+
+  function buildFullRemoteAdapter(
+    overrides: FakeGhRemoteOverrides = {},
+  ): FakeGhRemotePort & {
+    readonly getPrCalls: number;
+    readonly statusCalls: number;
+  } {
+    const state = { getPrCalls: 0, statusCalls: 0 };
+    const closeTicketIssue = (input: FakeGhClosedTicketIssue): void => {
+      recordedClosedTicketIssues.push(input);
+    };
+
+    return {
+      get getPrCalls() {
+        return state.getPrCalls;
+      },
+      get statusCalls() {
+        return state.statusCalls;
+      },
+      getBranchProtection: queryBranchProtection,
+      getPullRequest(prNumber): PullRequestSnapshot | undefined {
+        state.getPrCalls += 1;
+        const pr = prs.get(prNumber);
+        if (!pr) {
+          return undefined;
+        }
+        const bpResult = queryBranchProtection("", pr.baseBranch);
+        if (
+          bpResult.status !== "protected" &&
+          bpResult.status !== "unprotected"
+        ) {
+          throw new Error(bpResult.message);
+        }
+        return {
+          prNumber: pr.number,
+          headBranch: pr.headBranch,
+          headSha: pr.headSha,
+          baseBranch: pr.baseBranch,
+          baseRefOid:
+            branchHeads.get(pr.baseBranch) ??
+            pr.baseSha ??
+            options.defaultBaseSha ??
+            pr.baseSha,
+          state: pr.state,
+          mergeable: pr.mergeable,
+          checks: pr.checks.map((c) => ({
+            name: c.name,
+            conclusion: c.conclusion,
+            trustedSource: resolveFakeCheckTrusted(c, trustedSources),
+            ...(c.source !== undefined ? { source: c.source } : {}),
+          })),
+          branchProtection: bpResult.policy,
+        };
+      },
+      mergePullRequest(command): RemoteMergeExecutionResult {
+        recordedMergeCommands.push(command);
+        const overrideRes = overrides.onMerge?.(command);
+        if (overrideRes !== undefined) {
+          return overrideRes;
+        }
+        if (overrides.forceMergeError !== undefined) {
+          return { ok: false, error: overrides.forceMergeError };
+        }
+        const res = mergePrInternal(command.prNumber, {
+          method: command.method,
+          matchHeadCommit: command.matchHeadCommit,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error ?? "merge failed" };
+        }
+        if (res.state === "QUEUED") {
+          return { ok: true, state: "QUEUED" };
+        }
+        const pr = prs.get(command.prNumber);
+        if (pr === undefined || pr.mergeCommitSha === undefined) {
+          return {
+            ok: false,
+            error: "missing mergeCommitSha after fake merge",
+          };
+        }
+        return {
+          ok: true,
+          state: "MERGED",
+          mergeCommitSha: pr.mergeCommitSha,
+        };
+      },
+      getMergeStatus(prNumber): RemotePrMergeStatus | undefined {
+        state.statusCalls += 1;
+        if (overrides.statusSequence !== undefined) {
+          const idx = Math.min(
+            state.statusCalls - 1,
+            overrides.statusSequence.length - 1,
+          );
+          return overrides.statusSequence[idx];
+        }
+        const pr = prs.get(prNumber);
+        if (!pr) {
+          return undefined;
+        }
+        const dequeueReason = dequeuedReasons.get(prNumber);
+        if (pr.state === "OPEN" && dequeueReason !== undefined) {
+          return {
+            prNumber: pr.number,
+            state: "DEQUEUED",
+            baseBranch: pr.baseBranch,
+            headSha: pr.headSha,
+            dequeueReason,
+          };
+        }
+        return {
+          prNumber: pr.number,
+          state: pr.state,
+          baseBranch: pr.baseBranch,
+          headSha: pr.headSha,
+          ...(pr.mergeCommitSha !== undefined
+            ? { mergeCommitSha: pr.mergeCommitSha }
+            : {}),
+        };
+      },
+      createPullRequest(input): CreatePullRequestResult {
+        const overrideRes = overrides.onCreatePullRequest?.(input);
+        if (overrideRes !== undefined) {
+          recordedCreatedPrNumbers.push(overrideRes.prNumber);
+          return overrideRes;
+        }
+        const marker = `<!-- idempotency-key:${input.idempotencyKey} -->`;
+        const body = input.body.includes(marker)
+          ? input.body
+          : `${input.body}\n\n${marker}`;
+        const pr = createPrRecord({
+          title: input.title,
+          body,
+          headBranch: input.headBranch,
+          headSha: input.headSha,
+          baseBranch: input.baseBranch,
+          baseSha: input.baseSha,
+        });
+        const checksToApply = overrides.defaultChecks ?? options.defaultChecks;
+        if (checksToApply !== undefined) {
+          pr.checks = [...checksToApply];
+        }
+        recordedCreatedPrNumbers.push(pr.number);
+        return {
+          prNumber: pr.number,
+          headSha: pr.headSha,
+          url: `https://github.com/x9ggg/linear-mode/pull/${pr.number}`,
+        };
+      },
+      updatePullRequestHead(input: UpdatePullRequestHeadInput): void {
+        const pr = prs.get(input.prNumber);
+        if (!pr) {
+          throw new Error(`PR #${input.prNumber} not found`);
+        }
+        pr.headSha = input.headSha;
+        pr.headBranch = input.headBranch;
+        if (input.title !== undefined) {
+          pr.title = input.title;
+        }
+        if (input.body !== undefined) {
+          pr.body = input.body;
+        }
+        if (input.baseBranch !== undefined) {
+          pr.baseBranch = input.baseBranch;
+        }
+      },
+      commentPullRequest(prNumber: number, body: string): void {
+        const pr = prs.get(prNumber);
+        if (!pr) {
+          throw new Error(`PR #${prNumber} not found`);
+        }
+        pr.comments.push(body);
+      },
+      closePullRequest(input: ClosePullRequestInput): void {
+        const pr = prs.get(input.prNumber);
+        if (!pr) {
+          throw new Error(`PR #${input.prNumber} not found`);
+        }
+        if (input.comment !== undefined) {
+          pr.comments.push(input.comment);
+        }
+        if (pr.state !== "MERGED") {
+          pr.state = "CLOSED";
+          dequeuedReasons.delete(input.prNumber);
+        }
+      },
+      closeTicketIssue,
+    };
+  }
+
+  function buildRemoteAdapter(
+    overrides: FakeGhRemoteOverrides = {},
+  ): FakeGhControlledRemotePort {
+    const fullAdapter = buildFullRemoteAdapter(overrides);
+    if (overrides.omitCloseTicketIssue !== true) {
+      return fullAdapter;
+    }
+    const { closeTicketIssue: _omitted, ...withoutClose } = fullAdapter;
+    return withoutClose;
+  }
+
+  const defaultRemote: FakeGhRemotePort = buildFullRemoteAdapter();
+
   return {
-    createIssue(options) {
+    createIssue(issueOptions) {
       const issue: FakeGhIssue = {
         number: nextNumber++,
-        title: options.title,
-        body: options.body,
+        title: issueOptions.title,
+        body: issueOptions.body,
         state: "OPEN",
-        labels: [...(options.labels ?? [])],
+        labels: [...(issueOptions.labels ?? [])],
         comments: [],
-        blockedBy: [...(options.blockedBy ?? [])],
+        blockedBy: [...(issueOptions.blockedBy ?? [])],
       };
       issues.set(issue.number, issue);
       return issue;
     },
-    listIssues(options = {}) {
-      const state = options.state ?? "open";
-      const page = options.page ?? 1;
-      const perPage = options.perPage ?? 30;
+    listIssues(listOptions = {}) {
+      const state = listOptions.state ?? "open";
+      const page = listOptions.page ?? 1;
+      const perPage = listOptions.perPage ?? 30;
       const filtered = [...issues.values()].filter((issue) => {
         const stateOk =
           state === "all" ||
           (state === "open" && issue.state === "OPEN") ||
           (state === "closed" && issue.state === "CLOSED");
         const labelOk =
-          options.label === undefined || issue.labels.includes(options.label);
+          listOptions.label === undefined ||
+          issue.labels.includes(listOptions.label);
         return stateOk && labelOk;
       });
       const start = (page - 1) * perPage;
@@ -516,12 +952,12 @@ export function createFakeGh(): FakeGh {
     commentIssue(num, body) {
       issues.get(num)?.comments.push(body);
     },
-    editIssueLabels(num, options) {
+    editIssueLabels(num, editOptions) {
       const issue = issues.get(num);
       if (!issue) return;
-      const removeSet = new Set(options.remove ?? []);
+      const removeSet = new Set(editOptions.remove ?? []);
       issue.labels = issue.labels.filter((l) => !removeSet.has(l));
-      for (const label of options.add ?? []) {
+      for (const label of editOptions.add ?? []) {
         if (!issue.labels.includes(label)) {
           issue.labels.push(label);
         }
@@ -535,29 +971,20 @@ export function createFakeGh(): FakeGh {
     },
     setBranchProtection(branch, policy) {
       branchProtection.set(branch, policy);
+      branchProtectionErrors.delete(branch);
     },
     getBranchProtection: (branch) => branchProtection.get(branch),
-    createPr(options) {
-      if (!branchHeads.has(options.baseBranch)) {
-        branchHeads.set(options.baseBranch, options.baseSha);
-      }
-      const pr: FakeGhPr = {
-        number: nextNumber++,
-        title: options.title,
-        body: options.body,
-        headBranch: options.headBranch,
-        headSha: options.headSha,
-        baseBranch: options.baseBranch,
-        baseSha: options.baseSha,
-        state: "OPEN",
-        mergeable: true,
-        approvals: 0,
-        comments: [],
-        checks: [],
-      };
-      prs.set(pr.number, pr);
-      return pr;
+    setRepoAllowSquashMerge(allow) {
+      repoAllowSquashMerge = allow;
     },
+    setBranchProtectionError(branch, error) {
+      if (error === undefined) {
+        branchProtectionErrors.delete(branch);
+      } else {
+        branchProtectionErrors.set(branch, error);
+      }
+    },
+    createPr: createPrRecord,
     viewPr: (num) => prs.get(num),
     commentPr(num, body) {
       prs.get(num)?.comments.push(body);
@@ -584,46 +1011,27 @@ export function createFakeGh(): FakeGh {
         pr.mergeable = mergeable;
       }
     },
-    mergePr(prNumber, options) {
+    setPrDequeue(prNumber, reason) {
       const pr = prs.get(prNumber);
-      if (!pr) {
-        return { ok: false, error: `PR #${prNumber} not found` };
+      if (pr) {
+        pr.state = "OPEN";
+        dequeuedReasons.set(prNumber, reason);
       }
-      if (pr.headSha !== options.matchHeadCommit) {
-        return {
-          ok: false,
-          error: `Head SHA mismatch: expected ${options.matchHeadCommit}, actual ${pr.headSha}`,
-        };
-      }
-      if (!pr.mergeable) {
-        return { ok: false, error: `PR #${prNumber} has merge conflicts` };
-      }
-      const protection = branchProtection.get(pr.baseBranch);
-      if (protection && options.method === "squash" && !protection.allowSquashMerge) {
-        return { ok: false, error: "Squash merge is disabled by branch protection" };
-      }
-      if (protection && pr.approvals < protection.requiredApprovals) {
-        return { ok: false, error: "Required external approvals not met" };
-      }
-      if (protection?.requireMergeQueue) {
-        pr.state = "QUEUED";
-        return { ok: true, state: "QUEUED" };
-      }
-      const landedSha = createHash("sha1")
-        .update(`merged-${pr.number}-${pr.headSha}`)
-        .digest("hex");
-      pr.state = "MERGED";
-      pr.mergeCommitSha = landedSha;
-      branchHeads.set(pr.baseBranch, landedSha);
-      return { ok: true, state: "MERGED" };
     },
+    mergePr: mergePrInternal,
     completeMergeQueue(prNumber, mergeCommitSha) {
       const pr = prs.get(prNumber);
       if (pr && pr.state === "QUEUED") {
         pr.state = "MERGED";
         pr.mergeCommitSha = mergeCommitSha;
+        dequeuedReasons.delete(prNumber);
         branchHeads.set(pr.baseBranch, mergeCommitSha);
       }
     },
+    recordedMergeCommands,
+    recordedCreatedPrNumbers,
+    recordedClosedTicketIssues,
+    remote: defaultRemote,
+    asRemote: buildRemoteAdapter,
   };
 }

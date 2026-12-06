@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { CliProbe } from "../src/adapters/cli-probe.ts";
-import type { LiveCommandRunner } from "../src/adapters/live-cli.ts";
+import type { LiveCommandRunner } from "../src/adapters/live/runner.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
 import {
   buildDefaultConfigFromClis,

@@ -4,15 +4,19 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
-  createExecSmokeRunner,
+  createGitBackedSingleTicketRemote,
   formatSmokeReportMarkdown,
   parseSmokeArgs,
   runSmokeVerification,
-  type SmokeCommandResult,
-  type SmokeCommandRunner,
 } from "../scripts/smoke-herdr-patmat.ts";
+import {
+  createSpawnLiveRunner,
+  type LiveCommandResult,
+  type LiveCommandRunner,
+} from "../src/adapters/live/runner.ts";
+import { createTempGitRepo } from "./helpers/fakes.ts";
 
-const FAST_CLI_RUNNER: SmokeCommandRunner = () =>
+const FAST_CLI_RUNNER: LiveCommandRunner = () =>
   okCmd(
     JSON.stringify({
       leaseEpoch: 1,
@@ -23,33 +27,33 @@ const FAST_CLI_RUNNER: SmokeCommandRunner = () =>
     }),
   );
 
-function okCmd(stdout: string): SmokeCommandResult {
-  return { ok: true, exitCode: 0, stdout, stderr: "" };
+function okCmd(stdout: string): LiveCommandResult {
+  return { ok: true, exitCode: 0, stdout, stderr: "", timedOut: false };
 }
 
 function failCmd(
   stderr: string,
-  extra: Partial<Pick<SmokeCommandResult, "exitCode" | "stdout" | "timedOut" | "errorCode">> = {},
-): SmokeCommandResult {
+  extra: Partial<Pick<LiveCommandResult, "exitCode" | "stdout" | "timedOut" | "errorCode">> = {},
+): LiveCommandResult {
   return {
     ok: false,
     exitCode: extra.exitCode ?? 1,
     stdout: extra.stdout ?? "",
     stderr,
-    ...(extra.timedOut !== undefined ? { timedOut: extra.timedOut } : {}),
+    timedOut: extra.timedOut === true,
     ...(extra.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
   };
 }
 
 function createHealthyLiveHerdrRunner(options: {
-  readonly patmatDoctorResult?: SmokeCommandResult;
-  readonly agentWaitResult?: SmokeCommandResult;
-  readonly onSpawn?: (args: readonly string[]) => SmokeCommandResult | undefined;
-  readonly onDismiss?: (args: readonly string[]) => SmokeCommandResult | undefined;
-  readonly onPaneClose?: (args: readonly string[]) => SmokeCommandResult | undefined;
+  readonly patmatDoctorResult?: LiveCommandResult;
+  readonly agentWaitResult?: LiveCommandResult;
+  readonly onSpawn?: (args: readonly string[]) => LiveCommandResult | undefined;
+  readonly onDismiss?: (args: readonly string[]) => LiveCommandResult | undefined;
+  readonly onPaneClose?: (args: readonly string[]) => LiveCommandResult | undefined;
   readonly omitProbePaneId?: boolean;
 } = {}): {
-  readonly runner: SmokeCommandRunner;
+  readonly runner: LiveCommandRunner;
   readonly spawnCalls: readonly (readonly string[])[];
 } {
   let capturedTabHeadSha = "";
@@ -58,7 +62,7 @@ function createHealthyLiveHerdrRunner(options: {
   let tabClosed = false;
   const spawnCalls: (readonly string[])[] = [];
 
-  const runner: SmokeCommandRunner = (cmd, args, opts) => {
+  const runner: LiveCommandRunner = (cmd, args, opts) => {
     if (cmd === "herdr" && args[0] === "--version") {
       return okCmd("herdr 0.9.5\n");
     }
@@ -208,8 +212,8 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     );
   });
 
-  it("preserves timedOut and errorCode in createExecSmokeRunner and propagates them through adaptSmokeRunnerToLive", async () => {
-    const execRunner = createExecSmokeRunner();
+  it("preserves timedOut and errorCode in createSpawnLiveRunner and propagates them through createHerdrPatmatPreflightTransport", async () => {
+    const execRunner = createSpawnLiveRunner();
     const timedOutRes = execRunner(
       process.execPath,
       ["-e", "setTimeout(() => {}, 5000)"],
@@ -227,7 +231,7 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
     assert.equal(missingBinRes.timedOut, false);
     assert.equal(missingBinRes.errorCode, "ENOENT");
 
-    // Verify adaptSmokeRunnerToLive forwards timedOut=true into createHerdrPatmatPreflightTransport:
+    // Verify timedOut=true propagates into createHerdrPatmatPreflightTransport:
     // even if stdout looks like "done" with ok=true, timedOut=true must be treated as timed out.
     const timedOutWait = createHealthyLiveHerdrRunner({
       agentWaitResult: {
@@ -754,7 +758,7 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
       "scripts",
       "smoke-herdr-patmat.ts",
     );
-    const execRunner = createExecSmokeRunner();
+    const execRunner = createSpawnLiveRunner();
     for (const cliCase of [
       {
         argv: ["--live-patmat-cli"],
@@ -802,6 +806,96 @@ describe("Smoke harness live gate, timeout propagation, cleanup honesty, and Mar
       assert.equal(res.stdout, "");
       assert.match(res.stderr, cliCase.expectedMessage);
       assert.equal(res.stderr.includes("\n    at "), false);
+    }
+  });
+
+  it("createGitBackedSingleTicketRemote handles closePullRequest across uncreated, unknown PR, open with/without comment, and merged PRs", async () => {
+    const repo = createTempGitRepo({ defaultBranch: "main" });
+    try {
+      const baseSha = repo.headSha();
+      assert.ok(baseSha !== null);
+
+      // 1. Uncreated PR & unknown PR number remain safe no-ops; open PR closes with and without comment
+      const openHarness = createGitBackedSingleTicketRemote({
+        workDir: repo.workDir,
+        baseSha,
+      });
+      await openHarness.remote.closePullRequest({ prNumber: 1 });
+      assert.equal(await openHarness.remote.getPullRequest(1), undefined);
+
+      const createdOpen = await openHarness.remote.createPullRequest({
+        ticketId: "T-smoke-close",
+        title: "Smoke close test",
+        body: "body",
+        headBranch: "feat/smoke-close",
+        headSha: baseSha,
+        baseBranch: "main",
+        baseSha,
+        idempotencyKey: "smoke-close-1",
+      });
+      assert.equal(createdOpen.prNumber, 1);
+
+      // Unknown PR #99 does not close PR #1
+      await openHarness.remote.closePullRequest({ prNumber: 99 });
+      assert.equal((await openHarness.remote.getPullRequest(1))?.state, "OPEN");
+      assert.deepEqual(openHarness.prComments, []);
+
+      // Close PR #1 without comment
+      await openHarness.remote.closePullRequest({ prNumber: 1 });
+      assert.equal((await openHarness.remote.getPullRequest(1))?.state, "CLOSED");
+      assert.deepEqual(openHarness.prComments, []);
+
+      // Close PR #1 with comment records comment
+      await openHarness.remote.closePullRequest({
+        prNumber: 1,
+        comment: "Closing superseded smoke PR",
+      });
+      assert.equal((await openHarness.remote.getPullRequest(1))?.state, "CLOSED");
+      assert.deepEqual(openHarness.prComments, ["Closing superseded smoke PR"]);
+
+      // 2. Merged PR stays MERGED when closePullRequest is called
+      execFileSync("git", ["checkout", "-b", "feat/smoke-merge"], {
+        cwd: repo.workDir,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const featureSha = repo.commitFile("smoke.txt", "ok\n", "feat: smoke");
+      repo.push("feat/smoke-merge");
+      execFileSync("git", ["checkout", "main"], {
+        cwd: repo.workDir,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const mergedHarness = createGitBackedSingleTicketRemote({
+        workDir: repo.workDir,
+        baseSha,
+      });
+      await mergedHarness.remote.createPullRequest({
+        ticketId: "T-smoke-merged",
+        title: "Smoke merged test",
+        body: "body",
+        headBranch: "feat/smoke-merge",
+        headSha: featureSha,
+        baseBranch: "main",
+        baseSha,
+        idempotencyKey: "smoke-merge-1",
+      });
+      const mergedRes = await mergedHarness.remote.mergePullRequest({
+        prNumber: 1,
+        method: "squash",
+        matchHeadCommit: featureSha,
+        idempotencyKey: "smoke-merge-exec",
+      });
+      assert.equal(mergedRes.ok, true);
+      assert.equal((await mergedHarness.remote.getPullRequest(1))?.state, "MERGED");
+
+      await mergedHarness.remote.closePullRequest({
+        prNumber: 1,
+        comment: "Post-merge note",
+      });
+      assert.equal((await mergedHarness.remote.getPullRequest(1))?.state, "MERGED");
+      assert.deepEqual(mergedHarness.prComments, ["Post-merge note"]);
+    } finally {
+      repo.cleanup();
     }
   });
 });

@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
 import type { DetectedCli, KnownAgentCli } from "../domain/types.ts";
+import { createSpawnLiveRunner, type LiveCommandRunner } from "./live/runner.ts";
 
 export interface CliCommandResult {
   readonly found: boolean;
@@ -10,11 +10,6 @@ export interface CliCommandResult {
 export interface CliProbe {
   probe(cliName: string): Promise<CliCommandResult> | CliCommandResult;
 }
-
-export type CommandExecutor = (
-  command: string,
-  args: readonly string[],
-) => string | undefined;
 
 export interface CliMetadata {
   readonly vendor: string;
@@ -88,20 +83,6 @@ export function inferVendorForCliOrModel(
   return getCliMetadata(cli)?.vendor;
 }
 
-function defaultExec(
-  command: string,
-  args: readonly string[],
-): string | undefined {
-  try {
-    return execFileSync(command, [...args], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    return undefined;
-  }
-}
-
 function firstNonEmptyLine(text: string | undefined): string | undefined {
   if (text === undefined) {
     return undefined;
@@ -113,16 +94,22 @@ function firstNonEmptyLine(text: string | undefined): string | undefined {
 }
 
 export function createLocalCliProbe(
-  exec: CommandExecutor = defaultExec,
+  runner: LiveCommandRunner = createSpawnLiveRunner(),
 ): CliProbe {
   return {
     probe(cliName: string): CliCommandResult {
-      const resolvedPath = firstNonEmptyLine(exec("which", [cliName]));
+      const whichRes = runner("which", [cliName]);
+      const resolvedPath = whichRes.ok
+        ? firstNonEmptyLine(whichRes.stdout)
+        : undefined;
       if (resolvedPath === undefined) {
         return { found: false };
       }
 
-      const version = firstNonEmptyLine(exec(resolvedPath, ["--version"]));
+      const versionRes = runner(resolvedPath, ["--version"]);
+      const version = versionRes.ok
+        ? firstNonEmptyLine(versionRes.stdout)
+        : undefined;
       return version !== undefined
         ? { found: true, path: resolvedPath, version }
         : { found: true, path: resolvedPath };

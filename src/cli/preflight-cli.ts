@@ -1,11 +1,8 @@
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import {
-  createGhBranchProtectionProbe,
-  createHerdrPatmatPreflightTransport,
-  GhBranchProtectionError,
-  type LiveCommandRunner,
-} from "../adapters/live-cli.ts";
+import { createGhRemoteAdapter } from "../adapters/live/gh-remote.ts";
+import { createHerdrPatmatPreflightTransport } from "../adapters/live/herdr-patmat-probe.ts";
+import type { LiveCommandRunner } from "../adapters/live/runner.ts";
 import { loadConfigFile } from "../config/setup.ts";
 import { isNonEmptyString, isPlainRecord } from "../domain/guards.ts";
 import type { LinearModeConfig } from "../domain/types.ts";
@@ -17,9 +14,7 @@ import {
   createGitPreflightRepoProbe,
   type PreflightBranchProtectionProbe,
   type PreflightCredentialProbe,
-  type PreflightFinding,
   type PreflightRepoProbe,
-  type PreflightReport,
   type PreflightSkillProbe,
   type PreflightWorktreeParentProbe,
   runPreflight,
@@ -186,39 +181,12 @@ function parsePreflightArgs(
   };
 }
 
-function createSafeLiveBranchProtectionProbe(
-  repoId: string,
-  repoDir: string,
-  env: Readonly<Record<string, string | undefined>>,
-  runner: LiveCommandRunner | undefined,
-  extraFindings: PreflightFinding[],
-): PreflightBranchProtectionProbe {
-  const liveProbe = createGhBranchProtectionProbe(repoId, runner, {
-    cwd: repoDir,
-    env,
-  });
-  return {
-    async getBranchProtection(targetRepoId: string, branch: string) {
-      try {
-        return await liveProbe.getBranchProtection(targetRepoId, branch);
-      } catch (error) {
-        if (error instanceof GhBranchProtectionError) {
-          extraFindings.push(error.finding);
-          return undefined;
-        }
-        throw error;
-      }
-    },
-  };
-}
-
 function buildRemoteProbes(
   repoId: string,
   repoDir: string,
   env: Readonly<Record<string, string | undefined>>,
   deps: CliPreflightDeps,
   runner: LiveCommandRunner | undefined,
-  extraFindings: PreflightFinding[],
 ): {
   readonly repoProbe: PreflightRepoProbe;
   readonly branchProtectionProbe: PreflightBranchProtectionProbe;
@@ -231,13 +199,7 @@ function buildRemoteProbes(
     branchProtectionProbe:
       deps.branchProtectionProbe !== undefined
         ? deps.branchProtectionProbe
-        : createSafeLiveBranchProtectionProbe(
-            repoId,
-            repoDir,
-            env,
-            runner,
-            extraFindings,
-          ),
+        : createGhRemoteAdapter({ repoId, cwd: repoDir, env }, runner),
   };
 }
 
@@ -343,28 +305,6 @@ function buildLocalProbes(
   };
 }
 
-function mergeExtraPreflightFindings(
-  report: PreflightReport,
-  extraFindings: readonly PreflightFinding[],
-): PreflightReport {
-  if (extraFindings.length === 0) {
-    return report;
-  }
-  const findings = [...report.findings, ...extraFindings];
-  const hasHardBlocker = findings.some(
-    (entry) =>
-      entry.severity === "blocking" && !entry.degradableToCandidatePrOnly,
-  );
-  const status = hasHardBlocker ? "blocked" : "degraded";
-  return {
-    ...report,
-    status,
-    canRunFullAuto: false,
-    canRunCandidatePrOnly: !hasHardBlocker,
-    findings,
-  };
-}
-
 export async function handlePreflight(
   flags: ParsedFlags,
   io: CliIo,
@@ -376,14 +316,12 @@ export async function handlePreflight(
   }
   const cwd = resolveCwd(io);
   const env = resolveEnv(io);
-  const extraFindings: PreflightFinding[] = [];
   const remoteProbes = buildRemoteProbes(
     parsed.args.repoId,
     parsed.args.repoDir,
     env,
     parsed.args.deps,
     io.liveCommandRunner,
-    extraFindings,
   );
   const localProbes = buildLocalProbes(
     cwd,
@@ -393,7 +331,7 @@ export async function handlePreflight(
     parsed.args.deps,
     parsed.args.worktreeParentProbe,
   );
-  const rawReport = await runPreflight({
+  const report = await runPreflight({
     repoId: parsed.args.repoId,
     baseBranch: parsed.args.baseBranch,
     config: parsed.args.config,
@@ -406,7 +344,6 @@ export async function handlePreflight(
     ...localProbes,
     cliTransport: parsed.args.cliTransport,
   });
-  const report = mergeExtraPreflightFindings(rawReport, extraFindings);
   const output = flags.booleans.has("--json")
     ? JSON.stringify(report, null, 2)
     : `Preflight status: ${report.status} (findings: ${report.findings.length})`;
