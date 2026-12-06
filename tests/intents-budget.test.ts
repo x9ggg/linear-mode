@@ -1,46 +1,49 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { isPlainRecord } from "../src/domain/guards.ts";
 import {
+  type BudgetLimits,
   BudgetValidationError,
   canDispatchSubagent,
   createRunBudgetState,
-  dispatchSubagentWithBudget,
   recordCodeFixRound,
   recordSubagentSpawn,
   recordTechRetry,
+  type RunBudgetState,
   switchModelTier,
-  type BudgetLimits,
 } from "../src/state/budget.ts";
 import {
-  bumpLeaseEpoch,
-  createCheckpointStore,
-  initCheckpoint,
-  isPlainRecord,
-  loadCheckpoint,
+  openRunControlPlane,
   StaleLeaseEpochError,
-  withLeaseWrite,
-  writeJsonAtomic,
 } from "../src/state/checkpoint.ts";
 import {
   buildIdempotencyKey,
-  executeIdempotentWrite,
-  IntentValidationError,
-  loadIntentJournal,
-  PendingIntentUnreconciledError,
-  reconcilePendingIntents,
-  resolveMatchingRef,
-  RunPausedError,
   type CreateIssuePrecondition,
   type CreatePrPrecondition,
+  IntentValidationError,
+  isValidRemoteArtifactRef,
   type MergePrPrecondition,
   type PendingIntentRecord,
   type RemoteArtifactRef,
   type RemoteIntentReconciler,
+  resolveMatchingRef,
 } from "../src/state/intents.ts";
-import { resolveRunStatePaths } from "../src/state/paths.ts";
+import { openRunControlPlaneWithPort } from "../src/state/internal/control-plane.ts";
+import {
+  createFaultInjectingPersistencePort,
+  createPosixStatePersistencePort,
+} from "../src/state/internal/persistence.ts";
 import { createFakeGh, type FakeGh } from "./helpers/fakes.ts";
 
 function makeTempStateRoot(): { readonly dir: string; cleanup(): void } {
@@ -51,6 +54,11 @@ function makeTempStateRoot(): { readonly dir: string; cleanup(): void } {
       rmSync(dir, { recursive: true, force: true });
     },
   };
+}
+
+function createSteppingClock(prefix = "2026-12-04T13:00:"): () => string {
+  let step = 0;
+  return () => `${prefix}${String(step++).padStart(2, "0")}Z`;
 }
 
 function createFakeGhReconciler(
@@ -79,7 +87,6 @@ function createFakeGhReconciler(
       }
 
       if (intent.precondition.kind === "create_pr") {
-        // Scan created PRs via viewPr over reasonable range
         for (let num = 1; num <= 50; num++) {
           const pr = gh.viewPr(num);
           if (pr && pr.body.includes(marker)) {
@@ -113,23 +120,47 @@ function createFakeGhReconciler(
   };
 }
 
+function createCommitFailPlane(
+  runId: string,
+  stateRoot: string,
+  errorMessage: string,
+) {
+  const basePort = createPosixStatePersistencePort();
+  let intentsWriteCount = 0;
+  const faultPort = createFaultInjectingPersistencePort(basePort, {
+    beforeWriteJson(targetPath) {
+      if (targetPath.endsWith("pending-intents.json")) {
+        intentsWriteCount += 1;
+        if (intentsWriteCount === 2) {
+          throw new Error(errorMessage);
+        }
+      }
+    },
+  });
+  return openRunControlPlaneWithPort(
+    {
+      runId,
+      stateRoot,
+      now: () => "2026-12-04T13:10:00Z",
+    },
+    faultPort,
+  );
+}
+
 describe("Durable pending_intent journal & idempotent external writes", () => {
-  it("persists pending_intent before remote execution and reuses committed result on repeat calls", async () => {
+  it("persists pending_intent before remote execution, handles committed/reconciled/queued/rejected, and reuses settled receipts", async () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
     try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-intent-happy",
         stateRoot: temp.dir,
+        now: createSteppingClock(),
       });
-      let step = 0;
-      const store = createCheckpointStore({
-        paths,
-        now: () => `2026-12-04T13:00:0${step++}Z`,
-      });
-      initCheckpoint(store, { holderId: "coord-primary" });
+      plane.lifecycle.init({ holderId: "coord-primary" });
+      const lease = plane.lease(1, "coord-primary");
 
-      const issuePrecondition: CreateIssuePrecondition = {
+      const issuePre: CreateIssuePrecondition = {
         kind: "create_issue",
         specId: "spec-1",
         ticketKey: "T-4",
@@ -138,53 +169,197 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
 
       let remoteCalls = 0;
       let sawPendingOnDisk = false;
-      const first = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
-        holderId: "coord-primary",
-        precondition: issuePrecondition,
+      const first = await lease.executeExternalWrite({
+        precondition: issuePre,
         executeRemote(intent) {
           remoteCalls += 1;
-          const persisted = loadIntentJournal(store).intents.find(
-            (item) => item.idempotencyKey === intent.idempotencyKey,
-          );
+          const persisted = plane.inspect.intent(intent.idempotencyKey);
           sawPendingOnDisk = persisted?.status === "pending";
           const issue = gh.createIssue({
-            title: issuePrecondition.title,
+            title: issuePre.title,
             body: `Details\n<!-- idempotency-key:${intent.idempotencyKey} -->`,
           });
           return {
-            kind: "create_issue" as const,
-            issueNumber: issue.number,
+            kind: "committed" as const,
+            remoteRef: {
+              kind: "create_issue" as const,
+              issueNumber: issue.number,
+            },
           };
         },
       });
 
       assert.equal(sawPendingOnDisk, true);
       assert.equal(remoteCalls, 1);
-      assert.equal(first.outcome, "executed");
-      assert.equal(first.intent.status, "committed");
-      assert.equal(first.remoteRef.issueNumber, 1);
+      assert.equal(first.active, true);
+      if (first.active && first.outcome === "executed") {
+        assert.equal(first.intent.status, "committed");
+        assert.equal(first.remoteRef.issueNumber, 1);
+        assert.equal(
+          buildIdempotencyKey("run-intent-happy", issuePre),
+          first.intent.idempotencyKey,
+        );
+      } else {
+        assert.fail("expected active executed outcome");
+      }
 
-      // Repeating the same logical write reuses committed ref with 0 remote calls
-      const second = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
-        precondition: issuePrecondition,
+      // Repeat call reuses committed receipt with 0 remote calls
+      const second = await lease.executeExternalWrite({
+        precondition: issuePre,
         executeRemote() {
           remoteCalls += 1;
           throw new Error("Must not execute remote on duplicate write");
         },
       });
-
-      assert.equal(second.outcome, "reused");
-      assert.equal(second.remoteRef.issueNumber, 1);
+      assert.equal(second.active, true);
+      if (second.active && second.outcome === "reused") {
+        assert.equal(second.remoteRef.issueNumber, 1);
+      } else {
+        assert.fail("expected reused outcome");
+      }
       assert.equal(remoteCalls, 1);
       assert.equal(gh.listIssues({ state: "all" }).length, 1);
-      assert.equal(
-        buildIdempotencyKey("run-intent-happy", issuePrecondition),
-        first.intent.idempotencyKey,
+
+      // Reconciled outcome from executeRemote settles as "reconciled" and is reused on repeat
+      const reconciledPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-4-rec",
+        title: "Already existed remotely",
+      };
+      const reconciledExec = await lease.executeExternalWrite({
+        precondition: reconciledPre,
+        executeRemote(intent) {
+          const issue = gh.createIssue({
+            title: reconciledPre.title,
+            body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
+          });
+          return {
+            kind: "reconciled" as const,
+            remoteRef: {
+              kind: "create_issue" as const,
+              issueNumber: issue.number,
+            },
+          };
+        },
+      });
+      assert.equal(reconciledExec.active, true);
+      if (reconciledExec.active && reconciledExec.outcome === "executed") {
+        assert.equal(reconciledExec.intent.status, "reconciled");
+        assert.equal(reconciledExec.remoteRef.issueNumber, 2);
+      } else {
+        assert.fail("expected executed reconciled outcome");
+      }
+
+      // Queued outcome leaves intent pending on disk; blind replay returns pending_unreconciled
+      const prForQueue = gh.createPr({
+        title: "Queued PR",
+        body: "body",
+        headBranch: "ticket/q",
+        headSha: "sha-q",
+        baseBranch: "main",
+        baseSha: "sha-main",
+      });
+      const queuedPre: MergePrPrecondition = {
+        kind: "merge_pr",
+        ticketId: "T-Q",
+        prNumber: prForQueue.number,
+        matchHeadCommit: "sha-q",
+        baseBranch: "main",
+        expectedBaseSha: "sha-main",
+      };
+      const queuedRes = await lease.executeExternalWrite({
+        precondition: queuedPre,
+        executeRemote() {
+          return { kind: "queued" as const };
+        },
+      });
+      assert.equal(queuedRes.active, true);
+      if (queuedRes.active && queuedRes.outcome === "queued") {
+        assert.equal(queuedRes.intent.status, "pending");
+      } else {
+        assert.fail("expected queued outcome");
+      }
+      const queuedReplay = await lease.executeExternalWrite({
+        precondition: queuedPre,
+        executeRemote() {
+          throw new Error("Must not replay pending queued intent");
+        },
+      });
+      assert.equal(queuedReplay.active, true);
+      if (queuedReplay.active) {
+        assert.equal(queuedReplay.outcome, "pending_unreconciled");
+      }
+
+      // Rejected with abortReason persists "aborted" and permits clean retry; rejected without abortReason leaves "pending"
+      const rejAbortPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-rej-abort",
+        title: "Rejected with abort",
+      };
+      const rejAbort = await lease.executeExternalWrite({
+        precondition: rejAbortPre,
+        executeRemote() {
+          return {
+            kind: "rejected" as const,
+            reason: "Validation failed remotely",
+            abortReason: "remote_validation_rejected",
+          };
+        },
+      });
+      assert.equal(rejAbort.active, true);
+      if (rejAbort.active && rejAbort.outcome === "rejected") {
+        assert.equal(rejAbort.intent.status, "aborted");
+        assert.equal(rejAbort.reason, "Validation failed remotely");
+      } else {
+        assert.fail("expected rejected aborted outcome");
+      }
+
+      // Blank abortReason is rejected with IntentValidationError
+      const rejBlankAbortPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-rej-blank",
+        title: "Blank abortReason",
+      };
+      await assert.rejects(
+        () =>
+          lease.executeExternalWrite({
+            precondition: rejBlankAbortPre,
+            executeRemote() {
+              return {
+                kind: "rejected" as const,
+                reason: "rejected",
+                abortReason: "   ",
+              };
+            },
+          }),
+        (err: unknown) => err instanceof IntentValidationError,
       );
+
+      // Rejected without abortReason leaves pending on disk
+      const rejPendingPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-rej-pending",
+        title: "Rejected without abort",
+      };
+      const rejPending = await lease.executeExternalWrite({
+        precondition: rejPendingPre,
+        executeRemote() {
+          return {
+            kind: "rejected" as const,
+            reason: "Transient 503",
+          };
+        },
+      });
+      assert.equal(rejPending.active, true);
+      if (rejPending.active && rejPending.outcome === "rejected") {
+        assert.equal(rejPending.intent.status, "pending");
+      } else {
+        assert.fail("expected rejected pending outcome");
+      }
     } finally {
       temp.cleanup();
     }
@@ -194,17 +369,14 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
     try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-crash-reconcile",
         stateRoot: temp.dir,
-      });
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-04T13:10:00Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary" });
+      plane.lifecycle.init({ holderId: "coord-primary" });
 
-      // 1) create_issue crashes after remote issue creation, before local receipt commit
+      // 1) create_issue crashes on Phase 3 commit write after remote creation via fault-injecting port
       const issuePre: CreateIssuePrecondition = {
         kind: "create_issue",
         specId: "spec-1",
@@ -212,11 +384,14 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         title: "Create Ticket #10",
       };
       let createIssueCalls = 0;
+      const issueCrashPlane = createCommitFailPlane(
+        "run-crash-reconcile",
+        temp.dir,
+        "CRASH_BEFORE_ISSUE_COMMIT",
+      );
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          issueCrashPlane.lease(1, "coord-primary").executeExternalWrite({
             precondition: issuePre,
             executeRemote(intent) {
               createIssueCalls += 1;
@@ -224,29 +399,39 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
                 title: issuePre.title,
                 body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
               });
-              return { kind: "create_issue" as const, issueNumber: created.number };
-            },
-            onBeforeCommit() {
-              throw new Error("CRASH_BEFORE_ISSUE_COMMIT");
+              return {
+                kind: "committed" as const,
+                remoteRef: {
+                  kind: "create_issue" as const,
+                  issueNumber: created.number,
+                },
+              };
             },
           }),
         /CRASH_BEFORE_ISSUE_COMMIT/,
       );
 
-      // Blind replay before reconciliation MUST be blocked
-      await assert.rejects(
-        () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
-            precondition: issuePre,
-            executeRemote() {
-              createIssueCalls += 1;
-              return { kind: "create_issue" as const, issueNumber: 999 };
-            },
-          }),
-        (err: unknown) => err instanceof PendingIntentUnreconciledError,
-      );
+      // Blind replay before reconciliation returns "pending_unreconciled" without calling executeRemote
+      const replayPending = await plane.lease(1, "coord-primary").executeExternalWrite({
+        precondition: issuePre,
+        executeRemote() {
+          createIssueCalls += 1;
+          return {
+            kind: "committed" as const,
+            remoteRef: { kind: "create_issue" as const, issueNumber: 999 },
+          };
+        },
+      });
+      assert.equal(replayPending.active, true);
+      if (replayPending.active) {
+        assert.equal(replayPending.outcome, "pending_unreconciled");
+        if (replayPending.outcome === "pending_unreconciled") {
+          assert.equal(
+            replayPending.idempotencyKey,
+            buildIdempotencyKey("run-crash-reconcile", issuePre),
+          );
+        }
+      }
       assert.equal(createIssueCalls, 1);
 
       // 2) create_pr crashes after remote PR creation, before local receipt commit
@@ -260,13 +445,11 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       let createPrCalls = 0;
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          plane.lease(1, "coord-primary").executeExternalWrite({
             precondition: prPre,
             executeRemote(intent) {
               createPrCalls += 1;
-              const pr = gh.createPr({
+              gh.createPr({
                 title: "PR for T-10",
                 body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
                 headBranch: prPre.headBranch,
@@ -274,13 +457,6 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
                 baseBranch: prPre.baseBranch,
                 baseSha: "sha-main-base",
               });
-              return {
-                kind: "create_pr" as const,
-                prNumber: pr.number,
-                headSha: pr.headSha,
-              };
-            },
-            onBeforeCommit() {
               throw new Error("CRASH_BEFORE_PR_COMMIT");
             },
           }),
@@ -300,9 +476,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       let expectedMergeCommitSha = "";
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          plane.lease(1, "coord-primary").executeExternalWrite({
             precondition: mergePre,
             executeRemote() {
               mergeCalls += 1;
@@ -316,14 +490,6 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
                 throw new Error("expected merged PR with mergeCommitSha");
               }
               expectedMergeCommitSha = pr.mergeCommitSha;
-              return {
-                kind: "merge_pr" as const,
-                prNumber: mergePre.prNumber,
-                mergeCommitSha: pr.mergeCommitSha,
-                state: "MERGED" as const,
-              };
-            },
-            onBeforeCommit() {
               throw new Error("CRASH_BEFORE_MERGE_COMMIT");
             },
           }),
@@ -333,8 +499,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       // Crash restart: reconcile all 3 pending intents against FakeGh
       const probedKeys: string[] = [];
       const reconciler = createFakeGhReconciler(gh, probedKeys);
-      const summary = await reconcilePendingIntents({
-        store,
+      const summary = await plane.lifecycle.reconcilePendingIntents({
         expectedEpoch: 1,
         reconciler,
       });
@@ -344,8 +509,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       assert.equal(probedKeys.length, 3);
 
       // Re-running reconciliation is idempotent and makes zero extra remote probes
-      const secondReconcile = await reconcilePendingIntents({
-        store,
+      const secondReconcile = await plane.lifecycle.reconcilePendingIntents({
         expectedEpoch: 1,
         reconciler,
       });
@@ -355,43 +519,50 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       assert.equal(probedKeys.length, 3);
 
       // Subsequent writes reuse reconciled refs with ZERO duplicate remote calls
-      const issueReused = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      const lease = plane.lease(1, "coord-primary");
+      const issueReused = await lease.executeExternalWrite({
         precondition: issuePre,
         executeRemote() {
           createIssueCalls += 1;
           throw new Error("duplicate issue call");
         },
       });
-      assert.equal(issueReused.outcome, "reused");
-      assert.equal(issueReused.remoteRef.issueNumber, 1);
+      assert.equal(issueReused.active, true);
+      if (issueReused.active && issueReused.outcome === "reused") {
+        assert.equal(issueReused.remoteRef.issueNumber, 1);
+      } else {
+        assert.fail("expected issue reused");
+      }
 
-      const prReused = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      const prReused = await lease.executeExternalWrite({
         precondition: prPre,
         executeRemote() {
           createPrCalls += 1;
           throw new Error("duplicate PR call");
         },
       });
-      assert.equal(prReused.outcome, "reused");
-      assert.equal(prReused.remoteRef.prNumber, 2);
+      assert.equal(prReused.active, true);
+      if (prReused.active && prReused.outcome === "reused") {
+        assert.equal(prReused.remoteRef.prNumber, 2);
+      } else {
+        assert.fail("expected PR reused");
+      }
 
-      const mergeReused = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      const mergeReused = await lease.executeExternalWrite({
         precondition: mergePre,
         executeRemote() {
           mergeCalls += 1;
           throw new Error("duplicate merge call");
         },
       });
-      assert.equal(mergeReused.outcome, "reused");
-      assert.equal(mergeReused.remoteRef.state, "MERGED");
-      assert.ok(expectedMergeCommitSha.length > 0);
-      assert.equal(mergeReused.remoteRef.mergeCommitSha, expectedMergeCommitSha);
+      assert.equal(mergeReused.active, true);
+      if (mergeReused.active && mergeReused.outcome === "reused") {
+        assert.equal(mergeReused.remoteRef.state, "MERGED");
+        assert.ok(expectedMergeCommitSha.length > 0);
+        assert.equal(mergeReused.remoteRef.mergeCommitSha, expectedMergeCommitSha);
+      } else {
+        assert.fail("expected merge reused");
+      }
 
       assert.equal(createIssueCalls, 1);
       assert.equal(createPrCalls, 1);
@@ -406,15 +577,13 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
     try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-abort-retry",
         stateRoot: temp.dir,
-      });
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-04T13:20:00Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary" });
+      plane.lifecycle.init({ holderId: "coord-primary" });
+      const lease = plane.lease(1, "coord-primary");
 
       const issuePre: CreateIssuePrecondition = {
         kind: "create_issue",
@@ -422,33 +591,32 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         ticketKey: "T-20",
         title: "Ticket #20",
       };
-
-      // Reconcile preserves already-committed intents unchanged while resolving pending ones
       const preCommitted: CreateIssuePrecondition = {
         kind: "create_issue",
         specId: "spec-1",
         ticketKey: "T-00-committed",
         title: "Already Committed Ticket",
       };
-      await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      await lease.executeExternalWrite({
         precondition: preCommitted,
         executeRemote(intent) {
           const created = gh.createIssue({
             title: preCommitted.title,
             body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
           });
-          return { kind: "create_issue" as const, issueNumber: created.number };
+          return {
+            kind: "committed" as const,
+            remoteRef: {
+              kind: "create_issue" as const,
+              issueNumber: created.number,
+            },
+          };
         },
       });
 
-      // Crash occurs BEFORE remote call takes effect
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: issuePre,
             executeRemote() {
               throw new Error("NETWORK_DOWN_BEFORE_REMOTE_WRITE");
@@ -457,9 +625,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         /NETWORK_DOWN_BEFORE_REMOTE_WRITE/,
       );
 
-      // Reconcile proves remote does NOT have the issue, marks intent aborted, and preserves committed intent
-      const reconcileResult = await reconcilePendingIntents({
-        store,
+      const reconcileResult = await plane.lifecycle.reconcilePendingIntents({
         expectedEpoch: 1,
         reconciler: createFakeGhReconciler(gh),
       });
@@ -472,21 +638,28 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       );
       assert.equal(gh.listIssues({ state: "all" }).length, 1);
 
-      // After explicit abort, a clean retry succeeds once
-      const retry = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      const retry = await lease.executeExternalWrite({
         precondition: issuePre,
         executeRemote(intent) {
           const created = gh.createIssue({
             title: issuePre.title,
             body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
           });
-          return { kind: "create_issue" as const, issueNumber: created.number };
+          return {
+            kind: "committed" as const,
+            remoteRef: {
+              kind: "create_issue" as const,
+              issueNumber: created.number,
+            },
+          };
         },
       });
-      assert.equal(retry.outcome, "executed");
-      assert.equal(retry.remoteRef.issueNumber, 2);
+      assert.equal(retry.active, true);
+      if (retry.active && retry.outcome === "executed") {
+        assert.equal(retry.remoteRef.issueNumber, 2);
+      } else {
+        assert.fail("expected clean retry executed");
+      }
       assert.equal(gh.listIssues({ state: "all" }).length, 2);
     } finally {
       temp.cleanup();
@@ -497,15 +670,13 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
     try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-scoped-reconcile",
         stateRoot: temp.dir,
-      });
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-04T13:25:00Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary" });
+      plane.lifecycle.init({ holderId: "coord-primary" });
+      const lease = plane.lease(1, "coord-primary");
 
       const pr1 = gh.createPr({
         title: "PR 1",
@@ -548,27 +719,12 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         baseBranch: "main",
       };
 
-      // Leave all three intents in pending state (PR #1 merged on remote before crash, PR #2 & T-3 still in-flight)
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: mergePr1,
             executeRemote() {
               gh.mergePr(pr1.number, { method: "squash", matchHeadCommit: "sha-pr1" });
-              const merged = gh.viewPr(pr1.number);
-              if (!merged || !merged.mergeCommitSha) {
-                throw new Error("expected merged PR with mergeCommitSha");
-              }
-              return {
-                kind: "merge_pr" as const,
-                prNumber: pr1.number,
-                mergeCommitSha: merged.mergeCommitSha,
-                state: "MERGED" as const,
-              };
-            },
-            onBeforeCommit() {
               throw new Error("CRASH_PR1");
             },
           }),
@@ -576,9 +732,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       );
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: mergePr2,
             executeRemote() {
               throw new Error("IN_FLIGHT_PR2");
@@ -588,9 +742,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       );
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: createPr3,
             executeRemote() {
               throw new Error("IN_FLIGHT_CREATE_PR3");
@@ -599,10 +751,8 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         /IN_FLIGHT_CREATE_PR3/,
       );
 
-      // Scoped reconciliation for PR #1 ONLY must not probe or abort PR #2 or T-3
       const probedKeys: string[] = [];
-      const scoped = await reconcilePendingIntents({
-        store,
+      const scoped = await plane.lifecycle.reconcilePendingIntents({
         expectedEpoch: 1,
         filter: (intent) =>
           intent.precondition.kind === "merge_pr" &&
@@ -613,9 +763,11 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       assert.equal(scoped.reconciled.length, 1);
       assert.equal(scoped.aborted.length, 0);
       assert.equal(scoped.unchangedCount, 2);
-      assert.deepEqual(probedKeys, [buildIdempotencyKey("run-scoped-reconcile", mergePr1)]);
+      assert.deepEqual(probedKeys, [
+        buildIdempotencyKey("run-scoped-reconcile", mergePr1),
+      ]);
 
-      const journal = loadIntentJournal(store);
+      const journal = plane.inspect.intents();
       const statusByKey = new Map(
         journal.intents.map((entry) => [entry.idempotencyKey, entry.status]),
       );
@@ -636,19 +788,16 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
     }
   });
 
-  it("enforces Lease Epoch fencing across Coordinator failover, mid-flight takeover, and Secondary exhaustion (Spec #1 Testing Decision #2)", async () => {
+  it("enforces Lease Epoch fencing across Phase 3 takeover and Secondary exhaustion, and allows reconcile while paused", async () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
     try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-failover-e2e",
         stateRoot: temp.dir,
+        now: createSteppingClock("2026-12-04T13:30:"),
       });
-      const store = createCheckpointStore({
-        paths,
-        now: () => "2026-12-04T13:30:00Z",
-      });
-      initCheckpoint(store, {
+      plane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
@@ -661,27 +810,29 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         title: "Ticket #99",
       };
 
-      // Primary starts remote create_issue; while in flight, Watchdog bumps Lease Epoch to 2!
+      // Primary starts remote create_issue; while in flight, Watchdog bumps Lease Epoch to 2 -> Phase 3 throws StaleLeaseEpochError!
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
-            holderId: "coord-primary",
+          plane.lease(1, "coord-primary").executeExternalWrite({
             precondition: issuePre,
             executeRemote(intent) {
               const created = gh.createIssue({
                 title: issuePre.title,
                 body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
               });
-              // Watchdog bumps epoch while Primary is still returning
-              bumpLeaseEpoch(store, {
+              plane.lifecycle.bumpLeaseEpoch({
                 nextHolderId: "coord-secondary",
                 tier: "secondary",
                 paneId: "w1:p2",
                 expectedCurrentEpoch: 1,
               });
-              return { kind: "create_issue" as const, issueNumber: created.number };
+              return {
+                kind: "committed" as const,
+                remoteRef: {
+                  kind: "create_issue" as const,
+                  issueNumber: created.number,
+                },
+              };
             },
           }),
         (err: unknown) =>
@@ -701,14 +852,14 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       };
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
-            holderId: "coord-primary",
+          plane.lease(1, "coord-primary").executeExternalWrite({
             precondition: prPre,
             executeRemote() {
               staleRemoteCalls += 1;
-              return { kind: "create_pr" as const, prNumber: 99, headSha: "sha-99" };
+              return {
+                kind: "committed" as const,
+                remoteRef: { kind: "create_pr" as const, prNumber: 99, headSha: "sha-99" },
+              };
             },
           }),
         (err: unknown) => err instanceof StaleLeaseEpochError,
@@ -719,8 +870,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       const staleProbes: string[] = [];
       await assert.rejects(
         () =>
-          reconcilePendingIntents({
-            store,
+          plane.lifecycle.reconcilePendingIntents({
             expectedEpoch: 1,
             reconciler: createFakeGhReconciler(gh, staleProbes),
           }),
@@ -729,8 +879,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       assert.equal(staleProbes.length, 0);
 
       // Secondary Coordinator (epoch 2) reconciles pending create_issue and reuses remote issue #1
-      const reconciled = await reconcilePendingIntents({
-        store,
+      const reconciled = await plane.lifecycle.reconcilePendingIntents({
         expectedEpoch: 2,
         holderId: "coord-secondary",
         reconciler: createFakeGhReconciler(gh),
@@ -738,20 +887,62 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       assert.equal(reconciled.reconciled.length, 1);
       assert.equal(gh.listIssues({ state: "all" }).length, 1);
 
-      const reused = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 2,
-        holderId: "coord-secondary",
+      const reused = await plane.lease(2, "coord-secondary").executeExternalWrite({
         precondition: issuePre,
         executeRemote() {
           throw new Error("Must reuse reconciled issue");
         },
       });
-      assert.equal(reused.outcome, "reused");
-      assert.equal(reused.remoteRef.issueNumber, 1);
+      assert.equal(reused.active, true);
+      if (reused.active && reused.outcome === "reused") {
+        assert.equal(reused.remoteRef.issueNumber, 1);
+      } else {
+        assert.fail("expected reused issue");
+      }
 
-      // Secondary also exhausts -> Watchdog bumps epoch to 3, persists paused state, and blocks new writes
-      const paused = bumpLeaseEpoch(store, {
+      // If run transitions to paused at SAME epoch during Phase 2 executeRemote, Phase 3 still records receipt
+      const inFlightPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-inflight-pause",
+        title: "In-flight while paused",
+      };
+      const inFlightRes = await plane.lease(2, "coord-secondary").executeExternalWrite({
+        precondition: inFlightPre,
+        executeRemote(intent) {
+          const created = gh.createIssue({
+            title: inFlightPre.title,
+            body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
+          });
+          plane.lifecycle.humanPause.begin({
+            expectedEpoch: 2,
+            message: "Paused mid-flight",
+            baseline: {
+              specId: "spec-1",
+              specSnapshotHash: "h1",
+              baseBranch: "main",
+              baseSha: "sha-0",
+              tickets: [],
+            },
+          });
+          return {
+            kind: "committed" as const,
+            remoteRef: {
+              kind: "create_issue" as const,
+              issueNumber: created.number,
+            },
+          };
+        },
+      });
+      assert.equal(inFlightRes.active, true);
+      if (inFlightRes.active && inFlightRes.outcome === "executed") {
+        assert.equal(inFlightRes.remoteRef.issueNumber, 2);
+      } else {
+        assert.fail("expected in-flight receipt recorded");
+      }
+
+      // Secondary exhausts -> Watchdog bumps epoch to 3, persists paused state
+      const paused = plane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "watchdog",
         tier: "secondary",
         expectedCurrentEpoch: 2,
@@ -762,234 +953,134 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
           pausedAt: "2026-12-04T13:35:00Z",
         },
       });
-      const persistedPaused = loadCheckpoint(store);
-      assert.equal(persistedPaused.status, "paused");
-      assert.equal(persistedPaused.leaseEpoch, 3);
-      assert.deepEqual(persistedPaused.pauseReason, paused.pauseReason);
+      assert.equal(paused.status, "paused");
+      assert.equal(paused.leaseEpoch, 3);
 
       // Stale epoch 2 is rejected even while paused
       let postPauseRemoteCalls = 0;
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 2,
-            holderId: "coord-secondary",
+          plane.lease(2, "coord-secondary").executeExternalWrite({
             precondition: prPre,
             executeRemote() {
               postPauseRemoteCalls += 1;
-              return { kind: "create_pr" as const, prNumber: 100, headSha: "sha-100" };
+              return {
+                kind: "committed" as const,
+                remoteRef: { kind: "create_pr" as const, prNumber: 100, headSha: "sha-100" },
+              };
             },
           }),
         (err: unknown) => err instanceof StaleLeaseEpochError,
       );
 
-      // Even with current epoch 3, new pending intents are rejected while checkpoint is paused
+      // Even with current epoch 3, executeExternalWrite returns InactiveRunResult while paused with 0 remote calls
+      const pausedWrite = await plane.lease(3, "watchdog").executeExternalWrite({
+        precondition: prPre,
+        executeRemote() {
+          postPauseRemoteCalls += 1;
+          return {
+            kind: "committed" as const,
+            remoteRef: { kind: "create_pr" as const, prNumber: 101, headSha: "sha-101" },
+          };
+        },
+      });
+      assert.equal(pausedWrite.active, false);
+      if (!pausedWrite.active) {
+        assert.equal(pausedWrite.status, "paused");
+        assert.equal(pausedWrite.code, "run_paused");
+        assert.equal(pausedWrite.reason, "Secondary Coordinator exhausted");
+      }
+      assert.equal(postPauseRemoteCalls, 0);
+
+      // Pending intent left in flight before pause can still be reconciled while paused!
+      plane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-resumed",
+        tier: "primary",
+        expectedCurrentEpoch: 3,
+        status: "running",
+      });
+      const crashedBeforePausePre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-pending-paused",
+        title: "Pending before second pause",
+      };
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 3,
-            holderId: "watchdog",
-            precondition: prPre,
-            executeRemote() {
-              postPauseRemoteCalls += 1;
-              return { kind: "create_pr" as const, prNumber: 101, headSha: "sha-101" };
+          plane.lease(4, "coord-resumed").executeExternalWrite({
+            precondition: crashedBeforePausePre,
+            executeRemote(intent) {
+              gh.createIssue({
+                title: crashedBeforePausePre.title,
+                body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
+              });
+              throw new Error("CRASH_BEFORE_SECOND_PAUSE");
             },
           }),
-        (err: unknown) =>
-          err instanceof RunPausedError &&
-          err.runId === "run-failover-e2e" &&
-          err.kind === "create_pr" &&
-          err.pauseReason === "Secondary Coordinator exhausted",
+        /CRASH_BEFORE_SECOND_PAUSE/,
       );
+      plane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "human-pause",
+        tier: "primary",
+        expectedCurrentEpoch: 4,
+        status: "paused",
+        pauseReason: {
+          code: "human_intervention",
+          message: "Paused for review",
+          pausedAt: "2026-12-04T13:37:00Z",
+        },
+      });
+      const reconciledWhilePaused = await plane.lifecycle.reconcilePendingIntents({
+        expectedEpoch: 5,
+        reconciler: createFakeGhReconciler(gh),
+      });
+      assert.equal(reconciledWhilePaused.reconciled.length, 1);
+
+      // Inspecting settled receipt works lock-free while paused
+      const inspected = plane.inspect.intent(
+        buildIdempotencyKey("run-failover-e2e", crashedBeforePausePre),
+      );
+      assert.equal(inspected?.status, "reconciled");
+
+      // Terminal run also returns InactiveRunResult on executeExternalWrite
+      plane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-done",
+        tier: "primary",
+        expectedCurrentEpoch: 5,
+        status: "completed",
+      });
+      const completedWrite = await plane.lease(6, "coord-done").executeExternalWrite({
+        precondition: prPre,
+        executeRemote() {
+          postPauseRemoteCalls += 1;
+          return {
+            kind: "committed" as const,
+            remoteRef: { kind: "create_pr" as const, prNumber: 102, headSha: "sha-102" },
+          };
+        },
+      });
+      assert.equal(completedWrite.active, false);
+      if (!completedWrite.active) {
+        assert.equal(completedWrite.status, "completed");
+        assert.equal(completedWrite.code, "run_not_running");
+      }
       assert.equal(postPauseRemoteCalls, 0);
     } finally {
       temp.cleanup();
     }
   });
 
-  it("rejects new pending intents while paused while allowing reconciliation of existing pending intents and reuse of settled receipts", async () => {
+  it("keeps pending intents strictly pending on indeterminate reconcile probes so blind replay remains blocked", async () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
     try {
-      const paths = resolveRunStatePaths({
-        runId: "run-paused-intents",
-        stateRoot: temp.dir,
-      });
-      const store = createCheckpointStore({
-        paths,
-        now: () => "2026-12-04T13:36:00Z",
-      });
-      initCheckpoint(store, { holderId: "coord-primary" });
-
-      const settledPre: CreateIssuePrecondition = {
-        kind: "create_issue",
-        specId: "spec-1",
-        ticketKey: "T-settled",
-        title: "Already settled before pause",
-      };
-      const pendingPre: CreateIssuePrecondition = {
-        kind: "create_issue",
-        specId: "spec-1",
-        ticketKey: "T-inflight",
-        title: "In-flight before pause",
-      };
-      const blockedNewPre: CreateIssuePrecondition = {
-        kind: "create_issue",
-        specId: "spec-1",
-        ticketKey: "T-new-while-paused",
-        title: "Must not start while paused",
-      };
-
-      await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
-        precondition: settledPre,
-        executeRemote(intent) {
-          const created = gh.createIssue({
-            title: settledPre.title,
-            body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
-          });
-          return { kind: "create_issue" as const, issueNumber: created.number };
-        },
-      });
-
-      await assert.rejects(
-        () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
-            precondition: pendingPre,
-            executeRemote(intent) {
-              const created = gh.createIssue({
-                title: pendingPre.title,
-                body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
-              });
-              return { kind: "create_issue" as const, issueNumber: created.number };
-            },
-            onBeforeCommit() {
-              throw new Error("CRASH_BEFORE_PAUSE");
-            },
-          }),
-        /CRASH_BEFORE_PAUSE/,
-      );
-
-      // Pause the run via lease epoch bump
-      bumpLeaseEpoch(store, {
-        nextHolderId: "human-pause",
-        tier: "primary",
-        expectedCurrentEpoch: 1,
-        status: "paused",
-        pauseReason: {
-          code: "human_intervention",
-          message: "Paused for human inspection",
-          pausedAt: "2026-12-04T13:37:00Z",
-        },
-      });
-
-      // 1. New pending intent MUST be rejected while paused with zero journal mutation & zero remote calls
-      let remoteCallsWhilePaused = 0;
-      await assert.rejects(
-        () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 2,
-            precondition: blockedNewPre,
-            executeRemote() {
-              remoteCallsWhilePaused += 1;
-              return { kind: "create_issue" as const, issueNumber: 999 };
-            },
-          }),
-        (err: unknown) =>
-          err instanceof RunPausedError &&
-          err.pauseReason === "Paused for human inspection",
-      );
-      assert.equal(remoteCallsWhilePaused, 0);
-      assert.equal(loadIntentJournal(store).intents.length, 2);
-
-      // 2. Settled intent can still be reused read-only without executing remote writes
-      const reusedWhilePaused = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 2,
-        precondition: settledPre,
-        executeRemote() {
-          throw new Error("must reuse settled receipt");
-        },
-      });
-      assert.equal(reusedWhilePaused.outcome, "reused");
-      assert.equal(reusedWhilePaused.remoteRef.issueNumber, 1);
-
-      // 3. Reconciling existing pending intents MUST STILL WORK while paused
-      const reconciledWhilePaused = await reconcilePendingIntents({
-        store,
-        expectedEpoch: 2,
-        reconciler: createFakeGhReconciler(gh),
-      });
-      assert.equal(reconciledWhilePaused.reconciled.length, 1);
-      assert.equal(reconciledWhilePaused.aborted.length, 0);
-      assert.equal(reconciledWhilePaused.indeterminate.length, 0);
-
-      // 4. Paused checkpoint without pauseReason also rejects new intents cleanly
-      withLeaseWrite(store, 2, (cp) => {
-        const { pauseReason: _removed, ...rest } = cp;
-        return { ...rest, status: "paused" };
-      });
-      await assert.rejects(
-        () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 2,
-            precondition: blockedNewPre,
-            executeRemote() {
-              remoteCallsWhilePaused += 1;
-              return { kind: "create_issue" as const, issueNumber: 1000 };
-            },
-          }),
-        (err: unknown) =>
-          err instanceof RunPausedError && err.pauseReason === undefined,
-      );
-      assert.equal(remoteCallsWhilePaused, 0);
-
-      // 5. Resuming to running allows the previously blocked new intent to execute cleanly
-      bumpLeaseEpoch(store, {
-        nextHolderId: "coord-resumed",
-        tier: "primary",
-        expectedCurrentEpoch: 2,
-        status: "running",
-      });
-      const executedAfterResume = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 3,
-        precondition: blockedNewPre,
-        executeRemote(intent) {
-          const created = gh.createIssue({
-            title: blockedNewPre.title,
-            body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
-          });
-          return { kind: "create_issue" as const, issueNumber: created.number };
-        },
-      });
-      assert.equal(executedAfterResume.outcome, "executed");
-      assert.equal(executedAfterResume.remoteRef.issueNumber, 3);
-    } finally {
-      temp.cleanup();
-    }
-  });
-
-  it("keeps pending intents strictly pending on indeterminate reconcile probes so blind replay remains blocked (Spec #1)", async () => {
-    const temp = makeTempStateRoot();
-    const gh = createFakeGh();
-    try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-indeterminate-reconcile",
         stateRoot: temp.dir,
-      });
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-04T13:38:00Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary" });
+      plane.lifecycle.init({ holderId: "coord-primary" });
+      const lease = plane.lease(1, "coord-primary");
 
       const unknownOutcomePre: CreateIssuePrecondition = {
         kind: "create_issue",
@@ -1012,9 +1103,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
 
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: unknownOutcomePre,
             executeRemote() {
               throw new Error("TIMEOUT_AMBIGUOUS");
@@ -1024,9 +1113,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       );
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: confirmedMissingPre,
             executeRemote() {
               throw new Error("LOCAL_PRE_SEND_FAIL");
@@ -1036,18 +1123,13 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       );
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: confirmedFoundPre,
             executeRemote(intent) {
-              const created = gh.createIssue({
+              gh.createIssue({
                 title: confirmedFoundPre.title,
                 body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
               });
-              return { kind: "create_issue" as const, issueNumber: created.number };
-            },
-            onBeforeCommit() {
               throw new Error("CRASH_AFTER_FOUND");
             },
           }),
@@ -1057,9 +1139,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       const unknownKey = buildIdempotencyKey("run-indeterminate-reconcile", unknownOutcomePre);
       const absentKey = buildIdempotencyKey("run-indeterminate-reconcile", confirmedMissingPre);
 
-      // Reconcile where T-uncertain probe is indeterminate -> MUST remain pending (NOT aborted!)
-      const firstPass = await reconcilePendingIntents({
-        store,
+      const firstPass = await plane.lifecycle.reconcilePendingIntents({
         expectedEpoch: 1,
         reconciler: {
           probe(intent) {
@@ -1092,32 +1172,26 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         "GitHub API 503 during reconciliation probe",
       );
 
-      const afterFirstJournal = loadIntentJournal(store);
-      const uncertainEntry = afterFirstJournal.intents.find(
-        (entry) => entry.idempotencyKey === unknownKey,
-      );
-      assert.equal(uncertainEntry?.status, "pending");
+      assert.equal(plane.inspect.intent(unknownKey)?.status, "pending");
 
-      // Blind replay of the indeterminate intent MUST still be refused!
       let blindReplayCalls = 0;
-      await assert.rejects(
-        () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
-            precondition: unknownOutcomePre,
-            executeRemote() {
-              blindReplayCalls += 1;
-              return { kind: "create_issue" as const, issueNumber: 777 };
-            },
-          }),
-        (err: unknown) => err instanceof PendingIntentUnreconciledError,
-      );
+      const blockedReplay = await lease.executeExternalWrite({
+        precondition: unknownOutcomePre,
+        executeRemote() {
+          blindReplayCalls += 1;
+          return {
+            kind: "committed" as const,
+            remoteRef: { kind: "create_issue" as const, issueNumber: 777 },
+          };
+        },
+      });
+      assert.equal(blockedReplay.active, true);
+      if (blockedReplay.active) {
+        assert.equal(blockedReplay.outcome, "pending_unreconciled");
+      }
       assert.equal(blindReplayCalls, 0);
 
-      // Indeterminate-only reconcile pass leaves the pending intent unchanged without aborting
-      const indeterminateOnly = await reconcilePendingIntents({
-        store,
+      const indeterminateOnly = await plane.lifecycle.reconcilePendingIntents({
         expectedEpoch: 1,
         reconciler: {
           probe() {
@@ -1134,29 +1208,35 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       assert.equal(indeterminateOnly.indeterminate.length, 1);
       assert.equal(indeterminateOnly.unchangedCount, 3);
 
-      // Once remote probe definitively confirms non-execution, intent transitions to aborted and allows clean retry
-      const definitivePass = await reconcilePendingIntents({
-        store,
+      const definitivePass = await plane.lifecycle.reconcilePendingIntents({
         expectedEpoch: 1,
         reconciler: createFakeGhReconciler(gh),
       });
       assert.equal(definitivePass.aborted.length, 1);
       assert.equal(definitivePass.indeterminate.length, 0);
 
-      const cleanRetry = await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      const cleanRetry = await lease.executeExternalWrite({
         precondition: unknownOutcomePre,
         executeRemote(intent) {
           const created = gh.createIssue({
             title: unknownOutcomePre.title,
             body: `<!-- idempotency-key:${intent.idempotencyKey} -->`,
           });
-          return { kind: "create_issue" as const, issueNumber: created.number };
+          return {
+            kind: "committed" as const,
+            remoteRef: {
+              kind: "create_issue" as const,
+              issueNumber: created.number,
+            },
+          };
         },
       });
-      assert.equal(cleanRetry.outcome, "executed");
-      assert.equal(cleanRetry.remoteRef.issueNumber, 2);
+      assert.equal(cleanRetry.active, true);
+      if (cleanRetry.active && cleanRetry.outcome === "executed") {
+        assert.equal(cleanRetry.remoteRef.issueNumber, 2);
+      } else {
+        assert.fail("expected clean retry executed");
+      }
     } finally {
       temp.cleanup();
     }
@@ -1165,27 +1245,25 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
   it("rejects malformed journal files and mismatched remoteRef kinds cleanly", async () => {
     const temp = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-intent-invalid",
         stateRoot: temp.dir,
-      });
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-04T13:40:00Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary" });
+      plane.lifecycle.init({ holderId: "coord-primary" });
+      const paths = plane.inspect.paths;
+      const lease = plane.lease(1, "coord-primary");
 
       writeFileSync(paths.intentsFile, "{corrupt-json", "utf8");
       assert.throws(
-        () => loadIntentJournal(store),
+        () => plane.inspect.intents(),
         (err: unknown) => err instanceof IntentValidationError,
       );
 
-      // OS I/O errors (EISDIR, EACCES) must NOT be masked as invalid JSON IntentValidationError
       rmSync(paths.intentsFile);
       mkdirSync(paths.intentsFile, { recursive: true });
       assert.throws(
-        () => loadIntentJournal(store),
+        () => plane.inspect.intents(),
         (err: unknown) =>
           !(err instanceof IntentValidationError) &&
           isPlainRecord(err) &&
@@ -1197,7 +1275,7 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       chmodSync(paths.intentsFile, 0o000);
       try {
         assert.throws(
-          () => loadIntentJournal(store),
+          () => plane.inspect.intents(),
           (err: unknown) =>
             !(err instanceof IntentValidationError) &&
             isPlainRecord(err) &&
@@ -1477,14 +1555,13 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
           ],
         },
       ]) {
-        writeJsonAtomic(paths.intentsFile, badDoc);
+        writeFileSync(paths.intentsFile, `${JSON.stringify(badDoc)}\n`, "utf8");
         assert.throws(
-          () => loadIntentJournal(store),
+          () => plane.inspect.intents(),
           (err: unknown) => err instanceof IntentValidationError,
         );
       }
 
-      // Clean journal, then return wrong remoteRef.kind from executeRemote
       rmSync(paths.intentsFile);
       const issuePre: CreateIssuePrecondition = {
         kind: "create_issue",
@@ -1492,28 +1569,27 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         ticketKey: "T-bad",
         title: "Bad Ref",
       };
+      const mismatchedPrOutcome: {
+        readonly kind: "committed";
+        readonly remoteRef: RemoteArtifactRef;
+      } = {
+        kind: "committed",
+        remoteRef: { kind: "create_pr", prNumber: 7, headSha: "sha-7" },
+      };
       await assert.rejects(
         () =>
-          executeIdempotentWrite<RemoteArtifactRef>({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: issuePre,
-            executeRemote() {
-              return {
-                kind: "create_pr",
-                prNumber: 7,
-                headSha: "sha-7",
-              };
-            },
+            executeRemote: () =>
+              // Intentional runtime mismatch check via untyped callback helper
+              JSON.parse(JSON.stringify(mismatchedPrOutcome)),
           }),
         (err: unknown) => err instanceof IntentValidationError,
       );
 
-      // Reconciler returning wrong remoteRef.kind is also rejected
       await assert.rejects(
         () =>
-          reconcilePendingIntents({
-            store,
+          plane.lifecycle.reconcilePendingIntents({
             expectedEpoch: 1,
             reconciler: {
               probe() {
@@ -1532,67 +1608,36 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
         (err: unknown) => err instanceof IntentValidationError,
       );
 
-      // Mismatched remoteRef.kind is rejected for create_pr and merge_pr as well
-      const prPreBad: CreatePrPrecondition = {
-        kind: "create_pr",
-        ticketId: "T-bad-pr",
-        headBranch: "ticket/bad-pr",
-        headSha: "sha-bad-pr",
-        baseBranch: "main",
-      };
-      await assert.rejects(
-        () =>
-          executeIdempotentWrite<RemoteArtifactRef>({
-            store,
-            expectedEpoch: 1,
-            precondition: prPreBad,
-            executeRemote() {
-              return { kind: "create_issue", issueNumber: 12 };
-            },
-          }),
-        (err: unknown) => err instanceof IntentValidationError,
+      // Direct resolveMatchingRef and isValidRemoteArtifactRef checks
+      assert.equal(
+        isValidRemoteArtifactRef({ kind: "create_issue", issueNumber: 42 }),
+        true,
       );
-
-      const mergePreBad: MergePrPrecondition = {
-        kind: "merge_pr",
-        ticketId: "T-bad-merge",
-        prNumber: 8,
-        matchHeadCommit: "sha-bad-merge",
-        baseBranch: "main",
-        expectedBaseSha: "sha-base",
-      };
-      await assert.rejects(
-        () =>
-          executeIdempotentWrite<RemoteArtifactRef>({
-            store,
-            expectedEpoch: 1,
-            precondition: mergePreBad,
-            executeRemote() {
-              return { kind: "create_pr", prNumber: 8, headSha: "sha-bad-merge" };
-            },
-          }),
-        (err: unknown) => err instanceof IntentValidationError,
+      assert.equal(isValidRemoteArtifactRef({ kind: "unknown" }), false);
+      assert.equal(
+        resolveMatchingRef(
+          "create_issue",
+          { kind: "create_issue", issueNumber: 42 },
+          paths.intentsFile,
+        ).issueNumber,
+        42,
       );
-
-      // Direct resolveMatchingRef narrows each valid kind and rejects mismatches
-      const matchedIssue = resolveMatchingRef(
-        "create_issue",
-        { kind: "create_issue", issueNumber: 42 },
-        paths.intentsFile,
+      assert.equal(
+        resolveMatchingRef(
+          "create_pr",
+          { kind: "create_pr", prNumber: 9, headSha: "sha-9" },
+          paths.intentsFile,
+        ).prNumber,
+        9,
       );
-      assert.equal(matchedIssue.issueNumber, 42);
-      const matchedPr = resolveMatchingRef(
-        "create_pr",
-        { kind: "create_pr", prNumber: 9, headSha: "sha-9" },
-        paths.intentsFile,
+      assert.equal(
+        resolveMatchingRef(
+          "merge_pr",
+          { kind: "merge_pr", prNumber: 9, mergeCommitSha: "sha-m9", state: "MERGED" },
+          paths.intentsFile,
+        ).mergeCommitSha,
+        "sha-m9",
       );
-      assert.equal(matchedPr.prNumber, 9);
-      const matchedMerge = resolveMatchingRef(
-        "merge_pr",
-        { kind: "merge_pr", prNumber: 9, mergeCommitSha: "sha-m9", state: "MERGED" },
-        paths.intentsFile,
-      );
-      assert.equal(matchedMerge.mergeCommitSha, "sha-m9");
       assert.throws(
         () =>
           resolveMatchingRef(
@@ -1602,6 +1647,119 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
           ),
         (err: unknown) => err instanceof IntentValidationError,
       );
+      assert.throws(
+        () =>
+          resolveMatchingRef(
+            "merge_pr",
+            { kind: "create_pr", prNumber: 9, headSha: "sha-9" },
+            paths.intentsFile,
+          ),
+        (err: unknown) => err instanceof IntentValidationError,
+      );
+      assert.throws(
+        () =>
+          resolveMatchingRef(
+            "create_issue",
+            { kind: "create_pr", prNumber: 9, headSha: "sha-9" },
+            paths.intentsFile,
+          ),
+        (err: unknown) => err instanceof IntentValidationError,
+      );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("rejects malformed executeExternalWrite preconditions before writing pending-intents.json or calling executeRemote", async () => {
+    const temp = makeTempStateRoot();
+    try {
+      const plane = openRunControlPlane({
+        runId: "run-intent-bad-precondition",
+        stateRoot: temp.dir,
+        now: () => "2026-12-04T13:45:00Z",
+      });
+      plane.lifecycle.init({ holderId: "coord" });
+      const paths = plane.inspect.paths;
+      const lease = plane.lease(1, "coord");
+
+      let remoteCalls = 0;
+      const executeRemote = () => {
+        remoteCalls += 1;
+        return {
+          kind: "committed" as const,
+          remoteRef: { kind: "create_issue" as const, issueNumber: 99 },
+        };
+      };
+
+      // 1. Fresh run (no pending-intents.json yet): invalid empty title rejects before creating journal file
+      await assert.rejects(
+        () =>
+          lease.executeExternalWrite({
+            precondition: JSON.parse(
+              JSON.stringify({
+                kind: "create_issue",
+                specId: "spec-1",
+                ticketKey: "T-empty-title",
+                title: "",
+              }),
+            ),
+            executeRemote,
+          }),
+        (err: unknown) => err instanceof IntentValidationError,
+      );
+      assert.equal(remoteCalls, 0);
+      assert.equal(existsSync(paths.intentsFile), false);
+
+      // 2. Seed an existing valid committed intent, then verify invalid preconditions leave the journal untouched
+      const validSeed: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-1",
+        ticketKey: "T-valid-seed",
+        title: "Valid issue",
+      };
+      const seeded = await lease.executeExternalWrite({
+        precondition: validSeed,
+        executeRemote: () => ({
+          kind: "committed" as const,
+          remoteRef: { kind: "create_issue" as const, issueNumber: 1 },
+        }),
+      });
+      assert.equal(seeded.active, true);
+      const journalSnapshotBefore = readFileSync(paths.intentsFile, "utf8");
+
+      for (const badPrecondition of [
+        { kind: "create_issue", specId: "spec-1", ticketKey: "T-bad-title", title: "" },
+        {
+          kind: "merge_pr",
+          ticketId: "T-bad-pr",
+          prNumber: 0,
+          matchHeadCommit: "sha-1",
+          baseBranch: "main",
+          expectedBaseSha: "sha-0",
+        },
+        {
+          kind: "create_pr",
+          ticketId: "T-bad-branch",
+          headBranch: "",
+          headSha: "sha-1",
+          baseBranch: "main",
+        },
+      ]) {
+        await assert.rejects(
+          () =>
+            lease.executeExternalWrite({
+              precondition: JSON.parse(JSON.stringify(badPrecondition)),
+              executeRemote,
+            }),
+          (err: unknown) => err instanceof IntentValidationError,
+        );
+      }
+
+      assert.equal(remoteCalls, 0);
+      assert.equal(readFileSync(paths.intentsFile, "utf8"), journalSnapshotBefore);
+      const intentsAfter = plane.inspect.intents().intents;
+      assert.equal(intentsAfter.length, 1);
+      assert.equal(intentsAfter[0]?.status, "committed");
     } finally {
       temp.cleanup();
     }
@@ -1616,7 +1774,7 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     maxTicketSubagentSpawns: 2,
   };
 
-  it("validates budget limits and start time at boundary", () => {
+  it("validates budget limits and start time at boundary with zero runStatus/pauseReason on RunBudgetState", () => {
     const invalidCases: Array<{
       readonly limits: BudgetLimits;
       readonly startedAtMs: number;
@@ -1636,27 +1794,27 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
       );
     }
 
-    // Boundary: startedAtMs === 0 is valid
-    const zeroStart = createRunBudgetState({
+    const zeroStart: RunBudgetState = createRunBudgetState({
       limits: defaultLimits,
       startedAtMs: 0,
     });
     assert.equal(zeroStart.startedAtMs, 0);
+    assert.equal("runStatus" in zeroStart, false);
+    assert.equal("pauseReason" in zeroStart, false);
   });
 
-  it("enforces Run-level wall-clock and max subagent spawn caps, transitioning to recoverable paused state", () => {
+  it("enforces Run-level and Ticket-level wall-clock and max subagent spawn caps cleanly", () => {
     let state = createRunBudgetState({
       limits: defaultLimits,
       startedAtMs: 1_000,
     });
 
-    // At 59_999ms elapsed (< 60_000ms), dispatch is still allowed
     assert.deepEqual(
       canDispatchSubagent(state, { ticketId: "T-1", nowMs: 60_999 }),
       { allowed: true },
     );
 
-    // At exactly 60_000ms elapsed, Run wall-clock limit blocks and transitions to paused
+    // At exactly 60_000ms elapsed, Run wall-clock limit blocks without mutating RunBudgetState
     const wallBlocked = recordSubagentSpawn(state, {
       ticketId: "T-1",
       nowMs: 61_000,
@@ -1665,21 +1823,10 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     assert.equal(wallBlocked.allowed, false);
     if (!wallBlocked.allowed) {
       assert.equal(wallBlocked.code, "run_wall_clock_exceeded");
-      assert.equal(wallBlocked.state.runStatus, "paused");
       assert.equal(wallBlocked.state.totalSubagentSpawns, 0);
+      assert.equal("runStatus" in wallBlocked.state, false);
       assert.equal(wallBlocked.pauseReason.code, "run_wall_clock_exceeded");
       assert.equal(wallBlocked.pauseReason.pausedAt, "2026-12-04T14:00:00Z");
-    }
-
-    // Once paused, subsequent dispatch attempts stay deterministically blocked and preserve original pauseReason
-    const alreadyPaused = recordSubagentSpawn(wallBlocked.state, {
-      ticketId: "T-2",
-      nowMs: 62_000,
-    });
-    assert.equal(alreadyPaused.allowed, false);
-    if (!alreadyPaused.allowed) {
-      assert.equal(alreadyPaused.code, "run_paused");
-      assert.equal(alreadyPaused.pauseReason.code, "run_wall_clock_exceeded");
     }
 
     // Run max subagent spawns (4 across tickets)
@@ -1691,7 +1838,6 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     }
     assert.equal(state.totalSubagentSpawns, 4);
 
-    // 5th spawn across the run hits run_spawn_limit_exceeded even on fresh ticket T-3
     const runSpawnBlocked = recordSubagentSpawn(state, {
       ticketId: "T-3",
       nowMs: 3_000,
@@ -1699,49 +1845,42 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     assert.equal(runSpawnBlocked.allowed, false);
     if (!runSpawnBlocked.allowed) {
       assert.equal(runSpawnBlocked.code, "run_spawn_limit_exceeded");
-      assert.equal(runSpawnBlocked.state.runStatus, "paused");
       assert.equal(runSpawnBlocked.state.totalSubagentSpawns, 4);
       assert.equal(
         runSpawnBlocked.pauseReason.pausedAt,
         new Date(3_000).toISOString(),
       );
     }
-  });
 
-  it("enforces Ticket-level wall-clock and max subagent spawn caps independently of Run caps", () => {
-    let state = createRunBudgetState({
+    // Ticket-level limits independent of Run caps
+    let ticketState = createRunBudgetState({
       limits: defaultLimits,
       startedAtMs: 1_000,
     });
-
-    // T-1 starts at t=5_000 with 1 spawn
-    const first = recordSubagentSpawn(state, { ticketId: "T-1", nowMs: 5_000 });
+    const first = recordSubagentSpawn(ticketState, { ticketId: "T-1", nowMs: 5_000 });
     assert.equal(first.allowed, true);
-    state = first.state;
+    ticketState = first.state;
 
-    // T-1 at t=24_999 (19_999ms elapsed) is still allowed for spawn #2
-    const second = recordSubagentSpawn(state, { ticketId: "T-1", nowMs: 24_999 });
+    const second = recordSubagentSpawn(ticketState, { ticketId: "T-1", nowMs: 24_999 });
     assert.equal(second.allowed, true);
-    state = second.state;
-    assert.equal(state.tickets["T-1"]?.subagentSpawns, 2);
+    ticketState = second.state;
+    assert.equal(ticketState.tickets["T-1"]?.subagentSpawns, 2);
 
-    // T-2 is unaffected before pausing, while T-1 hits ticket_spawn_limit_exceeded
     assert.deepEqual(
-      canDispatchSubagent(state, { ticketId: "T-2", nowMs: 24_999 }),
+      canDispatchSubagent(ticketState, { ticketId: "T-2", nowMs: 24_999 }),
       { allowed: true },
     );
-    const ticketSpawnBlocked = recordSubagentSpawn(state, {
+    const ticketSpawnBlocked = recordSubagentSpawn(ticketState, {
       ticketId: "T-1",
       nowMs: 24_999,
     });
     assert.equal(ticketSpawnBlocked.allowed, false);
     if (!ticketSpawnBlocked.allowed) {
       assert.equal(ticketSpawnBlocked.code, "ticket_spawn_limit_exceeded");
-      assert.equal(ticketSpawnBlocked.state.runStatus, "paused");
       assert.equal(ticketSpawnBlocked.state.tickets["T-1"]?.subagentSpawns, 2);
     }
 
-    // Ticket wall-clock check on a ticket with remaining spawn capacity
+    // Ticket wall-clock check
     let wallState = createRunBudgetState({
       limits: defaultLimits,
       startedAtMs: 1_000,
@@ -1750,7 +1889,6 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     assert.equal(s1.allowed, true);
     wallState = s1.state;
 
-    // Run elapsed is 29_000 (< 60_000), but T-9 elapsed is 20_000 (=== maxTicketWallClockMs)
     const ticketWallBlocked = recordSubagentSpawn(wallState, {
       ticketId: "T-9",
       nowMs: 30_000,
@@ -1758,7 +1896,6 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     assert.equal(ticketWallBlocked.allowed, false);
     if (!ticketWallBlocked.allowed) {
       assert.equal(ticketWallBlocked.code, "ticket_wall_clock_exceeded");
-      assert.equal(ticketWallBlocked.state.runStatus, "paused");
     }
   });
 
@@ -1780,7 +1917,6 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     assert.equal(state.tickets["T-4"]?.techRetries, 3);
     assert.equal(state.tickets["T-4"]?.codeFixRounds, 2);
 
-    // Downgrade Implementer from primary to secondary -> MUST NOT reset codeFixRounds or techRetries
     state = switchModelTier(state, {
       ticketId: "T-4",
       role: "Implementer",
@@ -1791,9 +1927,7 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     });
 
     const t4 = state.tickets["T-4"];
-    if (!t4) {
-      throw new Error("expected ticket budget state for T-4");
-    }
+    assert.ok(t4 !== undefined);
     assert.equal(t4.codeFixRounds, 2);
     assert.equal(t4.techRetries, 3);
     assert.equal(t4.activeTiers.Implementer, "secondary");
@@ -1808,12 +1942,10 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
       techRetriesAtSwitch: 3,
     });
 
-    // Next fix round continues from 2 -> 3 (never restarted at 1!)
     state = recordCodeFixRound(state, { ticketId: "T-4", nowMs: 8_000 });
     assert.equal(state.tickets["T-4"]?.codeFixRounds, 3);
     assert.equal(state.tickets["T-4"]?.techRetries, 3);
 
-    // Switching on a brand-new ticket initializes counters at 0 and records default ISO timestamp
     state = switchModelTier(state, {
       ticketId: "T-5",
       role: "Reviewer",
@@ -1822,13 +1954,11 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
       nowMs: 9_000,
     });
     assert.equal(state.tickets["T-5"]?.activeTiers.Reviewer, "secondary");
-    assert.equal(state.tickets["T-5"]?.codeFixRounds, 0);
     assert.equal(
       state.tickets["T-5"]?.tierSwitches[0]?.switchedAt,
       new Date(9_000).toISOString(),
     );
 
-    // Subsequent tier switch records accurate fromTier ("secondary") rather than defaulting to "primary"
     state = switchModelTier(state, {
       ticketId: "T-5",
       role: "Reviewer",
@@ -1841,110 +1971,197 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
     assert.equal(state.tickets["T-5"]?.tierSwitches[1]?.toTier, "primary");
   });
 
-  it("atomically persists paused RunCheckpoint when budget limit is hit under Lease Epoch fence", () => {
+  it("enforces reserveSpawn (reserve/precheck), switchModelTier, and recordTicketCounter under ActiveLease", () => {
     const temp = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({
+      let currentNowMs = 1_500;
+      const plane = openRunControlPlane({
         runId: "run-budget-checkpoint",
         stateRoot: temp.dir,
-      });
-      const store = createCheckpointStore({
-        paths,
-        now: () => "2026-12-04T14:20:00Z",
+        now: createSteppingClock("2026-12-04T14:20:"),
+        nowMs: () => currentNowMs,
       });
       const initialBudget = createRunBudgetState({
         limits: {
           maxRunWallClockMs: 60_000,
-          maxRunSubagentSpawns: 3,
+          maxRunSubagentSpawns: 5,
           maxTicketWallClockMs: 30_000,
           maxTicketSubagentSpawns: 1,
         },
         startedAtMs: 1_000,
       });
 
-      initCheckpoint(store, {
+      plane.lifecycle.init({
         holderId: "coord-primary",
         budget: initialBudget,
       });
+      const lease1 = plane.lease(1, "coord-primary");
 
-      // Spawn #1 for T-1 succeeds and persists budget counters
-      const allowed = dispatchSubagentWithBudget({
-        store,
-        expectedEpoch: 1,
-        ticketId: "T-1",
+      // Precheck allows without mutating disk or updatedAt
+      const precheckBefore = lease1.reserveSpawn("T-1", {
+        mode: "precheck",
         nowMs: 2_000,
-        holderId: "coord-primary",
       });
-      assert.equal(allowed.allowed, true);
-      assert.equal(loadCheckpoint(store).status, "running");
-      assert.equal(loadCheckpoint(store).budget?.totalSubagentSpawns, 1);
-
-      // Spawn #2 for T-1 hits ticket_spawn_limit_exceeded -> blocked AND paused persisted to disk
-      const blocked = dispatchSubagentWithBudget({
-        store,
-        expectedEpoch: 1,
-        ticketId: "T-1",
-        nowMs: 3_000,
-        holderId: "coord-primary",
-      });
-      assert.equal(blocked.allowed, false);
-      if (!blocked.allowed) {
-        assert.equal(blocked.code, "ticket_spawn_limit_exceeded");
+      assert.equal(precheckBefore.active, true);
+      if (precheckBefore.active && precheckBefore.allowed) {
+        assert.equal(precheckBefore.hasBudget, true);
+        assert.equal(precheckBefore.checkpoint.budget?.totalSubagentSpawns, 0);
+      } else {
+        assert.fail("expected precheck allowed");
       }
 
-      const persisted = loadCheckpoint(store);
+      // Record tech retry and code fix round via lease
+      const techRes = lease1.recordTicketCounter({
+        ticketId: "T-1",
+        counter: "techRetries",
+        nowMs: 1_600,
+      });
+      assert.equal(techRes.active, true);
+      if (techRes.active) {
+        assert.equal(techRes.updated, true);
+        assert.equal(techRes.checkpoint.budget?.tickets["T-1"]?.techRetries, 1);
+      }
+      const fixRes = lease1.recordTicketCounter({
+        ticketId: "T-1",
+        counter: "codeFixRounds",
+        nowMs: 1_700,
+      });
+      assert.equal(fixRes.active, true);
+      if (fixRes.active) {
+        assert.equal(fixRes.updated, true);
+        assert.equal(fixRes.checkpoint.budget?.tickets["T-1"]?.codeFixRounds, 1);
+      }
+
+      // switchModelTier with reserveSpawn: true reserves spawn #1 and preserves codeFixRounds
+      const switched = lease1.switchModelTier({
+        ticketId: "T-1",
+        role: "Implementer",
+        toTier: "secondary",
+        reason: "soft_warning",
+        reserveSpawn: true,
+        nowMs: 2_000,
+      });
+      assert.equal(switched.active, true);
+      if (switched.active && switched.allowed) {
+        assert.equal(switched.codeFixRoundsPreserved, 1);
+        assert.equal(switched.checkpoint.budget?.totalSubagentSpawns, 1);
+        assert.equal(
+          switched.checkpoint.budget?.tickets["T-1"]?.activeTiers.Implementer,
+          "secondary",
+        );
+      } else {
+        assert.fail("expected switchModelTier allowed");
+      }
+
+      // Precheck after spawn #1 reports ticket_spawn_limit_exceeded WITHOUT pausing checkpoint yet
+      const precheckBlocked = lease1.reserveSpawn("T-1", {
+        mode: "precheck",
+        nowMs: 2_500,
+      });
+      assert.equal(precheckBlocked.active, true);
+      if (precheckBlocked.active && !precheckBlocked.allowed) {
+        assert.equal(precheckBlocked.code, "ticket_spawn_limit_exceeded");
+      } else {
+        assert.fail("expected precheck blocked");
+      }
+      assert.equal(plane.inspect.checkpoint().status, "running");
+
+      // Reserve spawn #2 for T-1 hits ticket_spawn_limit_exceeded -> pauses checkpoint atomically
+      const blocked = lease1.reserveSpawn("T-1", {
+        mode: "reserve",
+        nowMs: 3_000,
+      });
+      assert.equal(blocked.active, true);
+      if (blocked.active && !blocked.allowed) {
+        assert.equal(blocked.code, "ticket_spawn_limit_exceeded");
+        assert.equal(blocked.pauseReason?.code, "ticket_spawn_limit_exceeded");
+      } else {
+        assert.fail("expected reserve blocked");
+      }
+
+      const persisted = plane.inspect.checkpoint();
       assert.equal(persisted.status, "paused");
       assert.equal(persisted.pauseReason?.code, "ticket_spawn_limit_exceeded");
       assert.equal(persisted.pauseReason?.ticketId, "T-1");
-      assert.equal(persisted.budget?.runStatus, "paused");
-      assert.equal(persisted.budget?.totalSubagentSpawns, 1);
+      assert.ok(persisted.budget !== undefined);
+      assert.equal("runStatus" in persisted.budget, false);
+      assert.equal("pauseReason" in persisted.budget, false);
+      assert.equal(persisted.budget.totalSubagentSpawns, 1);
 
-      // Stale epoch is rejected before evaluating budget
-      bumpLeaseEpoch(store, {
+      // Resume via epoch bump, then switchModelTier with reserveSpawn: true on exhausted T-1 also triggers pause
+      plane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "coord-secondary",
         tier: "secondary",
+        expectedCurrentEpoch: 1,
+        status: "running",
       });
+      const lease2 = plane.lease(2, "coord-secondary");
+      const switchBlocked = lease2.switchModelTier({
+        ticketId: "T-1",
+        role: "Reviewer",
+        toTier: "secondary",
+        reason: "exhausted",
+        reserveSpawn: true,
+        nowMs: 4_000,
+      });
+      assert.equal(switchBlocked.active, true);
+      if (switchBlocked.active && !switchBlocked.allowed) {
+        assert.equal(switchBlocked.code, "ticket_spawn_limit_exceeded");
+        assert.equal(switchBlocked.checkpoint.status, "paused");
+      } else {
+        assert.fail("expected switchModelTier reserveSpawn blocked");
+      }
+
+      // Stale epoch is rejected before evaluating budget
       assert.throws(
-        () =>
-          dispatchSubagentWithBudget({
-            store,
-            expectedEpoch: 1,
-            ticketId: "T-2",
-            nowMs: 4_000,
-          }),
+        () => lease1.reserveSpawn("T-2", { nowMs: 4_500 }),
         (err: unknown) => err instanceof StaleLeaseEpochError,
       );
 
-      // Checkpoint without initialized budget rejects with BudgetValidationError
-      withLeaseWrite(store, 2, (cp) => {
-        const { budget: _removed, ...rest } = cp;
-        return rest;
+      // Checkpoint without budget returns hasBudget: false / updated: false / codeFixRoundsPreserved: 0
+      const noBudgetPlane = openRunControlPlane({
+        runId: "run-no-budget",
+        stateRoot: temp.dir,
+        now: createSteppingClock("2026-12-04T14:22:"),
       });
-      assert.throws(
-        () =>
-          dispatchSubagentWithBudget({
-            store,
-            expectedEpoch: 2,
-            ticketId: "T-2",
-            nowMs: 5_000,
-          }),
-        (err: unknown) => err instanceof BudgetValidationError,
-      );
+      noBudgetPlane.lifecycle.init({ holderId: "coord-no-budget" });
+      const noBudgetLease = noBudgetPlane.lease(1, "coord-no-budget");
+      const noBudgetReserve = noBudgetLease.reserveSpawn("T-1");
+      assert.equal(noBudgetReserve.active, true);
+      if (noBudgetReserve.active && noBudgetReserve.allowed) {
+        assert.equal(noBudgetReserve.hasBudget, false);
+      }
+      const noBudgetSwitch = noBudgetLease.switchModelTier({
+        ticketId: "T-1",
+        role: "Implementer",
+        toTier: "secondary",
+        reason: "no-budget",
+      });
+      assert.equal(noBudgetSwitch.active, true);
+      if (noBudgetSwitch.active && noBudgetSwitch.allowed) {
+        assert.equal(noBudgetSwitch.codeFixRoundsPreserved, 0);
+      }
+      const noBudgetCounter = noBudgetLease.recordTicketCounter({
+        ticketId: "T-1",
+        counter: "techRetries",
+      });
+      assert.equal(noBudgetCounter.active, true);
+      if (noBudgetCounter.active) {
+        assert.equal(noBudgetCounter.updated, false);
+      }
     } finally {
       temp.cleanup();
     }
   });
 
-  it("refuses dispatching new subagents inside the lock when checkpoint.status is paused even if budget.runStatus is still running", () => {
+  it("gates budget operations when paused and restores running dispatch cleanly on resume", () => {
     const temp = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({
-        runId: "run-budget-paused-checkpoint",
+      const plane = openRunControlPlane({
+        runId: "run-budget-pause-resume",
         stateRoot: temp.dir,
-      });
-      const store = createCheckpointStore({
-        paths,
-        now: () => "2026-12-04T14:25:00Z",
+        now: createSteppingClock("2026-12-04T14:25:"),
+        nowMs: () => 2_000,
       });
       const initialBudget = createRunBudgetState({
         limits: {
@@ -1956,72 +2173,69 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
         startedAtMs: 1_000,
       });
 
-      initCheckpoint(store, {
+      plane.lifecycle.init({
         holderId: "coord-primary",
         budget: initialBudget,
       });
 
-      // External pause (e.g., human intervention / watchdog) sets checkpoint.status = "paused" while budget.runStatus remains "running"
-      bumpLeaseEpoch(store, {
-        nextHolderId: "human-operator",
-        tier: "primary",
-        expectedCurrentEpoch: 1,
-        status: "paused",
-        pauseReason: {
-          code: "human_intervention",
-          message: "Paused by operator for review",
-          pausedAt: "2026-12-04T14:25:00Z",
+      // Pause via humanPause lifecycle
+      const beginPause = plane.lifecycle.humanPause.begin({
+        expectedEpoch: 1,
+        message: "Paused by operator for review",
+        baseline: {
+          specId: "spec-1",
+          specSnapshotHash: "h1",
+          baseBranch: "main",
+          baseSha: "sha-0",
+          tickets: [],
         },
       });
+      assert.equal(beginPause.accepted, true);
+      const pausedAt = plane.inspect.checkpoint().updatedAt;
 
-      const blockedWithReason = dispatchSubagentWithBudget({
-        store,
-        expectedEpoch: 2,
-        ticketId: "T-1",
-        nowMs: 2_000,
-        holderId: "coord-primary",
-      });
-      assert.equal(blockedWithReason.allowed, false);
-      if (!blockedWithReason.allowed) {
-        assert.equal(blockedWithReason.code, "run_paused");
-        assert.equal(blockedWithReason.message, "Paused by operator for review");
+      const lease1 = plane.lease(1, "coord-primary");
+      for (const res of [
+        lease1.reserveSpawn("T-1", { nowMs: 2_000 }),
+        lease1.switchModelTier({
+          ticketId: "T-1",
+          role: "Implementer",
+          toTier: "secondary",
+          reason: "paused",
+        }),
+        lease1.recordTicketCounter({ ticketId: "T-1", counter: "techRetries" }),
+      ]) {
+        assert.equal(res.active, false);
+        if (!res.active) {
+          assert.equal(res.status, "paused");
+          assert.equal(res.code, "run_paused");
+          assert.equal(res.reason, "Paused by operator for review");
+          assert.equal(res.checkpoint.updatedAt, pausedAt);
+        }
       }
-      assert.equal(loadCheckpoint(store).budget?.totalSubagentSpawns, 0);
-      assert.equal(loadCheckpoint(store).status, "paused");
+      assert.equal(plane.inspect.checkpoint().budget?.totalSubagentSpawns, 0);
 
-      // Paused checkpoint without pauseReason also refuses dispatch with a fallback message
-      withLeaseWrite(store, 2, (cp) => {
-        const { pauseReason: _removed, ...rest } = cp;
-        return { ...rest, status: "paused" };
+      // Reconcile and resume via humanPause lifecycle -> restores running dispatch with zero budget desync
+      const reconciled = plane.lifecycle.humanPause.reconcile({
+        expectedEpoch: 1,
+        liveSpecSnapshotHash: "h1",
+        liveBaseSha: "sha-0",
+        liveTickets: [],
       });
-      const blockedWithoutReason = dispatchSubagentWithBudget({
-        store,
-        expectedEpoch: 2,
-        ticketId: "T-1",
-        nowMs: 2_500,
+      assert.equal(reconciled.ok, true);
+      const resumedPause = plane.lifecycle.humanPause.resume({
+        expectedEpoch: 1,
       });
-      assert.equal(blockedWithoutReason.allowed, false);
-      if (!blockedWithoutReason.allowed) {
-        assert.equal(blockedWithoutReason.code, "run_paused");
-        assert.match(blockedWithoutReason.message, /paused/i);
+      assert.equal(resumedPause.resumed, true);
+
+      const postResume = lease1.reserveSpawn("T-1", { nowMs: 3_000 });
+      assert.equal(postResume.active, true);
+      if (postResume.active && postResume.allowed) {
+        assert.equal(postResume.hasBudget, true);
+        assert.equal(postResume.checkpoint.status, "running");
+        assert.equal(postResume.checkpoint.budget?.totalSubagentSpawns, 1);
+      } else {
+        assert.fail("expected dispatch allowed after resume");
       }
-      assert.equal(loadCheckpoint(store).budget?.totalSubagentSpawns, 0);
-
-      // Resuming checkpoint back to running allows subagent dispatch again
-      bumpLeaseEpoch(store, {
-        nextHolderId: "coord-resumed",
-        tier: "primary",
-        expectedCurrentEpoch: 2,
-        status: "running",
-      });
-      const resumed = dispatchSubagentWithBudget({
-        store,
-        expectedEpoch: 3,
-        ticketId: "T-1",
-        nowMs: 3_000,
-      });
-      assert.equal(resumed.allowed, true);
-      assert.equal(loadCheckpoint(store).budget?.totalSubagentSpawns, 1);
     } finally {
       temp.cleanup();
     }

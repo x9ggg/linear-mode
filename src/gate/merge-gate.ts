@@ -1,34 +1,33 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import {
+  hasNonEmptyStrings,
+  isEnumString,
+  isNonEmptyString,
+  isNonNegativeInteger,
+  isPlainRecord,
+  isPositiveInteger,
+  isValidGitSha,
+} from "../domain/guards.ts";
 import type { CircuitBreakerScope, RedLinePolicy } from "../domain/types.ts";
 import {
   evaluateRoundLedger,
-  isNonEmptyString,
-  isValidGitSha,
   loadRunLedger,
   type ReviewRoundRecord,
   type RoundEvaluationResult,
 } from "../ledger/ledger.ts";
 import {
-  type CheckpointStore,
-  hasNonEmptyStrings,
-  isEnumString,
-  isNonNegativeInteger,
-  isPlainRecord,
-  isPositiveInteger,
+  type RunControlPlane,
   StaleLeaseEpochError,
-  withLeaseLock,
 } from "../state/checkpoint.ts";
 import {
   buildIdempotencyKey,
-  executeIdempotentWrite,
-  loadIntentJournal,
   type MergePrPrecondition,
   type PendingIntentRecord,
-  reconcilePendingIntents,
   type RemoteArtifactRef,
   type RemoteReconcileProbeResult,
+  type RemoteWriteExecutionOutcome,
 } from "../state/intents.ts";
 import {
   assertOutsideWorktrees,
@@ -111,7 +110,7 @@ export interface MergeGateRedLineInput {
 }
 
 export interface EvaluateMergeGateInput {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly candidate: MergeGateCandidate;
   readonly pr: PullRequestSnapshot;
@@ -213,31 +212,28 @@ function mapStaleLeaseError(
 }
 
 function checkLeaseAndCheckpoint(
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
   expectedEpoch: number,
   expectedRunId: string,
 ): MergeGateRejection | undefined {
   try {
-    return withLeaseLock(
-      store,
-      expectedEpoch,
-      (checkpoint) => {
-        if (checkpoint.runId !== expectedRunId) {
-          return rejectGate(
-            "run_id_mismatch",
-            `Checkpoint runId "${checkpoint.runId}" does not match candidate runId "${expectedRunId}"`,
-          );
-        }
-        if (checkpoint.status !== "running") {
-          return rejectGate(
-            "checkpoint_not_running",
-            `Run checkpoint status is "${checkpoint.status}"; merge requires status "running"`,
-          );
-        }
-        return undefined;
-      },
-      MERGE_GATE_LOCK_HOLDER,
-    );
+    const activeCheck = controlPlane
+      .lease(expectedEpoch, MERGE_GATE_LOCK_HOLDER)
+      .checkActive();
+    const checkpoint = activeCheck.checkpoint;
+    if (checkpoint.runId !== expectedRunId) {
+      return rejectGate(
+        "run_id_mismatch",
+        `Checkpoint runId "${checkpoint.runId}" does not match candidate runId "${expectedRunId}"`,
+      );
+    }
+    if (!activeCheck.active) {
+      return rejectGate(
+        "checkpoint_not_running",
+        `Run checkpoint status is "${activeCheck.status}"; merge requires status "running"`,
+      );
+    }
+    return undefined;
   } catch (error) {
     if (error instanceof StaleLeaseEpochError) {
       return mapStaleLeaseError(error, expectedRunId);
@@ -302,7 +298,7 @@ function hasVerifiedVerifierPass(roundRecord: ReviewRoundRecord): boolean {
 }
 
 function checkLedgerRound(
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
   candidate: MergeGateCandidate,
   prHeadSha: string,
 ):
@@ -322,7 +318,7 @@ function checkLedgerRound(
     };
   }
 
-  const ledger = loadRunLedger(store);
+  const ledger = loadRunLedger(controlPlane);
   const roundRecord = ledger.rounds.find(
     (entry) =>
       entry.contract.ticketId === candidate.ticketId &&
@@ -539,7 +535,7 @@ export function evaluateMergeGate(
   input: EvaluateMergeGateInput,
 ): EvaluateMergeGateResult {
   const leaseError = checkLeaseAndCheckpoint(
-    input.store,
+    input.controlPlane,
     input.expectedEpoch,
     input.candidate.runId,
   );
@@ -563,7 +559,7 @@ export function evaluateMergeGate(
   }
 
   const ledgerCheck = checkLedgerRound(
-    input.store,
+    input.controlPlane,
     input.candidate,
     input.pr.headSha,
   );
@@ -655,7 +651,7 @@ export interface MergeGateRemoteAdapter {
 }
 
 export interface ExecuteMergeGateInput {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly prNumber: number;
   readonly candidate: MergeGateCandidate;
@@ -663,7 +659,6 @@ export interface ExecuteMergeGateInput {
   readonly redLine: MergeGateRedLineInput;
   readonly circuitBreakers?: readonly CircuitBreakerSignal[];
   readonly remote: MergeGateRemoteAdapter;
-  readonly onBeforeCommit?: (remoteRef: MergePrRemoteRef) => void;
 }
 
 export type ExecuteMergeGateResult =
@@ -711,22 +706,6 @@ export type ExecuteMergeGateResult =
       readonly unlockDownstream: false;
       readonly safeToCleanup: false;
     };
-
-class MergeQueuedSignal extends Error {
-  override readonly name = "MergeQueuedSignal";
-  constructor() {
-    super("PR entered Merge Queue");
-  }
-}
-
-class MergeExecutionRejectedSignal extends Error {
-  override readonly name = "MergeExecutionRejectedSignal";
-  readonly remoteError: string;
-  constructor(remoteError: string) {
-    super(remoteError);
-    this.remoteError = remoteError;
-  }
-}
 
 function buildMergePrecondition(
   prNumber: number,
@@ -783,10 +762,7 @@ async function checkExistingMergeIntent(
   precondition: MergePrPrecondition,
   idempotencyKey: string,
 ): Promise<ExecuteMergeGateResult | undefined> {
-  const journal = loadIntentJournal(input.store);
-  const existing = journal.intents.find(
-    (entry) => entry.idempotencyKey === idempotencyKey,
-  );
+  const existing = input.controlPlane.inspect.intent(idempotencyKey);
   if (existing === undefined) {
     return undefined;
   }
@@ -801,23 +777,37 @@ async function checkExistingMergeIntent(
     };
   }
   if (existing.status === "committed" || existing.status === "reconciled") {
-    const reused = await executeIdempotentWrite<MergePrRemoteRef>({
-      store: input.store,
-      expectedEpoch: input.expectedEpoch,
-      precondition,
-      holderId: MERGE_GATE_LOCK_HOLDER,
-      executeRemote: () => {
-        throw new Error("unreachable");
-      },
-    });
-    return buildMergeSubmitted(
-      input.prNumber,
-      input.candidate.expectedHeadSha,
-      input.candidate.expectedBaseBranch,
-      reused.remoteRef.mergeCommitSha,
-      idempotencyKey,
-      reused.outcome,
-    );
+    const reused = await input.controlPlane
+      .lease(input.expectedEpoch, MERGE_GATE_LOCK_HOLDER)
+      .executeExternalWrite<"merge_pr">({
+        precondition,
+        executeRemote: () => {
+          throw new Error("unreachable");
+        },
+      });
+    if (!reused.active) {
+      return rejectExecution("checkpoint_not_running", reused.reason);
+    }
+    if (reused.outcome === "executed" || reused.outcome === "reused") {
+      return buildMergeSubmitted(
+        input.prNumber,
+        input.candidate.expectedHeadSha,
+        input.candidate.expectedBaseBranch,
+        reused.remoteRef.mergeCommitSha,
+        idempotencyKey,
+        reused.outcome,
+      );
+    }
+    if (reused.outcome === "pending_unreconciled") {
+      return {
+        status: "unreconciled_pending_intent",
+        prNumber: input.prNumber,
+        idempotencyKey: reused.idempotencyKey,
+        reason: reused.reason,
+        unlockDownstream: false,
+        safeToCleanup: false,
+      };
+    }
   }
   return undefined;
 }
@@ -826,7 +816,7 @@ async function invokeRemoteSquashMerge(
   input: ExecuteMergeGateInput,
   headSha: string,
   idempotencyKey: string,
-): Promise<MergePrRemoteRef> {
+): Promise<RemoteWriteExecutionOutcome<MergePrRemoteRef>> {
   const result = await input.remote.mergePullRequest({
     prNumber: input.prNumber,
     method: "squash",
@@ -834,16 +824,19 @@ async function invokeRemoteSquashMerge(
     idempotencyKey,
   });
   if (!result.ok) {
-    throw new MergeExecutionRejectedSignal(result.error);
+    return { kind: "rejected", reason: result.error };
   }
   if (result.state === "QUEUED") {
-    throw new MergeQueuedSignal();
+    return { kind: "queued" };
   }
   return {
-    kind: "merge_pr",
-    prNumber: input.prNumber,
-    mergeCommitSha: result.mergeCommitSha,
-    state: "MERGED",
+    kind: "committed",
+    remoteRef: {
+      kind: "merge_pr",
+      prNumber: input.prNumber,
+      mergeCommitSha: result.mergeCommitSha,
+      state: "MERGED",
+    },
   };
 }
 
@@ -888,8 +881,7 @@ async function settleSpecificMergeIntent(
   idempotencyKey: string,
   resolution: MergeIntentResolution,
 ): Promise<void> {
-  await reconcilePendingIntents({
-    store: input.store,
+  await input.controlPlane.lifecycle.reconcilePendingIntents({
     expectedEpoch: input.expectedEpoch,
     holderId: MERGE_GATE_LOCK_HOLDER,
     filter: (entry) => entry.idempotencyKey === idempotencyKey,
@@ -985,18 +977,21 @@ async function runIdempotentMergeWrite(
   gate: MergeGateApproval,
   idempotencyKey: string,
 ): Promise<ExecuteMergeGateResult> {
-  try {
-    const writeResult = await executeIdempotentWrite<MergePrRemoteRef>({
-      store: input.store,
-      expectedEpoch: input.expectedEpoch,
+  const writeResult = await input.controlPlane
+    .lease(input.expectedEpoch, MERGE_GATE_LOCK_HOLDER)
+    .executeExternalWrite<"merge_pr">({
       precondition,
-      holderId: MERGE_GATE_LOCK_HOLDER,
-      ...(input.onBeforeCommit !== undefined
-        ? { onBeforeCommit: input.onBeforeCommit }
-        : {}),
       executeRemote: (pendingIntent) =>
-        invokeRemoteSquashMerge(input, gate.headSha, pendingIntent.idempotencyKey),
+        invokeRemoteSquashMerge(
+          input,
+          gate.headSha,
+          pendingIntent.idempotencyKey,
+        ),
     });
+  if (!writeResult.active) {
+    return rejectExecution("checkpoint_not_running", writeResult.reason);
+  }
+  if (writeResult.outcome === "executed" || writeResult.outcome === "reused") {
     return buildMergeSubmitted(
       input.prNumber,
       gate.headSha,
@@ -1005,34 +1000,40 @@ async function runIdempotentMergeWrite(
       idempotencyKey,
       writeResult.outcome,
     );
-  } catch (error) {
-    if (error instanceof MergeQueuedSignal) {
-      return {
-        status: "queued",
-        prNumber: input.prNumber,
-        headSha: gate.headSha,
-        idempotencyKey,
-        unlockDownstream: false,
-        safeToCleanup: false,
-      };
-    }
-    if (error instanceof MergeExecutionRejectedSignal) {
-      return handleMergeExecutionRejected(
-        input,
-        gate,
-        idempotencyKey,
-        error.remoteError,
-      );
-    }
-    throw error;
   }
+  if (writeResult.outcome === "pending_unreconciled") {
+    return {
+      status: "unreconciled_pending_intent",
+      prNumber: input.prNumber,
+      idempotencyKey: writeResult.idempotencyKey,
+      reason: writeResult.reason,
+      unlockDownstream: false,
+      safeToCleanup: false,
+    };
+  }
+  if (writeResult.outcome === "queued") {
+    return {
+      status: "queued",
+      prNumber: input.prNumber,
+      headSha: gate.headSha,
+      idempotencyKey,
+      unlockDownstream: false,
+      safeToCleanup: false,
+    };
+  }
+  return handleMergeExecutionRejected(
+    input,
+    gate,
+    idempotencyKey,
+    writeResult.reason,
+  );
 }
 
 export async function executeMergeGate(
   input: ExecuteMergeGateInput,
 ): Promise<ExecuteMergeGateResult> {
   const leaseError = checkLeaseAndCheckpoint(
-    input.store,
+    input.controlPlane,
     input.expectedEpoch,
     input.candidate.runId,
   );
@@ -1060,7 +1061,7 @@ export async function executeMergeGate(
   }
 
   const gate = evaluateMergeGate({
-    store: input.store,
+    controlPlane: input.controlPlane,
     expectedEpoch: input.expectedEpoch,
     candidate: input.candidate,
     pr,
@@ -1078,7 +1079,7 @@ export async function executeMergeGate(
 }
 
 export interface ReconcileIntentFence {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
 }
 
@@ -1171,9 +1172,8 @@ async function settleMergeIntentIfPresent(
   if (input.intentFence === undefined) {
     return;
   }
-  const { store, expectedEpoch } = input.intentFence;
-  await reconcilePendingIntents({
-    store,
+  const { controlPlane, expectedEpoch } = input.intentFence;
+  await controlPlane.lifecycle.reconcilePendingIntents({
     expectedEpoch,
     holderId: MERGE_GATE_LOCK_HOLDER,
     filter: (entry) =>
@@ -1377,6 +1377,7 @@ export interface PostMergeCleanupExecutor {
 export interface SafePostMergeCleanupInput {
   readonly runId: string;
   readonly reconciliation: ReconcileRemoteMergeResult;
+  readonly controlPlane?: RunControlPlane;
   readonly paths?: RunStatePaths;
   readonly evidenceArtifactPaths?: readonly string[];
   readonly branchName?: string;
@@ -1460,9 +1461,13 @@ function isWorktreeRegisteredToRun(
 }
 
 function isStateOutsideWorktree(
+  controlPlane: RunControlPlane | undefined,
   paths: RunStatePaths | undefined,
   worktreePath: string,
 ): boolean {
+  if (controlPlane !== undefined) {
+    return controlPlane.inspect.worktreeSafety([worktreePath]).safe;
+  }
   if (paths === undefined) {
     return true;
   }
@@ -1546,7 +1551,7 @@ async function executeWorktreeCleanupStep(
       dirtyEntries: [],
     };
   }
-  if (!isStateOutsideWorktree(input.paths, worktreePath)) {
+  if (!isStateOutsideWorktree(input.controlPlane, input.paths, worktreePath)) {
     return {
       status: "skipped_contains_state",
       removed: false,
@@ -1634,9 +1639,10 @@ function classifyCleanupOutcome(
 export async function runSafePostMergeCleanup(
   input: SafePostMergeCleanupInput,
 ): Promise<SafePostMergeCleanupResult> {
+  const effectivePaths = input.paths ?? input.controlPlane?.inspect.paths;
   if (input.reconciliation.status !== "merged") {
     const artifacts = verifyExternalArtifacts(
-      input.paths,
+      effectivePaths,
       input.evidenceArtifactPaths,
     );
     return {
@@ -1673,7 +1679,7 @@ export async function runSafePostMergeCleanup(
     errors,
   );
   const artifacts = verifyExternalArtifacts(
-    input.paths,
+    effectivePaths,
     input.evidenceArtifactPaths,
   );
   const summary = classifyCleanupOutcome(

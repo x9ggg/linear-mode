@@ -5,8 +5,8 @@ import {
   runSetupLinearMode,
   type RunSetupOptions,
 } from "../config/setup.ts";
+import { isNonEmptyString } from "../domain/guards.ts";
 import { SUPPORTED_HOSTS, type SupportedHost } from "../domain/types.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
 import {
   type CliIo,
   type CliResult,

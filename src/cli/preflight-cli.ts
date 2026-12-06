@@ -7,8 +7,8 @@ import {
   type LiveCommandRunner,
 } from "../adapters/live-cli.ts";
 import { loadConfigFile } from "../config/setup.ts";
+import { isNonEmptyString, isPlainRecord } from "../domain/guards.ts";
 import type { LinearModeConfig } from "../domain/types.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
 import {
   type CliProbeTransport,
   createEnvCredentialProbe,
@@ -24,7 +24,6 @@ import {
   type PreflightWorktreeParentProbe,
   runPreflight,
 } from "../preflight/probe.ts";
-import { isPlainRecord } from "../state/checkpoint.ts";
 import {
   type CliIo,
   type CliPreflightDeps,

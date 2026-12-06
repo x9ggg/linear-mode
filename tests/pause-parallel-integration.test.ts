@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -7,6 +7,7 @@ import {
   buildCapabilityMatrix,
   detectTransportMode,
 } from "../src/dispatch/native-fallback.ts";
+import { isPlainRecord } from "../src/domain/guards.ts";
 import { evaluateMergeGate } from "../src/gate/merge-gate.ts";
 import {
   openReviewRound,
@@ -25,7 +26,6 @@ import {
   selectConflictFreeBatch,
 } from "../src/orchestrator/parallel.ts";
 import {
-  isRunPaused,
   type PauseBaselineSnapshot,
   type PauseOperationController,
   reconcileBeforeResume,
@@ -39,18 +39,14 @@ import {
   type IntegrationBranchMode,
 } from "../src/preflight/gate.ts";
 import {
-  bumpLeaseEpoch,
-  type CheckpointStore,
+  CheckpointLockError,
   CheckpointValidationError,
-  createCheckpointStore,
-  initCheckpoint,
-  isPlainRecord,
-  loadCheckpoint,
+  openRunControlPlane,
+  type RunControlPlane,
   StaleLeaseEpochError,
-  withLeaseWrite,
 } from "../src/state/checkpoint.ts";
-import { executeIdempotentWrite, loadIntentJournal } from "../src/state/intents.ts";
-import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
+import { createPosixStatePersistencePort } from "../src/state/internal/persistence.ts";
+import { ensureRunStateDirs } from "../src/state/paths.ts";
 
 const SHA_BASE_1 = "1111111111111111111111111111111111111111";
 const SHA_BASE_2 = "2222222222222222222222222222222222222222";
@@ -89,20 +85,20 @@ function assertPlainRecord(
   assert.equal(isPlainRecord(value), true, message);
 }
 
-function createTempStore(runId: string): {
+function createTempControlPlane(runId: string): {
   readonly stateRoot: string;
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
 } {
   const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-t10-"));
   tempDirs.push(stateRoot);
-  const paths = resolveRunStatePaths({ runId, stateRoot });
-  ensureRunStateDirs(paths);
   let tick = 0;
-  const store = createCheckpointStore({
-    paths,
+  const controlPlane = openRunControlPlane({
+    runId,
+    stateRoot,
     now: () => `2026-12-04T15:00:${String(tick++).padStart(2, "0")}Z`,
   });
-  return { stateRoot, store };
+  ensureRunStateDirs(controlPlane.inspect.paths);
+  return { stateRoot, controlPlane };
 }
 
 function defaultRedLinePolicy() {
@@ -122,13 +118,11 @@ function defaultRedLinePolicy() {
 
 describe("Human-initiated pause & pre-resume drift Reconcile", () => {
   it("refuses non-human routine confirmation pauses and pauses only on active human intervention, blocking dispatches & Merge Gate while reporting landed and in-flight operations", async () => {
-    const { store } = createTempStore("run-pause-1");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-pause-1");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     // Record one landed merge_pr intent and one in-flight pending create_pr intent
-    await executeIdempotentWrite({
-      store,
-      expectedEpoch: 1,
+    await controlPlane.lease(1, "coord-primary").executeExternalWrite({
       precondition: {
         kind: "merge_pr",
         ticketId: "T-1",
@@ -138,17 +132,18 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         expectedBaseSha: SHA_BASE_1,
       },
       executeRemote: () => ({
-        kind: "merge_pr",
-        prNumber: 101,
-        mergeCommitSha: SHA_LANDED_1,
-        state: "MERGED" as const,
+        kind: "committed" as const,
+        remoteRef: {
+          kind: "merge_pr" as const,
+          prNumber: 101,
+          mergeCommitSha: SHA_LANDED_1,
+          state: "MERGED" as const,
+        },
       }),
     });
 
     await assert.rejects(
-      executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      controlPlane.lease(1, "coord-primary").executeExternalWrite({
         precondition: {
           kind: "create_pr",
           ticketId: "T-2",
@@ -161,6 +156,65 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
         },
       }),
     );
+
+    // Seed a valid PASS review round BEFORE pausing so Merge Gate checks pause status cleanly
+    const openedRound = openReviewRound({
+      controlPlane,
+      expectedEpoch: 1,
+      runId: "run-pause-1",
+      ticketId: "T-2",
+      round: 1,
+      headSha: SHA_HEAD_1,
+      requiredSeats: [
+        { seatId: "rev-1", role: "Reviewer" },
+        { seatId: "ver-1", role: "Verifier" },
+      ],
+      policyVersion: "v1",
+    });
+    assert.equal(openedRound.opened, true);
+    const revRecorded = recordSeatVerdict({
+      controlPlane,
+      expectedEpoch: 1,
+      verdict: {
+        runId: "run-pause-1",
+        ticketId: "T-2",
+        round: 1,
+        headSha: SHA_HEAD_1,
+        seatId: "rev-1",
+        role: "Reviewer",
+        verdict: "PASS",
+        summary: "Looks good",
+        defects: [],
+      },
+    });
+    assert.equal(revRecorded.accepted, true);
+    const verRecorded = recordSeatVerdict({
+      controlPlane,
+      expectedEpoch: 1,
+      verdict: {
+        runId: "run-pause-1",
+        ticketId: "T-2",
+        round: 1,
+        headSha: SHA_HEAD_1,
+        seatId: "ver-1",
+        role: "Verifier",
+        verdict: "PASS",
+        summary: "Clean checkout verification passed",
+        defects: [],
+        evidence: {
+          checkoutSha: SHA_HEAD_1,
+          cleanCheckout: true,
+          commands: [
+            {
+              command: "node --test tests/*.test.ts",
+              exitCode: 0,
+              artifactRefs: ["evidence/t2-pause.log"],
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(verRecorded.accepted, true);
 
     const specText = "# Spec #1\nDeliver linear-mode cleanly.\n";
     const baseline: PauseBaselineSnapshot = {
@@ -187,7 +241,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Non-human routine confirmation must NOT pause the run
     const routineAttempt = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "routine_confirmation",
       message: "Should I continue to T-2?",
@@ -195,12 +249,12 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     });
     assertCondition(!routineAttempt.accepted);
     assert.equal(routineAttempt.code, "non_human_pause_forbidden");
-    assert.equal(isRunPaused(store), false);
-    assert.equal(loadCheckpoint(store).status, "running");
+    assert.equal(controlPlane.inspect.checkpoint().status === "paused", false);
+    assert.equal(controlPlane.inspect.checkpoint().status, "running");
 
     // Empty human message is also rejected
     const emptyAttempt = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "   ",
@@ -208,7 +262,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     });
     assertCondition(!emptyAttempt.accepted);
     assert.equal(emptyAttempt.code, "empty_pause_message");
-    assert.equal(isRunPaused(store), false);
+    assert.equal(controlPlane.inspect.checkpoint().status === "paused", false);
 
     // Active human intervention pauses immediately, aborts authorized subagent, reports unauthorized & pending intent
     const abortedIds: string[] = [];
@@ -238,7 +292,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     };
 
     const paused = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Hold on, I need to adjust Spec #1 acceptance criteria.",
@@ -250,9 +304,12 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(paused.alreadyPaused, false);
     assert.equal(paused.blockNewDispatches, true);
     assert.equal(paused.blockNewMerges, true);
-    assert.equal(isRunPaused(store), true);
-    assert.equal(loadCheckpoint(store).status, "paused");
-    assert.equal(loadCheckpoint(store).pauseReason?.code, "human_intervention");
+    assert.equal(controlPlane.inspect.checkpoint().status === "paused", true);
+    assert.equal(controlPlane.inspect.checkpoint().status, "paused");
+    assert.equal(
+      controlPlane.inspect.checkpoint().pauseReason?.code,
+      "human_intervention",
+    );
 
     // Verify last-landed operation and in-flight/aborted reporting
     assert.equal(paused.lastLandedOperation?.kind, "merge_pr");
@@ -275,14 +332,14 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       (op) => op.category === "pending_intent" && op.description.includes("create_pr"),
     );
     assert.equal(inFlightIntent?.abortAuthorized, false);
-    const persistedPause = paused.checkpoint.metadata.humanPause;
-    assertPlainRecord(persistedPause);
-    assertPlainRecord(persistedPause.lastLandedOperation);
+    const persistedPause = paused.checkpoint.humanPause;
+    assertDefined(persistedPause);
+    assertDefined(persistedPause.lastLandedOperation);
     assert.equal(persistedPause.lastLandedOperation.kind, "merge_pr");
 
     // Repeating human pause is idempotent and preserves original pause baseline
     const repeated = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Second pause ping",
@@ -291,13 +348,13 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assertCondition(repeated.accepted);
     assert.equal(repeated.alreadyPaused, true);
 
-    // Merge Gate immediately refuses merges while checkpoint is paused (even with a valid PASS review round)
-    const openedRound = openReviewRound({
-      store,
+    // Opening a new review round while paused returns run_not_running
+    const blockedOpenRound = openReviewRound({
+      controlPlane,
       expectedEpoch: 1,
       runId: "run-pause-1",
       ticketId: "T-2",
-      round: 1,
+      round: 2,
       headSha: SHA_HEAD_1,
       requiredSeats: [
         { seatId: "rev-1", role: "Reviewer" },
@@ -305,52 +362,16 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       ],
       policyVersion: "v1",
     });
-    assert.equal(openedRound.opened, true);
-    const revRecorded = recordSeatVerdict({
-      store,
-      expectedEpoch: 1,
-      verdict: {
-        runId: "run-pause-1",
-        ticketId: "T-2",
-        round: 1,
-        headSha: SHA_HEAD_1,
-        seatId: "rev-1",
-        role: "Reviewer",
-        verdict: "PASS",
-        summary: "Looks good",
-        defects: [],
-      },
-    });
-    assert.equal(revRecorded.accepted, true);
-    const verRecorded = recordSeatVerdict({
-      store,
-      expectedEpoch: 1,
-      verdict: {
-        runId: "run-pause-1",
-        ticketId: "T-2",
-        round: 1,
-        headSha: SHA_HEAD_1,
-        seatId: "ver-1",
-        role: "Verifier",
-        verdict: "PASS",
-        summary: "Clean checkout verification passed",
-        defects: [],
-        evidence: {
-          checkoutSha: SHA_HEAD_1,
-          cleanCheckout: true,
-          commands: [
-            {
-              command: "node --test tests/*.test.ts",
-              exitCode: 0,
-              artifactRefs: ["evidence/t2-pause.log"],
-            },
-          ],
-        },
-      },
-    });
-    assert.equal(verRecorded.accepted, true);
+    assert.deepEqual(
+      blockedOpenRound.opened
+        ? blockedOpenRound
+        : { opened: blockedOpenRound.opened, code: blockedOpenRound.code },
+      { opened: false, code: "run_not_running" },
+    );
+
+    // Merge Gate immediately refuses merges while checkpoint is paused (even with a valid PASS review round)
     const mergeGate = evaluateMergeGate({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       candidate: {
         runId: "run-pause-1",
@@ -378,8 +399,8 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
   });
 
   it("blocks blind resume without Reconcile, detects Spec/base/ticket drift during pause, and resumes only after explicit human confirmation of every drift", async () => {
-    const { store } = createTempStore("run-pause-drift");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-pause-drift");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const originalSpec = "# Spec #1\nOriginal acceptance criteria.\n";
     const editedSpec = "# Spec #1\nEdited acceptance criteria during pause.\n";
@@ -412,7 +433,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     };
 
     const pauseRes = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Pausing to edit Spec and push hotfix on main",
@@ -422,20 +443,16 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Blind resume without running Reconcile MUST be rejected
     const blindResume = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
     });
     assertCondition(!blindResume.resumed);
     assert.equal(blindResume.code, "reconcile_required");
-    assert.equal(isRunPaused(store), true);
+    assert.equal(controlPlane.inspect.checkpoint().status === "paused", true);
 
     // Inject ALL drift types during pause:
-    // 1. Remote Spec edited
-    // 2. Base branch moved forward (SHA_BASE_1 -> SHA_BASE_2)
-    // 3. T-2 state mutated (relabeled ready-for-human & status changed)
-    // 4. T-3 removed, T-4 added
     const reconcile = reconcileBeforeResume({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: editedSpec,
       liveBaseSha: SHA_BASE_2,
@@ -475,20 +492,20 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Attempt resume without human confirmation -> rejected
     const unconfirmedResume = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       reconcileId: reconcile.report.reconcileId,
     });
     assertCondition(!unconfirmedResume.resumed);
     assert.equal(unconfirmedResume.code, "drift_confirmation_required");
     assert.equal(unconfirmedResume.unconfirmedDrifts.length, 5);
-    assert.equal(isRunPaused(store), true);
+    assert.equal(controlPlane.inspect.checkpoint().status === "paused", true);
 
     // Attempt resume with only partial drift confirmation -> still rejected
     const firstDrift = reconcile.report.drifts[0];
     assertDefined(firstDrift);
     const partialResume = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       reconcileId: reconcile.report.reconcileId,
       humanConfirmation: {
@@ -499,12 +516,12 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assertCondition(!partialResume.resumed);
     assert.equal(partialResume.code, "drift_confirmation_required");
     assert.equal(partialResume.unconfirmedDrifts.length, 4);
-    assert.equal(isRunPaused(store), true);
+    assert.equal(controlPlane.inspect.checkpoint().status === "paused", true);
 
     // Explicit human confirmation of EVERY detected drift -> resumes cleanly and refreshes baseline
     const allDriftIds = reconcile.report.drifts.map((d) => d.driftId);
     const confirmedResume = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       reconcileId: reconcile.report.reconcileId,
       humanConfirmation: {
@@ -520,14 +537,14 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       confirmedResume.updatedBaseline.specSnapshotHash,
       computeSpecSnapshotHash(editedSpec),
     );
-    assert.equal(isRunPaused(store), false);
-    assert.equal(loadCheckpoint(store).status, "running");
-    assert.equal(loadCheckpoint(store).pauseReason, undefined);
+    assert.equal(controlPlane.inspect.checkpoint().status === "paused", false);
+    assert.equal(controlPlane.inspect.checkpoint().status, "running");
+    assert.equal(controlPlane.inspect.checkpoint().pauseReason, undefined);
   });
 
   it("resumes cleanly without extra confirmation when Reconcile finds zero drift", async () => {
-    const { store } = createTempStore("run-pause-clean");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-pause-clean");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const specText = "# Spec #1\nStable spec.\n";
     const baseline: PauseBaselineSnapshot = {
@@ -546,7 +563,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     };
 
     const pauseRes = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Quick check",
@@ -556,7 +573,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Same labels in different order should NOT trigger false drift
     const reconcile = reconcileBeforeResume({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_1,
@@ -575,18 +592,18 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(reconcile.report.drifts.length, 0);
 
     const resumed = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       reconcileId: reconcile.report.reconcileId,
     });
     assertCondition(resumed.resumed);
     assert.equal(resumed.acknowledgedDrifts.length, 0);
-    assert.equal(isRunPaused(store), false);
+    assert.equal(controlPlane.inspect.checkpoint().status === "paused", false);
   });
 
   it("enforces lease epoch fencing, terminal run/invalid input guards, abort outcomes, and reconcile mismatch rejection", async () => {
-    const { store } = createTempStore("run-pause-edges");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-pause-edges");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const specText = "# Spec #1\nEdge cases.\n";
     const baseline: PauseBaselineSnapshot = {
@@ -599,7 +616,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Invalid baseline rejected
     const badBaseline = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Pause",
@@ -610,7 +627,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Reconcile & resume rejected while run is still running
     const recNotPaused = reconcileBeforeResume({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_1,
@@ -620,7 +637,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(recNotPaused.code, "run_not_paused");
 
     const resNotPaused = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
     });
     assertCondition(!resNotPaused.resumed);
@@ -628,9 +645,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Pending intent abort handler (both aborted=true and aborted=false) + subagent abort=false
     await assert.rejects(
-      executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      controlPlane.lease(1, "coord-primary").executeExternalWrite({
         precondition: {
           kind: "create_issue",
           specId: "spec-1",
@@ -643,9 +658,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       }),
     );
     await assert.rejects(
-      executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      controlPlane.lease(1, "coord-primary").executeExternalWrite({
         precondition: {
           kind: "create_issue",
           specId: "spec-1",
@@ -659,7 +672,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     );
 
     const pauseRes = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Stop with abort controller",
@@ -691,7 +704,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Invalid reconcile input rejected
     const badRec = reconcileBeforeResume({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: " ",
       liveBaseSha: SHA_BASE_1,
@@ -702,7 +715,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
     // Reconcile with single drift verifies hasDrift & requiresHumanConfirmation at boundary (=1)
     const rec = reconcileBeforeResume({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_2,
@@ -715,7 +728,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(rec.report.unreconciledPendingIntentKeys.length, 2);
 
     const wrongId = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       reconcileId: "reconcile-stale-id",
       humanConfirmation: {
@@ -727,7 +740,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(wrongId.code, "reconcile_required");
 
     const declined = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       reconcileId: rec.report.reconcileId,
       humanConfirmation: {
@@ -739,10 +752,13 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(declined.code, "drift_confirmation_required");
 
     // Lease Epoch bump fences old coordinator epoch
-    bumpLeaseEpoch(store, { nextHolderId: "coord-secondary", tier: "secondary" });
+    controlPlane.lifecycle.bumpLeaseEpoch({
+      nextHolderId: "coord-secondary",
+      tier: "secondary",
+    });
     await assert.rejects(
       requestHumanPause({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         initiator: "human",
         message: "Stale epoch pause",
@@ -751,14 +767,21 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       StaleLeaseEpochError,
     );
 
-    // Checkpoint paused externally without humanPause metadata cannot run human reconcile (returns run_not_paused)
-    withLeaseWrite(store, 2, (current) => ({
-      ...current,
+    // Checkpoint paused externally without humanPause cannot run human reconcile (returns run_not_paused)
+    const { controlPlane: extPlane } = createTempControlPlane("run-pause-ext");
+    extPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+    extPlane.lifecycle.bumpLeaseEpoch({
+      nextHolderId: "external-pause",
+      tier: "secondary",
       status: "paused",
-      metadata: {},
-    }));
+      pauseReason: {
+        code: "external_pause",
+        message: "External pause",
+        pausedAt: "2026-12-04T15:01:00Z",
+      },
+    });
     const recNoHumanPause = reconcileBeforeResume({
-      store,
+      controlPlane: extPlane,
       expectedEpoch: 2,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_1,
@@ -767,16 +790,34 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assertCondition(!recNoHumanPause.ok);
     assert.equal(recNoHumanPause.code, "run_not_paused");
 
-    // Malformed humanPause metadata throws explicit CheckpointValidationError (never silently masked as run_not_paused)
-    withLeaseWrite(store, 2, (current) => ({
-      ...current,
-      status: "paused",
-      metadata: { humanPause: {} },
-    }));
+    // Terminal run cannot be paused
+    extPlane.lifecycle.bumpLeaseEpoch({
+      nextHolderId: "coord-done",
+      tier: "primary",
+      expectedCurrentEpoch: 2,
+      status: "completed",
+    });
+    const terminalPause = await requestHumanPause({
+      controlPlane: extPlane,
+      expectedEpoch: 3,
+      initiator: "human",
+      message: "Too late",
+      baseline,
+    });
+    assertCondition(!terminalPause.accepted);
+    assert.equal(terminalPause.code, "run_already_terminal");
+
+    // Malformed humanPause throws explicit CheckpointValidationError (never silently masked as run_not_paused)
+    const currentCp = controlPlane.inspect.checkpoint();
+    writeFileSync(
+      controlPlane.inspect.paths.checkpointFile,
+      JSON.stringify({ ...currentCp, status: "paused", humanPause: {} }),
+      "utf8",
+    );
     assert.throws(
       () =>
         reconcileBeforeResume({
-          store,
+          controlPlane,
           expectedEpoch: 2,
           liveSpecContent: specText,
           liveBaseSha: SHA_BASE_1,
@@ -786,7 +827,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     );
     await assert.rejects(
       requestHumanPause({
-        store,
+        controlPlane,
         expectedEpoch: 2,
         initiator: "human",
         message: "Pause over corrupt humanPause",
@@ -794,23 +835,13 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       }),
       CheckpointValidationError,
     );
-
-    // Terminal run cannot be paused
-    withLeaseWrite(store, 2, (current) => ({ ...current, status: "completed" }));
-    const terminalPause = await requestHumanPause({
-      store,
-      expectedEpoch: 2,
-      initiator: "human",
-      message: "Too late",
-      baseline,
-    });
-    assertCondition(!terminalPause.accepted);
-    assert.equal(terminalPause.code, "run_already_terminal");
   });
 
   it("derives monotonic restart-safe pauseId and reconcileId from persisted state and rejects corrupt nested humanPause metadata", async () => {
-    const { stateRoot, store } = createTempStore("run-pause-restart-safe");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { stateRoot, controlPlane } = createTempControlPlane(
+      "run-pause-restart-safe",
+    );
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const specText = "# Spec #1\nRestart-safe pause IDs.\n";
     const baseline: PauseBaselineSnapshot = {
@@ -829,9 +860,8 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       ],
     };
 
-    // Pause #1 -> reconcile #1 -> reconcile #2 -> resume
     const pause1 = await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "First pause",
@@ -841,7 +871,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(pause1.pauseId, "pause-1-1");
 
     const rec1 = reconcileBeforeResume({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_1,
@@ -851,7 +881,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(rec1.report.reconcileId, "reconcile-1-1");
 
     const rec2 = reconcileBeforeResume({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_1,
@@ -861,19 +891,20 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(rec2.report.reconcileId, "reconcile-1-2");
 
     const resumed1 = resumeAfterReconcile({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       reconcileId: rec2.report.reconcileId,
     });
     assertCondition(resumed1.resumed);
 
-    // Reload from disk via a fresh CheckpointStore (simulating process restart) -> Pause #2 & Reconcile #3 keep monotonic IDs
-    const reloadedStore = createCheckpointStore({
-      paths: resolveRunStatePaths({ runId: "run-pause-restart-safe", stateRoot }),
+    // Reload from disk via a fresh RunControlPlane (simulating process restart) -> Pause #2 & Reconcile #3 keep monotonic IDs
+    const reloadedPlane = openRunControlPlane({
+      runId: "run-pause-restart-safe",
+      stateRoot,
       now: () => "2026-12-04T15:55:00Z",
     });
     const pause2 = await requestHumanPause({
-      store: reloadedStore,
+      controlPlane: reloadedPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Second pause after restart",
@@ -883,7 +914,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(pause2.pauseId, "pause-1-2");
 
     const rec3 = reconcileBeforeResume({
-      store: reloadedStore,
+      controlPlane: reloadedPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_1,
@@ -892,30 +923,37 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assertCondition(rec3.ok);
     assert.equal(rec3.report.reconcileId, "reconcile-1-3");
 
-    // Pre-persisted checkpoint from another process with pauseSeq=7, reconcileSeq=4 continues monotonically at 8 & 5
-    const { store: seededStore } = createTempStore("run-pause-seeded");
-    initCheckpoint(seededStore, { holderId: "coord-primary", tier: "primary" });
-    withLeaseWrite(seededStore, 1, (current) => ({
-      ...current,
-      status: "running",
-      metadata: {
-        humanPause: {
-          pauseId: "pause-1-7",
-          pauseSeq: 7,
-          reconcileSeq: 4,
-          initiator: "human",
-          message: "Prior process pause",
-          pausedAt: "2026-12-04T14:00:00Z",
-          pausedAtEpoch: 1,
-          baseline,
-          inFlightOperations: [],
-          resumedAt: "2026-12-04T14:05:00Z",
-          confirmedDriftIds: [],
+    // Pre-persisted legacy v1 checkpoint from another process with metadata.humanPause pauseSeq=7, reconcileSeq=4 continues monotonically at 8 & 5
+    const { controlPlane: seededPlane } = createTempControlPlane("run-pause-seeded");
+    const seededInit = seededPlane.lifecycle.init({
+      holderId: "coord-primary",
+      tier: "primary",
+    });
+    writeFileSync(
+      seededPlane.inspect.paths.checkpointFile,
+      JSON.stringify({
+        ...seededInit,
+        status: "running",
+        metadata: {
+          humanPause: {
+            pauseId: "pause-1-7",
+            pauseSeq: 7,
+            reconcileSeq: 4,
+            initiator: "human",
+            message: "Prior process pause",
+            pausedAt: "2026-12-04T14:00:00Z",
+            pausedAtEpoch: 1,
+            baseline,
+            inFlightOperations: [],
+            resumedAt: "2026-12-04T14:05:00Z",
+            confirmedDriftIds: [],
+          },
         },
-      },
-    }));
+      }),
+      "utf8",
+    );
     const pause8 = await requestHumanPause({
-      store: seededStore,
+      controlPlane: seededPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Pause after cold restart",
@@ -925,7 +963,7 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(pause8.pauseId, "pause-1-8");
 
     const rec5 = reconcileBeforeResume({
-      store: seededStore,
+      controlPlane: seededPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_1,
@@ -934,8 +972,9 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assertCondition(rec5.ok);
     assert.equal(rec5.report.reconcileId, "reconcile-1-5");
 
-    // Corrupt nested persisted arrays/fields in metadata.humanPause throw explicit CheckpointValidationError (never masked as run_not_paused)
-    const rawHumanPause = loadCheckpoint(seededStore).metadata.humanPause;
+    // Corrupt nested persisted arrays/fields in humanPause throw explicit CheckpointValidationError (never masked as run_not_paused)
+    const seededCheckpoint = seededPlane.inspect.checkpoint();
+    const rawHumanPause = seededCheckpoint.humanPause;
     assertPlainRecord(rawHumanPause);
     const rawReconcile = rawHumanPause.lastReconcile;
     assertPlainRecord(rawReconcile);
@@ -976,15 +1015,19 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     ];
 
     for (const [idx, corrupt] of corruptHumanPauseVariants.entries()) {
-      withLeaseWrite(seededStore, 1, (current) => ({
-        ...current,
-        status: "paused",
-        metadata: { humanPause: corrupt },
-      }));
+      writeFileSync(
+        seededPlane.inspect.paths.checkpointFile,
+        JSON.stringify({
+          ...seededCheckpoint,
+          status: "paused",
+          humanPause: corrupt,
+        }),
+        "utf8",
+      );
       assert.throws(
         () =>
           resumeAfterReconcile({
-            store: seededStore,
+            controlPlane: seededPlane,
             expectedEpoch: 1,
           }),
         CheckpointValidationError,
@@ -993,11 +1036,11 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     }
   });
 
-  it("detects concurrent reconcileSeq changes and concurrent resume inside reconcileBeforeResume and resumeAfterReconcile final write locks without clobbering state", async () => {
-    const { stateRoot, store: baseStore } = createTempStore("run-pause-race");
-    initCheckpoint(baseStore, { holderId: "coord-primary", tier: "primary" });
+  it("enforces single-lock reconcileId sequencing, reconcile_conflict guards, StaleLeaseEpochError, and CheckpointLockError on reconcileBeforeResume and resumeAfterReconcile", async () => {
+    const { controlPlane } = createTempControlPlane("run-pause-single-lock");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-    const specText = "# Spec #1\nConcurrent reconcile guard.\n";
+    const specText = "# Spec #1\nSingle-lock reconcile & resume.\n";
     const baseline: PauseBaselineSnapshot = {
       specId: "spec-1",
       specSnapshotHash: computeSpecSnapshotHash(specText),
@@ -1007,231 +1050,152 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     };
 
     const paused = await requestHumanPause({
-      store: baseStore,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
-      message: "Pause for race check",
+      message: "Pause for single-lock checks",
       baseline,
     });
-    assert.equal(paused.accepted, true);
+    assertCondition(paused.accepted);
 
-    // 1. Concurrent reconcile runs between first read lock and final write lock -> first caller fails with reconcile_conflict and preserves winner
-    let raceNowCalls = 0;
-    const racingReconcileStore = createCheckpointStore({
-      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
-      now: () => {
-        raceNowCalls += 1;
-        // Call #1 is lockMeta of withLeaseLock; Call #2 is report.reconciledAt right before withLeaseWrite
-        if (raceNowCalls === 2) {
-          const winner = reconcileBeforeResume({
-            store: baseStore,
-            expectedEpoch: 1,
-            liveSpecContent: specText,
-            liveBaseSha: SHA_BASE_2,
-            liveTickets: baseline.tickets,
-          });
-          assert.equal(winner.ok, true);
-        }
-        return `2026-12-04T16:00:0${raceNowCalls}Z`;
-      },
-    });
-
-    const staleReconcile = reconcileBeforeResume({
-      store: racingReconcileStore,
+    // 1. Sequential single-lock reconciles advance reconcileSeq atomically and fence stale reconcileId
+    const rec1 = reconcileBeforeResume({
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
       liveBaseSha: SHA_BASE_1,
       liveTickets: baseline.tickets,
     });
-    assert.equal(staleReconcile.ok, false);
-    if (!staleReconcile.ok) {
-      assert.equal(staleReconcile.code, "reconcile_conflict");
-    }
+    assertCondition(rec1.ok);
+    assert.equal(rec1.checkpoint.humanPause?.reconcileSeq, 1);
 
-    // Persisted checkpoint still holds the concurrent winner's reconcileSeq=1 and SHA_BASE_2 drift
-    const afterConflict = loadCheckpoint(baseStore).metadata.humanPause;
-    assertPlainRecord(afterConflict);
-    assert.equal(afterConflict.reconcileSeq, 1);
-    assertPlainRecord(afterConflict.lastReconcile);
-    assert.equal(afterConflict.lastReconcile.hasDrift, true);
-
-    // 2. Concurrent resume happens between reconcileBeforeResume's read lock and final write lock -> fails with run_not_paused and keeps run running
-    let resumeRaceNowCalls = 0;
-    const racingAgainstResumeStore = createCheckpointStore({
-      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
-      now: () => {
-        resumeRaceNowCalls += 1;
-        if (resumeRaceNowCalls === 2) {
-          const confirmed = resumeAfterReconcile({
-            store: baseStore,
-            expectedEpoch: 1,
-            humanConfirmation: {
-              confirmed: true,
-              confirmedDriftIds: ["base_branch:main"],
-            },
-          });
-          assert.equal(confirmed.resumed, true);
-        }
-        return `2026-12-04T16:10:0${resumeRaceNowCalls}Z`;
-      },
-    });
-
-    const racedWithResume = reconcileBeforeResume({
-      store: racingAgainstResumeStore,
+    const rec2 = reconcileBeforeResume({
+      controlPlane,
       expectedEpoch: 1,
       liveSpecContent: specText,
-      liveBaseSha: SHA_BASE_1,
+      liveBaseSha: SHA_BASE_2,
       liveTickets: baseline.tickets,
     });
-    assert.equal(racedWithResume.ok, false);
-    if (!racedWithResume.ok) {
-      assert.equal(racedWithResume.code, "run_not_paused");
-    }
-    assert.equal(loadCheckpoint(baseStore).status, "running");
+    assertCondition(rec2.ok);
+    assert.equal(rec2.checkpoint.humanPause?.reconcileSeq, 2);
 
-    // 3. Concurrent epoch bump between reconcileBeforeResume read and write rethrows StaleLeaseEpochError
-    const pausedAgain = await requestHumanPause({
-      store: baseStore,
+    // Direct lifecycle reconcile with stale expectedReconcileSeq or expectedPauseId rejects with reconcile_conflict
+    const conflictSeq = controlPlane.lifecycle.humanPause.reconcile({
       expectedEpoch: 1,
-      initiator: "human",
-      message: "Re-pause for resume race checks",
-      baseline,
-    });
-    assert.equal(pausedAgain.accepted, true);
-
-    let epochRaceCalls = 0;
-    const epochBumpStore = createCheckpointStore({
-      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
-      now: () => {
-        epochRaceCalls += 1;
-        if (epochRaceCalls === 2) {
-          bumpLeaseEpoch(baseStore, {
-            nextHolderId: "coord-secondary",
-            tier: "secondary",
-          });
-        }
-        return `2026-12-04T16:15:0${epochRaceCalls}Z`;
-      },
-    });
-    assert.throws(
-      () =>
-        reconcileBeforeResume({
-          store: epochBumpStore,
-          expectedEpoch: 1,
-          liveSpecContent: specText,
-          liveBaseSha: SHA_BASE_1,
-          liveTickets: baseline.tickets,
-        }),
-      StaleLeaseEpochError,
-    );
-
-    // 4. Concurrent reconcile/resume/epoch-bump inside resumeAfterReconcile's final write lock
-    const recEpoch2 = reconcileBeforeResume({
-      store: baseStore,
-      expectedEpoch: 2,
-      liveSpecContent: specText,
+      liveSpecSnapshotHash: computeSpecSnapshotHash(specText),
       liveBaseSha: SHA_BASE_1,
       liveTickets: baseline.tickets,
+      expectedReconcileSeq: 1,
     });
-    assert.equal(recEpoch2.ok, true);
-
-    let resumeConflictCalls = 0;
-    const resumeConflictStore = createCheckpointStore({
-      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
-      now: () => {
-        resumeConflictCalls += 1;
-        // Call #1 is lockMeta of withLeaseLock; Call #2 is lockMeta of withLeaseWrite right before lock acquisition
-        if (resumeConflictCalls === 2) {
-          const newer = reconcileBeforeResume({
-            store: baseStore,
-            expectedEpoch: 2,
-            liveSpecContent: specText,
-            liveBaseSha: SHA_BASE_2,
-            liveTickets: baseline.tickets,
-          });
-          assert.equal(newer.ok, true);
-        }
-        return `2026-12-04T16:20:0${resumeConflictCalls}Z`;
-      },
-    });
-    const staleResume = resumeAfterReconcile({
-      store: resumeConflictStore,
-      expectedEpoch: 2,
-    });
-    assert.equal(staleResume.resumed, false);
-    if (!staleResume.resumed) {
-      assert.equal(staleResume.code, "reconcile_required");
+    assert.equal(conflictSeq.ok, false);
+    if (!conflictSeq.ok) {
+      assert.equal(conflictSeq.code, "reconcile_conflict");
     }
-    assert.equal(loadCheckpoint(baseStore).status, "paused");
+    assert.equal(controlPlane.inspect.checkpoint().humanPause?.reconcileSeq, 2);
 
-    let alreadyResumedCalls = 0;
-    const alreadyResumedStore = createCheckpointStore({
-      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
-      now: () => {
-        alreadyResumedCalls += 1;
-        if (alreadyResumedCalls === 2) {
-          const firstWinner = resumeAfterReconcile({
-            store: baseStore,
-            expectedEpoch: 2,
-            humanConfirmation: {
-              confirmed: true,
-              confirmedDriftIds: ["base_branch:main"],
-            },
-          });
-          assert.equal(firstWinner.resumed, true);
-        }
-        return `2026-12-04T16:25:0${alreadyResumedCalls}Z`;
-      },
-    });
-    const secondResume = resumeAfterReconcile({
-      store: alreadyResumedStore,
-      expectedEpoch: 2,
+    const staleIdResume = resumeAfterReconcile({
+      controlPlane,
+      expectedEpoch: 1,
+      reconcileId: rec1.report.reconcileId,
       humanConfirmation: {
         confirmed: true,
         confirmedDriftIds: ["base_branch:main"],
       },
     });
-    assert.equal(secondResume.resumed, false);
-    if (!secondResume.resumed) {
-      assert.equal(secondResume.code, "run_not_paused");
-    }
+    assertCondition(!staleIdResume.resumed);
+    assert.equal(staleIdResume.code, "reconcile_required");
+    assert.equal(controlPlane.inspect.checkpoint().status, "paused");
 
-    // Re-pause + reconcile at epoch 2, then bump epoch to 3 right before resume write lock -> StaleLeaseEpochError
-    const paused3 = await requestHumanPause({
-      store: baseStore,
-      expectedEpoch: 2,
-      initiator: "human",
-      message: "Pause 3",
-      baseline,
-    });
-    assert.equal(paused3.accepted, true);
-    const rec3 = reconcileBeforeResume({
-      store: baseStore,
-      expectedEpoch: 2,
-      liveSpecContent: specText,
-      liveBaseSha: SHA_BASE_1,
-      liveTickets: baseline.tickets,
-    });
-    assert.equal(rec3.ok, true);
-    let resumeEpochCalls = 0;
-    const resumeEpochStore = createCheckpointStore({
-      paths: resolveRunStatePaths({ runId: "run-pause-race", stateRoot }),
-      now: () => {
-        resumeEpochCalls += 1;
-        if (resumeEpochCalls === 2) {
-          bumpLeaseEpoch(baseStore, {
-            nextHolderId: "coord-tertiary",
-            tier: "secondary",
-          });
-        }
-        return `2026-12-04T16:30:0${resumeEpochCalls}Z`;
+    // 2. CheckpointLockError fails closed when checkpoint lock is already held without mutating checkpoint
+    const port = createPosixStatePersistencePort();
+    port.withFileLock(
+      controlPlane.inspect.paths.lockFile,
+      {
+        holderId: "competing-writer",
+        expectedEpoch: 1,
+        pid: process.pid,
+        acquiredAt: "2026-12-04T16:00:00Z",
+      },
+      () => {
+        assert.throws(
+          () =>
+            reconcileBeforeResume({
+              controlPlane,
+              expectedEpoch: 1,
+              liveSpecContent: specText,
+              liveBaseSha: SHA_BASE_2,
+              liveTickets: baseline.tickets,
+            }),
+          CheckpointLockError,
+        );
+        assert.throws(
+          () =>
+            resumeAfterReconcile({
+              controlPlane,
+              expectedEpoch: 1,
+              reconcileId: rec2.report.reconcileId,
+              humanConfirmation: {
+                confirmed: true,
+                confirmedDriftIds: ["base_branch:main"],
+              },
+            }),
+          CheckpointLockError,
+        );
+      },
+    );
+
+    // Once lock is released, resume with current reconcileId succeeds and second resume returns run_not_paused
+    const resumed = resumeAfterReconcile({
+      controlPlane,
+      expectedEpoch: 1,
+      reconcileId: rec2.report.reconcileId,
+      humanConfirmation: {
+        confirmed: true,
+        confirmedDriftIds: ["base_branch:main"],
       },
     });
+    assertCondition(resumed.resumed);
+    assert.equal(controlPlane.inspect.checkpoint().status, "running");
+
+    const secondResume = resumeAfterReconcile({
+      controlPlane,
+      expectedEpoch: 1,
+      reconcileId: rec2.report.reconcileId,
+    });
+    assertCondition(!secondResume.resumed);
+    assert.equal(secondResume.code, "run_not_paused");
+
+    // 3. StaleLeaseEpochError fences stale epoch on both reconcileBeforeResume and resumeAfterReconcile
+    const pausedAgain = await requestHumanPause({
+      controlPlane,
+      expectedEpoch: 1,
+      initiator: "human",
+      message: "Pause before epoch takeover",
+      baseline,
+    });
+    assertCondition(pausedAgain.accepted);
+    controlPlane.lifecycle.bumpLeaseEpoch({
+      nextHolderId: "coord-secondary",
+      tier: "secondary",
+      expectedCurrentEpoch: 1,
+    });
+
+    assert.throws(
+      () =>
+        reconcileBeforeResume({
+          controlPlane,
+          expectedEpoch: 1,
+          liveSpecContent: specText,
+          liveBaseSha: SHA_BASE_2,
+          liveTickets: baseline.tickets,
+        }),
+      StaleLeaseEpochError,
+    );
     assert.throws(
       () =>
         resumeAfterReconcile({
-          store: resumeEpochStore,
-          expectedEpoch: 2,
+          controlPlane,
+          expectedEpoch: 1,
         }),
       StaleLeaseEpochError,
     );
@@ -1527,8 +1491,8 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
   });
 
   it("handles base-drift requeue, pause mid-landing, duplicate worktree rejection, investigation closure, and circuit breakers", async () => {
-    const { store } = createTempStore("run-parallel-pause");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-parallel-pause");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     // Reject duplicate worktree paths within a parallel batch
     await assert.rejects(
@@ -1572,7 +1536,8 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
 
     const result = await runParallelFrontier({
       runId: "run-parallel-pause",
-      store,
+      controlPlane,
+      expectedEpoch: 1,
       tickets: [
         makeParallelTicket("P-1", { touchedAreas: ["src/1"] }),
         makeParallelTicket("P-2", { touchedAreas: ["src/2"] }),
@@ -1617,7 +1582,7 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
           mergedIds.push("P-2");
           // Human intervenes right after P-2 lands -> must block next wave/merges immediately
           await requestHumanPause({
-            store,
+            controlPlane,
             expectedEpoch: 1,
             initiator: "human",
             message: "Pause now before P-1 retries",
@@ -1656,7 +1621,8 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
     // Starting runParallelFrontier when already paused dispatches 0 tickets
     const alreadyPausedRun = await runParallelFrontier({
       runId: "run-parallel-pause",
-      store,
+      controlPlane,
+      expectedEpoch: 1,
       tickets: [makeParallelTicket("Z-1")],
       baseBranch: "main",
       initialBaseSha: SHA_BASE_1,
@@ -2186,13 +2152,13 @@ function makeFrozenSnapshot(
 }
 
 function recordPassingFinalRound(
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
   runId: string,
   ticketId: string,
   headSha: string,
 ): void {
   const opened = openReviewRound({
-    store,
+    controlPlane,
     expectedEpoch: 1,
     runId,
     ticketId,
@@ -2206,7 +2172,7 @@ function recordPassingFinalRound(
   });
   assertCondition(opened.opened);
   const rev = recordSeatVerdict({
-    store,
+    controlPlane,
     expectedEpoch: 1,
     verdict: {
       runId,
@@ -2222,7 +2188,7 @@ function recordPassingFinalRound(
   });
   assertCondition(rev.accepted);
   const ver = recordSeatVerdict({
-    store,
+    controlPlane,
     expectedEpoch: 1,
     verdict: {
       runId,
@@ -2309,8 +2275,8 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
   });
 
   it("lands all child Tickets into the Spec integration branch only, runs integrated acceptance on integration HEAD, and merges into main via deterministic Merge Gate + MERGED reconcile", async () => {
-    const { store } = createTempStore("run-int-branch-ok");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-int-branch-ok");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-1");
     const shaAfterT1 = "11111111111111111111111111111111111111aa";
@@ -2321,7 +2287,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     const result = await runIntegrationBranchMode({
       runId: "run-int-branch-ok",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       landingStrategy: "spec_integration_branch",
@@ -2394,7 +2360,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         assert.equal(integrationHeadSha, shaAfterT2);
         assert.equal(defaultBranch, "main");
         recordPassingFinalRound(
-          store,
+          controlPlane,
           "run-int-branch-ok",
           "spec-integration:spec-1",
           integrationHeadSha,
@@ -2453,12 +2419,12 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
   });
 
   it("rejects unauthorized activation, direct child landing on main, premature main merge while children unfinished or acceptance fails, pause, and blocked final Merge Gate", async () => {
-    const { store } = createTempStore("run-int-branch-guards");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-int-branch-guards");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const unauthorized = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot: makeFrozenSnapshot("per_ticket_pr"),
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
@@ -2488,7 +2454,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-guard");
     const strategyConflict = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       landingStrategy: "per_ticket_pr",
@@ -2520,7 +2486,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // 1. Direct child landing on main is forbidden
     const rogueChild = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
@@ -2556,7 +2522,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     let mergeCalled = false;
     const incomplete = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
@@ -2608,7 +2574,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // Direct call to executeFinalIntegrationMerge with unfinished child MUST also reject
     const directPremature = await executeFinalIntegrationMerge({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       plan: planRes.plan,
       tickets: incomplete.tickets,
@@ -2630,7 +2596,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // 3. Premature main merge rejected when integrated acceptance fails on integration branch
     const failedAcceptance = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
@@ -2678,7 +2644,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // 4. Final Merge Gate rejection (e.g. CI red) & reconciliation failure (e.g. QUEUED) block main landing
     const finalGateBlocked = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
@@ -2709,7 +2675,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       }),
       prepareFinalIntegrationPr: ({ integrationHeadSha }) => {
         recordPassingFinalRound(
-          store,
+          controlPlane,
           "run-int-branch-guards",
           "spec-integration:spec-guard",
           integrationHeadSha,
@@ -2756,7 +2722,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     );
     const finalReconcileQueued = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot: queuedSnapshot,
       integrationBranchName: "integration/spec-guard-queued",
@@ -2788,7 +2754,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       }),
       prepareFinalIntegrationPr: ({ integrationHeadSha }) => {
         recordPassingFinalRound(
-          store,
+          controlPlane,
           "run-int-branch-guards",
           "spec-integration:spec-guard-q",
           integrationHeadSha,
@@ -2839,7 +2805,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // 4c. Required human item incomplete blocks main merge even when all child tickets landed
     const blockedByHumanItem = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
@@ -2882,7 +2848,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // 5. Circuit breaker (ticket & run) and human pause halt integration mode cleanly
     const runHalted = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
@@ -2925,7 +2891,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     // Paused checkpoint stops integration-branch mode immediately before dispatching or merging
     await requestHumanPause({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       initiator: "human",
       message: "Pause integration branch",
@@ -2939,7 +2905,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     });
     const pausedInt = await runIntegrationBranchMode({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
@@ -2969,7 +2935,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // Direct executeFinalIntegrationMerge also refuses to merge while paused
     const pausedDirectFinal = await executeFinalIntegrationMerge({
       runId: "run-int-branch-guards",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       plan: planRes.plan,
       tickets: [],
@@ -2990,8 +2956,8 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
   });
 
   it("handles Merge Queue queued final integration merge for both QUEUED->MERGED and QUEUED->DEQUEUED", async () => {
-    const { store } = createTempStore("run-int-branch-mq");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-int-branch-mq");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-mq");
     const integrationHeadSha = "55555555555555555555555555555555555555aa";
@@ -3000,7 +2966,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     const mergedViaQueue = await runIntegrationBranchMode({
       runId: "run-int-branch-mq",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       landingStrategy: "spec_integration_branch",
@@ -3032,7 +2998,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       }),
       prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
         recordPassingFinalRound(
-          store,
+          controlPlane,
           "run-int-branch-mq",
           "spec-integration:spec-mq",
           headSha,
@@ -3085,18 +3051,20 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     assert.equal(mergedViaQueue.reconciliation.status, "merged");
     assert.equal(mergedViaQueue.mainLandedSha, mainLandedSha);
     assert.equal(statusCalls, 2);
-    assert.equal(loadIntentJournal(store).intents[0]?.status, "reconciled");
+    assert.equal(controlPlane.inspect.intents().intents[0]?.status, "reconciled");
 
     // Also verify QUEUED -> DEQUEUED proceeds through reconciliation and settles intent as aborted
-    const { store: dqStore } = createTempStore("run-int-branch-mq-dq");
-    initCheckpoint(dqStore, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane: dqControlPlane } = createTempControlPlane(
+      "run-int-branch-mq-dq",
+    );
+    dqControlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
     const dqSnapshot = makeFrozenSnapshot("spec_integration_branch", "spec-mq-dq");
     const dqPlan = createIntegrationBranchPlan({ snapshot: dqSnapshot });
     assertCondition(dqPlan.ok);
 
     const dequeued = await executeFinalIntegrationMerge({
       runId: "run-int-branch-mq-dq",
-      store: dqStore,
+      controlPlane: dqControlPlane,
       expectedEpoch: 1,
       plan: dqPlan.plan,
       tickets: [
@@ -3133,7 +3101,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
       prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
         recordPassingFinalRound(
-          dqStore,
+          dqControlPlane,
           "run-int-branch-mq-dq",
           "spec-integration:spec-mq-dq",
           headSha,
@@ -3173,19 +3141,19 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     assert.equal(dequeued.mainBranchMerged, false);
     assert.equal(dequeued.mergeResult.status, "queued");
     assert.equal(dequeued.reconciliation?.status, "dequeued");
-    assert.equal(loadIntentJournal(dqStore).intents[0]?.status, "aborted");
+    assert.equal(dqControlPlane.inspect.intents().intents[0]?.status, "aborted");
   });
 
   it("marks cli_capability breaker child tickets as circuit_breaker in integration-branch mode without infinite re-dispatch loops", async () => {
-    const { store } = createTempStore("run-int-branch-cli-cap");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-int-branch-cli-cap");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-cli-cap");
     const dispatchCounts = new Map<string, number>();
 
     const result = await runIntegrationBranchMode({
       runId: "run-int-branch-cli-cap",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       landingStrategy: "spec_integration_branch",
@@ -3255,8 +3223,8 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
   });
 
   it("retries once on healthy Secondary Tier fallback for cli_capability in integration-branch mode and stops cleanly on repeated or unfallbackable breakers", async () => {
-    const { store } = createTempStore("run-int-branch-cli-fb");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-int-branch-cli-fb");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-cli-fb");
     const dispatchCounts = new Map<string, number>();
@@ -3264,7 +3232,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     const result = await runIntegrationBranchMode({
       runId: "run-int-branch-cli-fb",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot,
       landingStrategy: "spec_integration_branch",
@@ -3399,8 +3367,8 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
   });
 
   it("never auto-merges in integration-branch mode or executeFinalIntegrationMerge under candidate_pr_only or missing merge_pr authorization", async () => {
-    const { store } = createTempStore("run-int-branch-lockout");
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane("run-int-branch-lockout");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const candidateOnlySnapshot: FrozenRunSnapshot = {
       ...makeFrozenSnapshot("spec_integration_branch", "spec-cand-only"),
@@ -3433,7 +3401,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     let childMergeCalled = false;
     const childCandidateStop = await runIntegrationBranchMode({
       runId: "run-int-branch-lockout",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot: candidateOnlySnapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "No auto-merge" }],
@@ -3489,7 +3457,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // 2. Child landing attempt without merge_pr authorization returns merge_not_authorized
     const childNoMergeStop = await runIntegrationBranchMode({
       runId: "run-int-branch-lockout",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot: noMergeAuthSnapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "No merge_pr" }],
@@ -3527,7 +3495,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     let finalMergeCalled = false;
     const finalCandOnly = await runIntegrationBranchMode({
       runId: "run-int-branch-lockout",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       snapshot: candidateOnlySnapshot,
       acceptanceCriteria: [{ id: "ac-1", description: "Investigation verified" }],
@@ -3629,7 +3597,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     const directNoMerge = await executeFinalIntegrationMerge({
       runId: "run-int-branch-lockout",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       plan: noMergePlan.plan,
       tickets: completedTickets,
@@ -3657,7 +3625,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     let prepareCalledWithoutCreatePr = false;
     const directNoCreateOrMerge = await executeFinalIntegrationMerge({
       runId: "run-int-branch-lockout",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       plan: noMergePlan.plan,
       authorizedWrites: ["push_branch"],
@@ -3696,7 +3664,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     const directDegraded = await executeFinalIntegrationMerge({
       runId: "run-int-branch-lockout",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       plan: degradedPlan.plan,
       snapshot: degradedSnapshot,
@@ -3723,7 +3691,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // Raw manually constructed plan without authorizedWrites fails closed (merge_not_authorized)
     const rawUnauthResult = await executeFinalIntegrationMerge({
       runId: "run-int-branch-lockout",
-      store,
+      controlPlane,
       expectedEpoch: 1,
       plan: {
         landingStrategy: "spec_integration_branch",
@@ -3749,8 +3717,8 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
   it("forwards integrationHeadSha as expectedHeadSha to reconcileRemoteMerge in executeFinalIntegrationMerge so only the matching pending merge intent settles", async () => {
     const runId = "run-int-branch-reconcile-sha";
-    const { store } = createTempStore(runId);
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    const { controlPlane } = createTempControlPlane(runId);
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-sha");
     const planResult = createIntegrationBranchPlan({ snapshot });
@@ -3763,9 +3731,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     // Seed an unrelated stale pending merge_pr intent for PR #970 with an older head SHA
     await assert.rejects(
       () =>
-        executeIdempotentWrite({
-          store,
-          expectedEpoch: 1,
+        controlPlane.lease(1, "coord-primary").executeExternalWrite({
           precondition: {
             kind: "merge_pr",
             ticketId: "spec-integration:spec-sha",
@@ -3783,7 +3749,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     const result = await executeFinalIntegrationMerge({
       runId,
-      store,
+      controlPlane,
       expectedEpoch: 1,
       plan: planResult.plan,
       snapshot,
@@ -3821,7 +3787,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
       prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
         recordPassingFinalRound(
-          store,
+          controlPlane,
           runId,
           "spec-integration:spec-sha",
           headSha,
@@ -3860,7 +3826,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     assertCondition(result.status === "merged_to_default");
     assert.equal(result.mainLandedSha, mainLandedSha);
 
-    const mergeIntents = loadIntentJournal(store).intents.filter(
+    const mergeIntents = controlPlane.inspect.intents().intents.filter(
       (entry) => entry.precondition.kind === "merge_pr",
     );
     const staleIntent = mergeIntents.find(

@@ -36,6 +36,7 @@ import {
   DEFAULT_RED_LINE_POLICY,
   saveConfigIdempotent,
 } from "../src/config/setup.ts";
+import { isPlainRecord } from "../src/domain/guards.ts";
 import {
   executeMergeGate,
   type MergeGateRemoteAdapter,
@@ -47,12 +48,7 @@ import {
   createFsWorktreeParentProbe,
   runPreflight,
 } from "../src/preflight/probe.ts";
-import {
-  createCheckpointStore,
-  initCheckpoint,
-  isPlainRecord,
-} from "../src/state/checkpoint.ts";
-import { executeIdempotentWrite } from "../src/state/intents.ts";
+import { openRunControlPlane } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 import { createFakeCliProbe, createTempGitRepo } from "./helpers/fakes.ts";
 
@@ -281,18 +277,16 @@ function seedPassingRunLedger(params: {
   readonly runId: string;
   readonly headSha: string;
 }) {
-  const paths = resolveRunStatePaths({
+  const controlPlane = openRunControlPlane({
     runId: params.runId,
     stateRoot: params.stateRoot,
-  });
-  ensureRunStateDirs(paths);
-  const store = createCheckpointStore({
-    paths,
     now: () => "2026-12-05T05:00:00.000Z",
   });
-  initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+  const paths = controlPlane.inspect.paths;
+  ensureRunStateDirs(paths);
+  controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
   openReviewRound({
-    store,
+    controlPlane,
     expectedEpoch: 1,
     runId: params.runId,
     ticketId: "T-1",
@@ -310,7 +304,7 @@ function seedPassingRunLedger(params: {
     policyVersion: "snap-live-1",
   });
   recordSeatVerdict({
-    store,
+    controlPlane,
     expectedEpoch: 1,
     verdict: {
       runId: params.runId,
@@ -327,7 +321,7 @@ function seedPassingRunLedger(params: {
   const evidenceFile = join(paths.evidenceDir, "t1-verify.log");
   writeFileSync(evidenceFile, "all green\n", "utf8");
   recordSeatVerdict({
-    store,
+    controlPlane,
     expectedEpoch: 1,
     verdict: {
       runId: params.runId,
@@ -352,7 +346,7 @@ function seedPassingRunLedger(params: {
       },
     },
   });
-  return { paths, store };
+  return { paths, controlPlane };
 }
 
 function buildValidMergeGatePayload(runId: string, prNumber = 42) {
@@ -2203,13 +2197,13 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     // ADR-0002 external-approval rejection blocks executeMergeGate before invoking gh pr merge
     const stateRoot = createTempDir("linear-gh-mg-");
     try {
-      const { store } = seedPassingRunLedger({
+      const { controlPlane } = seedPassingRunLedger({
         stateRoot,
         runId: "run-gh-1",
         headSha: SHA_HEAD,
       });
       const blocked = await executeMergeGate({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         prNumber: 42,
         candidate: {
@@ -2425,13 +2419,13 @@ describe("Live stateless subprocess runner & adapters (src/adapters/live-cli.ts)
     });
     const trustStateRoot = createTempDir("linear-gh-untrusted-");
     try {
-      const { store } = seedPassingRunLedger({
+      const { controlPlane } = seedPassingRunLedger({
         stateRoot: trustStateRoot,
         runId: "run-gh-untrusted",
         headSha: SHA_HEAD,
       });
       const untrustedBlocked = await executeMergeGate({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         prNumber: 42,
         candidate: {
@@ -3385,7 +3379,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
     const gitRepo = createTempGitRepo({ defaultBranch: "main" });
     try {
       const stateRoot = join(tempDir, "state");
-      const { store } = seedPassingRunLedger({
+      const { controlPlane } = seedPassingRunLedger({
         stateRoot,
         runId: "run-ho-1",
         headSha: SHA_HEAD,
@@ -3393,10 +3387,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
 
       // Record a pending intent to verify hard takeover captures inFlightIntents
       await assert.rejects(() =>
-        executeIdempotentWrite({
-          store,
-          expectedEpoch: 1,
-          holderId: "coord-primary",
+        controlPlane.lease(1, "coord-primary").executeExternalWrite({
           precondition: {
             kind: "merge_pr",
             ticketId: "T-1",
@@ -4676,7 +4667,7 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       mkdirSync(stateRoot, { recursive: true });
       const paths = resolveRunStatePaths({ runId: "run-ep-1", stateRoot });
       ensureRunStateDirs(paths);
-      initCheckpoint(createCheckpointStore({ paths }), {
+      openRunControlPlane({ runId: "run-ep-1", stateRoot }).lifecycle.init({
         holderId: "c1",
         tier: "primary",
       });

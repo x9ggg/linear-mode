@@ -1,5 +1,5 @@
+import { isNonEmptyString } from "../domain/guards.ts";
 import type { RoleName } from "../domain/types.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
 import {
   createSoftHandoff,
   type HandoffArtifactKind,
@@ -16,10 +16,9 @@ import {
   parseAgentHealthObservation,
 } from "../resilience/health.ts";
 import {
-  createCheckpointStore,
   type ModelTierLevel,
+  openRunControlPlane,
 } from "../state/checkpoint.ts";
-import { resolveRunStatePaths } from "../state/paths.ts";
 import {
   type CliIo,
   type CliResult,
@@ -244,11 +243,10 @@ function synthesizeHardHandoffFromRecord(
     "resumeWorkspaceDir",
   );
   const runId = expectNonEmptyStringField(rec, "runId", "handoff");
-  const paths = resolveRunStatePaths({ runId, stateRoot });
-  const store = createCheckpointStore({ paths });
+  const controlPlane = openRunControlPlane({ runId, stateRoot });
   const optional = parseOptionalHardHandoffFields(rec);
   return synthesizeHardTakeoverHandoff({
-    store,
+    controlPlane,
     runId,
     role: expectMappedEnum(rec, "role", ROLE_NAME_MAP, "handoff"),
     ticketId: optionalNonEmptyStringField(rec, "ticketId", "handoff"),

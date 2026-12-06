@@ -37,6 +37,8 @@ export interface RunStatePaths {
   readonly ledgerDir: string;
   readonly ledgerFile: string;
   readonly evidenceDir: string;
+  readonly playbookRoutesFile: string;
+  readonly auditDigestFile: string;
 }
 
 function validateRunId(runId: string): string {
@@ -144,6 +146,8 @@ export function resolveRunStatePaths(
     ledgerDir,
     ledgerFile: join(ledgerDir, "run-ledger.json"),
     evidenceDir: join(runDir, "evidence"),
+    playbookRoutesFile: join(runDir, "playbook-routes.json"),
+    auditDigestFile: join(runDir, "audit-digest.json"),
   };
 }
 

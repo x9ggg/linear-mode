@@ -2,7 +2,11 @@ import { readFileSync } from "node:fs";
 import type { CliProbe } from "../adapters/cli-probe.ts";
 import type { LiveCommandRunner } from "../adapters/live-cli.ts";
 import type { MergeGateRemoteAdapter } from "../gate/merge-gate.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
+import {
+  isNonEmptyString,
+  isPlainRecord,
+  isPositiveInteger,
+} from "../domain/guards.ts";
 import type {
   CliProbeTransport,
   PreflightBranchProtectionProbe,
@@ -12,11 +16,7 @@ import type {
   PreflightWorktreeParentProbe,
 } from "../preflight/probe.ts";
 import type { GitCommandRunner } from "../resilience/handoff.ts";
-import {
-  isPlainRecord,
-  isPositiveInteger,
-  type ModelTierLevel,
-} from "../state/checkpoint.ts";
+import type { ModelTierLevel } from "../state/checkpoint.ts";
 
 export interface CliPreflightDeps {
   readonly repoProbe?: PreflightRepoProbe;

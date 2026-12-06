@@ -7,8 +7,8 @@ import {
   redactHumanQueueItem,
   redactRoutedCandidatePr,
 } from "../audit/digest.ts";
+import { isNonEmptyString, isPositiveInteger } from "../domain/guards.ts";
 import type { RoleName } from "../domain/types.ts";
-import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
 import {
   redactSensitiveText,
   redactStringList,
@@ -539,7 +539,7 @@ function assertCandidatePrInput(pr: VerifiedCandidatePrInput): void {
     !isNonEmptyString(pr.ticketId) ||
     !isNonEmptyString(pr.title) ||
     !isNonEmptyString(pr.headSha) ||
-    !isPositiveSafeInt(pr.prNumber)
+    !isPositiveInteger(pr.prNumber)
   ) {
     throw new NativeFallbackValidationError(
       "Verified candidate PR requires non-empty ticketId, title, headSha, and positive integer prNumber.",

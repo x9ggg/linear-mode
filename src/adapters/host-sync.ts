@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseConfig, serializeCanonicalJson } from "../config/schema.ts";
+import { isNonEmptyString } from "../domain/guards.ts";
 import {
   type AfkArgs,
   type HostAdapterFile,
@@ -19,7 +20,6 @@ import {
   type SyncedHostFile,
   type SyncHostAdaptersResult,
 } from "../domain/types.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
 
 export {
   serializeCanonicalJson,

@@ -1,10 +1,10 @@
+import { isNonEmptyString } from "../domain/guards.ts";
 import type {
   CircuitBreakerScope,
   RedLineCategory,
   RedLineEnforcement,
   RedLinePolicy,
 } from "../domain/types.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
 
 export type RedLineCheckpoint = "pre_external_side_effect" | "pre_merge";
 export type FileChangeStatus = "added" | "modified" | "deleted" | "renamed";

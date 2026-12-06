@@ -1,12 +1,9 @@
-import type { RoleName } from "../domain/types.ts";
 import {
-  type CheckpointStore,
-  type ModelTierLevel,
-  type PauseRecord,
-  type RunCheckpoint,
-  withLeaseLock,
-  writeJsonAtomic,
-} from "./checkpoint.ts";
+  isFiniteNonNegativeNumber,
+  isPositiveInteger,
+} from "../domain/guards.ts";
+import type { RoleName } from "../domain/types.ts";
+import type { ModelTierLevel, PauseRecord } from "./internal/errors.ts";
 
 export interface BudgetLimits {
   readonly maxRunWallClockMs: number;
@@ -42,27 +39,18 @@ export interface TicketBudgetState {
   readonly tierSwitches: readonly ModelTierSwitchRecord[];
 }
 
-interface RunBudgetStateBase {
+export interface RunBudgetState {
   readonly limits: BudgetLimits;
   readonly startedAtMs: number;
   readonly totalSubagentSpawns: number;
   readonly tickets: Readonly<Record<string, TicketBudgetState>>;
 }
 
-export type RunBudgetState =
-  | (RunBudgetStateBase & {
-      readonly runStatus: "running";
-    })
-  | (RunBudgetStateBase & {
-      readonly runStatus: "paused";
-      readonly pauseReason: PauseRecord;
-    });
-
 export type DispatchCheckResult =
   | { readonly allowed: true }
   | {
       readonly allowed: false;
-      readonly code: BudgetBlockCode;
+      readonly code: Exclude<BudgetBlockCode, "run_paused">;
       readonly message: string;
       readonly ticketId: string;
     };
@@ -74,30 +62,10 @@ export type RecordSubagentSpawnResult =
     }
   | {
       readonly allowed: false;
-      readonly code: BudgetBlockCode;
+      readonly code: Exclude<BudgetBlockCode, "run_paused">;
       readonly message: string;
       readonly pauseReason: PauseRecord;
       readonly state: RunBudgetState;
-    };
-
-export interface DispatchSubagentWithBudgetOptions {
-  readonly store: CheckpointStore;
-  readonly expectedEpoch: number;
-  readonly ticketId: string;
-  readonly nowMs: number;
-  readonly holderId?: string;
-}
-
-export type DispatchSubagentWithBudgetResult =
-  | {
-      readonly allowed: true;
-      readonly checkpoint: RunCheckpoint;
-    }
-  | {
-      readonly allowed: false;
-      readonly code: BudgetBlockCode;
-      readonly message: string;
-      readonly checkpoint: RunCheckpoint;
     };
 
 export class BudgetValidationError extends Error {
@@ -105,7 +73,7 @@ export class BudgetValidationError extends Error {
 }
 
 function assertPositiveLimit(label: string, value: number): void {
-  if (!Number.isSafeInteger(value) || value < 1) {
+  if (!isPositiveInteger(value)) {
     throw new BudgetValidationError(
       `${label} must be a positive safe integer, received ${String(value)}`,
     );
@@ -129,7 +97,7 @@ export function createRunBudgetState(options: {
     "maxTicketSubagentSpawns",
     options.limits.maxTicketSubagentSpawns,
   );
-  if (!Number.isFinite(options.startedAtMs) || options.startedAtMs < 0) {
+  if (!isFiniteNonNegativeNumber(options.startedAtMs)) {
     throw new BudgetValidationError(
       `startedAtMs must be a finite non-negative number, received ${String(options.startedAtMs)}`,
     );
@@ -139,7 +107,6 @@ export function createRunBudgetState(options: {
     limits: { ...options.limits },
     startedAtMs: options.startedAtMs,
     totalSubagentSpawns: 0,
-    runStatus: "running",
     tickets: {},
   };
 }
@@ -169,14 +136,6 @@ function checkRunLimits(
   ticketId: string,
   nowMs: number,
 ): DispatchCheckResult | undefined {
-  if (state.runStatus === "paused") {
-    return {
-      allowed: false,
-      code: "run_paused",
-      message: state.pauseReason.message,
-      ticketId,
-    };
-  }
   const runElapsed = nowMs - state.startedAtMs;
   if (runElapsed >= state.limits.maxRunWallClockMs) {
     return {
@@ -263,28 +222,18 @@ export function recordSubagentSpawn(
       options.nowIso !== undefined
         ? options.nowIso
         : new Date(options.nowMs).toISOString();
-    const pauseReason: PauseRecord =
-      state.runStatus === "paused"
-        ? state.pauseReason
-        : {
-            code: check.code,
-            message: check.message,
-            ticketId: check.ticketId,
-            pausedAt,
-          };
+    const pauseReason: PauseRecord = {
+      code: check.code,
+      message: check.message,
+      ticketId: check.ticketId,
+      pausedAt,
+    };
     return {
       allowed: false,
       code: check.code,
       message: check.message,
       pauseReason,
-      state: {
-        limits: state.limits,
-        startedAtMs: state.startedAtMs,
-        totalSubagentSpawns: state.totalSubagentSpawns,
-        tickets: state.tickets,
-        runStatus: "paused",
-        pauseReason,
-      },
+      state,
     };
   }
 
@@ -375,79 +324,4 @@ export function switchModelTier(
       tierSwitches: [...ticket.tierSwitches, switchEntry],
     };
   });
-}
-
-function evaluateAndCommitBudgetDispatch(
-  current: RunCheckpoint,
-  options: DispatchSubagentWithBudgetOptions,
-): DispatchSubagentWithBudgetResult {
-  if (!current.budget) {
-    throw new BudgetValidationError(
-      `Checkpoint for run "${current.runId}" has no budget state initialized`,
-    );
-  }
-  if (current.status === "paused") {
-    return {
-      allowed: false,
-      code: "run_paused",
-      message:
-        current.pauseReason !== undefined
-          ? current.pauseReason.message
-          : `Run "${current.runId}" is paused and cannot dispatch new subagents`,
-      checkpoint: current,
-    };
-  }
-
-  const nowIso = options.store.now();
-  const evaluated = recordSubagentSpawn(current.budget, {
-    ticketId: options.ticketId,
-    nowMs: options.nowMs,
-    nowIso,
-  });
-  if (evaluated.allowed) {
-    const committed: RunCheckpoint = {
-      ...current,
-      budget: evaluated.state,
-      updatedAt: nowIso,
-    };
-    writeJsonAtomic(
-      options.store.paths.checkpointFile,
-      committed,
-      options.store.atomicWriteOptions,
-    );
-    return {
-      allowed: true,
-      checkpoint: committed,
-    };
-  }
-
-  const committed: RunCheckpoint = {
-    ...current,
-    status: "paused",
-    pauseReason: evaluated.pauseReason,
-    budget: evaluated.state,
-    updatedAt: nowIso,
-  };
-  writeJsonAtomic(
-    options.store.paths.checkpointFile,
-    committed,
-    options.store.atomicWriteOptions,
-  );
-  return {
-    allowed: false,
-    code: evaluated.code,
-    message: evaluated.message,
-    checkpoint: committed,
-  };
-}
-
-export function dispatchSubagentWithBudget(
-  options: DispatchSubagentWithBudgetOptions,
-): DispatchSubagentWithBudgetResult {
-  return withLeaseLock(
-    options.store,
-    options.expectedEpoch,
-    (current) => evaluateAndCommitBudgetDispatch(current, options),
-    options.holderId,
-  );
 }

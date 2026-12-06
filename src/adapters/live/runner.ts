@@ -2,8 +2,8 @@ import {
   spawnSync,
   type SpawnSyncOptionsWithStringEncoding,
 } from "node:child_process";
+import { isPlainRecord } from "../../domain/guards.ts";
 import { redactSensitiveText } from "../../ledger/redaction.ts";
-import { isPlainRecord } from "../../state/checkpoint.ts";
 
 export const DEFAULT_LIVE_COMMAND_TIMEOUT_MS = 10_000;
 

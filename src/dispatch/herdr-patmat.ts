@@ -1,10 +1,10 @@
+import { isNonEmptyString, isPositiveInteger } from "../domain/guards.ts";
 import type {
   AfkArgs,
   AgentLifecycleState,
   ReasoningBudget,
   RoleName,
 } from "../domain/types.ts";
-import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
 
 export const GITHUB_WRITE_TOKEN_ENV_VARS = [
   "GH_TOKEN",
@@ -244,7 +244,7 @@ export function formatDispatchTaskTag(tag: DispatchTaskTag): string {
   if (
     !isNonEmptyString(tag.runId) ||
     !isNonEmptyString(tag.ticketId) ||
-    !isPositiveSafeInt(tag.attempt) ||
+    !isPositiveInteger(tag.attempt) ||
     !isNonEmptyString(tag.seat)
   ) {
     throw new DispatchValidationError(

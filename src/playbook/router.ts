@@ -1,15 +1,17 @@
-import { join } from "node:path";
-import type { PlaybookKind } from "../domain/types.ts";
-import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
 import {
-  type CheckpointStore,
-  CheckpointValidationError,
   hasNonEmptyStrings,
   isEnumString,
+  isNonEmptyString,
   isPlainRecord,
-  readOptionalJsonFile,
-  withLeaseLock,
-  writeJsonAtomic,
+  isPositiveInteger,
+} from "../domain/guards.ts";
+import type { PlaybookKind } from "../domain/types.ts";
+import {
+  type ArtifactCodec,
+  CheckpointValidationError,
+  type InactiveRunStatus,
+  type MutateArtifactOutcome,
+  type RunControlPlane,
 } from "../state/checkpoint.ts";
 
 const PLAYBOOK_KINDS: readonly PlaybookKind[] = [
@@ -213,7 +215,7 @@ export interface PlaybookRouteStoreDocument {
 }
 
 export interface RouteTicketPlaybookOptions {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly ticket: TicketRoutingInput;
   readonly holderId?: string;
@@ -221,7 +223,8 @@ export interface RouteTicketPlaybookOptions {
 
 export type RouteTicketPlaybookRejectionCode =
   | "invalid_input"
-  | "playbook_drift_rejected";
+  | "playbook_drift_rejected"
+  | "run_not_running";
 
 export type RouteTicketPlaybookResult =
   | {
@@ -234,6 +237,7 @@ export type RouteTicketPlaybookResult =
       readonly ok: false;
       readonly code: RouteTicketPlaybookRejectionCode;
       readonly reason: string;
+      readonly inactiveStatus?: InactiveRunStatus;
       readonly lockedDecision?: PersistedPlaybookDecision;
       readonly attemptedPlaybook?: PlaybookKind;
     };
@@ -309,9 +313,9 @@ function isValidBudgetCap(cap: unknown): cap is OptionalModeBudgetCap {
     return false;
   }
   return (
-    isPositiveSafeInt(cap.maxIterations) &&
-    isPositiveSafeInt(cap.maxSubagentSpawns) &&
-    isPositiveSafeInt(cap.maxWallClockMs)
+    isPositiveInteger(cap.maxIterations) &&
+    isPositiveInteger(cap.maxSubagentSpawns) &&
+    isPositiveInteger(cap.maxWallClockMs)
   );
 }
 
@@ -429,10 +433,6 @@ export function evaluateOptionalModeGate(
   };
 }
 
-function resolveRoutesFilePath(store: CheckpointStore): string {
-  return join(store.paths.runDir, "playbook-routes.json");
-}
-
 function isNonEmptyArrayOfNonEmptyStrings(
   value: unknown,
 ): value is readonly string[] {
@@ -500,7 +500,7 @@ function isValidPersistedPlaybookDecision(
     isEnumString(raw.playbook, VALID_PLAYBOOK_SET) &&
     hasNonEmptyStrings(raw, ["routingReason", "lockedAt"]) &&
     typeof raw.nonCodeInvestigation === "boolean" &&
-    isPositiveSafeInt(raw.lockedAtEpoch) &&
+    isPositiveInteger(raw.lockedAtEpoch) &&
     isValidPlaybookChecklist(raw.checklist, raw.playbook) &&
     isValidOptionalModeGateResult(raw.optionalMode)
   );
@@ -523,32 +523,39 @@ function isPlaybookRouteStoreDocument(
   );
 }
 
-export function loadPersistedPlaybookRoutes(
-  store: CheckpointStore,
-): PlaybookRouteStoreDocument {
-  const routesPath = resolveRoutesFilePath(store);
-  const loaded = readOptionalJsonFile(
-    routesPath,
-    () =>
+function createPlaybookRoutesArtifactCodec(
+  expectedRunId: string,
+): ArtifactCodec<PlaybookRouteStoreDocument> {
+  return {
+    parse: (raw, routesPath) => {
+      if (!isPlaybookRouteStoreDocument(raw, expectedRunId)) {
+        throw new PlaybookRouterValidationError(
+          routesPath,
+          "playbook route store must have schemaVersion 1, matching runId, and valid routes record",
+        );
+      }
+      return raw;
+    },
+    onInvalidJson: (routesPath) =>
       new PlaybookRouterValidationError(
         routesPath,
         "malformed JSON in playbook routes file",
       ),
-  );
-  if (!loaded.found) {
-    return {
+    onMissing: () => ({
       schemaVersion: 1,
-      runId: store.paths.runId,
+      runId: expectedRunId,
       routes: {},
-    };
-  }
-  if (!isPlaybookRouteStoreDocument(loaded.value, store.paths.runId)) {
-    throw new PlaybookRouterValidationError(
-      routesPath,
-      "playbook route store must have schemaVersion 1, matching runId, and valid routes record",
-    );
-  }
-  return loaded.value;
+    }),
+  };
+}
+
+export function loadPersistedPlaybookRoutes(
+  controlPlane: RunControlPlane,
+): PlaybookRouteStoreDocument {
+  return controlPlane.inspect.artifact(
+    "playbook_routes",
+    createPlaybookRoutesArtifactCodec(controlPlane.inspect.paths.runId),
+  );
 }
 
 function classifyByLabels(
@@ -614,6 +621,73 @@ function validateTicketRoutingInput(
   return undefined;
 }
 
+function mutateRouteTicketPlaybook(
+  storeDoc: PlaybookRouteStoreDocument,
+  options: RouteTicketPlaybookOptions,
+  expectedRunId: string,
+): MutateArtifactOutcome<PlaybookRouteStoreDocument, RouteTicketPlaybookResult> {
+  const existing = storeDoc.routes[options.ticket.ticketId];
+  if (existing !== undefined) {
+    if (
+      options.ticket.explicitPlaybook !== undefined &&
+      options.ticket.explicitPlaybook !== existing.playbook
+    ) {
+      return {
+        commit: false,
+        result: {
+          ok: false,
+          code: "playbook_drift_rejected",
+          reason: `Ticket "${options.ticket.ticketId}" is locked to playbook "${existing.playbook}" and cannot switch to "${options.ticket.explicitPlaybook}" mid-ticket`,
+          lockedDecision: existing,
+          attemptedPlaybook: options.ticket.explicitPlaybook,
+        },
+      };
+    }
+    return {
+      commit: false,
+      result: {
+        ok: true,
+        locked: true,
+        idempotent: true,
+        decision: existing,
+      },
+    };
+  }
+
+  const classified = classifyTicketPlaybook(options.ticket);
+  const decision: PersistedPlaybookDecision = {
+    runId: expectedRunId,
+    ticketId: options.ticket.ticketId,
+    playbook: classified.playbook,
+    routingReason: classified.routingReason,
+    nonCodeInvestigation:
+      classified.playbook === "investigation" &&
+      options.ticket.nonCodeInvestigation === true,
+    checklist: getPlaybookChecklist(classified.playbook),
+    optionalMode: evaluateOptionalModeGate(options.ticket.optionalModeRequest),
+    lockedAt: options.controlPlane.inspect.now(),
+    lockedAtEpoch: options.expectedEpoch,
+  };
+
+  const nextDoc: PlaybookRouteStoreDocument = {
+    ...storeDoc,
+    routes: {
+      ...storeDoc.routes,
+      [options.ticket.ticketId]: decision,
+    },
+  };
+  return {
+    commit: true,
+    nextValue: nextDoc,
+    result: {
+      ok: true,
+      locked: true,
+      idempotent: false,
+      decision,
+    },
+  };
+}
+
 export function routeTicketPlaybook(
   options: RouteTicketPlaybookOptions,
 ): RouteTicketPlaybookResult {
@@ -622,72 +696,23 @@ export function routeTicketPlaybook(
     return { ok: false, code: "invalid_input", reason: inputError };
   }
 
-  return withLeaseLock(
-    options.store,
-    options.expectedEpoch,
-    () => {
-      const storeDoc = loadPersistedPlaybookRoutes(options.store);
-      const existing = storeDoc.routes[options.ticket.ticketId];
-      if (existing !== undefined) {
-        if (
-          options.ticket.explicitPlaybook !== undefined &&
-          options.ticket.explicitPlaybook !== existing.playbook
-        ) {
-          return {
-            ok: false,
-            code: "playbook_drift_rejected",
-            reason: `Ticket "${options.ticket.ticketId}" is locked to playbook "${existing.playbook}" and cannot switch to "${options.ticket.explicitPlaybook}" mid-ticket`,
-            lockedDecision: existing,
-            attemptedPlaybook: options.ticket.explicitPlaybook,
-          };
-        }
-        return {
-          ok: true,
-          locked: true,
-          idempotent: true,
-          decision: existing,
-        };
-      }
-
-      const classified = classifyTicketPlaybook(options.ticket);
-      const decision: PersistedPlaybookDecision = {
-        runId: options.store.paths.runId,
-        ticketId: options.ticket.ticketId,
-        playbook: classified.playbook,
-        routingReason: classified.routingReason,
-        nonCodeInvestigation:
-          classified.playbook === "investigation" &&
-          options.ticket.nonCodeInvestigation === true,
-        checklist: getPlaybookChecklist(classified.playbook),
-        optionalMode: evaluateOptionalModeGate(
-          options.ticket.optionalModeRequest,
-        ),
-        lockedAt: options.store.now(),
-        lockedAtEpoch: options.expectedEpoch,
-      };
-
-      const nextDoc: PlaybookRouteStoreDocument = {
-        ...storeDoc,
-        routes: {
-          ...storeDoc.routes,
-          [options.ticket.ticketId]: decision,
-        },
-      };
-      writeJsonAtomic(
-        resolveRoutesFilePath(options.store),
-        nextDoc,
-        options.store.atomicWriteOptions,
-      );
-
-      return {
-        ok: true,
-        locked: true,
-        idempotent: false,
-        decision,
-      };
-    },
-    options.holderId,
-  );
+  const expectedRunId = options.controlPlane.inspect.paths.runId;
+  const mutated = options.controlPlane
+    .lease(options.expectedEpoch, options.holderId)
+    .mutateArtifact(
+      "playbook_routes",
+      createPlaybookRoutesArtifactCodec(expectedRunId),
+      (storeDoc) => mutateRouteTicketPlaybook(storeDoc, options, expectedRunId),
+    );
+  if (!mutated.active) {
+    return {
+      ok: false,
+      code: "run_not_running",
+      reason: mutated.reason,
+      inactiveStatus: mutated.status,
+    };
+  }
+  return mutated.result;
 }
 
 function rejectInvestigation(

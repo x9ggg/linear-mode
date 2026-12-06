@@ -1,9 +1,12 @@
 import { isNonEmptyString } from "../domain/guards.ts";
 import type { IntegrationBranchMode } from "../preflight/gate.ts";
-import type { CheckpointStore } from "../state/checkpoint.ts";
-import {
-  executeIdempotentWrite,
-  type RemoteArtifactRef,
+import type {
+  InactiveRunResult,
+  RunControlPlane,
+} from "../state/checkpoint.ts";
+import type {
+  ExecuteExternalWriteResult,
+  RemoteArtifactRef,
 } from "../state/intents.ts";
 
 export const SPEC_TYPE_LABEL = "linear-mode:spec";
@@ -140,7 +143,7 @@ export interface SplitPlanRemoteAdapter {
 
 export interface MaterializeSplitPlanOptions {
   readonly manifest: ValidatedSplitManifest;
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly holderId?: string;
   readonly remote: SplitPlanRemoteAdapter;
@@ -703,11 +706,59 @@ function resolveOrderedManifestTickets(
   return orderedTickets;
 }
 
+function formatUnsettledIssueWriteFailure(
+  ticketKey: string,
+  writeResult: Exclude<
+    ExecuteExternalWriteResult<"create_issue">,
+    { readonly outcome: "executed" | "reused" }
+  >,
+): Error {
+  const detail =
+    writeResult.outcome === "queued"
+      ? "remote write queued without issueNumber"
+      : writeResult.reason;
+  return new Error(
+    `Cannot materialize ticket "${ticketKey}": ${detail} (${writeResult.outcome})`,
+  );
+}
+
+function unwrapSettledIssueWrite(
+  ticketKey: string,
+  writeResult: ExecuteExternalWriteResult<"create_issue">,
+): {
+  readonly outcome: "executed" | "reused";
+  readonly remoteRef: CreateIssueRemoteRef;
+} {
+  if (writeResult.outcome === "executed" || writeResult.outcome === "reused") {
+    return {
+      outcome: writeResult.outcome,
+      remoteRef: writeResult.remoteRef,
+    };
+  }
+  throw formatUnsettledIssueWriteFailure(ticketKey, writeResult);
+}
+
+function unwrapMaterializedIssueWrite(
+  ticketKey: string,
+  writeResult: ExecuteExternalWriteResult<"create_issue"> | InactiveRunResult,
+): {
+  readonly outcome: "executed" | "reused";
+  readonly remoteRef: CreateIssueRemoteRef;
+} {
+  if (!writeResult.active) {
+    throw new Error(
+      `Cannot materialize ticket "${ticketKey}": ${writeResult.reason} (${writeResult.code})`,
+    );
+  }
+  return unwrapSettledIssueWrite(ticketKey, writeResult);
+}
+
 export async function materializeSplitPlan(
   options: MaterializeSplitPlanOptions,
 ): Promise<MaterializeSplitPlanResult> {
   const { holderId = "split-planner" } = options;
   const orderedTickets = resolveOrderedManifestTickets(options.manifest);
+  const lease = options.controlPlane.lease(options.expectedEpoch, holderId);
   const issueNumbersByKey: Record<string, number> = {};
   const issueNumberMap = new Map<string, number>();
   const materialized: MaterializedTicketRecord[] = [];
@@ -721,10 +772,7 @@ export async function materializeSplitPlan(
       ),
     );
 
-    const writeResult = await executeIdempotentWrite<CreateIssueRemoteRef>({
-      store: options.store,
-      expectedEpoch: options.expectedEpoch,
-      holderId,
+    const writeResult = await lease.executeExternalWrite({
       precondition: {
         kind: "create_issue",
         specId: options.manifest.specId,
@@ -742,22 +790,26 @@ export async function materializeSplitPlan(
           idempotencyKey: pendingIntent.idempotencyKey,
         });
         return {
-          kind: "create_issue",
-          issueNumber: created.issueNumber,
-          ...(created.url !== undefined ? { url: created.url } : {}),
+          kind: "committed",
+          remoteRef: {
+            kind: "create_issue",
+            issueNumber: created.issueNumber,
+            ...(created.url !== undefined ? { url: created.url } : {}),
+          },
         };
       },
     });
 
-    issueNumbersByKey[ticket.ticketKey] = writeResult.remoteRef.issueNumber;
-    issueNumberMap.set(ticket.ticketKey, writeResult.remoteRef.issueNumber);
+    const settled = unwrapMaterializedIssueWrite(ticket.ticketKey, writeResult);
+    issueNumbersByKey[ticket.ticketKey] = settled.remoteRef.issueNumber;
+    issueNumberMap.set(ticket.ticketKey, settled.remoteRef.issueNumber);
     materialized.push({
       ticketKey: ticket.ticketKey,
-      issueNumber: writeResult.remoteRef.issueNumber,
-      ...(writeResult.remoteRef.url !== undefined
-        ? { url: writeResult.remoteRef.url }
+      issueNumber: settled.remoteRef.issueNumber,
+      ...(settled.remoteRef.url !== undefined
+        ? { url: settled.remoteRef.url }
         : {}),
-      outcome: writeResult.outcome,
+      outcome: settled.outcome,
       labels: ticket.labels,
       blockedByIssueNumbers,
     });

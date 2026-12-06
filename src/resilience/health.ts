@@ -1,6 +1,5 @@
+import { isNonEmptyString, isPlainRecord } from "../domain/guards.ts";
 import type { AgentLifecycleState } from "../domain/types.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
-import { isPlainRecord } from "../state/checkpoint.ts";
 
 const VALID_AGENT_STATES: ReadonlyMap<string, AgentLifecycleState> = new Map([
   ["idle", "idle"],

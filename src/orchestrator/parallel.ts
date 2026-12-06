@@ -1,8 +1,7 @@
+import { isNonEmptyString, isPositiveInteger } from "../domain/guards.ts";
 import type { RoleName } from "../domain/types.ts";
-import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
 import type { FrozenRunSnapshot } from "../preflight/gate.ts";
-import type { CheckpointStore, ModelTierLevel } from "../state/checkpoint.ts";
-import { isRunPaused } from "./pause-resume.ts";
+import type { ModelTierLevel, RunControlPlane } from "../state/checkpoint.ts";
 import {
   type CircuitBreakerEvent,
   type CircuitBreakerState,
@@ -146,7 +145,8 @@ export interface RunParallelFrontierOptions {
   readonly maxParallelTickets?: number;
   readonly serializeVerification?: boolean;
   readonly maxRequeuePerTicket?: number;
-  readonly store?: CheckpointStore;
+  readonly controlPlane?: RunControlPlane;
+  readonly expectedEpoch?: number;
   readonly roleRoutings?: readonly RoleCapabilityRouting[];
   readonly initialBreakerState?: CircuitBreakerState;
   readonly allocateWorktree: (input: {
@@ -216,7 +216,7 @@ export function selectConflictFreeBatch<T extends ParallelTicketNode>(
   runnable: readonly T[],
   maxParallelTickets = 1,
 ): ConflictFreeBatchResult<T> {
-  if (!isPositiveSafeInt(maxParallelTickets)) {
+  if (!isPositiveInteger(maxParallelTickets)) {
     throw new ParallelSchedulerValidationError(
       `maxParallelTickets must be a positive safe integer, received ${String(maxParallelTickets)}`,
     );
@@ -335,8 +335,16 @@ interface ParallelRunState {
   readonly mergeOrder: SequentialMergeReceipt[];
 }
 
-function checkPaused(store: CheckpointStore | undefined): boolean {
-  return store !== undefined && isRunPaused(store);
+function checkPaused(options: RunParallelFrontierOptions): boolean {
+  if (
+    options.controlPlane === undefined ||
+    options.expectedEpoch === undefined
+  ) {
+    return false;
+  }
+  return !options.controlPlane
+    .lease(options.expectedEpoch, "parallel-scheduler")
+    .checkActive().active;
 }
 
 async function allocateIsolatedBatchWorktrees(
@@ -549,7 +557,7 @@ async function reconcileBatchResultsSequentially(
       );
       continue;
     }
-    if (state.breakerState.runHalted || checkPaused(options.store)) {
+    if (state.breakerState.runHalted || checkPaused(options)) {
       return;
     }
     const outcome = await options.landVerifiedPr({
@@ -584,6 +592,42 @@ function resolveFinalParallelStatus(
   return "completed";
 }
 
+function assertParallelPositiveInt(name: string, value: unknown): number {
+  if (!isPositiveInteger(value)) {
+    throw new ParallelSchedulerValidationError(
+      `${name} must be a positive safe integer, received ${String(value)}`,
+    );
+  }
+  return value;
+}
+
+function resolveMaxParallelTickets(options: RunParallelFrontierOptions): number {
+  const raw =
+    options.maxParallelTickets ?? options.snapshot?.maxParallelTickets ?? 1;
+  return assertParallelPositiveInt("maxParallelTickets", raw);
+}
+
+function resolveSerializeVerification(
+  options: RunParallelFrontierOptions,
+): boolean {
+  return (
+    options.serializeVerification ??
+    options.snapshot?.serializeVerification ??
+    false
+  );
+}
+
+function validateControlPlaneEpoch(options: RunParallelFrontierOptions): void {
+  if (
+    options.controlPlane !== undefined &&
+    !isPositiveInteger(options.expectedEpoch)
+  ) {
+    throw new ParallelSchedulerValidationError(
+      `expectedEpoch must be a positive safe integer when controlPlane is provided, received ${String(options.expectedEpoch)}`,
+    );
+  }
+}
+
 function resolveParallelExecutionSettings(
   options: RunParallelFrontierOptions,
 ): {
@@ -591,24 +635,13 @@ function resolveParallelExecutionSettings(
   readonly serializeVerification: boolean;
   readonly maxRequeuePerTicket: number;
 } {
-  const maxParallelTickets =
-    options.maxParallelTickets ?? options.snapshot?.maxParallelTickets ?? 1;
-  const serializeVerification =
-    options.serializeVerification ??
-    options.snapshot?.serializeVerification ??
-    false;
-  const { maxRequeuePerTicket = 3 } = options;
-
-  if (!isPositiveSafeInt(maxParallelTickets)) {
-    throw new ParallelSchedulerValidationError(
-      `maxParallelTickets must be a positive safe integer, received ${String(maxParallelTickets)}`,
-    );
-  }
-  if (!isPositiveSafeInt(maxRequeuePerTicket)) {
-    throw new ParallelSchedulerValidationError(
-      `maxRequeuePerTicket must be a positive safe integer, received ${String(maxRequeuePerTicket)}`,
-    );
-  }
+  const maxParallelTickets = resolveMaxParallelTickets(options);
+  const serializeVerification = resolveSerializeVerification(options);
+  const maxRequeuePerTicket = assertParallelPositiveInt(
+    "maxRequeuePerTicket",
+    options.maxRequeuePerTicket ?? 3,
+  );
+  validateControlPlaneEpoch(options);
   return { maxParallelTickets, serializeVerification, maxRequeuePerTicket };
 }
 
@@ -641,7 +674,7 @@ export async function runParallelFrontier(
   };
 
   while (!state.breakerState.runHalted) {
-    if (checkPaused(options.store)) {
+    if (checkPaused(options)) {
       state.pausedDuringRun = true;
       break;
     }

@@ -1,15 +1,12 @@
-import { isNonEmptyString, isPositiveSafeInt } from "../ledger/ledger.ts";
+import { isNonEmptyString, isPositiveInteger } from "../domain/guards.ts";
 import {
   optionalRedactedField,
   redactSensitiveText,
 } from "../ledger/redaction.ts";
-import {
-  bumpLeaseEpoch,
-  type CheckpointStore,
-  loadCheckpoint,
-  type ModelTierLevel,
-  type RunCheckpoint,
-  withLeaseWrite,
+import type {
+  ModelTierLevel,
+  RunCheckpoint,
+  RunControlPlane,
 } from "../state/checkpoint.ts";
 import {
   collectInFlightPendingIntents,
@@ -130,7 +127,7 @@ export type SecondarySpawnResult =
   | { readonly ok: false; readonly reason: string };
 
 export interface RunCoordinatorWatchdogOptions {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly maxPolls: number;
   readonly secondaryHolderId: string;
   readonly secondaryPaneId?: string | undefined;
@@ -322,7 +319,7 @@ export async function reclaimOrphanedSubagent(
 }
 
 function validateWatchdogOptions(options: RunCoordinatorWatchdogOptions): void {
-  if (!isPositiveSafeInt(options.maxPolls)) {
+  if (!isPositiveInteger(options.maxPolls)) {
     throw new WatchdogValidationError(
       `maxPolls must be a positive safe integer, received ${String(options.maxPolls)}`,
     );
@@ -402,30 +399,48 @@ function redactReclaimResult(
 }
 
 function buildCoordinatorTakeoverHandoff(
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
   previousLeaseEpoch: number,
   leaseEpoch: number,
   reason: string,
   reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[],
 ): CoordinatorTakeoverHandoff {
+  const { paths } = controlPlane.inspect;
   return {
     schemaVersion: 1,
     mode: "hard_takeover",
     pointerOnly: true,
-    runId: redactSensitiveText(store.paths.runId),
+    runId: redactSensitiveText(paths.runId),
     role: "Coordinator",
     fromTier: "primary",
     toTier: "secondary",
     previousLeaseEpoch,
     leaseEpoch,
     reason: redactSensitiveText(reason),
-    checkpointRef: redactSensitiveText(store.paths.checkpointFile),
-    intentJournalRef: redactSensitiveText(store.paths.intentsFile),
-    inFlightIntents: collectInFlightPendingIntents(store).map(
+    checkpointRef: redactSensitiveText(paths.checkpointFile),
+    intentJournalRef: redactSensitiveText(paths.intentsFile),
+    inFlightIntents: collectInFlightPendingIntents(controlPlane).map(
       redactInFlightIntentSummary,
     ),
     reclaimedSubagents: reclaimedSubagents.map(redactReclaimResult),
-    createdAt: redactSensitiveText(store.now()),
+    createdAt: redactSensitiveText(controlPlane.inspect.now()),
+  };
+}
+
+function buildWatchdogNotification(
+  runId: string,
+  leaseEpoch: number,
+  reason:
+    | "secondary_coordinator_exhausted"
+    | "secondary_coordinator_unavailable",
+  safeDetail: string,
+): WatchdogNotification {
+  return {
+    title: redactSensitiveText(`Linear Mode paused (${runId})`),
+    body: redactSensitiveText(
+      `Run paused (${reason}): ${safeDetail}. Recoverable Run Checkpoint saved at epoch ${leaseEpoch}.`,
+    ),
+    sound: "request",
   };
 }
 
@@ -441,56 +456,43 @@ async function pauseAndNotifyOnce(
   reclaimedSubagents: readonly ReclaimOrphanedSubagentResult[],
 ): Promise<Extract<WatchdogOutcome, { readonly status: "paused_both_tiers_exhausted" }>> {
   const safeDetail = redactSensitiveText(detail);
-  const pausedAt = options.store.now();
+  let sentNotification: WatchdogNotification | undefined;
 
-  const paused = bumpLeaseEpoch(options.store, {
+  const paused = await options.controlPlane.lifecycle.pauseForWatchdog({
+    expectedCurrentEpoch: currentEpoch,
     nextHolderId: "watchdog-paused",
     tier: "secondary",
-    expectedCurrentEpoch: currentEpoch,
-    status: "paused",
-    pauseReason: {
-      code: reason,
-      message: safeDetail,
-      pausedAt,
+    reason,
+    message: safeDetail,
+    notify: async (pausedCheckpoint) => {
+      sentNotification = buildWatchdogNotification(
+        pausedCheckpoint.runId,
+        pausedCheckpoint.leaseEpoch,
+        reason,
+        safeDetail,
+      );
+      await options.notify(sentNotification);
     },
   });
 
-  const notification: WatchdogNotification = {
-    title: redactSensitiveText(`Linear Mode paused (${paused.runId})`),
-    body: redactSensitiveText(
-      `Run paused (${reason}): ${safeDetail}. Recoverable Run Checkpoint saved at epoch ${paused.leaseEpoch}.`,
-    ),
-    sound: "request",
-  };
-
-  const alreadyNotified = paused.metadata.watchdogNotificationSent === true;
-  if (!alreadyNotified) {
-    await options.notify(notification);
-  }
-
-  const persisted = withLeaseWrite(
-    options.store,
-    paused.leaseEpoch,
-    (cp) => ({
-      ...cp,
-      metadata: {
-        ...cp.metadata,
-        watchdogNotificationSent: true,
-        watchdogPauseReason: reason,
-      },
-    }),
-    "watchdog-paused",
-  );
+  const notification =
+    sentNotification ??
+    buildWatchdogNotification(
+      paused.checkpoint.runId,
+      paused.checkpoint.leaseEpoch,
+      reason,
+      safeDetail,
+    );
 
   return {
     status: "paused_both_tiers_exhausted",
     reason,
-    checkpoint: persisted,
-    leaseEpoch: persisted.leaseEpoch,
+    checkpoint: paused.checkpoint,
+    leaseEpoch: paused.checkpoint.leaseEpoch,
     pollsExecuted,
     takeoverOccurred,
     reclaimedSubagents,
-    notificationsSent: alreadyNotified ? 0 : 1,
+    notificationsSent: paused.alreadyNotified ? 0 : 1,
     notification,
   };
 }
@@ -512,7 +514,7 @@ async function safeSpawnSecondary(
 }
 
 function persistSpawnedSecondaryPaneId(
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
   bumped: RunCheckpoint,
   spawnedPaneId: string | undefined,
 ): void {
@@ -522,18 +524,9 @@ function persistSpawnedSecondaryPaneId(
   ) {
     return;
   }
-  withLeaseWrite(
-    store,
-    bumped.leaseEpoch,
-    (cp) => ({
-      ...cp,
-      coordinator: {
-        ...cp.coordinator,
-        paneId: spawnedPaneId,
-      },
-    }),
-    "watchdog-secondary-pane",
-  );
+  controlPlane
+    .lease(bumped.leaseEpoch, "watchdog-secondary-pane")
+    .updateCoordinatorPane(spawnedPaneId);
 }
 
 async function executePrimaryHardTakeover(
@@ -543,7 +536,7 @@ async function executePrimaryHardTakeover(
   pollsExecuted: number,
   state: WatchdogLoopState,
 ): Promise<WatchdogOutcome | undefined> {
-  const bumped = bumpLeaseEpoch(options.store, {
+  const bumped = options.controlPlane.lifecycle.bumpLeaseEpoch({
     nextHolderId: options.secondaryHolderId,
     tier: "secondary",
     ...(options.secondaryPaneId !== undefined
@@ -564,7 +557,7 @@ async function executePrimaryHardTakeover(
   state.reclaimedSubagents = reclaimedSubagents;
 
   const handoff = buildCoordinatorTakeoverHandoff(
-    options.store,
+    options.controlPlane,
     checkpoint.leaseEpoch,
     bumped.leaseEpoch,
     exhaustionMessage,
@@ -589,7 +582,7 @@ async function executePrimaryHardTakeover(
     );
   }
 
-  persistSpawnedSecondaryPaneId(options.store, bumped, spawned.paneId);
+  persistSpawnedSecondaryPaneId(options.controlPlane, bumped, spawned.paneId);
   return undefined;
 }
 
@@ -665,7 +658,7 @@ async function runSingleWatchdogPoll(
   poll: number,
   state: WatchdogLoopState,
 ): Promise<WatchdogOutcome | undefined> {
-  const checkpoint = loadCheckpoint(options.store);
+  const checkpoint = options.controlPlane.inspect.checkpoint();
   if (checkpoint.status !== "running") {
     return buildRunFinishedOutcome(
       checkpoint.status,
@@ -687,7 +680,7 @@ async function runSingleWatchdogPoll(
   });
   const health = classifyAgentHealth(observation);
 
-  const afterObserve = loadCheckpoint(options.store);
+  const afterObserve = options.controlPlane.inspect.checkpoint();
   if (afterObserve.status !== "running") {
     return buildRunFinishedOutcome(
       afterObserve.status,
@@ -727,7 +720,7 @@ export async function runCoordinatorWatchdog(
     }
   }
 
-  const finalCheckpoint = loadCheckpoint(options.store);
+  const finalCheckpoint = options.controlPlane.inspect.checkpoint();
   return {
     status: "poll_limit_reached",
     activeTier: finalCheckpoint.coordinator.tier,
