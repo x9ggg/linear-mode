@@ -21,12 +21,7 @@ import {
   TRANSPORT_MODES,
   type TransportMode,
 } from "../domain/types.ts";
-import {
-  optionalRedactedField,
-  optionalRedactedObject,
-  redactSensitiveText,
-  redactStringList,
-} from "../ledger/redaction.ts";
+import { redactJsonValue, redactSensitiveText } from "../ledger/redaction.ts";
 import type {
   NotificationPayload,
   NotificationPort,
@@ -812,147 +807,19 @@ function sortHumanQueueByImpact(
 }
 
 export function redactHumanQueueItem(item: HumanQueueItem): HumanQueueItem {
-  return {
-    itemId: redactSensitiveText(item.itemId),
-    title: redactSensitiveText(item.title),
-    category: item.category,
-    reason: redactSensitiveText(item.reason),
-    blockingImpact: item.blockingImpact,
-    blockedTicketIds: redactStringList(item.blockedTicketIds),
-    recoveryEntryPoint: redactSensitiveText(item.recoveryEntryPoint),
-  };
+  return redactJsonValue(item);
 }
 
-export function redactRoutedCandidatePr(
-  pr: RoutedCandidatePrSummary,
-): RoutedCandidatePrSummary {
-  return {
-    ticketId: redactSensitiveText(pr.ticketId),
-    prNumber: pr.prNumber,
-    headSha: redactSensitiveText(pr.headSha),
-  };
+export function redactRoutedCandidatePr(pr: RoutedCandidatePrSummary): RoutedCandidatePrSummary {
+  return redactJsonValue(pr);
 }
 
-export function redactDegradedAuditSection(
-  section: DegradedAuditSection,
-): DegradedAuditSection {
-  return {
-    degraded: section.degraded,
-    transportMode: section.transportMode,
-    host: section.host,
-    effectiveLandingMode: section.effectiveLandingMode,
-    autoMergeRefused: section.autoMergeRefused,
-    missingCapabilities: [...section.missingCapabilities],
-    missingAutoMergePrerequisites: [...section.missingAutoMergePrerequisites],
-    humanQueueRoutingReason: redactSensitiveText(section.humanQueueRoutingReason),
-    candidatePrsRouted: section.candidatePrsRouted.map(redactRoutedCandidatePr),
-    notes: redactStringList(section.notes),
-    markdown: redactSensitiveText(section.markdown),
-  };
-}
-
-function redactSpecAcceptance(
-  acceptance: SpecAcceptanceDigestSummary,
-): SpecAcceptanceDigestSummary {
-  return {
-    integratedBaseSha: redactSensitiveText(acceptance.integratedBaseSha),
-    passed: acceptance.passed,
-    verifiedCriteriaCount: acceptance.verifiedCriteriaCount,
-    verifiedAt: redactSensitiveText(acceptance.verifiedAt),
-  };
-}
-
-function redactDigestOutcomes(
-  digest: AuditDigest,
-): Pick<
-  AuditDigest,
-  "mergedPrs" | "closedInvestigations" | "verdictSummaries"
-> {
-  return {
-    mergedPrs: digest.mergedPrs.map((pr) => ({
-      ticketId: redactSensitiveText(pr.ticketId),
-      title: redactSensitiveText(pr.title),
-      prNumber: pr.prNumber,
-      landedSha: redactSensitiveText(pr.landedSha),
-      reviewVerdict: pr.reviewVerdict,
-      verificationVerdict: pr.verificationVerdict,
-    })),
-    closedInvestigations: digest.closedInvestigations.map((entry) => ({
-      ticketId: redactSensitiveText(entry.ticketId),
-      title: redactSensitiveText(entry.title),
-      verifiedArtifactIds: redactStringList(entry.verifiedArtifactIds),
-      summary: redactSensitiveText(entry.summary),
-    })),
-    verdictSummaries: digest.verdictSummaries.map((entry) => ({
-      ticketId: redactSensitiveText(entry.ticketId),
-      ...(entry.prNumber !== undefined ? { prNumber: entry.prNumber } : {}),
-      status: redactSensitiveText(entry.status),
-      reviewSummary: redactSensitiveText(entry.reviewSummary),
-      verificationSummary: redactSensitiveText(entry.verificationSummary),
-    })),
-  };
-}
-
-function redactDigestFindings(
-  digest: AuditDigest,
-): Pick<
-  AuditDigest,
-  "tradeoffs" | "residualRisks" | "evidenceIssues" | "circuitBreakers"
-> {
-  return {
-    tradeoffs: digest.tradeoffs.map((entry) => ({
-      ticketId: redactSensitiveText(entry.ticketId),
-      topic: redactSensitiveText(entry.topic),
-      decision: redactSensitiveText(entry.decision),
-      rationale: redactSensitiveText(entry.rationale),
-    })),
-    residualRisks: digest.residualRisks.map((entry) => ({
-      ...optionalRedactedField("ticketId", entry.ticketId),
-      severity: entry.severity,
-      summary: redactSensitiveText(entry.summary),
-      ...optionalRedactedField("mitigation", entry.mitigation),
-    })),
-    evidenceIssues: digest.evidenceIssues.map((entry) => ({
-      ...optionalRedactedField("ticketId", entry.ticketId),
-      evidenceRef: redactSensitiveText(entry.evidenceRef),
-      status: entry.status,
-      reason: redactSensitiveText(entry.reason),
-    })),
-    circuitBreakers: digest.circuitBreakers.map((entry) => ({
-      scope: entry.scope,
-      code: redactSensitiveText(entry.code),
-      reason: redactSensitiveText(entry.reason),
-      ...optionalRedactedField("ticketId", entry.ticketId),
-      ...optionalRedactedField("cli", entry.cli),
-    })),
-  };
+export function redactDegradedAuditSection(section: DegradedAuditSection): DegradedAuditSection {
+  return redactJsonValue(section);
 }
 
 export function redactAuditDigest(digest: AuditDigest): AuditDigest {
-  return {
-    schemaVersion: 1,
-    runId: redactSensitiveText(digest.runId),
-    specId: redactSensitiveText(digest.specId),
-    specTitle: redactSensitiveText(digest.specTitle),
-    generatedAt: redactSensitiveText(digest.generatedAt),
-    integratedBaseSha: redactSensitiveText(digest.integratedBaseSha),
-    specStatus: digest.specStatus,
-    specClosed: digest.specClosed,
-    automatableFrontierExhausted: digest.automatableFrontierExhausted,
-    ...redactDigestOutcomes(digest),
-    ...redactDigestFindings(digest),
-    humanQueue: digest.humanQueue.map(redactHumanQueueItem),
-    ...optionalRedactedObject(
-      "specAcceptance",
-      digest.specAcceptance,
-      redactSpecAcceptance,
-    ),
-    ...optionalRedactedObject(
-      "degradation",
-      digest.degradation,
-      redactDegradedAuditSection,
-    ),
-  };
+  return redactJsonValue(digest);
 }
 
 export function buildAuditDigest(input: BuildAuditDigestInput): AuditDigest {

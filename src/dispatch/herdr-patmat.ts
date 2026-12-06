@@ -16,6 +16,7 @@ import type {
   AgentWaitResult,
   EnvPatch,
   HerdrPatmatTransport,
+  ReclaimResult,
   SpawnAgentRequest,
   SpawnAgentResult,
 } from "../transport/types.ts";
@@ -139,6 +140,7 @@ export type DispatchSubagentResult =
       readonly spawnSpec: RoleSpawnSpec;
       readonly handle?: AgentHandle;
       readonly askId?: string;
+      readonly reclaim?: ReclaimResult;
       readonly reason: string;
     };
 
@@ -534,6 +536,12 @@ export async function dispatchSubagent(
         "spawn_failed",
         `Failed to spawn subagent "${input.spec.fullName}": ${withResult.error.message}`,
       );
+    }
+    if (!withResult.value.ok) {
+      return {
+        ...withResult.value,
+        reclaim: withResult.reclaim,
+      };
     }
     return withResult.value;
   } catch (error) {

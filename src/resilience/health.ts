@@ -93,7 +93,7 @@ export interface AgentHealthObservation {
   readonly canStillOutput?: boolean;
 }
 
-export type SoftWarningDetection =
+type SoftWarningDetection =
   | {
       readonly detected: true;
       readonly kind: SoftWarningKind;
@@ -102,7 +102,7 @@ export type SoftWarningDetection =
     }
   | { readonly detected: false };
 
-export type HardExhaustionDetection =
+type HardExhaustionDetection =
   | {
       readonly detected: true;
       readonly reason: HardExhaustionReason;
@@ -422,7 +422,7 @@ function matchSoftWarningText(cliText: string): SoftWarningDetection {
   return { detected: false };
 }
 
-export function detectSoftWarning(
+function detectSoftWarning(
   obs: AgentHealthObservation,
 ): SoftWarningDetection {
   validateHealthObservation(obs);
@@ -449,7 +449,7 @@ export function detectSoftWarning(
   return matchSoftWarningText(extractCliSignalText(obs));
 }
 
-export function detectHardExhaustion(
+function detectHardExhaustion(
   obs: AgentHealthObservation,
 ): HardExhaustionDetection {
   validateHealthObservation(obs);

@@ -41,10 +41,8 @@ import {
 import type { ChangesetFile } from "../src/gate/redline.ts";
 import { queryRedactedRetroLedgerSummaries } from "../src/ledger/ledger.ts";
 import {
-  optionalRedactedField,
-  optionalRedactedObject,
+  redactJsonValue,
   redactSensitiveText,
-  redactStringList,
 } from "../src/ledger/redaction.ts";
 import {
   runSingleTicketLoop,
@@ -2360,116 +2358,6 @@ export function formatSmokeReportMarkdown(
   );
 }
 
-function redactLiveTabExercise(
-  exercise: HerdrLiveTabExercise,
-): HerdrLiveTabExercise {
-  return {
-    executed: exercise.executed,
-    ...optionalRedactedField("tabId", exercise.tabId),
-    ...optionalRedactedField("paneId", exercise.paneId),
-    matchedHeadSha: exercise.matchedHeadSha,
-    tabClosed: exercise.tabClosed,
-    zeroLeakedTabs: exercise.zeroLeakedTabs,
-    detail: redactSensitiveText(exercise.detail),
-  };
-}
-
-function redactLiveCardExercise(
-  exercise: PatmatLiveCardExercise,
-): PatmatLiveCardExercise {
-  return {
-    executed: exercise.executed,
-    marker: redactSensitiveText(exercise.marker),
-    cardPosted: exercise.cardPosted,
-    verifiedInWho: exercise.verifiedInWho,
-    priorCardRestored: exercise.priorCardRestored,
-    detail: redactSensitiveText(exercise.detail),
-  };
-}
-
-function redactLiveTransportExercise(
-  exercise: PatmatLiveTransportExercise,
-): PatmatLiveTransportExercise {
-  return {
-    mode: exercise.mode,
-    ...optionalRedactedField("cli", exercise.cli),
-    spawned: exercise.spawned,
-    askSent: exercise.askSent,
-    ackVerified: exercise.ackVerified,
-    replyVerified: exercise.replyVerified,
-    dismissed: exercise.dismissed,
-    detail: redactSensitiveText(exercise.detail),
-  };
-}
-
-function redactCliExerciseSummary(
-  summary: SmokeCliExerciseSummary,
-): SmokeCliExerciseSummary {
-  return {
-    executed: summary.executed,
-    allPassed: summary.allPassed,
-    results: summary.results.map((entry) => ({
-      subcommand: redactSensitiveText(entry.subcommand),
-      ok: entry.ok,
-      detail: redactSensitiveText(entry.detail),
-    })),
-  };
-}
-
-function redactSmokeReport(
-  report: SmokeVerificationReport,
-): SmokeVerificationReport {
-  return {
-    ok: report.ok,
-    runId: redactSensitiveText(report.runId),
-    specId: redactSensitiveText(report.specId),
-    requireLiveHerdr: report.requireLiveHerdr,
-    herdrProbe: {
-      available: report.herdrProbe.available,
-      ...optionalRedactedField("version", report.herdrProbe.version),
-      statusSummary: redactSensitiveText(report.herdrProbe.statusSummary),
-      notificationSent: report.herdrProbe.notificationSent,
-      ...optionalRedactedObject(
-        "liveTabExercise",
-        report.herdrProbe.liveTabExercise,
-        redactLiveTabExercise,
-      ),
-    },
-    patmatProbe: {
-      available: report.patmatProbe.available,
-      ...(report.patmatProbe.doctorOk !== undefined
-        ? { doctorOk: report.patmatProbe.doctorOk }
-        : {}),
-      whoSummary: redactSensitiveText(report.patmatProbe.whoSummary),
-      ...optionalRedactedObject(
-        "liveCardExercise",
-        report.patmatProbe.liveCardExercise,
-        redactLiveCardExercise,
-      ),
-      ...optionalRedactedObject(
-        "liveTransportExercise",
-        report.patmatProbe.liveTransportExercise,
-        redactLiveTransportExercise,
-      ),
-    },
-    ...optionalRedactedObject(
-      "cliExercise",
-      report.cliExercise,
-      redactCliExerciseSummary,
-    ),
-    baseSha: redactSensitiveText(report.baseSha),
-    candidateHeadSha: redactSensitiveText(report.candidateHeadSha),
-    landedSha: redactSensitiveText(report.landedSha),
-    stages: report.stages.map((entry) => ({
-      stage: redactSensitiveText(entry.stage),
-      ok: entry.ok,
-      detail: redactSensitiveText(entry.detail),
-    })),
-    ...optionalRedactedField("auditDigestPath", report.auditDigestPath),
-    writtenFiles: redactStringList(report.writtenFiles),
-  };
-}
-
 function writeSmokeOutputArtifacts(
   outputDir: string,
   report: SmokeVerificationReport,
@@ -2500,7 +2388,7 @@ function writeSmokeOutputArtifacts(
   }
   const reportJsonDest = join(outDir, "smoke-report.json");
   writtenFiles.push(reportJsonDest);
-  const finalReport: SmokeVerificationReport = redactSmokeReport({
+  const finalReport: SmokeVerificationReport = redactJsonValue({
     ...report,
     writtenFiles,
   });
@@ -2528,7 +2416,7 @@ function buildSmokeReport(params: {
   readonly stages: readonly SmokeStageCheck[];
   readonly outputDir: string | undefined;
 }): SmokeVerificationReport {
-  return redactSmokeReport({
+  return redactJsonValue({
     ok: params.stages.every((entry) => entry.ok),
     runId: params.runId,
     specId: params.specId,

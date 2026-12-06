@@ -5,7 +5,7 @@ import {
   gitStatusPorcelainZ,
   type LiveCommandRunner,
 } from "../adapters/live/runner.ts";
-import { isNonEmptyString } from "../domain/guards.ts";
+import { isNonEmptyString, isPositiveInteger } from "../domain/guards.ts";
 import type {
   ModelTierConfig,
   ReasoningBudget,
@@ -17,13 +17,12 @@ import {
   type DispatchTimeouts,
   dispatchSubagent,
 } from "../dispatch/herdr-patmat.ts";
-import type { AgentHandle, HerdrPatmatTransport } from "../transport/types.ts";
-import {
-  optionalRedactedField,
-  redactNullableText,
-  redactSensitiveText,
-  redactStringList,
-} from "../ledger/redaction.ts";
+import type {
+  AgentHandle,
+  HerdrPatmatTransport,
+  ReclaimResult,
+} from "../transport/types.ts";
+import { redactJsonValue } from "../ledger/redaction.ts";
 import type { BudgetBlockCode } from "../state/budget.ts";
 import type {
   ModelTierLevel,
@@ -32,10 +31,19 @@ import type {
   RunStatus,
 } from "../state/checkpoint.ts";
 import type { ExternalWriteKind, IntentPrecondition } from "../state/intents.ts";
+import {
+  isolateOrphanedWriter,
+  type OrphanedWriterTarget,
+  type WorktreeIsolationFallback,
+  type WriterIsolationEvidence,
+  type WriterIsolationResult,
+} from "./isolation.ts";
 
 const MAX_SUMMARY_LENGTH = 2000;
 const DEFAULT_HARD_TAKEOVER_SUMMARY =
   "Hard takeover Handoff synthesized from workspace state and intent journal";
+const DEFAULT_COORDINATOR_TAKEOVER_SUMMARY =
+  "Hard takeover Handoff synthesized from checkpoint, intent journal, and orphan isolation";
 
 export class HandoffValidationError extends Error {
   override readonly name = "HandoffValidationError";
@@ -100,23 +108,6 @@ export interface InFlightIntentSummary {
   readonly createdAt: string;
 }
 
-export type WriterIsolationMethod =
-  | "patmat_dismiss"
-  | "pane_close_fallback"
-  | "worktree_isolation_fallback";
-
-export interface WriterIsolationEvidence {
-  readonly method: WriterIsolationMethod;
-  readonly targetRef: string;
-  readonly isolatedAt: string;
-  readonly workspaceDir?: string;
-  readonly isolatedWorkspaceDir?: string;
-}
-
-export type WriterIsolationResult =
-  | { readonly isolated: true; readonly evidence: WriterIsolationEvidence }
-  | { readonly isolated: false; readonly reason: string };
-
 interface HandoffPackageBase {
   readonly schemaVersion: 1;
   readonly pointerOnly: true;
@@ -137,13 +128,32 @@ export type SoftHandoffPackage = HandoffPackageBase & {
   readonly mode: "soft";
 };
 
-export type HardTakeoverHandoffPackage = HandoffPackageBase & {
+export type WorkspaceHardTakeoverHandoffPackage = HandoffPackageBase & {
   readonly mode: "hard_takeover";
+  readonly takeoverScope: "workspace";
   readonly workspaceState: WorkspaceGitState;
   readonly inFlightIntents: readonly InFlightIntentSummary[];
   readonly previousWriterIsolated: true;
   readonly writerIsolation: WriterIsolationEvidence;
 };
+
+export type CoordinatorHardTakeoverHandoffPackage = HandoffPackageBase & {
+  readonly mode: "hard_takeover";
+  readonly takeoverScope: "coordinator";
+  readonly role: "Coordinator";
+  readonly fromTier: "primary";
+  readonly toTier: "secondary";
+  readonly previousLeaseEpoch: number;
+  readonly leaseEpoch: number;
+  readonly checkpointRef: string;
+  readonly intentJournalRef: string;
+  readonly inFlightIntents: readonly InFlightIntentSummary[];
+  readonly reclaimedSubagents: readonly WriterIsolationResult[];
+};
+
+export type HardTakeoverHandoffPackage =
+  | WorkspaceHardTakeoverHandoffPackage
+  | CoordinatorHardTakeoverHandoffPackage;
 
 export type HandoffPackage = SoftHandoffPackage | HardTakeoverHandoffPackage;
 
@@ -180,6 +190,18 @@ export interface SynthesizeHardTakeoverInput {
   readonly createdAt?: string | undefined;
 }
 
+export interface SynthesizeCoordinatorTakeoverInput {
+  readonly controlPlane: RunControlPlane;
+  readonly previousLeaseEpoch: number;
+  readonly leaseEpoch: number;
+  readonly reason: string;
+  readonly reclaimedSubagents: readonly WriterIsolationResult[];
+  readonly progressSummary?: string | undefined;
+  readonly nextSteps?: readonly string[] | undefined;
+  readonly artifactPointers?: readonly HandoffArtifactPointer[] | undefined;
+  readonly createdAt?: string | undefined;
+}
+
 export type SubagentFallbackMode =
   | {
       readonly track: "soft";
@@ -192,9 +214,7 @@ export type SubagentFallbackMode =
       readonly progressSummary?: string | undefined;
       readonly nextSteps?: readonly string[] | undefined;
       readonly artifactPointers?: readonly HandoffArtifactPointer[] | undefined;
-      readonly isolateWriter: () =>
-        | Promise<WriterIsolationResult>
-        | WriterIsolationResult;
+      readonly isolateAndAllocateWorktree?: WorktreeIsolationFallback | undefined;
       readonly runner?: LiveCommandRunner | undefined;
     };
 
@@ -212,6 +232,11 @@ export interface ExecuteSubagentTierFallbackOptions {
   readonly workspaceDir: string;
   readonly baseRef?: string | undefined;
   readonly creatorPaneId: string;
+  readonly orphanedWriter?: {
+    readonly fullName?: string | undefined;
+    readonly paneId?: string | undefined;
+    readonly priorReclaim?: ReclaimResult | undefined;
+  } | undefined;
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
   readonly timeouts: DispatchTimeouts;
   readonly transport: HerdrPatmatTransport;
@@ -479,152 +504,6 @@ function validateHandoffCore(input: {
   validateArtifactPointers(input.artifactPointers);
 }
 
-function redactArtifactPointer(
-  pointer: HandoffArtifactPointer,
-): HandoffArtifactPointer {
-  return {
-    kind: pointer.kind,
-    label: redactSensitiveText(pointer.label),
-    ref: redactSensitiveText(pointer.ref),
-  };
-}
-
-function redactResumeTarget(target: HandoffResumeTarget): HandoffResumeTarget {
-  if (target.kind === "checkpoint") {
-    return {
-      kind: "checkpoint",
-      checkpointRef: redactSensitiveText(target.checkpointRef),
-      leaseEpoch: target.leaseEpoch,
-    };
-  }
-  return {
-    kind: "workspace",
-    workspaceRef: redactSensitiveText(target.workspaceRef),
-    ...optionalRedactedField("branch", target.branch),
-    ...(target.headSha !== undefined
-      ? { headSha: redactNullableText(target.headSha) }
-      : {}),
-    ...(target.hasUncommittedChanges !== undefined
-      ? { hasUncommittedChanges: target.hasUncommittedChanges }
-      : {}),
-  };
-}
-
-function redactWorkspaceGitState(state: WorkspaceGitState): WorkspaceGitState {
-  return {
-    headSha: redactNullableText(state.headSha),
-    branch: redactNullableText(state.branch),
-    baseRef: redactNullableText(state.baseRef),
-    baseSha: redactNullableText(state.baseSha),
-    stagedFiles: redactStringList(state.stagedFiles),
-    unstagedFiles: redactStringList(state.unstagedFiles),
-    untrackedFiles: redactStringList(state.untrackedFiles),
-    untrackedDirectories: redactStringList(state.untrackedDirectories),
-    hasUncommittedChanges: state.hasUncommittedChanges,
-  };
-}
-
-function redactIntentPrecondition(
-  precondition: IntentPrecondition,
-): IntentPrecondition {
-  if (precondition.kind === "create_issue") {
-    return {
-      kind: "create_issue",
-      specId: redactSensitiveText(precondition.specId),
-      ticketKey: redactSensitiveText(precondition.ticketKey),
-      title: redactSensitiveText(precondition.title),
-    };
-  }
-  if (precondition.kind === "create_pr") {
-    return {
-      kind: "create_pr",
-      ticketId: redactSensitiveText(precondition.ticketId),
-      headBranch: redactSensitiveText(precondition.headBranch),
-      headSha: redactSensitiveText(precondition.headSha),
-      baseBranch: redactSensitiveText(precondition.baseBranch),
-    };
-  }
-  return {
-    kind: "merge_pr",
-    ticketId: redactSensitiveText(precondition.ticketId),
-    prNumber: precondition.prNumber,
-    matchHeadCommit: redactSensitiveText(precondition.matchHeadCommit),
-    baseBranch: redactSensitiveText(precondition.baseBranch),
-    expectedBaseSha: redactSensitiveText(precondition.expectedBaseSha),
-  };
-}
-
-export function redactInFlightIntentSummary(
-  intent: InFlightIntentSummary,
-): InFlightIntentSummary {
-  return {
-    idempotencyKey: redactSensitiveText(intent.idempotencyKey),
-    kind: intent.kind,
-    leaseEpoch: intent.leaseEpoch,
-    precondition: redactIntentPrecondition(intent.precondition),
-    createdAt: redactSensitiveText(intent.createdAt),
-  };
-}
-
-function redactWriterIsolationEvidence(
-  evidence: WriterIsolationEvidence,
-): WriterIsolationEvidence {
-  return {
-    method: evidence.method,
-    targetRef: redactSensitiveText(evidence.targetRef),
-    isolatedAt: redactSensitiveText(evidence.isolatedAt),
-    ...optionalRedactedField("workspaceDir", evidence.workspaceDir),
-    ...optionalRedactedField(
-      "isolatedWorkspaceDir",
-      evidence.isolatedWorkspaceDir,
-    ),
-  };
-}
-
-function redactHandoffBase(handoff: HandoffPackageBase): HandoffPackageBase {
-  return {
-    schemaVersion: 1,
-    pointerOnly: true,
-    runId: redactSensitiveText(handoff.runId),
-    role: handoff.role,
-    ...optionalRedactedField("ticketId", handoff.ticketId),
-    fromTier: handoff.fromTier,
-    toTier: handoff.toTier,
-    reason: redactSensitiveText(handoff.reason),
-    progressSummary: redactSensitiveText(handoff.progressSummary),
-    nextSteps: redactStringList(handoff.nextSteps),
-    artifactPointers: handoff.artifactPointers.map(redactArtifactPointer),
-    resumeTarget: redactResumeTarget(handoff.resumeTarget),
-    createdAt: redactSensitiveText(handoff.createdAt),
-  };
-}
-
-function redactSoftHandoff(handoff: SoftHandoffPackage): SoftHandoffPackage {
-  return {
-    ...redactHandoffBase(handoff),
-    mode: "soft",
-  };
-}
-
-function redactHardTakeoverHandoff(
-  handoff: HardTakeoverHandoffPackage,
-): HardTakeoverHandoffPackage {
-  return {
-    ...redactHandoffBase(handoff),
-    mode: "hard_takeover",
-    workspaceState: redactWorkspaceGitState(handoff.workspaceState),
-    inFlightIntents: handoff.inFlightIntents.map(redactInFlightIntentSummary),
-    previousWriterIsolated: true,
-    writerIsolation: redactWriterIsolationEvidence(handoff.writerIsolation),
-  };
-}
-
-function redactHandoffPackage(handoff: HandoffPackage): HandoffPackage {
-  return handoff.mode === "soft"
-    ? redactSoftHandoff(handoff)
-    : redactHardTakeoverHandoff(handoff);
-}
-
 export function createSoftHandoff(
   input: CreateSoftHandoffInput,
 ): SoftHandoffPackage {
@@ -646,10 +525,10 @@ export function createSoftHandoff(
     createdAt:
       input.createdAt !== undefined ? input.createdAt : new Date().toISOString(),
   };
-  return redactSoftHandoff(draft);
+  return redactJsonValue(draft);
 }
 
-export function collectInFlightPendingIntents(
+function collectInFlightPendingIntents(
   controlPlane: RunControlPlane,
 ): readonly InFlightIntentSummary[] {
   const journal = controlPlane.inspect.intents();
@@ -777,7 +656,7 @@ function normalizeHardTakeoverDefaults(input: SynthesizeHardTakeoverInput): {
 
 export function synthesizeHardTakeoverHandoff(
   input: SynthesizeHardTakeoverInput,
-): HardTakeoverHandoffPackage {
+): WorkspaceHardTakeoverHandoffPackage {
   const defaults = normalizeHardTakeoverDefaults(input);
   validateHandoffCore({
     runId: input.runId,
@@ -814,9 +693,10 @@ export function synthesizeHardTakeoverHandoff(
     isolatedWorkspaceDir,
   );
 
-  const draft: HardTakeoverHandoffPackage = {
+  const draft: WorkspaceHardTakeoverHandoffPackage = {
     schemaVersion: 1,
     mode: "hard_takeover",
+    takeoverScope: "workspace",
     pointerOnly: true,
     runId: input.runId,
     role: input.role,
@@ -838,11 +718,113 @@ export function synthesizeHardTakeoverHandoff(
     createdAt: defaults.createdAt,
   };
 
-  return redactHardTakeoverHandoff(draft);
+  return redactJsonValue(draft);
+}
+
+function buildCoordinatorTakeoverPointers(
+  checkpointFile: string,
+  intentsFile: string,
+  inFlightIntents: readonly InFlightIntentSummary[],
+  callerPointers: readonly HandoffArtifactPointer[],
+): readonly HandoffArtifactPointer[] {
+  const base: readonly HandoffArtifactPointer[] = [
+    {
+      kind: "checkpoint",
+      label: "run checkpoint",
+      ref: checkpointFile,
+    },
+  ];
+  return buildHardTakeoverPointers(
+    [...base, ...callerPointers],
+    inFlightIntents,
+    intentsFile,
+  );
+}
+
+export function synthesizeCoordinatorTakeoverHandoff(
+  input: SynthesizeCoordinatorTakeoverInput,
+): CoordinatorHardTakeoverHandoffPackage {
+  if (
+    !isPositiveInteger(input.previousLeaseEpoch) ||
+    !isPositiveInteger(input.leaseEpoch) ||
+    input.leaseEpoch <= input.previousLeaseEpoch
+  ) {
+    throw new HandoffValidationError(
+      "Coordinator takeover requires positive safe integer leaseEpoch > previousLeaseEpoch",
+    );
+  }
+  const { paths } = input.controlPlane.inspect;
+  const progressSummary =
+    input.progressSummary ?? DEFAULT_COORDINATOR_TAKEOVER_SUMMARY;
+  const callerPointers = input.artifactPointers ?? [];
+  validateHandoffCore({
+    runId: paths.runId,
+    reason: input.reason,
+    progressSummary,
+    fromTier: "primary",
+    toTier: "secondary",
+    artifactPointers: callerPointers,
+  });
+
+  const inFlightIntents = collectInFlightPendingIntents(input.controlPlane);
+  const draft: CoordinatorHardTakeoverHandoffPackage = {
+    schemaVersion: 1,
+    mode: "hard_takeover",
+    takeoverScope: "coordinator",
+    pointerOnly: true,
+    runId: paths.runId,
+    role: "Coordinator",
+    fromTier: "primary",
+    toTier: "secondary",
+    previousLeaseEpoch: input.previousLeaseEpoch,
+    leaseEpoch: input.leaseEpoch,
+    reason: input.reason,
+    progressSummary,
+    nextSteps: input.nextSteps !== undefined ? [...input.nextSteps] : [],
+    checkpointRef: paths.checkpointFile,
+    intentJournalRef: paths.intentsFile,
+    artifactPointers: buildCoordinatorTakeoverPointers(
+      paths.checkpointFile,
+      paths.intentsFile,
+      inFlightIntents,
+      callerPointers,
+    ),
+    resumeTarget: {
+      kind: "checkpoint",
+      checkpointRef: paths.checkpointFile,
+      leaseEpoch: input.leaseEpoch,
+    },
+    inFlightIntents,
+    reclaimedSubagents: [...input.reclaimedSubagents],
+    createdAt: input.createdAt ?? input.controlPlane.inspect.now(),
+  };
+
+  return redactJsonValue(draft);
+}
+
+function appendHardTakeoverPromptLines(
+  handoff: HardTakeoverHandoffPackage,
+  lines: string[],
+): void {
+  if (handoff.takeoverScope === "workspace") {
+    lines.push(`WorkspaceGitState: ${JSON.stringify(handoff.workspaceState)}`);
+    lines.push(`WriterIsolation: ${JSON.stringify(handoff.writerIsolation)}`);
+    lines.push(`InFlightIntents: ${JSON.stringify(handoff.inFlightIntents)}`);
+    return;
+  }
+  lines.push(
+    `LeaseEpoch: ${handoff.previousLeaseEpoch}->${handoff.leaseEpoch}`,
+  );
+  lines.push(`CheckpointRef: ${handoff.checkpointRef}`);
+  lines.push(`IntentJournalRef: ${handoff.intentJournalRef}`);
+  lines.push(
+    `ReclaimedSubagents: ${JSON.stringify(handoff.reclaimedSubagents)}`,
+  );
+  lines.push(`InFlightIntents: ${JSON.stringify(handoff.inFlightIntents)}`);
 }
 
 export function formatHandoffPrompt(handoff: HandoffPackage): string {
-  const safeHandoff = redactHandoffPackage(handoff);
+  const safeHandoff = redactJsonValue(handoff);
   const ticketSegment = safeHandoff.ticketId
     ? ` | Ticket: ${safeHandoff.ticketId}`
     : "";
@@ -860,11 +842,10 @@ export function formatHandoffPrompt(handoff: HandoffPackage): string {
   }
 
   if (safeHandoff.mode === "hard_takeover") {
-    lines.push(`WorkspaceGitState: ${JSON.stringify(safeHandoff.workspaceState)}`);
-    lines.push(`InFlightIntents: ${JSON.stringify(safeHandoff.inFlightIntents)}`);
+    appendHardTakeoverPromptLines(safeHandoff, lines);
   }
 
-  return redactSensitiveText(lines.join("\n"));
+  return lines.join("\n");
 }
 
 type PreparedFallback =
@@ -878,6 +859,22 @@ type PreparedFallback =
       readonly reason: string;
     };
 
+function buildFallbackTarget(
+  options: ExecuteSubagentTierFallbackOptions,
+): OrphanedWriterTarget {
+  const orphaned = options.orphanedWriter;
+  const fullName =
+    orphaned?.fullName !== undefined
+      ? orphaned.fullName
+      : `${options.runId}:${options.ticketId}:${options.seat}:a${Math.max(1, options.attempt - 1)}`;
+  return {
+    fullName,
+    ...(orphaned?.paneId !== undefined ? { paneId: orphaned.paneId } : {}),
+    workspaceDir: options.workspaceDir,
+    ticketId: options.ticketId,
+  };
+}
+
 async function prepareFallbackHandoff(
   options: ExecuteSubagentTierFallbackOptions,
 ): Promise<PreparedFallback> {
@@ -887,20 +884,24 @@ async function prepareFallbackHandoff(
     }
     return {
       ok: true,
-      handoff: redactSoftHandoff(options.mode.handoff),
+      handoff: redactJsonValue(options.mode.handoff),
       workspaceDir: options.workspaceDir,
     };
   }
 
-  const isolation = await options.mode.isolateWriter();
+  const isolation = await isolateOrphanedWriter({
+    target: buildFallbackTarget(options),
+    callerPaneId: options.creatorPaneId,
+    reclaimPort: options.transport,
+    isolateAndAllocateWorktree: options.mode.isolateAndAllocateWorktree,
+    priorReclaim: options.orphanedWriter?.priorReclaim,
+    now: options.controlPlane.inspect.now,
+  });
   if (!isolation.isolated) {
     return { ok: false, reason: isolation.reason };
   }
 
-  const effectiveWorkspaceDir =
-    isolation.evidence.workspaceDir !== undefined
-      ? isolation.evidence.workspaceDir
-      : options.workspaceDir;
+  const effectiveWorkspaceDir = isolation.workspaceDir;
   const handoff = synthesizeHardTakeoverHandoff({
     controlPlane: options.controlPlane,
     runId: options.runId,

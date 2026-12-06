@@ -7,9 +7,11 @@ import {
   type HandoffPackage,
   type HandoffResumeTarget,
   synthesizeHardTakeoverHandoff,
+} from "../resilience/handoff.ts";
+import {
   type WriterIsolationEvidence,
   type WriterIsolationMethod,
-} from "../resilience/handoff.ts";
+} from "../resilience/isolation.ts";
 import {
   type AgentHealthClassification,
   classifyAgentHealth,
