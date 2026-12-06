@@ -1,4 +1,3 @@
-import { createGhRemoteAdapter } from "../adapters/live/gh-remote.ts";
 import { isNonEmptyString } from "../domain/guards.ts";
 import {
   evaluateMergeGate,
@@ -6,7 +5,6 @@ import {
   landVerifiedPullRequest,
   type LandVerifiedPullRequestResult,
   type MergeGateCliPayload,
-  type MergeGateRemoteAdapter,
   parseMergeGateCliPayload,
 } from "../gate/merge-gate.ts";
 import {
@@ -16,15 +14,81 @@ import {
 import {
   type CliIo,
   type CliResult,
+  type CommandSpec,
   formatUnknownError,
-  parseCsvList,
-  type ParsedFlags,
-  parseIntegerFlagPair,
+  type ParsedCommandArgs,
   readJsonArgFile,
   resolveCwd,
   resolveEnv,
-  resolveStateRootFlag,
+  resolveGitHubRemote,
+  resolveStateRoot,
 } from "./flags.ts";
+
+export const MERGE_GATE_COMMAND_SPEC: CommandSpec = {
+  name: "merge-gate",
+  summary:
+    "Evaluate or execute deterministic SHA-bound Merge Gate against local checkpoint & Run Ledger",
+  options: [
+    {
+      kind: "string",
+      flag: "--input",
+      placeholder: "<json>",
+      description: "Path to Merge Gate input JSON",
+      required: true,
+    },
+    {
+      kind: "string",
+      flag: "--state-root",
+      placeholder: "<dir>",
+      description: "State root directory (or LINEAR_MODE_STATE_DIR)",
+    },
+    {
+      kind: "boolean",
+      flag: "--execute",
+      description: "Execute PR merge via GitHub remote adapter",
+    },
+    {
+      kind: "string",
+      flag: "--repo-dir",
+      placeholder: "<dir>",
+      description: "Local repository directory (defaults to cwd)",
+    },
+    {
+      kind: "string",
+      flag: "--repo-id",
+      placeholder: "<id>",
+      description: "GitHub repository slug (owner/name)",
+    },
+    {
+      kind: "csv",
+      flag: "--trusted-check-sources",
+      placeholder: "<csv>",
+      description: "Trusted CI check source names (repeatable)",
+      multi: true,
+    },
+    {
+      kind: "integer",
+      flag: "--max-polls",
+      placeholder: "<n>",
+      description: "Maximum merge queue status polls",
+      min: 1,
+      default: 5,
+    },
+    {
+      kind: "integer",
+      flag: "--poll-interval-ms",
+      placeholder: "<ms>",
+      description: "Poll interval in milliseconds",
+      min: 0,
+      default: 0,
+    },
+    {
+      kind: "boolean",
+      flag: "--json",
+      description: "Output JSON instead of summary text",
+    },
+  ],
+};
 
 interface MergeGateExecuteOutput {
   readonly mode: "execute";
@@ -60,26 +124,10 @@ function formatMergeGateExecuteOutput(
   return `Merge Gate EXECUTE ${landing.status}: ${landing.reason}`;
 }
 
-function loadMergeGateRequest(
-  flags: ParsedFlags,
-  io: CliIo,
-):
-  | {
-      readonly ok: true;
-      readonly stateRoot: string;
-      readonly payload: MergeGateCliPayload;
-    }
+function loadMergeGatePayload(inputPath: string):
+  | { readonly ok: true; readonly payload: MergeGateCliPayload }
   | { readonly ok: false; readonly error: string } {
-  const inputPath = flags.values.get("--input");
-  const stateRoot = resolveStateRootFlag(flags, io);
-  if (!isNonEmptyString(inputPath) || !isNonEmptyString(stateRoot)) {
-    return {
-      ok: false,
-      error:
-        "merge-gate requires --input <json> and --state-root <dir> (or LINEAR_MODE_STATE_DIR)",
-    };
-  }
-  const loaded = readJsonArgFile(inputPath, io);
+  const loaded = readJsonArgFile(inputPath);
   if (!loaded.ok) {
     return loaded;
   }
@@ -90,80 +138,27 @@ function loadMergeGateRequest(
       error: `Invalid merge-gate input payload in "${inputPath}": expected expectedEpoch, candidate, pr, ci, and redLine`,
     };
   }
-  return { ok: true, stateRoot, payload: parsed.value };
+  return { ok: true, payload: parsed.value };
 }
 
-function resolveTrustedCheckSources(
-  flags: ParsedFlags,
-  payload: MergeGateCliPayload,
-):
-  | { readonly ok: true; readonly trustedCheckSources?: readonly string[] }
-  | { readonly ok: false; readonly error: string } {
-  const rawFlags = flags.multiValues.get("--trusted-check-sources");
-  if (rawFlags !== undefined) {
-    const parsed = rawFlags.flatMap(parseCsvList);
-    if (parsed.length === 0) {
-      return {
-        ok: false,
-        error:
-          "--trusted-check-sources requires at least one non-empty CI source name",
-      };
-    }
-    return { ok: true, trustedCheckSources: parsed };
-  }
-  if (payload.trustedCheckSources !== undefined) {
-    return { ok: true, trustedCheckSources: payload.trustedCheckSources };
-  }
-  return { ok: true };
-}
-
-function createMergeGateRemote(
-  flags: ParsedFlags,
-  io: CliIo,
-  trustedCheckSources: readonly string[] | undefined,
-): MergeGateRemoteAdapter {
-  if (io.mergeGateRemote !== undefined) {
-    return io.mergeGateRemote;
-  }
-  const repoDir = flags.values.get("--repo-dir") ?? resolveCwd(io);
-  const repoId = flags.values.get("--repo-id");
-  return createGhRemoteAdapter(
-    {
-      repoDir,
-      env: resolveEnv(io),
-      ...(repoId !== undefined ? { repoId } : {}),
-      ...(trustedCheckSources !== undefined ? { trustedCheckSources } : {}),
-    },
-    io.liveCommandRunner,
-  );
-}
-
-async function runMergeGateExecute(
-  flags: ParsedFlags,
+function buildMergeGateExecuteOptions(
+  args: ParsedCommandArgs,
   io: CliIo,
   controlPlane: RunControlPlane,
   payload: MergeGateCliPayload,
-): Promise<CliResult> {
-  const trustedRes = resolveTrustedCheckSources(flags, payload);
-  if (!trustedRes.ok) {
-    io.stderr(`${trustedRes.error}\n`);
-    return { exitCode: 1, command: "merge-gate" };
-  }
-  const pollFlags = parseIntegerFlagPair(
-    flags,
-    { name: "--max-polls", fallback: 5, min: 1 },
-    { name: "--poll-interval-ms", fallback: 0, min: 0 },
-  );
-  if (!pollFlags.ok) {
-    io.stderr(`${pollFlags.error}\n`);
-    return { exitCode: 1, command: "merge-gate" };
-  }
-  const remote = createMergeGateRemote(
-    flags,
-    io,
-    trustedRes.trustedCheckSources,
-  );
-  const landing = await landVerifiedPullRequest({
+) {
+  const trustedCheckSources = args.hasCsvFlag("--trusted-check-sources")
+    ? args.getCsv("--trusted-check-sources")
+    : payload.trustedCheckSources;
+  const repoDir = args.getString("--repo-dir") ?? resolveCwd(io);
+  const repoId = args.getString("--repo-id");
+  const remote = resolveGitHubRemote(io, {
+    repoDir,
+    env: resolveEnv(io),
+    ...(repoId !== undefined ? { repoId } : {}),
+    ...(trustedCheckSources !== undefined ? { trustedCheckSources } : {}),
+  });
+  return {
     controlPlane,
     expectedEpoch: payload.expectedEpoch,
     prNumber: payload.pr.prNumber,
@@ -174,16 +169,24 @@ async function runMergeGateExecute(
       ? { circuitBreakers: payload.circuitBreakers }
       : {}),
     remote,
-    maxPolls: pollFlags.first,
-    pollIntervalMs: pollFlags.second,
+    maxPolls: args.requireInteger("--max-polls"),
+    pollIntervalMs: args.requireInteger("--poll-interval-ms"),
     ...(io.sleep !== undefined ? { sleep: io.sleep } : {}),
-  });
-  const outputPayload: MergeGateExecuteOutput = {
-    mode: "execute",
-    landing,
   };
+}
+
+async function runMergeGateExecute(
+  args: ParsedCommandArgs,
+  io: CliIo,
+  controlPlane: RunControlPlane,
+  payload: MergeGateCliPayload,
+): Promise<CliResult> {
+  const landing = await landVerifiedPullRequest(
+    buildMergeGateExecuteOptions(args, io, controlPlane, payload),
+  );
+  const outputPayload: MergeGateExecuteOutput = { mode: "execute", landing };
   io.stdout(
-    `${formatMergeGateExecuteOutput(outputPayload, flags.booleans.has("--json"))}\n`,
+    `${formatMergeGateExecuteOutput(outputPayload, args.hasFlag("--json"))}\n`,
   );
   return {
     exitCode: landing.status === "merged" ? 0 : 1,
@@ -192,36 +195,42 @@ async function runMergeGateExecute(
 }
 
 export async function handleMergeGate(
-  flags: ParsedFlags,
+  args: ParsedCommandArgs,
   io: CliIo,
 ): Promise<CliResult> {
-  const req = loadMergeGateRequest(flags, io);
-  if (!req.ok) {
-    io.stderr(`${req.error}\n`);
+  const stateRoot = resolveStateRoot(args, io);
+  if (!isNonEmptyString(stateRoot)) {
+    io.stderr(
+      "merge-gate requires --state-root <dir> (or LINEAR_MODE_STATE_DIR)\n",
+    );
+    return { exitCode: 1, command: "merge-gate" };
+  }
+  const inputPath = args.requireString("--input");
+  const loaded = loadMergeGatePayload(inputPath);
+  if (!loaded.ok) {
+    io.stderr(`${loaded.error}\n`);
     return { exitCode: 1, command: "merge-gate" };
   }
   try {
     const controlPlane = openRunControlPlane({
-      runId: req.payload.candidate.runId,
-      stateRoot: req.stateRoot,
+      runId: loaded.payload.candidate.runId,
+      stateRoot,
     });
-    if (flags.booleans.has("--execute")) {
-      return await runMergeGateExecute(flags, io, controlPlane, req.payload);
+    if (args.hasFlag("--execute")) {
+      return await runMergeGateExecute(args, io, controlPlane, loaded.payload);
     }
     const decision = evaluateMergeGate({
       controlPlane,
-      expectedEpoch: req.payload.expectedEpoch,
-      candidate: req.payload.candidate,
-      pr: req.payload.pr,
-      ci: req.payload.ci,
-      redLine: req.payload.redLine,
-      ...(req.payload.circuitBreakers !== undefined
-        ? { circuitBreakers: req.payload.circuitBreakers }
+      expectedEpoch: loaded.payload.expectedEpoch,
+      candidate: loaded.payload.candidate,
+      pr: loaded.payload.pr,
+      ci: loaded.payload.ci,
+      redLine: loaded.payload.redLine,
+      ...(loaded.payload.circuitBreakers !== undefined
+        ? { circuitBreakers: loaded.payload.circuitBreakers }
         : {}),
     });
-    io.stdout(
-      `${formatMergeGateOutput(decision, flags.booleans.has("--json"))}\n`,
-    );
+    io.stdout(`${formatMergeGateOutput(decision, args.hasFlag("--json"))}\n`);
     return { exitCode: decision.allowed ? 0 : 1, command: "merge-gate" };
   } catch (error) {
     io.stderr(`Merge Gate evaluation failed: ${formatUnknownError(error)}\n`);

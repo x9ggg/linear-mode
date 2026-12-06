@@ -1,24 +1,22 @@
 import { readFileSync } from "node:fs";
-import type { CliProbe } from "../adapters/cli-probe.ts";
-import type { MergeGateRemotePort } from "../adapters/github.ts";
-import type { LiveCommandRunner } from "../adapters/live/runner.ts";
+import type { GitHubRemotePort } from "../adapters/github.ts";
 import {
-  isNonEmptyString,
-  isPlainRecord,
-  isPositiveInteger,
-} from "../domain/guards.ts";
-import type { ModelTierLevel } from "../state/checkpoint.ts";
+  createGhRemoteAdapter,
+  type GhRemoteAdapterOptions,
+} from "../adapters/live/gh-remote.ts";
+import type { LiveCommandRunner } from "../adapters/live/runner.ts";
+import { isNonEmptyString } from "../domain/guards.ts";
+import type { HerdrPatmatTransport } from "../transport/index.ts";
 
 export interface CliIo {
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly cliProbe?: CliProbe;
-  readonly liveCommandRunner?: LiveCommandRunner;
-  readonly mergeGateRemote?: MergeGateRemotePort;
-  readonly readTextFile?: (filePath: string) => string;
   readonly sleep?: (ms: number) => Promise<void>;
+  readonly transport?: HerdrPatmatTransport;
+  readonly githubRemote?: GitHubRemotePort;
+  readonly liveCommandRunner?: LiveCommandRunner;
 }
 
 export interface CliResult {
@@ -26,126 +24,332 @@ export interface CliResult {
   readonly command: string;
 }
 
-export interface ParsedFlags {
-  readonly values: ReadonlyMap<string, string>;
-  readonly multiValues: ReadonlyMap<string, readonly string[]>;
-  readonly booleans: ReadonlySet<string>;
+export type CommandOptionSpec =
+  | {
+      readonly kind: "boolean";
+      readonly flag: string;
+      readonly description: string;
+    }
+  | {
+      readonly kind: "string";
+      readonly flag: string;
+      readonly placeholder: string;
+      readonly description: string;
+      readonly required?: boolean;
+      readonly default?: string;
+    }
+  | {
+      readonly kind: "csv";
+      readonly flag: string;
+      readonly placeholder: string;
+      readonly description: string;
+      readonly required?: boolean;
+      readonly multi?: boolean;
+    }
+  | {
+      readonly kind: "integer";
+      readonly flag: string;
+      readonly placeholder: string;
+      readonly description: string;
+      readonly min: number;
+      readonly max?: number;
+      readonly default?: number;
+      readonly required?: boolean;
+    }
+  | {
+      readonly kind: "enum";
+      readonly flag: string;
+      readonly values: readonly string[];
+      readonly description: string;
+      readonly required?: boolean;
+      readonly default?: string;
+    };
+
+export interface CommandSpec {
+  readonly name: string;
+  readonly summary: string;
+  readonly usage?: string;
+  readonly options: readonly CommandOptionSpec[];
 }
 
-export type ParseFlagsResult =
-  | { readonly ok: true; readonly parsed: ParsedFlags }
+export interface ParsedCommandArgs {
+  hasFlag(flag: string): boolean;
+  getString(flag: string): string | undefined;
+  requireString(flag: string): string;
+  getEnum<T extends string>(flag: string, values: readonly T[]): T | undefined;
+  requireEnum<T extends string>(flag: string, values: readonly T[]): T;
+  getInteger(flag: string): number | undefined;
+  requireInteger(flag: string): number;
+  getCsv(flag: string): readonly string[];
+  hasCsvFlag(flag: string): boolean;
+}
+
+export type ParseCommandArgsResult =
+  | { readonly ok: true; readonly args: ParsedCommandArgs }
   | { readonly ok: false; readonly error: string };
 
 export type CommandHandler = (
-  flags: ParsedFlags,
+  args: ParsedCommandArgs,
   io: CliIo,
 ) => Promise<CliResult> | CliResult;
 
-const BOOLEAN_FLAGS = new Set<string>([
-  "--json",
-  "--execute",
-  "--synthesize-handoff",
-  "--build",
-  "--fetch-remote-pr",
-]);
-
 export const HELP_TOKENS = new Set<string>(["help", "--help", "-h"]);
 
-export const TIER_LEVEL_MAP: ReadonlyMap<string, ModelTierLevel> = new Map([
-  ["primary", "primary"],
-  ["secondary", "secondary"],
-]);
-
-export function parseFlags(args: readonly string[]): ParseFlagsResult {
-  const values = new Map<string, string>();
-  const multiValues = new Map<string, string[]>();
-  const booleans = new Set<string>();
-  let idx = 0;
-  while (idx < args.length) {
-    const token = args[idx];
-    if (token === undefined || !token.startsWith("--")) {
-      return {
-        ok: false,
-        error: `Unexpected positional argument "${token ?? ""}"`,
-      };
-    }
-    if (BOOLEAN_FLAGS.has(token)) {
-      booleans.add(token);
-      idx += 1;
-      continue;
-    }
-    const next = args[idx + 1];
-    if (next === undefined || next.startsWith("--")) {
-      return { ok: false, error: `Missing value for flag "${token}"` };
-    }
-    values.set(token, next);
-    const list = multiValues.get(token);
-    if (list !== undefined) {
-      list.push(next);
-    } else {
-      multiValues.set(token, [next]);
-    }
-    idx += 2;
-  }
-  return { ok: true, parsed: { values, multiValues, booleans } };
+interface ParseState {
+  readonly strings: Map<string, string>;
+  readonly integers: Map<string, number>;
+  readonly csvs: Map<string, string[]>;
+  readonly booleans: Set<string>;
 }
 
-export function parseCsvList(raw: string): readonly string[] {
+function parseCsvList(raw: string): readonly string[] {
   return raw
     .split(",")
     .map((entry) => entry.trim())
     .filter((entry) => entry !== "");
 }
 
-export function parseIntegerFlag(
-  flags: ParsedFlags,
-  name: string,
-  fallback: number,
-  min: number,
+function formatExpectedEnumValues(values: readonly string[]): string {
+  if (values.length === 2) {
+    return `expected "${values[0]}" or "${values[1]}"`;
+  }
+  return `expected ${values.map((value) => `"${value}"`).join(", ")}`;
+}
+
+function parseIntegerValue(
+  opt: Extract<CommandOptionSpec, { readonly kind: "integer" }>,
+  raw: string,
 ):
   | { readonly ok: true; readonly value: number }
   | { readonly ok: false; readonly error: string } {
-  const raw = flags.values.get(name);
-  if (raw === undefined) {
-    return { ok: true, value: fallback };
-  }
   const trimmed = raw.trim();
   const parsed = /^-?\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-  if (!Number.isSafeInteger(parsed) || parsed < min) {
+  const withinMax = opt.max === undefined || parsed <= opt.max;
+  if (!Number.isSafeInteger(parsed) || parsed < opt.min || !withinMax) {
+    const bound =
+      opt.max !== undefined ? `between ${opt.min} and ${opt.max}` : `>= ${opt.min}`;
     return {
       ok: false,
-      error: `Invalid ${name} "${raw}": expected an integer >= ${min}`,
+      error: `Invalid ${opt.flag} "${raw}": expected an integer ${bound}`,
     };
   }
   return { ok: true, value: parsed };
 }
 
-export function parseIntegerFlagPair(
-  flags: ParsedFlags,
-  first: { readonly name: string; readonly fallback: number; readonly min: number },
-  second: { readonly name: string; readonly fallback: number; readonly min: number },
-):
-  | { readonly ok: true; readonly first: number; readonly second: number }
-  | { readonly ok: false; readonly error: string } {
-  const firstRes = parseIntegerFlag(
-    flags,
-    first.name,
-    first.fallback,
-    first.min,
-  );
-  if (!firstRes.ok) {
-    return firstRes;
+function applyCsvValue(
+  opt: Extract<CommandOptionSpec, { readonly kind: "csv" }>,
+  raw: string,
+  state: ParseState,
+): string | undefined {
+  const items = parseCsvList(raw);
+  if (items.length === 0) {
+    return `Invalid ${opt.flag}: requires at least one non-empty value`;
   }
-  const secondRes = parseIntegerFlag(
-    flags,
-    second.name,
-    second.fallback,
-    second.min,
-  );
-  if (!secondRes.ok) {
-    return secondRes;
+  if (opt.multi === true) {
+    const existing = state.csvs.get(opt.flag);
+    if (existing !== undefined) {
+      existing.push(...items);
+    } else {
+      state.csvs.set(opt.flag, [...items]);
+    }
+    return undefined;
   }
-  return { ok: true, first: firstRes.value, second: secondRes.value };
+  state.csvs.set(opt.flag, [...items]);
+  return undefined;
+}
+
+function applyOptionValue(
+  opt: CommandOptionSpec,
+  raw: string,
+  state: ParseState,
+): string | undefined {
+  if (opt.kind === "string") {
+    if (!isNonEmptyString(raw)) {
+      return `Invalid ${opt.flag}: ${opt.flag} must be non-empty`;
+    }
+    state.strings.set(opt.flag, raw);
+    return undefined;
+  }
+  if (opt.kind === "enum") {
+    if (!opt.values.includes(raw)) {
+      return `Invalid ${opt.flag} "${raw}": ${formatExpectedEnumValues(opt.values)}`;
+    }
+    state.strings.set(opt.flag, raw);
+    return undefined;
+  }
+  if (opt.kind === "integer") {
+    const intRes = parseIntegerValue(opt, raw);
+    if (!intRes.ok) {
+      return intRes.error;
+    }
+    state.integers.set(opt.flag, intRes.value);
+    return undefined;
+  }
+  if (opt.kind === "csv") {
+    return applyCsvValue(opt, raw, state);
+  }
+  return undefined;
+}
+
+function applyStringOrIntegerDefault<T>(
+  map: Map<string, T>,
+  flag: string,
+  required: boolean | undefined,
+  defaultValue: T | undefined,
+): string | undefined {
+  if (map.has(flag)) {
+    return undefined;
+  }
+  if (required === true) {
+    return `Missing required flag ${flag}`;
+  }
+  if (defaultValue !== undefined) {
+    map.set(flag, defaultValue);
+  }
+  return undefined;
+}
+
+function applyOptionDefaultsAndRequired(
+  opt: CommandOptionSpec,
+  state: ParseState,
+): string | undefined {
+  if (opt.kind === "boolean") {
+    return undefined;
+  }
+  if (opt.kind === "csv") {
+    return opt.required === true && !state.csvs.has(opt.flag)
+      ? `Missing required flag ${opt.flag}`
+      : undefined;
+  }
+  if (opt.kind === "integer") {
+    return applyStringOrIntegerDefault(
+      state.integers,
+      opt.flag,
+      opt.required,
+      opt.default,
+    );
+  }
+  return applyStringOrIntegerDefault(
+    state.strings,
+    opt.flag,
+    opt.required,
+    opt.default,
+  );
+}
+
+function requireMapValue<T>(map: ReadonlyMap<string, T>, flag: string): T {
+  const value = map.get(flag);
+  if (value === undefined) {
+    throw new Error(`Missing required flag ${flag}`);
+  }
+  return value;
+}
+
+function resolveEnumValue<T extends string>(
+  map: ReadonlyMap<string, string>,
+  flag: string,
+  values: readonly T[],
+): T | undefined {
+  const value = map.get(flag);
+  return value === undefined
+    ? undefined
+    : values.find((candidate) => candidate === value);
+}
+
+function requireEnumValue<T extends string>(
+  map: ReadonlyMap<string, string>,
+  flag: string,
+  values: readonly T[],
+): T {
+  const value = resolveEnumValue(map, flag, values);
+  if (value === undefined) {
+    throw new Error(`Missing or invalid enum flag ${flag}`);
+  }
+  return value;
+}
+
+function createParsedCommandArgs(state: ParseState): ParsedCommandArgs {
+  return {
+    hasFlag: (flag) => state.booleans.has(flag),
+    getString: (flag) => state.strings.get(flag),
+    requireString: (flag) => requireMapValue(state.strings, flag),
+    getEnum: (flag, values) => resolveEnumValue(state.strings, flag, values),
+    requireEnum: (flag, values) => requireEnumValue(state.strings, flag, values),
+    getInteger: (flag) => state.integers.get(flag),
+    requireInteger: (flag) => requireMapValue(state.integers, flag),
+    getCsv: (flag) => state.csvs.get(flag) ?? [],
+    hasCsvFlag: (flag) => state.csvs.has(flag),
+  };
+}
+
+function scanSingleToken(
+  spec: CommandSpec,
+  args: readonly string[],
+  idx: number,
+  optionByFlag: ReadonlyMap<string, CommandOptionSpec>,
+  state: ParseState,
+): { readonly nextIdx: number } | { readonly error: string } {
+  const token = args[idx];
+  if (token === undefined || !token.startsWith("--")) {
+    return { error: `Unexpected positional argument "${token ?? ""}"` };
+  }
+  const opt = optionByFlag.get(token);
+  if (opt === undefined) {
+    return { error: `Unknown flag "${token}" for command "${spec.name}"` };
+  }
+  if (opt.kind === "boolean") {
+    state.booleans.add(token);
+    return { nextIdx: idx + 1 };
+  }
+  const next = args[idx + 1];
+  if (next === undefined || next.startsWith("--")) {
+    return { error: `Missing value for flag "${token}"` };
+  }
+  const valueErr = applyOptionValue(opt, next, state);
+  return valueErr !== undefined ? { error: valueErr } : { nextIdx: idx + 2 };
+}
+
+function scanCommandTokens(
+  spec: CommandSpec,
+  args: readonly string[],
+  optionByFlag: ReadonlyMap<string, CommandOptionSpec>,
+  state: ParseState,
+): string | undefined {
+  let idx = 0;
+  while (idx < args.length) {
+    const step = scanSingleToken(spec, args, idx, optionByFlag, state);
+    if ("error" in step) {
+      return step.error;
+    }
+    idx = step.nextIdx;
+  }
+  return undefined;
+}
+
+export function parseCommandArgs(
+  spec: CommandSpec,
+  args: readonly string[],
+): ParseCommandArgsResult {
+  const optionByFlag = new Map<string, CommandOptionSpec>(
+    spec.options.map((opt) => [opt.flag, opt]),
+  );
+  const state: ParseState = {
+    strings: new Map(),
+    integers: new Map(),
+    csvs: new Map(),
+    booleans: new Set(),
+  };
+  const scanError = scanCommandTokens(spec, args, optionByFlag, state);
+  if (scanError !== undefined) {
+    return { ok: false, error: scanError };
+  }
+  for (const opt of spec.options) {
+    const reqErr = applyOptionDefaultsAndRequired(opt, state);
+    if (reqErr !== undefined) {
+      return { ok: false, error: reqErr };
+    }
+  }
+  return { ok: true, args: createParsedCommandArgs(state) };
 }
 
 export function formatUnknownError(error: unknown): string {
@@ -162,31 +366,25 @@ export function resolveCwd(io: CliIo): string {
   return io.cwd !== undefined ? io.cwd : process.cwd();
 }
 
-export function resolveStateRootFlag(
-  flags: ParsedFlags,
+export function resolveStateRoot(
+  args: ParsedCommandArgs,
   io: CliIo,
 ): string | undefined {
-  const fromFlag = flags.values.get("--state-root");
-  if (fromFlag !== undefined) {
-    return fromFlag;
-  }
-  return resolveEnv(io).LINEAR_MODE_STATE_DIR;
+  return args.getString("--state-root") ?? resolveEnv(io).LINEAR_MODE_STATE_DIR;
 }
 
-function defaultReadTextFile(filePath: string): string {
-  return readFileSync(filePath, "utf8");
-}
-
-export function readJsonArgFile(
-  filePath: string,
+export function resolveGitHubRemote(
   io: CliIo,
-):
+  options: GhRemoteAdapterOptions,
+): GitHubRemotePort {
+  return io.githubRemote ?? createGhRemoteAdapter(options, io.liveCommandRunner);
+}
+
+export function readJsonArgFile(filePath: string):
   | { readonly ok: true; readonly data: unknown }
   | { readonly ok: false; readonly error: string } {
-  const reader =
-    io.readTextFile !== undefined ? io.readTextFile : defaultReadTextFile;
   try {
-    const data: unknown = JSON.parse(reader(filePath));
+    const data: unknown = JSON.parse(readFileSync(filePath, "utf8"));
     return { ok: true, data };
   } catch (error) {
     return {
@@ -194,102 +392,4 @@ export function readJsonArgFile(
       error: `Failed to read JSON file "${filePath}": ${formatUnknownError(error)}`,
     };
   }
-}
-
-export function expectRecord(
-  value: unknown,
-  label: string,
-): Record<string, unknown> {
-  if (!isPlainRecord(value)) {
-    throw new Error(`${label} must be a JSON object`);
-  }
-  return value;
-}
-
-export function expectNonEmptyStringField(
-  record: Record<string, unknown>,
-  key: string,
-  label: string,
-): string {
-  const value = record[key];
-  if (!isNonEmptyString(value)) {
-    throw new Error(`${label}.${key} must be a non-empty string`);
-  }
-  return value;
-}
-
-export function optionalNonEmptyStringField(
-  record: Record<string, unknown>,
-  key: string,
-  label: string,
-): string | undefined {
-  const value = record[key];
-  if (value === undefined) {
-    return undefined;
-  }
-  if (!isNonEmptyString(value)) {
-    throw new Error(`${label}.${key} must be a non-empty string when provided`);
-  }
-  return value;
-}
-
-export function expectMappedEnum<T>(
-  record: Record<string, unknown>,
-  key: string,
-  map: ReadonlyMap<string, T>,
-  label: string,
-): T {
-  const raw = record[key];
-  const mapped = typeof raw === "string" ? map.get(raw) : undefined;
-  if (mapped === undefined) {
-    throw new Error(`Invalid ${label}.${key}: "${String(raw)}"`);
-  }
-  return mapped;
-}
-
-export function expectArrayField<T>(
-  record: Record<string, unknown>,
-  key: string,
-  parser: (item: unknown, label: string) => T,
-  label: string,
-): readonly T[] {
-  const raw = record[key];
-  if (!Array.isArray(raw)) {
-    throw new Error(`${label}.${key} must be an array`);
-  }
-  return raw.map((item, idx) => parser(item, `${label}.${key}[${idx}]`));
-}
-
-export function expectStringItem(item: unknown, label: string): string {
-  if (!isNonEmptyString(item)) {
-    throw new Error(`${label} must be a non-empty string`);
-  }
-  return item;
-}
-
-export function optionalBooleanField(
-  record: Record<string, unknown>,
-  key: string,
-  label: string,
-): boolean | undefined {
-  const value = record[key];
-  if (value === undefined) {
-    return undefined;
-  }
-  if (typeof value !== "boolean") {
-    throw new Error(`${label}.${key} must be a boolean when provided`);
-  }
-  return value;
-}
-
-export function expectPositiveIntField(
-  record: Record<string, unknown>,
-  key: string,
-  label: string,
-): number {
-  const value = record[key];
-  if (!isPositiveInteger(value)) {
-    throw new Error(`${label}.${key} must be a positive integer`);
-  }
-  return value;
 }

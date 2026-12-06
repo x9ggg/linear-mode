@@ -8,60 +8,69 @@ import {
 import {
   type CliIo,
   type CliResult,
+  type CommandSpec,
   formatUnknownError,
-  type ParsedFlags,
-  parseIntegerFlag,
-  resolveStateRootFlag,
-  TIER_LEVEL_MAP,
+  type ParsedCommandArgs,
+  resolveStateRoot,
 } from "./flags.ts";
 
-type CheckpointAction = "init" | "inspect" | "bump-epoch";
+const CHECKPOINT_ACTIONS = ["init", "inspect", "bump-epoch"] as const;
+type CheckpointAction = (typeof CHECKPOINT_ACTIONS)[number];
 
-const CHECKPOINT_ACTIONS: ReadonlyMap<string, CheckpointAction> = new Map([
-  ["init", "init"],
-  ["inspect", "inspect"],
-  ["bump-epoch", "bump-epoch"],
-]);
+const MODEL_TIER_LEVELS: readonly ModelTierLevel[] = ["primary", "secondary"];
 
-function parseCheckpointTierFlag(
-  flags: ParsedFlags,
-  fallback: ModelTierLevel,
-):
-  | { readonly ok: true; readonly tier: ModelTierLevel }
-  | { readonly ok: false; readonly error: string } {
-  const raw = flags.values.get("--tier");
-  if (raw === undefined) {
-    return { ok: true, tier: fallback };
-  }
-  const tier = TIER_LEVEL_MAP.get(raw);
-  if (tier !== undefined) {
-    return { ok: true, tier };
-  }
-  return {
-    ok: false,
-    error: `Invalid --tier "${raw}": expected "primary" or "secondary"`,
-  };
-}
-
-function parseOptionalExpectedEpoch(flags: ParsedFlags):
-  | { readonly ok: true; readonly expectedCurrentEpoch?: number }
-  | { readonly ok: false; readonly error: string } {
-  if (!flags.values.has("--expected-epoch")) {
-    return { ok: true };
-  }
-  const parsed = parseIntegerFlag(flags, "--expected-epoch", 1, 1);
-  if (!parsed.ok) {
-    return parsed;
-  }
-  return { ok: true, expectedCurrentEpoch: parsed.value };
-}
-
-function formatCheckpointOutput(cp: RunCheckpoint, asJson: boolean): string {
-  if (asJson) {
-    return JSON.stringify(cp, null, 2);
-  }
-  return `Checkpoint: run=${cp.runId} status=${cp.status} epoch=${cp.leaseEpoch} holder=${cp.coordinator.holderId} (${cp.coordinator.tier})`;
-}
+export const CHECKPOINT_COMMAND_SPEC: CommandSpec = {
+  name: "checkpoint",
+  summary:
+    "Initialize, inspect, or bump Lease Epoch on a persistent Run Checkpoint",
+  options: [
+    {
+      kind: "string",
+      flag: "--state-root",
+      placeholder: "<dir>",
+      description: "State root directory (or LINEAR_MODE_STATE_DIR)",
+    },
+    {
+      kind: "string",
+      flag: "--run-id",
+      placeholder: "<id>",
+      description: "Run identifier",
+      required: true,
+    },
+    {
+      kind: "enum",
+      flag: "--action",
+      values: CHECKPOINT_ACTIONS,
+      description: "Checkpoint lifecycle action",
+      required: true,
+    },
+    {
+      kind: "string",
+      flag: "--holder",
+      placeholder: "<id>",
+      description:
+        "Coordinator lease holder identifier (required for init and bump-epoch)",
+    },
+    {
+      kind: "enum",
+      flag: "--tier",
+      values: MODEL_TIER_LEVELS,
+      description: "Model tier for lease holder",
+    },
+    {
+      kind: "integer",
+      flag: "--expected-epoch",
+      placeholder: "<n>",
+      description: "Expected current Lease Epoch for CAS bump",
+      min: 1,
+    },
+    {
+      kind: "boolean",
+      flag: "--json",
+      description: "Output JSON instead of summary text",
+    },
+  ],
+};
 
 type CheckpointCommand =
   | { readonly action: "inspect" }
@@ -77,60 +86,38 @@ type CheckpointCommand =
       readonly expectedCurrentEpoch?: number;
     };
 
-function parseBumpEpochCommand(
-  holderId: string,
-  tier: ModelTierLevel,
-  flags: ParsedFlags,
-):
-  | { readonly ok: true; readonly command: CheckpointCommand }
-  | { readonly ok: false; readonly error: string } {
-  const epochRes = parseOptionalExpectedEpoch(flags);
-  if (!epochRes.ok) {
-    return epochRes;
-  }
-  return {
-    ok: true,
-    command: {
-      action: "bump-epoch",
-      holderId,
-      tier,
-      ...(epochRes.expectedCurrentEpoch !== undefined
-        ? { expectedCurrentEpoch: epochRes.expectedCurrentEpoch }
-        : {}),
-    },
-  };
-}
-
-function parseCheckpointCommand(
+function buildCheckpointCommand(
   action: CheckpointAction,
-  flags: ParsedFlags,
+  args: ParsedCommandArgs,
 ):
   | { readonly ok: true; readonly command: CheckpointCommand }
   | { readonly ok: false; readonly error: string } {
   if (action === "inspect") {
     return { ok: true, command: { action: "inspect" } };
   }
-  const holderId = flags.values.get("--holder");
-  if (!isNonEmptyString(holderId)) {
+  const holderId = args.getString("--holder");
+  if (holderId === undefined) {
     return {
       ok: false,
       error: `checkpoint --action ${action} requires --holder <id>`,
     };
   }
-  const tierRes = parseCheckpointTierFlag(
-    flags,
-    action === "init" ? "primary" : "secondary",
-  );
-  if (!tierRes.ok) {
-    return tierRes;
-  }
+  const tier =
+    args.getEnum("--tier", MODEL_TIER_LEVELS) ??
+    (action === "init" ? "primary" : "secondary");
   if (action === "init") {
-    return {
-      ok: true,
-      command: { action: "init", holderId, tier: tierRes.tier },
-    };
+    return { ok: true, command: { action: "init", holderId, tier } };
   }
-  return parseBumpEpochCommand(holderId, tierRes.tier, flags);
+  const expectedCurrentEpoch = args.getInteger("--expected-epoch");
+  return {
+    ok: true,
+    command: {
+      action: "bump-epoch",
+      holderId,
+      tier,
+      ...(expectedCurrentEpoch !== undefined ? { expectedCurrentEpoch } : {}),
+    },
+  };
 }
 
 function executeCheckpointCommand(
@@ -155,61 +142,43 @@ function executeCheckpointCommand(
   });
 }
 
-function requireCheckpointHeader(
-  flags: ParsedFlags,
-  io: CliIo,
-):
-  | {
-      readonly ok: true;
-      readonly stateRoot: string;
-      readonly runId: string;
-      readonly action: CheckpointAction;
-    }
-  | { readonly ok: false; readonly error: string } {
-  const stateRoot = resolveStateRootFlag(flags, io);
-  const runId = flags.values.get("--run-id");
-  const actionRaw = flags.values.get("--action");
-  const action =
-    actionRaw !== undefined ? CHECKPOINT_ACTIONS.get(actionRaw) : undefined;
-  if (
-    !isNonEmptyString(stateRoot) ||
-    !isNonEmptyString(runId) ||
-    action === undefined
-  ) {
-    return {
-      ok: false,
-      error:
-        "checkpoint requires --state-root <dir> (or LINEAR_MODE_STATE_DIR), --run-id <id>, and --action init|inspect|bump-epoch",
-    };
+function formatCheckpointOutput(cp: RunCheckpoint, asJson: boolean): string {
+  if (asJson) {
+    return JSON.stringify(cp, null, 2);
   }
-  return { ok: true, stateRoot, runId, action };
+  return `Checkpoint: run=${cp.runId} status=${cp.status} epoch=${cp.leaseEpoch} holder=${cp.coordinator.holderId} (${cp.coordinator.tier})`;
 }
 
-export function handleCheckpoint(flags: ParsedFlags, io: CliIo): CliResult {
-  const header = requireCheckpointHeader(flags, io);
-  if (!header.ok) {
-    io.stderr(`${header.error}\n`);
+export function handleCheckpoint(
+  args: ParsedCommandArgs,
+  io: CliIo,
+): CliResult {
+  const action = args.requireEnum("--action", CHECKPOINT_ACTIONS);
+  const stateRoot = resolveStateRoot(args, io);
+  if (!isNonEmptyString(stateRoot)) {
+    io.stderr(
+      "checkpoint requires --state-root <dir> (or LINEAR_MODE_STATE_DIR)\n",
+    );
     return { exitCode: 1, command: "checkpoint" };
   }
-  const commandRes = parseCheckpointCommand(header.action, flags);
+  const commandRes = buildCheckpointCommand(action, args);
   if (!commandRes.ok) {
     io.stderr(`${commandRes.error}\n`);
     return { exitCode: 1, command: "checkpoint" };
   }
+  const runId = args.requireString("--run-id");
   try {
-    const controlPlane = openRunControlPlane({
-      runId: header.runId,
-      stateRoot: header.stateRoot,
-    });
-    const checkpoint = executeCheckpointCommand(commandRes.command, controlPlane);
+    const controlPlane = openRunControlPlane({ runId, stateRoot });
+    const checkpoint = executeCheckpointCommand(
+      commandRes.command,
+      controlPlane,
+    );
     io.stdout(
-      `${formatCheckpointOutput(checkpoint, flags.booleans.has("--json"))}\n`,
+      `${formatCheckpointOutput(checkpoint, args.hasFlag("--json"))}\n`,
     );
     return { exitCode: 0, command: "checkpoint" };
   } catch (error) {
-    io.stderr(
-      `Checkpoint ${header.action} failed: ${formatUnknownError(error)}\n`,
-    );
+    io.stderr(`Checkpoint ${action} failed: ${formatUnknownError(error)}\n`);
     return { exitCode: 1, command: "checkpoint" };
   }
 }

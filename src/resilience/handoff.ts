@@ -5,7 +5,11 @@ import {
   gitStatusPorcelainZ,
   type LiveCommandRunner,
 } from "../adapters/live/runner.ts";
-import { isNonEmptyString, isPositiveInteger } from "../domain/guards.ts";
+import {
+  isNonEmptyString,
+  isPlainRecord,
+  isPositiveInteger,
+} from "../domain/guards.ts";
 import type { RoleName } from "../domain/types.ts";
 import type {
   AgentHandle,
@@ -26,6 +30,7 @@ import {
   type OrphanedWriterTarget,
   type WorktreeIsolationFallback,
   type WriterIsolationEvidence,
+  type WriterIsolationMethod,
   type WriterIsolationResult,
 } from "./isolation.ts";
 
@@ -179,6 +184,30 @@ export interface SynthesizeHardTakeoverInput {
   readonly runner?: LiveCommandRunner | undefined;
   readonly createdAt?: string | undefined;
 }
+
+export interface ParsedHardTakeoverHandoffInput {
+  readonly runId: string;
+  readonly role: RoleName;
+  readonly ticketId?: string | undefined;
+  readonly workspaceDir?: string | undefined;
+  readonly resumeWorkspaceDir?: string | undefined;
+  readonly baseRef?: string | undefined;
+  readonly fromTier?: ModelTierLevel | undefined;
+  readonly toTier?: ModelTierLevel | undefined;
+  readonly reason: string;
+  readonly progressSummary?: string | undefined;
+  readonly nextSteps?: readonly string[] | undefined;
+  readonly artifactPointers?: readonly HandoffArtifactPointer[] | undefined;
+  readonly writerIsolation: WriterIsolationEvidence;
+  readonly createdAt?: string | undefined;
+}
+
+export type ParsedHandoffSynthesisPayload =
+  | { readonly mode: "soft"; readonly input: CreateSoftHandoffInput }
+  | {
+      readonly mode: "hard_takeover";
+      readonly input: ParsedHardTakeoverHandoffInput;
+    };
 
 export interface SynthesizeCoordinatorTakeoverInput {
   readonly controlPlane: RunControlPlane;
@@ -1079,4 +1108,313 @@ export async function executeCoordinatorSoftHandoff(
     checkpoint,
     secondaryHandle,
   };
+}
+
+const ROLE_NAME_MAP: ReadonlyMap<string, RoleName> = new Map([
+  ["Coordinator", "Coordinator"],
+  ["Researcher", "Researcher"],
+  ["Implementer", "Implementer"],
+  ["Reviewer", "Reviewer"],
+  ["Verifier", "Verifier"],
+]);
+
+const ARTIFACT_KIND_MAP: ReadonlyMap<string, HandoffArtifactKind> = new Map([
+  ["checkpoint", "checkpoint"],
+  ["ledger", "ledger"],
+  ["worktree", "worktree"],
+  ["pr", "pr"],
+  ["research_note", "research_note"],
+  ["evidence", "evidence"],
+  ["intent_journal", "intent_journal"],
+]);
+
+const WRITER_ISOLATION_MAP: ReadonlyMap<string, WriterIsolationMethod> =
+  new Map([
+    ["patmat_dismiss", "patmat_dismiss"],
+    ["pane_close_fallback", "pane_close_fallback"],
+    ["worktree_isolation_fallback", "worktree_isolation_fallback"],
+  ]);
+
+const TIER_LEVEL_MAP: ReadonlyMap<string, ModelTierLevel> = new Map([
+  ["primary", "primary"],
+  ["secondary", "secondary"],
+]);
+
+function readPlainRecord(
+  value: unknown,
+  label: string,
+): Record<string, unknown> {
+  if (!isPlainRecord(value)) {
+    throw new HandoffValidationError(`${label} must be a JSON object`);
+  }
+  return value;
+}
+
+function readNonEmptyField(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+): string {
+  const value = record[key];
+  if (!isNonEmptyString(value)) {
+    throw new HandoffValidationError(`${label}.${key} must be a non-empty string`);
+  }
+  return value;
+}
+
+function readOptionalString(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+): string | undefined {
+  const value = record[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isNonEmptyString(value)) {
+    throw new HandoffValidationError(
+      `${label}.${key} must be a non-empty string when provided`,
+    );
+  }
+  return value;
+}
+
+function readEnumField<T>(
+  record: Record<string, unknown>,
+  key: string,
+  map: ReadonlyMap<string, T>,
+  label: string,
+): T {
+  const raw = record[key];
+  const mapped = typeof raw === "string" ? map.get(raw) : undefined;
+  if (mapped === undefined) {
+    throw new HandoffValidationError(`Invalid ${label}.${key}: "${String(raw)}"`);
+  }
+  return mapped;
+}
+
+function readOptionalEnumField<T>(
+  record: Record<string, unknown>,
+  key: string,
+  map: ReadonlyMap<string, T>,
+  label: string,
+): T | undefined {
+  if (record[key] === undefined) {
+    return undefined;
+  }
+  return readEnumField(record, key, map, label);
+}
+
+function readOptionalBoolean(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+): boolean | undefined {
+  const value = record[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "boolean") {
+    throw new HandoffValidationError(
+      `${label}.${key} must be a boolean when provided`,
+    );
+  }
+  return value;
+}
+
+function readPositiveIntField(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+): number {
+  const value = record[key];
+  if (!isPositiveInteger(value)) {
+    throw new HandoffValidationError(
+      `${label}.${key} must be a positive integer`,
+    );
+  }
+  return value;
+}
+
+function readArrayField<T>(
+  record: Record<string, unknown>,
+  key: string,
+  parser: (item: unknown, label: string) => T,
+  label: string,
+): readonly T[] {
+  const raw = record[key];
+  if (!Array.isArray(raw)) {
+    throw new HandoffValidationError(`${label}.${key} must be an array`);
+  }
+  return raw.map((item, idx) => parser(item, `${label}.${key}[${idx}]`));
+}
+
+function readNonEmptyStringItem(item: unknown, label: string): string {
+  if (!isNonEmptyString(item)) {
+    throw new HandoffValidationError(`${label} must be a non-empty string`);
+  }
+  return item;
+}
+
+function parseArtifactPointerItem(
+  item: unknown,
+  label: string,
+): HandoffArtifactPointer {
+  const rec = readPlainRecord(item, label);
+  return {
+    kind: readEnumField(rec, "kind", ARTIFACT_KIND_MAP, label),
+    label: readNonEmptyField(rec, "label", label),
+    ref: readNonEmptyField(rec, "ref", label),
+  };
+}
+
+function parseWorkspaceResumeTarget(
+  rec: Record<string, unknown>,
+): HandoffResumeTarget {
+  const branch = readOptionalString(rec, "branch", "resumeTarget");
+  const headSha =
+    rec.headSha === null
+      ? null
+      : readOptionalString(rec, "headSha", "resumeTarget");
+  const hasUncommittedChanges = readOptionalBoolean(
+    rec,
+    "hasUncommittedChanges",
+    "resumeTarget",
+  );
+  return {
+    kind: "workspace",
+    workspaceRef: readNonEmptyField(rec, "workspaceRef", "resumeTarget"),
+    ...(branch !== undefined ? { branch } : {}),
+    ...(headSha !== undefined ? { headSha } : {}),
+    ...(hasUncommittedChanges !== undefined ? { hasUncommittedChanges } : {}),
+  };
+}
+
+function parseResumeTargetField(raw: unknown): HandoffResumeTarget {
+  const rec = readPlainRecord(raw, "resumeTarget");
+  if (rec.kind === "checkpoint") {
+    return {
+      kind: "checkpoint",
+      checkpointRef: readNonEmptyField(rec, "checkpointRef", "resumeTarget"),
+      leaseEpoch: readPositiveIntField(rec, "leaseEpoch", "resumeTarget"),
+    };
+  }
+  if (rec.kind === "workspace") {
+    return parseWorkspaceResumeTarget(rec);
+  }
+  throw new HandoffValidationError(
+    `Invalid resumeTarget.kind: "${String(rec.kind)}"`,
+  );
+}
+
+function parseWriterIsolationField(raw: unknown): WriterIsolationEvidence {
+  const rec = readPlainRecord(raw, "writerIsolation");
+  const workspaceDir = readOptionalString(rec, "workspaceDir", "writerIsolation");
+  const isolatedWorkspaceDir = readOptionalString(
+    rec,
+    "isolatedWorkspaceDir",
+    "writerIsolation",
+  );
+  return {
+    method: readEnumField(rec, "method", WRITER_ISOLATION_MAP, "writerIsolation"),
+    targetRef: readNonEmptyField(rec, "targetRef", "writerIsolation"),
+    isolatedAt: readNonEmptyField(rec, "isolatedAt", "writerIsolation"),
+    ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+    ...(isolatedWorkspaceDir !== undefined ? { isolatedWorkspaceDir } : {}),
+  };
+}
+
+function parseSoftHandoffPayload(
+  rec: Record<string, unknown>,
+): CreateSoftHandoffInput {
+  const ticketId = readOptionalString(rec, "ticketId", "handoff");
+  const createdAt = readOptionalString(rec, "createdAt", "handoff");
+  return {
+    runId: readNonEmptyField(rec, "runId", "handoff"),
+    role: readEnumField(rec, "role", ROLE_NAME_MAP, "handoff"),
+    ...(ticketId !== undefined ? { ticketId } : {}),
+    fromTier: readEnumField(rec, "fromTier", TIER_LEVEL_MAP, "handoff"),
+    toTier: readEnumField(rec, "toTier", TIER_LEVEL_MAP, "handoff"),
+    reason: readNonEmptyField(rec, "reason", "handoff"),
+    progressSummary: readNonEmptyField(rec, "progressSummary", "handoff"),
+    nextSteps: readArrayField(rec, "nextSteps", readNonEmptyStringItem, "handoff"),
+    artifactPointers: readArrayField(
+      rec,
+      "artifactPointers",
+      parseArtifactPointerItem,
+      "handoff",
+    ),
+    resumeTarget: parseResumeTargetField(rec.resumeTarget),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  };
+}
+
+function parseHardTakeoverOptionalStrings(rec: Record<string, unknown>): {
+  readonly ticketId?: string | undefined;
+  readonly workspaceDir?: string | undefined;
+  readonly resumeWorkspaceDir?: string | undefined;
+  readonly baseRef?: string | undefined;
+  readonly progressSummary?: string | undefined;
+  readonly createdAt?: string | undefined;
+} {
+  return {
+    ticketId: readOptionalString(rec, "ticketId", "handoff"),
+    workspaceDir: readOptionalString(rec, "workspaceDir", "handoff"),
+    resumeWorkspaceDir: readOptionalString(
+      rec,
+      "resumeWorkspaceDir",
+      "handoff",
+    ),
+    baseRef: readOptionalString(rec, "baseRef", "handoff"),
+    progressSummary: readOptionalString(rec, "progressSummary", "handoff"),
+    createdAt: readOptionalString(rec, "createdAt", "handoff"),
+  };
+}
+
+function parseHardTakeoverPayload(
+  rec: Record<string, unknown>,
+): ParsedHardTakeoverHandoffInput {
+  const optStrings = parseHardTakeoverOptionalStrings(rec);
+  const fromTier = readOptionalEnumField(rec, "fromTier", TIER_LEVEL_MAP, "handoff");
+  const toTier = readOptionalEnumField(rec, "toTier", TIER_LEVEL_MAP, "handoff");
+  const nextSteps =
+    rec.nextSteps !== undefined
+      ? readArrayField(rec, "nextSteps", readNonEmptyStringItem, "handoff")
+      : undefined;
+  const artifactPointers =
+    rec.artifactPointers !== undefined
+      ? readArrayField(
+          rec,
+          "artifactPointers",
+          parseArtifactPointerItem,
+          "handoff",
+        )
+      : undefined;
+  return {
+    ...optStrings,
+    runId: readNonEmptyField(rec, "runId", "handoff"),
+    role: readEnumField(rec, "role", ROLE_NAME_MAP, "handoff"),
+    fromTier,
+    toTier,
+    reason: readNonEmptyField(rec, "reason", "handoff"),
+    nextSteps,
+    artifactPointers,
+    writerIsolation: parseWriterIsolationField(rec.writerIsolation),
+  };
+}
+
+export function parseHandoffSynthesisPayload(
+  raw: unknown,
+): ParsedHandoffSynthesisPayload {
+  const rec = readPlainRecord(raw, "handoff");
+  const mode = rec.mode !== undefined ? rec.mode : "hard_takeover";
+  if (mode === "soft") {
+    return { mode: "soft", input: parseSoftHandoffPayload(rec) };
+  }
+  if (mode === "hard_takeover") {
+    return { mode: "hard_takeover", input: parseHardTakeoverPayload(rec) };
+  }
+  throw new HandoffValidationError(
+    `Invalid handoff.mode "${String(mode)}": expected "soft" or "hard_takeover"`,
+  );
 }

@@ -36,7 +36,7 @@ import {
   loadRetroContext,
 } from "../src/retro/retro.ts";
 import { runCli, type CliIo } from "../src/cli.ts";
-import { createFakeCliProbe, createTempGitRepo } from "./helpers/fakes.ts";
+import { createTempGitRepo } from "./helpers/fakes.ts";
 import {
   buildDefaultConfigFromClis,
   DEFAULT_RED_LINE_POLICY,
@@ -104,6 +104,54 @@ function makeLocalPreflightCliRunner(mode: "ready" | "fail"): LiveCommandRunner 
       return ok("dismissed");
     }
     return ok("");
+  };
+}
+
+function makeSetupCliProbeRunner(
+  installed: Readonly<
+    Record<string, { readonly path: string; readonly version?: string }>
+  >,
+): LiveCommandRunner {
+  return (cmd, args) => {
+    if (cmd === "which" && args[0] !== undefined) {
+      const entry = installed[args[0]];
+      if (entry !== undefined) {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: `${entry.path}\n`,
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: "not found",
+        timedOut: false,
+      };
+    }
+    for (const entry of Object.values(installed)) {
+      if (cmd === entry.path && args[0] === "--version") {
+        return entry.version !== undefined
+          ? {
+              ok: true,
+              exitCode: 0,
+              stdout: `${entry.version}\n`,
+              stderr: "",
+              timedOut: false,
+            }
+          : { ok: false, exitCode: 1, stdout: "", stderr: "", timedOut: false };
+      }
+    }
+    return {
+      ok: false,
+      exitCode: 1,
+      stdout: "",
+      stderr: `unexpected ${cmd}`,
+      timedOut: false,
+    };
   };
 }
 
@@ -1628,7 +1676,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
     assert.ok(badFlagCap.getStderr().includes("Missing value for flag"));
   });
 
-  it("executes setup subcommand with injectable CliProbe, override JSON, and failure paths", async () => {
+  it("executes setup subcommand with injectable liveCommandRunner, override JSON, and failure paths", async () => {
     const tempDir = createTempDir("linear-cli-setup-");
     try {
       const globalPath = join(tempDir, "global.json");
@@ -1642,11 +1690,11 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         "utf8",
       );
 
-      const probe = createFakeCliProbe({
+      const probeRunner = makeSetupCliProbeRunner({
         codex: { path: "/usr/bin/codex", version: "0.1.0" },
         claude: { path: "/usr/bin/claude", version: "1.0.0" },
       });
-      const cap = createCapturedIo({ cliProbe: probe });
+      const cap = createCapturedIo({ liveCommandRunner: probeRunner });
       const res = await runCli(
         [
           "setup",
@@ -1669,19 +1717,21 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       assert.equal(parsed.detectedClis.length, 2);
 
       // Text mode without override
-      const textCap = createCapturedIo({ cliProbe: probe });
+      const textCap = createCapturedIo({ liveCommandRunner: probeRunner });
       const textRes = await runCli(["setup"], textCap.io);
       assert.equal(textRes.exitCode, 0);
       assert.ok(textCap.getStdout().includes("Detected CLIs: claude, codex"));
 
       // No CLIs detected -> exit 1
-      const noCliCap = createCapturedIo({ cliProbe: createFakeCliProbe({}) });
+      const noCliCap = createCapturedIo({
+        liveCommandRunner: makeSetupCliProbeRunner({}),
+      });
       const noCliRes = await runCli(["setup"], noCliCap.io);
       assert.equal(noCliRes.exitCode, 1);
       assert.ok(noCliCap.getStderr().includes("no_agent_cli_detected"));
 
       // Bad override file -> exit 1
-      const badOverrideCap = createCapturedIo({ cliProbe: probe });
+      const badOverrideCap = createCapturedIo({ liveCommandRunner: probeRunner });
       const badOverrideRes = await runCli(
         ["setup", "--override", join(tempDir, "missing.json")],
         badOverrideCap.io,
@@ -1758,7 +1808,10 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         const badPreCap = createCapturedIo();
         const badPreRes = await runCli(badArgs, badPreCap.io);
         assert.equal(badPreRes.exitCode, 1);
-        assert.ok(badPreCap.getStderr().includes("Missing required flags"));
+        assert.match(
+          badPreCap.getStderr(),
+          /Missing required flag --(?:repo-id|config|worktree-parent)/,
+        );
       }
 
       // Seed digest & run audit-digest and retro commands
@@ -1879,7 +1932,10 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         const cap = createCapturedIo();
         const res = await runCli(badSyncArgs, cap.io);
         assert.equal(res.exitCode, 1);
-        assert.ok(cap.getStderr().includes("Missing required flags"));
+        assert.match(
+          cap.getStderr(),
+          /Missing required flag --(?:config|repo-root|hosts)/,
+        );
       }
 
       const badHostCap = createCapturedIo();
@@ -2014,15 +2070,18 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       );
 
       // merge-gate missing flags, bad JSON, malformed input schema, and missing checkpoint
-      for (const badMgArgs of [
-        ["merge-gate"],
+      const missingMgInputCap = createCapturedIo({ env: {} });
+      const missingMgInputRes = await runCli(["merge-gate"], missingMgInputCap.io);
+      assert.equal(missingMgInputRes.exitCode, 1);
+      assert.ok(missingMgInputCap.getStderr().includes("Missing required flag --input"));
+
+      const missingMgRootCap = createCapturedIo({ env: {} });
+      const missingMgRootRes = await runCli(
         ["merge-gate", "--input", mgInputPath],
-      ]) {
-        const cap = createCapturedIo();
-        const res = await runCli(badMgArgs, cap.io);
-        assert.equal(res.exitCode, 1);
-        assert.ok(cap.getStderr().includes("merge-gate requires"));
-      }
+        missingMgRootCap.io,
+      );
+      assert.equal(missingMgRootRes.exitCode, 1);
+      assert.ok(missingMgRootCap.getStderr().includes("merge-gate requires --state-root"));
 
       const missingFileCap = createCapturedIo();
       const missingFileRes = await runCli(
@@ -2085,19 +2144,23 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       assert.equal(noTrustedRes.exitCode, 1);
       assert.ok(noTrustedCap.getStderr().includes("--trusted-parent"));
 
-      // Non-Error throw inside JSON file reading is safely formatted without casting
-      const nonErrorCap = createCapturedIo({
-        cliProbe: createFakeCliProbe({ codex: { path: "/usr/bin/codex" } }),
-        readTextFile: () => {
-          throw "storage offline";
-        },
+      // Unreadable/directory --override path is formatted cleanly via real filesystem error
+      const overrideDir = join(tempDir, "override-dir");
+      mkdirSync(overrideDir, { recursive: true });
+      const unreadableOverrideCap = createCapturedIo({
+        liveCommandRunner: makeSetupCliProbeRunner({
+          codex: { path: "/usr/bin/codex" },
+        }),
       });
-      const nonErrorRes = await runCli(
-        ["setup", "--override", "/fake-override.json"],
-        nonErrorCap.io,
+      const unreadableOverrideRes = await runCli(
+        ["setup", "--override", overrideDir],
+        unreadableOverrideCap.io,
       );
-      assert.equal(nonErrorRes.exitCode, 1);
-      assert.ok(nonErrorCap.getStderr().includes("storage offline"));
+      assert.equal(unreadableOverrideRes.exitCode, 1);
+      assert.ok(
+        unreadableOverrideCap.getStderr().includes("Failed to read JSON file"),
+      );
+      assert.ok(unreadableOverrideCap.getStderr().includes("EISDIR"));
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -2277,15 +2340,15 @@ describe("CLI dispatcher (src/cli.ts)", () => {
 
       // Missing/invalid checkpoint flags emit exact boundary validation errors
       const badCheckpointCases: readonly [readonly string[], string][] = [
-        [["checkpoint"], "checkpoint requires"],
-        [["checkpoint", "--state-root", stateRoot], "checkpoint requires"],
+        [["checkpoint"], "Missing required flag --run-id"],
+        [["checkpoint", "--state-root", stateRoot], "Missing required flag --run-id"],
         [
           ["checkpoint", "--state-root", stateRoot, "--run-id", "run-ckpt-1"],
-          "checkpoint requires",
+          "Missing required flag --action",
         ],
         [
           ["checkpoint", "--run-id", "run-ckpt-1", "--action", "inspect"],
-          "checkpoint requires",
+          "checkpoint requires --state-root",
         ],
         [
           [
@@ -2297,7 +2360,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
             "--action",
             "delete",
           ],
-          "checkpoint requires",
+          "Invalid --action",
         ],
         [
           [
@@ -2309,7 +2372,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
             "--action",
             "init",
           ],
-          "requires --holder",
+          "checkpoint --action init requires --holder",
         ],
         [
           [
@@ -2321,7 +2384,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
             "--action",
             "bump-epoch",
           ],
-          "requires --holder",
+          "checkpoint --action bump-epoch requires --holder",
         ],
         [
           [
@@ -2341,7 +2404,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
         ],
       ];
       for (const [badArgs, expectedErr] of badCheckpointCases) {
-        const cap = createCapturedIo();
+        const cap = createCapturedIo({ env: {} });
         const res = await runCli(badArgs, cap.io);
         assert.equal(res.exitCode, 1, `Expected exit 1 for ${badArgs.join(" ")}`);
         assert.ok(
@@ -2450,7 +2513,7 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       // health error paths: missing --input, missing file, invalid observation payload
       const noInputCap = createCapturedIo();
       assert.equal((await runCli(["health"], noInputCap.io)).exitCode, 1);
-      assert.ok(noInputCap.getStderr().includes("health requires --input"));
+      assert.ok(noInputCap.getStderr().includes("Missing required flag --input"));
 
       const missingHealthCap = createCapturedIo();
       assert.equal(
@@ -3508,7 +3571,9 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       const badOverridePath = join(tempDir, "bad-override.json");
       writeFileSync(badOverridePath, JSON.stringify({ roles: "not-an-object" }), "utf8");
       const setupFailCap = createCapturedIo({
-        cliProbe: createFakeCliProbe({ codex: { path: "/usr/bin/codex" } }),
+        liveCommandRunner: makeSetupCliProbeRunner({
+          codex: { path: "/usr/bin/codex" },
+        }),
       });
       const setupFailRes = await runCli(["setup", "--override", badOverridePath], setupFailCap.io);
       assert.equal(setupFailRes.exitCode, 1);
@@ -3549,9 +3614,11 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
         noTransportCap.io,
       );
       assert.equal(noTransportRes.exitCode, 1);
-      assert.ok(noTransportCap.getStderr().includes("CLI probe transport"));
+      assert.ok(
+        noTransportCap.getStderr().includes("Missing required flag --trusted-parent"),
+      );
 
-      // Setup without custom cliProbe exercises default createLocalCliProbe() deterministically via isolated PATH
+      // Setup without custom liveCommandRunner exercises default createLocalCliProbe() deterministically via isolated PATH
       const whichPath = execFileSync("which", ["which"], { encoding: "utf8" }).trim();
       const whichOnlyBin = join(tempDir, "which-only-bin");
       mkdirSync(whichOnlyBin, { recursive: true });
@@ -3690,7 +3757,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       }
 
       // retro without --state-root and without io.env fails cleanly
-      const retroNoRootCap = createCapturedIo();
+      const retroNoRootCap = createCapturedIo({ env: {} });
       const retroNoRootRes = await runCli(["retro", "--spec-id", "spec-env"], retroNoRootCap.io);
       assert.equal(retroNoRootRes.exitCode, 1);
       assert.ok(retroNoRootCap.getStderr().includes("invalid_query"));

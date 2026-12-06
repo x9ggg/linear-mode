@@ -19,7 +19,7 @@ import {
 } from "../scripts/smoke-herdr-patmat.ts";
 import {
   type BranchProtectionQueryResult,
-  type MergeGateRemotePort,
+  type GitHubRemotePort,
 } from "../src/adapters/github.ts";
 import {
   createGhRemoteAdapter,
@@ -58,9 +58,16 @@ import {
 } from "../src/preflight/probe.ts";
 import { openRunControlPlane } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
-import { createInMemoryTransport } from "../src/transport/index.ts";
 import {
-  createFakeCliProbe,
+  HandoffValidationError,
+  parseHandoffSynthesisPayload,
+} from "../src/resilience/handoff.ts";
+import { parseRetroRemoteEvidenceEntries } from "../src/retro/retro.ts";
+import {
+  createHerdrPatmatTransport,
+  createInMemoryTransport,
+} from "../src/transport/index.ts";
+import {
   createFakeGh,
   createTempGitRepo,
 } from "./helpers/fakes.ts";
@@ -1382,7 +1389,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
     }
   });
 
-  it("wires live gh branch-protection and Herdr+patmat adapters as defaults in preflight when io.preflightDeps is omitted", async () => {
+  it("wires live gh branch-protection and Herdr+patmat adapters as defaults in preflight when io.transport/io.githubRemote are omitted", async () => {
     const tempDir = createTempDir("linear-cli-preflight-live-");
     const gitRepo = createTempGitRepo({ defaultBranch: "main" });
     try {
@@ -1893,21 +1900,21 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         "utf8",
       );
 
-      // 1. Default evaluation-only mode does NOT invoke mergeGateRemote
+      // 1. Default evaluation-only mode does NOT invoke githubRemote
       let remoteTouched = false;
-      const evalCap = createCapturedIo({
-        mergeGateRemote: {
-          getPullRequest: () => {
-            remoteTouched = true;
-            return undefined;
-          },
-          mergePullRequest: () => {
-            remoteTouched = true;
-            return { ok: false, error: "should not run" };
-          },
-          getMergeStatus: () => undefined,
+      const evalGh = createFakeGh();
+      const evalRemote: GitHubRemotePort = {
+        ...evalGh.remote,
+        getPullRequest: (prNumber) => {
+          remoteTouched = true;
+          return evalGh.remote.getPullRequest(prNumber);
         },
-      });
+        mergePullRequest: (command) => {
+          remoteTouched = true;
+          return evalGh.remote.mergePullRequest(command);
+        },
+      };
+      const evalCap = createCapturedIo({ githubRemote: evalRemote });
       const evalRes = await runCli(
         ["merge-gate", "--input", payloadPath, "--state-root", stateRoot],
         evalCap.io,
@@ -2121,7 +2128,28 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         JSON.stringify(buildValidMergeGatePayload("run-mg-queued", 43)),
         "utf8",
       );
-      const queuedRemote: MergeGateRemotePort = {
+      const queuedGh = createFakeGh();
+      queuedGh.createPr({
+        title: "PR 43",
+        body: "body",
+        headBranch: "feat/t-1",
+        headSha: SHA_HEAD,
+        baseBranch: "main",
+        baseSha: SHA_BASE,
+      });
+      const queuedRemote = queuedGh.asRemote({
+        onMerge: () => ({ ok: true, state: "QUEUED" }),
+        statusSequence: [
+          {
+            prNumber: 1,
+            state: "QUEUED",
+            baseBranch: "main",
+            headSha: SHA_HEAD,
+          },
+        ],
+      });
+      const queuedRemoteMapped: GitHubRemotePort = {
+        ...queuedRemote,
         getPullRequest: () => ({
           prNumber: 43,
           headBranch: "feat/t-1",
@@ -2132,7 +2160,6 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           mergeable: true,
           checks: [{ name: "ci/test", conclusion: "success", trustedSource: true }],
         }),
-        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
         getMergeStatus: () => ({
           prNumber: 43,
           state: "QUEUED",
@@ -2142,7 +2169,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       };
       const queuedSleeps: number[] = [];
       const queuedCap = createCapturedIo({
-        mergeGateRemote: queuedRemote,
+        githubRemote: queuedRemoteMapped,
         sleep: async (ms) => {
           queuedSleeps.push(ms);
         },
@@ -2168,20 +2195,19 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
 
       // 3b. Invalid numeric flags (--max-polls / --poll-interval-ms) fail at CLI boundary before executing merge
       let mergeCalledOnBadFlag = false;
-      const badFlagRemote: MergeGateRemotePort = {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => {
+      const badFlagGh = createFakeGh();
+      const badFlagRemote = badFlagGh.asRemote({
+        onMerge: () => {
           mergeCalledOnBadFlag = true;
           return { ok: false, error: "must not run" };
         },
-        getMergeStatus: () => undefined,
-      };
+      });
       for (const badArgs of [
         ["--max-polls", "abc"],
         ["--max-polls", "0"],
         ["--poll-interval-ms", "-1"],
       ]) {
-        const badFlagCap = createCapturedIo({ mergeGateRemote: badFlagRemote });
+        const badFlagCap = createCapturedIo({ githubRemote: badFlagRemote });
         const badFlagRes = await runCli(
           [
             "merge-gate",
@@ -2200,12 +2226,8 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.equal(mergeCalledOnBadFlag, false);
 
       // 4. --execute on existing pending intent reconciles pr_not_found -> exitCode 1
-      const missingRemote: MergeGateRemotePort = {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "unused" }),
-        getMergeStatus: () => undefined,
-      };
-      const pendingRejCap = createCapturedIo({ mergeGateRemote: missingRemote });
+      const missingRemote = createFakeGh().remote;
+      const pendingRejCap = createCapturedIo({ githubRemote: missingRemote });
       const pendingRejRes = await runCli(
         [
           "merge-gate",
@@ -2236,7 +2258,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         JSON.stringify(buildValidMergeGatePayload("run-mg-missing", 44)),
         "utf8",
       );
-      const rejCap = createCapturedIo({ mergeGateRemote: missingRemote });
+      const rejCap = createCapturedIo({ githubRemote: missingRemote });
       const rejRes = await runCli(
         [
           "merge-gate",
@@ -2250,6 +2272,55 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       );
       assert.equal(rejRes.exitCode, 1);
       assert.ok(rejCap.getStdout().includes("Merge Gate EXECUTE rejected (pr_not_found):"));
+
+      // 6. --execute with active circuitBreakers rejects before landing
+      seedPassingRunLedger({
+        stateRoot,
+        runId: "run-mg-exec-breaker",
+        headSha: SHA_HEAD,
+      });
+      const breakerGh = createFakeGh();
+      const breakerPr = breakerGh.createPr({
+        title: "PR breaker",
+        body: "body",
+        headBranch: "feat/t-1",
+        headSha: SHA_HEAD,
+        baseBranch: "main",
+        baseSha: SHA_BASE,
+      });
+      breakerGh.setCheckRuns(breakerPr.number, [
+        { name: "ci/test", conclusion: "success", trustedSource: true },
+      ]);
+      const breakerExecPath = join(tempDir, "mg-exec-breaker.json");
+      writeFileSync(
+        breakerExecPath,
+        JSON.stringify({
+          ...buildValidMergeGatePayload("run-mg-exec-breaker", breakerPr.number),
+          circuitBreakers: [{ active: true, scope: "run", reason: "halted" }],
+        }),
+        "utf8",
+      );
+      const breakerExecCap = createCapturedIo({ githubRemote: breakerGh.remote });
+      const breakerExecRes = await runCli(
+        [
+          "merge-gate",
+          "--input",
+          breakerExecPath,
+          "--state-root",
+          stateRoot,
+          "--execute",
+          "--json",
+        ],
+        breakerExecCap.io,
+      );
+      assert.equal(breakerExecRes.exitCode, 1);
+      assert.equal(
+        getStringField(
+          getRecordField(parseJsonRecord(breakerExecCap.getStdout()), "landing"),
+          "code",
+        ),
+        "circuit_breaker_active",
+      );
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -2926,20 +2997,26 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
     try {
       // Help text documents the new flags
       const helpText = formatCliHelp();
-      assert.ok(helpText.includes("--hosts <csv> --repo-root <dir>"));
+      assert.ok(helpText.includes("--hosts <csv>"));
+      assert.ok(helpText.includes("--repo-root <dir>"));
       assert.ok(helpText.includes("--trusted-check-sources <csv>"));
       assert.ok(helpText.includes("--remote-pr-evidence <json>"));
       assert.ok(helpText.includes("--fetch-remote-pr"));
 
-      // 1. setup --hosts + --repo-root forwards targetHosts & repoRoot into runSetupLinearMode
+      // 1. setup --hosts + --repo-root forwards targetHosts & repoRoot into runSetupLinearMode via liveCommandRunner
       const repoRoot = join(tempDir, "host-sync-repo");
       mkdirSync(repoRoot, { recursive: true });
-      const fakeProbe = createFakeCliProbe({
-        codex: { path: "/usr/bin/codex", version: "1.0.0" },
-        claude: { path: "/usr/bin/claude", version: "1.0.0" },
-      });
+      const probeRunner: LiveCommandRunner = (cmd, args) => {
+        if (cmd === "which" && (args[0] === "codex" || args[0] === "claude")) {
+          return okCmd(`/usr/bin/${args[0]}\n`);
+        }
+        if ((cmd === "/usr/bin/codex" || cmd === "/usr/bin/claude") && args[0] === "--version") {
+          return okCmd("1.0.0\n");
+        }
+        return failCmd("not found");
+      };
 
-      const setupJsonCap = createCapturedIo({ cliProbe: fakeProbe });
+      const setupJsonCap = createCapturedIo({ liveCommandRunner: probeRunner });
       const setupJsonRes = await runCli(
         [
           "setup",
@@ -2963,7 +3040,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.ok(getRecordArrayField(hostSync, "files").length >= 2);
 
       // Text output on idempotent second run shows Host sync summary with changed: false
-      const setupTextCap = createCapturedIo({ cliProbe: fakeProbe });
+      const setupTextCap = createCapturedIo({ liveCommandRunner: probeRunner });
       const setupTextRes = await runCli(
         ["setup", "--hosts", "claude-code,cursor", "--repo-root", repoRoot],
         setupTextCap.io,
@@ -2978,7 +3055,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         ["setup", "--repo-root", repoRoot],
         ["setup", "--hosts", " , ", "--repo-root", repoRoot],
       ]) {
-        const badCap = createCapturedIo({ cliProbe: fakeProbe });
+        const badCap = createCapturedIo({ liveCommandRunner: probeRunner });
         const badRes = await runCli(badSetupArgs, badCap.io);
         assert.equal(badRes.exitCode, 1);
         assert.ok(badCap.getStderr().includes("--hosts"));
@@ -3153,11 +3230,11 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         ),
       );
 
-      // 2c. --fetch-remote-pr via injected mergeGateRemote (Markdown mode) and gh failure path
+      // 2c. --fetch-remote-pr via injected githubRemote (Markdown mode) and gh failure path
+      const retroFakeGh = createFakeGh();
       const retroMdCap = createCapturedIo({
-        mergeGateRemote: {
-          getPullRequest: () => undefined,
-          mergePullRequest: () => ({ ok: false, error: "unused" }),
+        githubRemote: {
+          ...retroFakeGh.remote,
           getMergeStatus: (num) => ({
             prNumber: num,
             state: "OPEN",
@@ -3618,7 +3695,7 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
         emptyResumeCap.io,
       );
       assert.equal(emptyResumeRes.exitCode, 1);
-      assert.match(emptyResumeCap.getStderr(), /--resume-workspace-dir must be a non-empty string/);
+      assert.match(emptyResumeCap.getStderr(), /Invalid --resume-workspace-dir/);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -4302,5 +4379,507 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       headSha: SHA_HEAD,
       dequeueReason: "Merge Queue entry state: UNMERGEABLE",
     });
+  });
+});
+
+describe("Slim CliIo external seams, declarative help parity, and relocated domain payload parsers", () => {
+  it("routes preflight through injected io.transport and io.githubRemote and forwards runner via createHerdrPatmatTransport", async () => {
+    const tempDir = createTempDir("linear-cli-slim-seams-");
+    const gitRepo = createTempGitRepo({ defaultBranch: "main" });
+    try {
+      const worktreeParent = join(tempDir, "worktrees");
+      const skillsDir = join(tempDir, "skills");
+      mkdirSync(worktreeParent, { recursive: true });
+      for (const skill of DEFAULT_REQUIRED_SKILLS) {
+        writeSkillStub(skillsDir, skill, "1.0.0");
+      }
+
+      const configPath = join(tempDir, "config.json");
+      saveConfigIdempotent(
+        configPath,
+        buildDefaultConfigFromClis([
+          {
+            cli: "codex",
+            path: "/usr/bin/codex",
+            vendor: "openai",
+            defaultModel: "gpt-5.4",
+          },
+        ]),
+      );
+
+      let pingSeen = false;
+      const inMemory = createInMemoryTransport({
+        agentHandler: (ctx) => {
+          pingSeen = true;
+          const match = /PONG:[^\s.]+/.exec(ctx.body);
+          ctx.setState("working");
+          if (match !== null) {
+            ctx.setReply(match[0]);
+          }
+          ctx.setState("done");
+        },
+      });
+
+      const fakeGh = createFakeGh({ allowSquashMerge: true });
+      fakeGh.setBranchProtection("main", {
+        requiredApprovals: 0,
+        allowSquashMerge: true,
+        requireMergeQueue: false,
+        requiredChecks: [],
+      });
+
+      const realGitRunner = createSpawnLiveRunner();
+      const spawnedBinaries: string[] = [];
+      const gitOnlyRunner: LiveCommandRunner = (cmd, args, opts) => {
+        spawnedBinaries.push(cmd);
+        if (cmd === "git") {
+          return realGitRunner(cmd, args, opts);
+        }
+        return failCmd(`Unexpected non-git binary ${cmd}`);
+      };
+
+      const cap = createCapturedIo({
+        cwd: tempDir,
+        env: { GH_TOKEN: "ghp_slimseamtoken1234567890", HOME: tempDir },
+        transport: inMemory.transport,
+        githubRemote: fakeGh.remote,
+        liveCommandRunner: gitOnlyRunner,
+      });
+
+      const res = await runCli(
+        [
+          "preflight",
+          "--repo-dir",
+          gitRepo.workDir,
+          "--repo-id",
+          "acme/slim",
+          "--config",
+          configPath,
+          "--worktree-parent",
+          worktreeParent,
+          "--trusted-parent",
+          worktreeParent,
+          "--skills-dir",
+          skillsDir,
+          "--json",
+        ],
+        cap.io,
+      );
+      assert.equal(res.exitCode, 0);
+      assert.equal(pingSeen, true);
+      assert.equal(spawnedBinaries.includes("herdr"), false);
+      assert.equal(spawnedBinaries.includes("patmat"), false);
+      assert.equal(spawnedBinaries.includes("gh"), false);
+
+      // Verify createHerdrPatmatTransport accepts runner option through public barrel
+      const runnerCalls: string[] = [];
+      const publicTransport = createHerdrPatmatTransport({
+        env: { HERDR_ENV: "1" },
+        defaultTimeoutMs: 1000,
+        runner: (cmd, args) => {
+          runnerCalls.push(`${cmd} ${args.join(" ")}`);
+          if (cmd === "herdr" && args[0] === "status") {
+            return okCmd("running");
+          }
+          if (cmd === "patmat" && args[0] === "who") {
+            return okCmd("[]");
+          }
+          return failCmd("not ready");
+        },
+      });
+      const readiness = await publicTransport.checkReady();
+      assert.equal(readiness.ok, true);
+      assert.ok(runnerCalls.some((c) => c.startsWith("herdr status")));
+      assert.ok(runnerCalls.some((c) => c.startsWith("patmat who")));
+    } finally {
+      gitRepo.cleanup();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps formatCliHelp() and formatCliHelp(command) in sync with CLI dispatch across all 8 commands", async () => {
+    const globalHelp = formatCliHelp();
+    assert.ok(globalHelp.includes("linear-mode CLI"));
+    const commands = [
+      "setup",
+      "sync-hosts",
+      "preflight",
+      "merge-gate",
+      "checkpoint",
+      "health",
+      "audit-digest",
+      "retro",
+    ] as const;
+
+    for (const cmd of commands) {
+      assert.ok(globalHelp.includes(cmd), `Global help missing ${cmd}`);
+      const perCmdHelp = formatCliHelp(cmd);
+      assert.ok(perCmdHelp.includes(cmd), `Per-command help missing ${cmd}`);
+      const cap = createCapturedIo();
+      const res = await runCli([cmd, "--help"], cap.io);
+      assert.equal(res.exitCode, 0);
+      assert.equal(cap.getStdout().trimEnd(), perCmdHelp.trimEnd());
+    }
+  });
+
+  it("validates Handoff synthesis payloads directly via parseHandoffSynthesisPayload across soft and hard_takeover variants", () => {
+    // 1. Valid soft handoff with checkpoint resumeTarget & optional fields
+    const softCkpt = parseHandoffSynthesisPayload({
+      mode: "soft",
+      runId: "run-1",
+      role: "Coordinator",
+      ticketId: "T-1",
+      fromTier: "primary",
+      toTier: "secondary",
+      reason: "Context near limit",
+      progressSummary: "2/3 tickets done",
+      nextSteps: ["Resume T-3"],
+      artifactPointers: [
+        { kind: "checkpoint", label: "ckpt", ref: "state/checkpoint.json" },
+        { kind: "research_note", label: "notes", ref: "notes.md" },
+        { kind: "evidence", label: "ev", ref: "ev.log" },
+        { kind: "pr", label: "pr", ref: "PR #12" },
+      ],
+      resumeTarget: {
+        kind: "checkpoint",
+        checkpointRef: "state/checkpoint.json",
+        leaseEpoch: 3,
+      },
+      createdAt: "2026-12-06T00:00:00.000Z",
+    });
+    assert.equal(softCkpt.mode, "soft");
+    if (softCkpt.mode === "soft") {
+      assert.equal(softCkpt.input.role, "Coordinator");
+      assert.equal(softCkpt.input.ticketId, "T-1");
+      assert.equal(softCkpt.input.resumeTarget.kind, "checkpoint");
+    }
+
+    // 2. Valid soft handoff with workspace resumeTarget (headSha: string, null, omitted)
+    const softWs = parseHandoffSynthesisPayload({
+      mode: "soft",
+      runId: "run-1",
+      role: "Researcher",
+      fromTier: "secondary",
+      toTier: "primary",
+      reason: "Quota",
+      progressSummary: "Done",
+      nextSteps: [],
+      artifactPointers: [],
+      resumeTarget: {
+        kind: "workspace",
+        workspaceRef: "/tmp/wt-1",
+        branch: "feat/x",
+        headSha: SHA_HEAD,
+        hasUncommittedChanges: false,
+      },
+    });
+    assert.equal(softWs.mode, "soft");
+    if (softWs.mode === "soft" && softWs.input.resumeTarget.kind === "workspace") {
+      assert.equal(softWs.input.resumeTarget.headSha, SHA_HEAD);
+      assert.equal(softWs.input.resumeTarget.branch, "feat/x");
+    }
+
+    const softWsMinimal = parseHandoffSynthesisPayload({
+      mode: "soft",
+      runId: "run-1",
+      role: "Verifier",
+      fromTier: "primary",
+      toTier: "secondary",
+      reason: "Quota",
+      progressSummary: "Done",
+      nextSteps: [],
+      artifactPointers: [],
+      resumeTarget: {
+        kind: "workspace",
+        workspaceRef: "/tmp/wt-2",
+        headSha: null,
+      },
+    });
+    assert.equal(softWsMinimal.mode, "soft");
+
+    // 3. Valid hard_takeover (default omitted mode & explicit mode, full & minimal optional fields)
+    const hardFull = parseHandoffSynthesisPayload({
+      mode: "hard_takeover",
+      runId: "run-2",
+      role: "Reviewer",
+      ticketId: "T-2",
+      workspaceDir: "/tmp/wt-2",
+      resumeWorkspaceDir: "/tmp/wt-2-resume",
+      baseRef: "main",
+      fromTier: "primary",
+      toTier: "secondary",
+      reason: "Exhausted",
+      progressSummary: "Partial review",
+      nextSteps: ["Re-run review"],
+      artifactPointers: [
+        { kind: "ledger", label: "ledger", ref: "state/ledger.json" },
+        { kind: "intent_journal", label: "intents", ref: "state/intents.json" },
+      ],
+      writerIsolation: {
+        method: "worktree_isolation_fallback",
+        targetRef: "wt-2",
+        isolatedAt: "2026-12-06T00:00:00.000Z",
+        workspaceDir: "/tmp/wt-2",
+        isolatedWorkspaceDir: "/tmp/wt-2-iso",
+      },
+      createdAt: "2026-12-06T00:01:00.000Z",
+    });
+    assert.equal(hardFull.mode, "hard_takeover");
+    if (hardFull.mode === "hard_takeover") {
+      assert.equal(hardFull.input.role, "Reviewer");
+      assert.equal(hardFull.input.resumeWorkspaceDir, "/tmp/wt-2-resume");
+    }
+
+    const hardMinimal = parseHandoffSynthesisPayload({
+      runId: "run-3",
+      role: "Implementer",
+      reason: "Crash",
+      writerIsolation: {
+        method: "patmat_dismiss",
+        targetRef: "impl-1",
+        isolatedAt: "2026-12-06T00:02:00.000Z",
+      },
+    });
+    assert.equal(hardMinimal.mode, "hard_takeover");
+
+    // 4. Invalid payloads throw HandoffValidationError
+    const invalidPayloads: readonly unknown[] = [
+      null,
+      [],
+      "not-an-object",
+      { mode: "unknown" },
+      { mode: "soft" },
+      {
+        mode: "soft",
+        runId: "",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [],
+        resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "UnknownRole",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [],
+        resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        ticketId: "",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [],
+        resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "tertiary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [],
+        resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: "not-array",
+        artifactPointers: [],
+        resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [""],
+        artifactPointers: [],
+        resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [null],
+        resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [{ kind: "bad", label: "x", ref: "y" }],
+        resumeTarget: { kind: "workspace", workspaceRef: "/tmp" },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [],
+        resumeTarget: null,
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [],
+        resumeTarget: { kind: "checkpoint", checkpointRef: "c", leaseEpoch: 0 },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [],
+        resumeTarget: {
+          kind: "workspace",
+          workspaceRef: "/tmp",
+          hasUncommittedChanges: "yes",
+        },
+      },
+      {
+        mode: "soft",
+        runId: "r1",
+        role: "Implementer",
+        fromTier: "primary",
+        toTier: "secondary",
+        reason: "r",
+        progressSummary: "p",
+        nextSteps: [],
+        artifactPointers: [],
+        resumeTarget: {
+          kind: "workspace",
+          workspaceRef: "/tmp",
+          headSha: 123,
+        },
+      },
+      {
+        mode: "hard_takeover",
+        runId: "r1",
+        role: "Implementer",
+        reason: "r",
+        writerIsolation: "not-object",
+      },
+      {
+        mode: "hard_takeover",
+        runId: "r1",
+        role: "Implementer",
+        reason: "r",
+        writerIsolation: {
+          method: "invalid_method",
+          targetRef: "t",
+          isolatedAt: "2026-12-06T00:00:00Z",
+        },
+      },
+      {
+        mode: "hard_takeover",
+        runId: "r1",
+        role: "Implementer",
+        reason: "r",
+        writerIsolation: {
+          method: "pane_close_fallback",
+          targetRef: "",
+          isolatedAt: "2026-12-06T00:00:00Z",
+        },
+      },
+    ];
+    for (const badPayload of invalidPayloads) {
+      assert.throws(
+        () => parseHandoffSynthesisPayload(badPayload),
+        HandoffValidationError,
+      );
+    }
+  });
+
+  it("validates Retro remote evidence payloads directly via parseRetroRemoteEvidenceEntries", () => {
+    const emptyRes = parseRetroRemoteEvidenceEntries([]);
+    assert.deepEqual(emptyRes, { ok: true, value: [] });
+
+    const validRes = parseRetroRemoteEvidenceEntries([
+      { prNumber: 77, ref: "pr#77", summary: "Merged cleanly" },
+      { ref: "issue#12", summary: "Follow-up note" },
+    ]);
+    assert.equal(validRes.ok, true);
+    if (validRes.ok) {
+      assert.equal(validRes.value.length, 2);
+      assert.equal(validRes.value[0]?.prNumber, 77);
+      assert.equal(validRes.value[1]?.prNumber, undefined);
+    }
+
+    for (const nonArray of [{}, null, "str", 42]) {
+      const res = parseRetroRemoteEvidenceEntries(nonArray);
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.errors[0]?.path, "$");
+      }
+    }
+
+    const badItemsRes = parseRetroRemoteEvidenceEntries([
+      null,
+      [],
+      { prNumber: 0, ref: "pr#0", summary: "bad pr" },
+      { prNumber: "77", ref: "", summary: "" },
+    ]);
+    assert.equal(badItemsRes.ok, false);
+    if (!badItemsRes.ok) {
+      assert.ok(badItemsRes.errors.some((e) => e.path === "remotePrEvidence[0]"));
+      assert.ok(badItemsRes.errors.some((e) => e.path === "remotePrEvidence[1]"));
+      assert.ok(
+        badItemsRes.errors.some((e) => e.path === "remotePrEvidence[2].prNumber"),
+      );
+      assert.ok(badItemsRes.errors.some((e) => e.path === "remotePrEvidence[3].ref"));
+      assert.ok(
+        badItemsRes.errors.some((e) => e.path === "remotePrEvidence[3].summary"),
+      );
+    }
   });
 });
