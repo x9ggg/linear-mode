@@ -10,8 +10,8 @@ import {
 import { isPlainRecord } from "../src/domain/guards.ts";
 import { evaluateMergeGate } from "../src/gate/merge-gate.ts";
 import {
-  openReviewRound,
-  recordSeatVerdict,
+  recordRoundVerdictsAndFinalize,
+  startOrResumeReviewRound,
 } from "../src/ledger/ledger.ts";
 import {
   createIntegrationBranchPlan,
@@ -158,12 +158,11 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     );
 
     // Seed a valid PASS review round BEFORE pausing so Merge Gate checks pause status cleanly
-    const openedRound = openReviewRound({
+    const openedRound = startOrResumeReviewRound({
       controlPlane,
       expectedEpoch: 1,
       runId: "run-pause-1",
       ticketId: "T-2",
-      round: 1,
       headSha: SHA_HEAD_1,
       requiredSeats: [
         { seatId: "rev-1", role: "Reviewer" },
@@ -171,50 +170,52 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       ],
       policyVersion: "v1",
     });
-    assert.equal(openedRound.opened, true);
-    const revRecorded = recordSeatVerdict({
+    assert.equal(openedRound.ok, true);
+    const recordedRound = recordRoundVerdictsAndFinalize({
       controlPlane,
       expectedEpoch: 1,
-      verdict: {
-        runId: "run-pause-1",
-        ticketId: "T-2",
-        round: 1,
-        headSha: SHA_HEAD_1,
-        seatId: "rev-1",
-        role: "Reviewer",
-        verdict: "PASS",
-        summary: "Looks good",
-        defects: [],
-      },
-    });
-    assert.equal(revRecorded.accepted, true);
-    const verRecorded = recordSeatVerdict({
-      controlPlane,
-      expectedEpoch: 1,
-      verdict: {
-        runId: "run-pause-1",
-        ticketId: "T-2",
-        round: 1,
-        headSha: SHA_HEAD_1,
-        seatId: "ver-1",
-        role: "Verifier",
-        verdict: "PASS",
-        summary: "Clean checkout verification passed",
-        defects: [],
-        evidence: {
-          checkoutSha: SHA_HEAD_1,
-          cleanCheckout: true,
-          commands: [
-            {
-              command: "node --test tests/*.test.ts",
-              exitCode: 0,
-              artifactRefs: ["evidence/t2-pause.log"],
-            },
-          ],
+      ticketId: "T-2",
+      round: 1,
+      verdicts: [
+        {
+          runId: "run-pause-1",
+          ticketId: "T-2",
+          round: 1,
+          headSha: SHA_HEAD_1,
+          seatId: "rev-1",
+          role: "Reviewer",
+          verdict: "PASS",
+          summary: "Looks good",
+          defects: [],
         },
-      },
+        {
+          runId: "run-pause-1",
+          ticketId: "T-2",
+          round: 1,
+          headSha: SHA_HEAD_1,
+          seatId: "ver-1",
+          role: "Verifier",
+          verdict: "PASS",
+          summary: "Clean checkout verification passed",
+          defects: [],
+          evidence: {
+            checkoutSha: SHA_HEAD_1,
+            cleanCheckout: true,
+            commands: [
+              {
+                command: "node --test tests/*.test.ts",
+                exitCode: 0,
+                artifactRefs: ["evidence/t2-pause.log"],
+              },
+            ],
+          },
+        },
+      ],
     });
-    assert.equal(verRecorded.accepted, true);
+    assert.equal(recordedRound.ok, true);
+    if (recordedRound.ok) {
+      assert.equal(recordedRound.roundStatus, "passed");
+    }
 
     const specText = "# Spec #1\nDeliver linear-mode cleanly.\n";
     const baseline: PauseBaselineSnapshot = {
@@ -349,12 +350,11 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
     assert.equal(repeated.alreadyPaused, true);
 
     // Opening a new review round while paused returns run_not_running
-    const blockedOpenRound = openReviewRound({
+    const blockedOpenRound = startOrResumeReviewRound({
       controlPlane,
       expectedEpoch: 1,
       runId: "run-pause-1",
       ticketId: "T-2",
-      round: 2,
       headSha: SHA_HEAD_1,
       requiredSeats: [
         { seatId: "rev-1", role: "Reviewer" },
@@ -363,10 +363,10 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
       policyVersion: "v1",
     });
     assert.deepEqual(
-      blockedOpenRound.opened
+      blockedOpenRound.ok
         ? blockedOpenRound
-        : { opened: blockedOpenRound.opened, code: blockedOpenRound.code },
-      { opened: false, code: "run_not_running" },
+        : { ok: blockedOpenRound.ok, code: blockedOpenRound.code },
+      { ok: false, code: "run_not_running" },
     );
 
     // Merge Gate immediately refuses merges while checkpoint is paused (even with a valid PASS review round)
@@ -2157,12 +2157,11 @@ function recordPassingFinalRound(
   ticketId: string,
   headSha: string,
 ): void {
-  const opened = openReviewRound({
+  const opened = startOrResumeReviewRound({
     controlPlane,
     expectedEpoch: 1,
     runId,
     ticketId,
-    round: 1,
     headSha,
     requiredSeats: [
       { seatId: "rev-1", role: "Reviewer" },
@@ -2170,50 +2169,50 @@ function recordPassingFinalRound(
     ],
     policyVersion: "v1",
   });
-  assertCondition(opened.opened);
-  const rev = recordSeatVerdict({
+  assertCondition(opened.ok);
+  const recorded = recordRoundVerdictsAndFinalize({
     controlPlane,
     expectedEpoch: 1,
-    verdict: {
-      runId,
-      ticketId,
-      round: 1,
-      headSha,
-      seatId: "rev-1",
-      role: "Reviewer",
-      verdict: "PASS",
-      summary: "Integrated diff reviewed cleanly",
-      defects: [],
-    },
-  });
-  assertCondition(rev.accepted);
-  const ver = recordSeatVerdict({
-    controlPlane,
-    expectedEpoch: 1,
-    verdict: {
-      runId,
-      ticketId,
-      round: 1,
-      headSha,
-      seatId: "ver-1",
-      role: "Verifier",
-      verdict: "PASS",
-      summary: "Cross-ticket acceptance suite passed on clean checkout",
-      defects: [],
-      evidence: {
-        checkoutSha: headSha,
-        cleanCheckout: true,
-        commands: [
-          {
-            command: "node --test tests/*.test.ts",
-            exitCode: 0,
-            artifactRefs: ["evidence/integration-accept.log"],
-          },
-        ],
+    ticketId,
+    round: 1,
+    verdicts: [
+      {
+        runId,
+        ticketId,
+        round: 1,
+        headSha,
+        seatId: "rev-1",
+        role: "Reviewer",
+        verdict: "PASS",
+        summary: "Integrated diff reviewed cleanly",
+        defects: [],
       },
-    },
+      {
+        runId,
+        ticketId,
+        round: 1,
+        headSha,
+        seatId: "ver-1",
+        role: "Verifier",
+        verdict: "PASS",
+        summary: "Cross-ticket acceptance suite passed on clean checkout",
+        defects: [],
+        evidence: {
+          checkoutSha: headSha,
+          cleanCheckout: true,
+          commands: [
+            {
+              command: "node --test tests/*.test.ts",
+              exitCode: 0,
+              artifactRefs: ["evidence/integration-accept.log"],
+            },
+          ],
+        },
+      },
+    ],
   });
-  assertCondition(ver.accepted);
+  assertCondition(recorded.ok);
+  assert.equal(recorded.roundStatus, "passed");
 }
 
 describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {

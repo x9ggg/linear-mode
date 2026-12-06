@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { isPlainRecord } from "../src/domain/guards.ts";
 import {
   openRunControlPlane,
+  type RunControlPlane,
   StaleLeaseEpochError,
 } from "../src/state/checkpoint.ts";
+import { ensureRunStateDirs } from "../src/state/paths.ts";
 import {
   optionalRedactedField,
   optionalRedactedObject,
@@ -16,31 +17,21 @@ import {
   redactStringList,
 } from "../src/ledger/redaction.ts";
 import {
-  evaluateRoundLedger,
-  finalizeReviewRound,
-  formatRedactedPrComment,
   LedgerValidationError,
-  loadRunLedger,
-  openReviewRound,
-  recordSeatVerdict,
-  type RecordedSeatVerdict,
+  queryApprovedRoundEvidencePaths,
+  queryRedactedRetroLedgerSummaries,
+  recordRoundVerdictsAndFinalize,
   type RequiredSeatSpec,
   type ReviewDefect,
-  type VerificationEvidence,
-} from "../src/ledger/ledger.ts";
-import {
-  ConvergenceValidationError,
-  createConvergenceState,
-  DEFAULT_MAX_FIX_ROUNDS,
-  planRoundDispatches,
-  recordPremiseAttack,
-  recordRoundEvaluation,
-  startFixAttempt,
-  type ConvergenceState,
-  type VerifierCheckoutState,
+  startOrResumeReviewRound,
+  submitPremiseReflections,
   validateVerifierCheckout,
-} from "../src/review/convergence.ts";
-import { createFakeGh, createTempGitRepo } from "./helpers/fakes.ts";
+  type VerifierCheckoutState,
+  verifyMergeGateRelease,
+} from "../src/ledger/ledger.ts";
+import { isPlainRecord } from "../src/domain/guards.ts";
+
+import { createTempGitRepo } from "./helpers/fakes.ts";
 
 function assertNarrow(condition: boolean): asserts condition {
   assert.equal(condition, true);
@@ -69,6 +60,7 @@ function createTestControlPlane(
     worktreePaths,
     now: () => `2026-12-04T00:00:${String(++tick).padStart(2, "0")}.000Z`,
   });
+  ensureRunStateDirs(controlPlane.inspect.paths);
   controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
   return {
     stateRoot,
@@ -98,18 +90,168 @@ function makeBlockingDefect(overrides: Partial<ReviewDefect> = {}): ReviewDefect
 function makeCleanEvidence(
   checkoutSha = SHA_1,
   exitCode = 0,
-): VerificationEvidence {
+  artifactRefs: readonly string[] = ["evidence/round-1/test.log"],
+) {
   return {
     checkoutSha,
-    cleanCheckout: true,
+    cleanCheckout: true as const,
     commands: [
       {
         command: "node --test tests/ledger-convergence.test.ts",
         exitCode,
-        artifactRefs: ["evidence/round-1/test.log"],
+        artifactRefs,
       },
     ],
   };
+}
+
+function makeReviewerPayload(params: {
+  readonly runId: string;
+  readonly ticketId: string;
+  readonly round: number;
+  readonly headSha: string;
+  readonly seatId: string;
+  readonly verdict: "PASS" | "FAIL";
+  readonly summary?: string;
+  readonly defects?: readonly ReviewDefect[];
+}) {
+  return {
+    runId: params.runId,
+    ticketId: params.ticketId,
+    round: params.round,
+    headSha: params.headSha,
+    seatId: params.seatId,
+    role: "Reviewer",
+    verdict: params.verdict,
+    summary: params.summary ?? (params.verdict === "PASS" ? "Clean diff" : "Blocking defect"),
+    defects:
+      params.defects ??
+      (params.verdict === "FAIL" ? [makeBlockingDefect()] : []),
+  };
+}
+
+function makeVerifierPayload(params: {
+  readonly runId: string;
+  readonly ticketId: string;
+  readonly round: number;
+  readonly headSha: string;
+  readonly seatId?: string;
+  readonly verdict?: "PASS" | "FAIL";
+  readonly summary?: string;
+  readonly defects?: readonly ReviewDefect[];
+  readonly exitCode?: number;
+  readonly artifactRefs?: readonly string[];
+}) {
+  const verdict = params.verdict ?? "PASS";
+  return {
+    runId: params.runId,
+    ticketId: params.ticketId,
+    round: params.round,
+    headSha: params.headSha,
+    seatId: params.seatId ?? "verifier-1",
+    role: "Verifier",
+    verdict,
+    summary: params.summary ?? (verdict === "PASS" ? "Verified clean checkout" : "Checks failed"),
+    defects:
+      params.defects ??
+      (verdict === "FAIL" ? [makeBlockingDefect({ gate: "verification", premise: "tests fail" })] : []),
+    evidence: makeCleanEvidence(
+      params.headSha,
+      params.exitCode ?? (verdict === "PASS" ? 0 : 1),
+      params.artifactRefs,
+    ),
+  };
+}
+
+function makeFullRoundVerdicts(params: {
+  readonly runId: string;
+  readonly ticketId: string;
+  readonly round: number;
+  readonly headSha: string;
+  readonly claudeVerdict?: "PASS" | "FAIL";
+  readonly claudeDefects?: readonly ReviewDefect[];
+  readonly codexVerdict?: "PASS" | "FAIL";
+  readonly codexDefects?: readonly ReviewDefect[];
+  readonly verifierVerdict?: "PASS" | "FAIL";
+  readonly artifactRefs?: readonly string[];
+}) {
+  return [
+    makeReviewerPayload({
+      runId: params.runId,
+      ticketId: params.ticketId,
+      round: params.round,
+      headSha: params.headSha,
+      seatId: "reviewer-claude",
+      verdict: params.claudeVerdict ?? "PASS",
+      ...(params.claudeDefects !== undefined ? { defects: params.claudeDefects } : {}),
+    }),
+    makeReviewerPayload({
+      runId: params.runId,
+      ticketId: params.ticketId,
+      round: params.round,
+      headSha: params.headSha,
+      seatId: "reviewer-codex",
+      verdict: params.codexVerdict ?? "PASS",
+      ...(params.codexDefects !== undefined ? { defects: params.codexDefects } : {}),
+    }),
+    makeVerifierPayload({
+      runId: params.runId,
+      ticketId: params.ticketId,
+      round: params.round,
+      headSha: params.headSha,
+      verdict: params.verifierVerdict ?? "PASS",
+      ...(params.artifactRefs !== undefined ? { artifactRefs: params.artifactRefs } : {}),
+    }),
+  ];
+}
+
+function executeRoundWithVerdicts(params: {
+  readonly controlPlane: RunControlPlane;
+  readonly expectedEpoch?: number;
+  readonly runId: string;
+  readonly ticketId: string;
+  readonly headSha: string;
+  readonly mode?: "start_or_resume" | "open_fix_round";
+  readonly maxFixRounds?: number;
+  readonly claudeVerdict?: "PASS" | "FAIL";
+  readonly claudeDefects?: readonly ReviewDefect[];
+  readonly codexVerdict?: "PASS" | "FAIL";
+  readonly codexDefects?: readonly ReviewDefect[];
+}) {
+  const epoch = params.expectedEpoch ?? 1;
+  const started = startOrResumeReviewRound({
+    controlPlane: params.controlPlane,
+    expectedEpoch: epoch,
+    runId: params.runId,
+    ticketId: params.ticketId,
+    headSha: params.headSha,
+    requiredSeats: DEFAULT_SEATS,
+    policyVersion: "policy-v1",
+    ...(params.mode !== undefined ? { mode: params.mode } : {}),
+    ...(params.maxFixRounds !== undefined ? { maxFixRounds: params.maxFixRounds } : {}),
+  });
+  assertNarrow(started.ok);
+  assertNarrow(started.action === "dispatch_round");
+  const recorded = recordRoundVerdictsAndFinalize({
+    controlPlane: params.controlPlane,
+    expectedEpoch: epoch,
+    ticketId: params.ticketId,
+    round: started.round,
+    ...(params.maxFixRounds !== undefined ? { maxFixRounds: params.maxFixRounds } : {}),
+    verdicts: makeFullRoundVerdicts({
+      runId: params.runId,
+      ticketId: params.ticketId,
+      round: started.round,
+      headSha: params.headSha,
+      ...(params.claudeVerdict !== undefined ? { claudeVerdict: params.claudeVerdict } : {}),
+      ...(params.claudeDefects !== undefined ? { claudeDefects: params.claudeDefects } : {}),
+      ...(params.codexVerdict !== undefined ? { codexVerdict: params.codexVerdict } : {}),
+      ...(params.codexDefects !== undefined ? { codexDefects: params.codexDefects } : {}),
+    }),
+  });
+  assertNarrow(recorded.ok);
+  assert.deepEqual(recorded.rejectedVerdicts, []);
+  return { started, recorded };
 }
 
 describe("Deterministic redaction filter", () => {
@@ -260,8 +402,8 @@ describe("Deterministic redaction filter", () => {
   });
 });
 
-describe("Authoritative local Run Ledger", () => {
-  it("locks a round contract outside worktrees, supports idempotent reopen, rejects conflicts and stale Lease Epoch, and survives worktree deletion", () => {
+describe("Unified Run Ledger round lifecycle, fencing & Verifier checkout validation", () => {
+  it("opens Round 1 outside worktrees with blind dispatchPlan, supports idempotent resume, rejects conflicts/fencing, and survives worktree deletion", () => {
     const repo = createTempGitRepo();
     const worktreePath = join(repo.rootDir, "wt-ticket-5");
     repo.createWorktree(worktreePath, "ticket/5");
@@ -269,94 +411,153 @@ describe("Authoritative local Run Ledger", () => {
     const env = createTestControlPlane("run-outside-wt", [repo.workDir, worktreePath]);
 
     try {
-      const opened = openReviewRound({
+      // Cannot open fix round before Round 1 exists
+      const prematureFix = startOrResumeReviewRound({
         controlPlane: env.controlPlane,
         expectedEpoch: 1,
+        ticketId: "ticket-5",
+        headSha: candidateSha,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "open_fix_round",
+      });
+      assertNarrow(!prematureFix.ok);
+      assert.equal(prematureFix.code, "invalid_state_transition");
+
+      const opened = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        holderId: "coord-primary",
         runId: "run-outside-wt",
         ticketId: "ticket-5",
-        round: 1,
         headSha: candidateSha,
         requiredSeats: DEFAULT_SEATS,
         policyVersion: "policy-v1",
       });
-
-      assertNarrow(opened.opened);
+      assertNarrow(opened.ok);
+      assertNarrow(opened.action === "dispatch_round");
       assert.equal(opened.idempotent, false);
-      assert.equal(opened.round.status, "open");
-      assert.equal(opened.round.contract.headSha, candidateSha);
-      assert.equal(opened.round.contract.policyVersion, "policy-v1");
+      assert.equal(opened.round, 1);
+      assert.equal(opened.headSha, candidateSha);
+      assert.equal(opened.fixRoundsUsed, 0);
+      assert.equal(opened.roundsExecuted, 0);
+      assert.deepEqual(opened.regressionChecklist, []);
+      assert.deepEqual(opened.premiseStreaks, {});
+      assert.deepEqual(opened.premiseAttacks, []);
       assert.equal(existsSync(env.paths.ledgerFile), true);
 
-      // Idempotent reopen with identical contract succeeds cleanly
-      const reopened = openReviewRound({
+      // Blind dispatchPlan guarantees fresh context, read-only reviewers, credential stripping, and empty sibling hints
+      assert.equal(opened.dispatchPlan.reviewers.length, 2);
+      assert.equal(opened.dispatchPlan.verifiers.length, 1);
+      for (const rev of opened.dispatchPlan.reviewers) {
+        assert.equal(rev.freshContext, true);
+        assert.equal(rev.blindIsolation, true);
+        assert.equal(rev.readOnlySandbox, true);
+        assert.equal(rev.stripGitHubWriteCredentials, true);
+        assert.deepEqual(rev.siblingVerdicts, []);
+        assert.deepEqual(rev.siblingSeatIds, []);
+      }
+      const verSpec = opened.dispatchPlan.verifiers[0];
+      assert.equal(verSpec?.checkoutContract.requiredSha, candidateSha);
+      assert.equal(verSpec?.checkoutContract.forbidImplementerWorktree, true);
+      assert.equal(verSpec?.evidenceContract.requireArtifactRefs, true);
+
+      // Idempotent resume returns identical round without re-opening
+      const resumed = startOrResumeReviewRound({
         controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-outside-wt",
         ticketId: "ticket-5",
-        round: 1,
         headSha: candidateSha,
         requiredSeats: DEFAULT_SEATS,
         policyVersion: "policy-v1",
       });
-      assertNarrow(reopened.opened);
-      assert.equal(reopened.idempotent, true);
+      assertNarrow(resumed.ok);
+      assertNarrow(resumed.action === "dispatch_round");
+      assert.equal(resumed.idempotent, true);
+      assert.equal(resumed.round, 1);
 
-      // Conflicting contract for same round is rejected
-      const conflict = openReviewRound({
+      // open_fix_round rejected while Round 1 is open
+      const fixWhileOpen = startOrResumeReviewRound({
         controlPlane: env.controlPlane,
         expectedEpoch: 1,
-        runId: "run-outside-wt",
         ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_2,
+        headSha: candidateSha,
         requiredSeats: DEFAULT_SEATS,
         policyVersion: "policy-v1",
+        mode: "open_fix_round",
       });
-      assertNarrow(!conflict.opened);
-      assert.equal(conflict.code, "contract_conflict");
+      assertNarrow(!fixWhileOpen.ok);
+      assert.equal(fixWhileOpen.code, "invalid_state_transition");
 
-      // Opening round 2 while round 1 is still open is rejected
-      const prematureRound2 = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-outside-wt",
-        ticketId: "ticket-5",
-        round: 2,
-        headSha: SHA_2,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(!prematureRound2.opened);
-      assert.equal(prematureRound2.code, "previous_round_open");
+      // Contract conflicts rejected (headSha, policyVersion, requiredSeats)
+      for (const override of [
+        { headSha: SHA_2 },
+        { policyVersion: "policy-v2" },
+        { requiredSeats: [{ seatId: "r-only", role: "Reviewer" as const }, { seatId: "v-only", role: "Verifier" as const }] },
+      ]) {
+        const conflict = startOrResumeReviewRound({
+          controlPlane: env.controlPlane,
+          expectedEpoch: 1,
+          runId: "run-outside-wt",
+          ticketId: "ticket-5",
+          headSha: candidateSha,
+          requiredSeats: DEFAULT_SEATS,
+          policyVersion: "policy-v1",
+          ...override,
+        });
+        assertNarrow(!conflict.ok);
+        assert.equal(conflict.code, "contract_conflict");
+      }
 
-      // Invalid contracts rejected
-      const badRunId = openReviewRound({
+      // Invalid contracts & runId mismatch rejected before lease mutation
+      const badRunId = startOrResumeReviewRound({
         controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "other-run",
-        ticketId: "ticket-5",
-        round: 1,
+        ticketId: "ticket-9",
         headSha: candidateSha,
         requiredSeats: DEFAULT_SEATS,
         policyVersion: "policy-v1",
       });
-      assertNarrow(!badRunId.opened);
+      assertNarrow(!badRunId.ok);
       assert.equal(badRunId.code, "run_id_mismatch");
 
-      const missingVerifierSeat = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-outside-wt",
-        ticketId: "ticket-9",
-        round: 1,
-        headSha: candidateSha,
-        requiredSeats: [{ seatId: "r1", role: "Reviewer" }],
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(!missingVerifierSeat.opened);
-      assert.equal(missingVerifierSeat.code, "invalid_contract");
+      const invalidCases = [
+        { ticketId: "  " },
+        { headSha: "not-a-sha" },
+        { policyVersion: "" },
+        { maxFixRounds: 0 },
+        { requiredSeats: [{ seatId: "r1", role: "Reviewer" as const }] },
+        { requiredSeats: [{ seatId: "v1", role: "Verifier" as const }] },
+        {
+          requiredSeats: [
+            { seatId: "dup", role: "Reviewer" as const },
+            { seatId: "dup", role: "Verifier" as const },
+          ],
+        },
+        {
+          requiredSeats: [
+            { seatId: "", role: "Reviewer" as const },
+            { seatId: "v1", role: "Verifier" as const },
+          ],
+        },
+      ];
+      for (const bad of invalidCases) {
+        const res = startOrResumeReviewRound({
+          controlPlane: env.controlPlane,
+          expectedEpoch: 1,
+          ticketId: "ticket-9",
+          headSha: candidateSha,
+          requiredSeats: DEFAULT_SEATS,
+          policyVersion: "policy-v1",
+          ...bad,
+        });
+        assertNarrow(!res.ok);
+        assert.equal(res.code, "invalid_contract");
+      }
 
-      // Stale Lease Epoch cannot write to ledger
+      // Stale Lease Epoch fences writes
       env.controlPlane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "coord-secondary",
         tier: "secondary",
@@ -364,12 +565,10 @@ describe("Authoritative local Run Ledger", () => {
       });
       assert.throws(
         () =>
-          openReviewRound({
+          startOrResumeReviewRound({
             controlPlane: env.controlPlane,
             expectedEpoch: 1,
-            runId: "run-outside-wt",
             ticketId: "ticket-10",
-            round: 1,
             headSha: candidateSha,
             requiredSeats: DEFAULT_SEATS,
             policyVersion: "policy-v1",
@@ -377,1955 +576,43 @@ describe("Authoritative local Run Ledger", () => {
         StaleLeaseEpochError,
       );
 
+      // Paused run returns run_not_running
+      env.controlPlane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-paused",
+        tier: "secondary",
+        expectedCurrentEpoch: 2,
+        status: "paused",
+        pauseReason: {
+          code: "human_intervention",
+          message: "Paused",
+          pausedAt: "2026-12-04T00:01:00.000Z",
+        },
+      });
+      const pausedStart = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 3,
+        ticketId: "ticket-10",
+        headSha: candidateSha,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(!pausedStart.ok);
+      assert.equal(pausedStart.code, "run_not_running");
+      assert.equal(pausedStart.inactiveStatus, "paused");
+
       // Deleting the worktree leaves local Run Ledger intact outside worktrees
       repo.removeWorktree(worktreePath);
-      const persisted = loadRunLedger(env.controlPlane);
-      assert.equal(persisted.rounds.length, 1);
-      assert.equal(persisted.rounds[0]?.contract.headSha, candidateSha);
+      const summaries = queryRedactedRetroLedgerSummaries(env.controlPlane);
+      assert.equal(summaries.length, 1);
+      assert.equal(summaries[0]?.headSha, candidateSha);
     } finally {
       env.cleanup();
       repo.cleanup();
     }
   });
 
-  it("rejects unknown seats, role mismatches, stale SHAs, wrong rounds, invalid enums, contradictory verdicts, and dirty Verifier checkouts", () => {
-    const env = createTestControlPlane("run-validation-1");
-    try {
-      const opened = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-validation-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-      assert.equal(opened.opened, true);
-
-      // Malformed non-object / invalid schema
-      const nonObj = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: "not-an-object",
-      });
-      assertNarrow(!nonObj.accepted);
-      assert.equal(nonObj.code, "invalid_schema");
-
-      // Invalid verdict enum (e.g. "APPROVE" instead of "PASS" | "FAIL")
-      const badEnum = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-claude",
-          role: "Reviewer",
-          verdict: "APPROVE",
-          summary: "Looks good",
-          defects: [],
-        },
-      });
-      assertNarrow(!badEnum.accepted);
-      assert.equal(badEnum.code, "invalid_verdict");
-
-      // Wrong runId
-      const wrongRun = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "other-run",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-claude",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Looks good",
-          defects: [],
-        },
-      });
-      assertNarrow(!wrongRun.accepted);
-      assert.equal(wrongRun.code, "run_id_mismatch");
-
-      // Wrong / unopened round
-      const wrongRound = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 2,
-          headSha: SHA_1,
-          seatId: "reviewer-claude",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Looks good",
-          defects: [],
-        },
-      });
-      assertNarrow(!wrongRound.accepted);
-      assert.equal(wrongRound.code, "round_not_found");
-
-      // Stale / mismatched headSha
-      const staleSha = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_2,
-          seatId: "reviewer-claude",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Reviewed wrong commit",
-          defects: [],
-        },
-      });
-      assertNarrow(!staleSha.accepted);
-      assert.equal(staleSha.code, "head_sha_mismatch");
-
-      // Unknown / unlisted seat
-      const unknownSeat = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-rogue",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Sneaky pass",
-          defects: [],
-        },
-      });
-      assertNarrow(!unknownSeat.accepted);
-      assert.equal(unknownSeat.code, "unknown_seat");
-
-      // Role mismatch for listed seat
-      const roleMismatch = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-claude",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Wrong role",
-          defects: [],
-          evidence: makeCleanEvidence(SHA_1),
-        },
-      });
-      assertNarrow(!roleMismatch.accepted);
-      assert.equal(roleMismatch.code, "role_mismatch");
-
-      // Contradictory: PASS with blocking defect
-      const passWithBlocking = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-claude",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Passing despite blocker",
-          defects: [makeBlockingDefect()],
-        },
-      });
-      assertNarrow(!passWithBlocking.accepted);
-      assert.equal(passWithBlocking.code, "contradictory_verdict");
-
-      // Contradictory: FAIL with zero blocking defects
-      const failWithoutBlocking = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-claude",
-          role: "Reviewer",
-          verdict: "FAIL",
-          summary: "Failing without blocker",
-          defects: [makeBlockingDefect({ severity: "non_blocking" })],
-        },
-      });
-      assertNarrow(!failWithoutBlocking.accepted);
-      assert.equal(failWithoutBlocking.code, "contradictory_verdict");
-
-      // Verifier without evidence rejected
-      const missingEvidence = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "verifier-1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Trust me it works",
-          defects: [],
-        },
-      });
-      assertNarrow(!missingEvidence.accepted);
-      assert.equal(missingEvidence.code, "missing_verifier_evidence");
-
-      // Verifier on dirty checkout rejected
-      const dirtyCheckout = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "verifier-1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Ran in dirty worktree",
-          defects: [],
-          evidence: {
-            checkoutSha: SHA_1,
-            cleanCheckout: false,
-            commands: [
-              { command: "node --test", exitCode: 0, artifactRefs: ["log.txt"] },
-            ],
-          },
-        },
-      });
-      assertNarrow(!dirtyCheckout.accepted);
-      assert.equal(dirtyCheckout.code, "dirty_checkout_rejected");
-
-      // Verifier checkoutSha mismatch rejected
-      const staleCheckout = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "verifier-1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Checked out wrong SHA",
-          defects: [],
-          evidence: makeCleanEvidence(SHA_2, 0),
-        },
-      });
-      assertNarrow(!staleCheckout.accepted);
-      assert.equal(staleCheckout.code, "head_sha_mismatch");
-
-      // Verifier PASS with non-zero command exit code rejected as contradictory
-      const passNonZeroExit = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-validation-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "verifier-1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Passed despite failed test",
-          defects: [],
-          evidence: makeCleanEvidence(SHA_1, 1),
-        },
-      });
-      assertNarrow(!passNonZeroExit.accepted);
-      assert.equal(passNonZeroExit.code, "contradictory_verdict");
-
-      // Verify none of the rejected submissions polluted the ledger
-      const ledger = loadRunLedger(env.controlPlane);
-      assert.deepEqual(Object.keys(ledger.rounds[0]?.verdicts ?? {}), []);
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  it("never overwrites a recorded failure or finalized round, rejects conflicting duplicates, and requires every seat to PASS", () => {
-    const env = createTestControlPlane("run-immutability-1");
-    try {
-      openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-immutability-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-
-      const failVerdictPayload = {
-        runId: "run-immutability-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        seatId: "reviewer-claude",
-        role: "Reviewer",
-        verdict: "FAIL",
-        summary: "Blocking security flaw",
-        defects: [makeBlockingDefect({ gate: "security", premise: "trust client input" })],
-      };
-
-      const firstFail = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: failVerdictPayload,
-      });
-      assertNarrow(firstFail.accepted);
-      assert.equal(firstFail.deduplicated, false);
-
-      // Identical retry while round is open is idempotent
-      const duplicateSame = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: failVerdictPayload,
-      });
-      assertNarrow(duplicateSame.accepted);
-      assert.equal(duplicateSame.deduplicated, true);
-
-      // Conflicting overwrite attempt (FAIL -> PASS) is rejected and FAIL stays intact
-      const overwritePass = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          ...failVerdictPayload,
-          verdict: "PASS",
-          summary: "Actually never mind",
-          defects: [],
-        },
-      });
-      assertNarrow(!overwritePass.accepted);
-      assert.equal(overwritePass.code, "conflicting_duplicate_verdict");
-
-      // While seats are missing, evaluateRoundLedger must FAIL
-      const partialEval = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
-        runId: "run-immutability-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-      });
-      assert.equal(partialEval.verdict, "FAIL");
-      assert.deepEqual(partialEval.failedSeatIds, ["reviewer-claude"]);
-      assert.deepEqual(partialEval.missingSeatIds, ["reviewer-codex", "verifier-1"]);
-
-      // Remaining seats report PASS -> round auto-finalizes as "failed"
-      const rev2 = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-immutability-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-codex",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Clean diff",
-          defects: [],
-        },
-      });
-      assert.equal(rev2.accepted, true);
-
-      const ver1Payload = {
-        runId: "run-immutability-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        seatId: "verifier-1",
-        role: "Verifier",
-        verdict: "PASS",
-        summary: "Tests green",
-        defects: [],
-        evidence: makeCleanEvidence(SHA_1, 0),
-      };
-      const ver1 = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: ver1Payload,
-      });
-      assertNarrow(ver1.accepted);
-      assert.equal(ver1.round.status, "failed");
-
-      // Exact idempotent replay of the final seat (and earlier seats) on an auto-finalized round succeeds
-      const replayFinalSeat = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: ver1Payload,
-      });
-      assertNarrow(replayFinalSeat.accepted);
-      assert.equal(replayFinalSeat.deduplicated, true);
-      assert.equal(replayFinalSeat.round.status, "failed");
-      assert.equal(replayFinalSeat.verdict.recordedAt, ver1.verdict.recordedAt);
-
-      const replayEarlierFail = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: failVerdictPayload,
-      });
-      assertNarrow(replayEarlierFail.accepted);
-      assert.equal(replayEarlierFail.deduplicated, true);
-      assert.equal(replayEarlierFail.verdict.recordedAt, firstFail.verdict.recordedAt);
-
-      // Replaying with altered evidence, wrong headSha, wrong role, or contradictory defect on finalized round is still rejected
-      const finalizedAlteredEvidence = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          ...ver1Payload,
-          evidence: {
-            checkoutSha: SHA_1,
-            cleanCheckout: true,
-            commands: [{ command: "other-cmd", exitCode: 0, artifactRefs: ["other.log"] }],
-          },
-        },
-      });
-      assertNarrow(!finalizedAlteredEvidence.accepted);
-      assert.equal(finalizedAlteredEvidence.code, "round_finalized");
-
-      const finalizedWrongSha = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: { ...ver1Payload, headSha: SHA_2 },
-      });
-      assertNarrow(!finalizedWrongSha.accepted);
-      assert.equal(finalizedWrongSha.code, "round_finalized");
-
-      const finalizedContradictory = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: { ...ver1Payload, defects: [makeBlockingDefect()] },
-      });
-      assertNarrow(!finalizedContradictory.accepted);
-      assert.equal(finalizedContradictory.code, "round_finalized");
-
-      // Late overwrite after round finalization is deterministically rejected
-      const lateOverwrite = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          ...failVerdictPayload,
-          verdict: "PASS",
-          summary: "Late flip",
-          defects: [],
-        },
-      });
-      assertNarrow(!lateOverwrite.accepted);
-      assert.equal(lateOverwrite.code, "round_finalized");
-
-      const finalEval = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
-        runId: "run-immutability-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-      });
-      assert.equal(finalEval.verdict, "FAIL");
-      assert.deepEqual(finalEval.failedSeatIds, ["reviewer-claude"]);
-      assert.deepEqual(finalEval.passedSeatIds, ["reviewer-codex", "verifier-1"]);
-      assert.deepEqual(finalEval.missingSeatIds, []);
-
-      // Explicitly finalized incomplete round rejects late arriving missing seat
-      openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-immutability-1",
-        ticketId: "ticket-5",
-        round: 2,
-        headSha: SHA_2,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-      const finalized = finalizeReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        ticketId: "ticket-5",
-        round: 2,
-        reason: "verifier_timeout",
-      });
-      assertNarrow(finalized.finalized);
-      assert.equal(finalized.round.status, "failed");
-
-      const lateArrival = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-immutability-1",
-          ticketId: "ticket-5",
-          round: 2,
-          headSha: SHA_2,
-          seatId: "verifier-1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Arrived after finalize",
-          defects: [],
-          evidence: makeCleanEvidence(SHA_2, 0),
-        },
-      });
-      assertNarrow(!lateArrival.accepted);
-      assert.equal(lateArrival.code, "round_finalized");
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  it("evaluates PASS only when every required seat passes for exact (runId, ticketId, round, headSha) and decouples redacted PR comments from ledger authority", () => {
-    const env = createTestControlPlane("run-pass-1");
-    const gh = createFakeGh();
-    try {
-      const pr = gh.createPr({
-        title: "Ticket #5 implementation",
-        body: "Implements ledger",
-        headBranch: "ticket/5",
-        headSha: SHA_1,
-        baseBranch: "main",
-        baseSha: "0000000000000000000000000000000000000000",
-      });
-
-      openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-pass-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-
-      recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-pass-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-claude",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Verified /Users/alice/repo with GITHUB_TOKEN=ghp_1234567890abcdef",
-          defects: [],
-        },
-      });
-      recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-pass-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-codex",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Authorization: Bearer secret-jwt-token-value looks clean",
-          defects: [],
-        },
-      });
-      const lastPayload = {
-        runId: "run-pass-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        seatId: "verifier-1",
-        role: "Verifier",
-        verdict: "PASS",
-        summary: "All tests pass on clean checkout",
-        defects: [],
-        evidence: {
-          checkoutSha: SHA_1,
-          cleanCheckout: true,
-          commands: [
-            {
-              command: "API_KEY=sk-proj-secret12345678 node --test",
-              exitCode: 0,
-              artifactRefs: ["/Users/alice/evidence/run-1.log"],
-            },
-          ],
-        },
-      };
-      const last = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: lastPayload,
-      });
-
-      assertNarrow(last.accepted);
-      assert.equal(last.round.status, "passed");
-
-      // Exact idempotent replay of the final passing seat after auto-finalization returns deduplicated acceptance
-      const lastReplay = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: lastPayload,
-      });
-      assertNarrow(lastReplay.accepted);
-      assert.equal(lastReplay.deduplicated, true);
-      assert.equal(lastReplay.round.status, "passed");
-      assert.equal(lastReplay.verdict.recordedAt, last.verdict.recordedAt);
-
-      const ledger = loadRunLedger(env.controlPlane);
-      const exactPass = evaluateRoundLedger(ledger, {
-        runId: "run-pass-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-      });
-      assert.equal(exactPass.verdict, "PASS");
-      assert.deepEqual(exactPass.passedSeatIds, [
-        "reviewer-claude",
-        "reviewer-codex",
-        "verifier-1",
-      ]);
-
-      // Querying with wrong headSha or wrong runId fails evaluation
-      const wrongShaEval = evaluateRoundLedger(ledger, {
-        runId: "run-pass-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_2,
-      });
-      assert.equal(wrongShaEval.verdict, "FAIL");
-
-      const wrongRunEval = evaluateRoundLedger(ledger, {
-        runId: "other-run",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-      });
-      assert.equal(wrongRunEval.verdict, "FAIL");
-
-      // Render redacted PR comment and post to FakeGh
-      const comment = formatRedactedPrComment(last.round);
-      assert.doesNotMatch(comment, /\/Users\/alice/);
-      assert.doesNotMatch(comment, /ghp_1234567890abcdef/);
-      assert.doesNotMatch(comment, /secret-jwt-token-value/);
-      assert.doesNotMatch(comment, /sk-proj-secret12345678/);
-      assert.match(comment, /\[REDACTED:PATH\]/);
-      assert.match(comment, /\[REDACTED:ENV\]/);
-      assert.match(comment, /Bearer \[REDACTED:AUTH\]/);
-      assert.match(comment, /read-only/i);
-
-      gh.commentPr(pr.number, comment);
-      assert.equal(gh.viewPr(pr.number)?.comments.length, 1);
-
-      // Mutate and then delete the external GitHub PR comment
-      const storedPr = gh.viewPr(pr.number);
-      assertNarrow(storedPr !== undefined);
-      storedPr.comments[0] = "TAMPERED: FAIL ALL SEATS";
-      storedPr.comments.length = 0;
-
-      // Authoritative local Run Ledger is completely unaffected!
-      const postTamperEval = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
-        runId: "run-pass-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-      });
-      assert.equal(postTamperEval.verdict, "PASS");
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  it("throws LedgerValidationError on corrupted ledger JSON or wrong schema", () => {
-    const env = createTestControlPlane("run-corrupt-1");
-    try {
-      openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-corrupt-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-
-      writeFileSync(env.paths.ledgerFile, "{broken-json", "utf8");
-      assert.throws(() => loadRunLedger(env.controlPlane), LedgerValidationError);
-
-      writeFileSync(
-        env.paths.ledgerFile,
-        JSON.stringify({ schemaVersion: 2, runId: "wrong", rounds: [] }),
-        "utf8",
-      );
-      assert.throws(() => loadRunLedger(env.controlPlane), LedgerValidationError);
-
-      // OS I/O errors (EISDIR, EACCES) must NOT be masked as invalid JSON LedgerValidationError
-      rmSync(env.paths.ledgerFile);
-      mkdirSync(env.paths.ledgerFile, { recursive: true });
-      assert.throws(
-        () => loadRunLedger(env.controlPlane),
-        (err: unknown) =>
-          !(err instanceof LedgerValidationError) &&
-          isPlainRecord(err) &&
-          err.code === "EISDIR",
-      );
-      rmSync(env.paths.ledgerFile, { recursive: true, force: true });
-
-      writeFileSync(env.paths.ledgerFile, "{}", "utf8");
-      chmodSync(env.paths.ledgerFile, 0o000);
-      try {
-        assert.throws(
-          () => loadRunLedger(env.controlPlane),
-          (err: unknown) =>
-            !(err instanceof LedgerValidationError) &&
-            isPlainRecord(err) &&
-            err.code === "EACCES",
-        );
-      } finally {
-        chmodSync(env.paths.ledgerFile, 0o600);
-      }
-    } finally {
-      env.cleanup();
-    }
-  });
-});
-
-describe("Independent blind Review & clean-checkout Verification dispatch planning", () => {
-  it("strips sibling reviewer verdicts and identities within a round while preserving prior-round regression checklists", () => {
-    const env = createTestControlPlane("run-dispatch-1");
-    try {
-      const opened = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-dispatch-1",
-        ticketId: "ticket-5",
-        round: 2,
-        headSha: SHA_2,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(opened.opened);
-
-      const priorBlocking = makeBlockingDefect({
-        id: "def-r1",
-        gate: "security",
-        premise: "unredacted token in PR comment",
-        summary: "Token leaked into PR comment mirror",
-        filePath: "src/ledger/redaction.ts",
-        line: 24,
-        recommendation: "Strip tokens before formatting",
-      });
-      const priorNonBlocking = makeBlockingDefect({
-        id: "def-nit",
-        severity: "non_blocking",
-        summary: "Optional naming nit",
-      });
-
-      const plan = planRoundDispatches({
-        contract: opened.round.contract,
-        priorBlockingDefects: [priorBlocking, priorNonBlocking],
-        inRoundVerdicts: [
-          {
-            seatId: "reviewer-claude",
-            role: "Reviewer",
-            verdict: "FAIL",
-            summary: "Sibling reviewer already failed",
-          },
-        ],
-      });
-
-      assert.equal(plan.reviewers.length, 2);
-      assert.equal(plan.verifiers.length, 1);
-
-      for (const reviewer of plan.reviewers) {
-        assert.equal(reviewer.dispatchKind, "review");
-        assert.equal(reviewer.role, "Reviewer");
-        assert.equal(reviewer.freshContext, true);
-        assert.equal(reviewer.blindIsolation, true);
-        assert.equal(reviewer.readOnlySandbox, true);
-        assert.equal(reviewer.stripGitHubWriteCredentials, true);
-        assert.deepEqual(reviewer.siblingVerdicts, []);
-        assert.deepEqual(reviewer.siblingSeatIds, []);
-        assert.deepEqual(reviewer.focusAreas, [
-          "spec_fit",
-          "ub_mode_and_fowler_smells",
-          "security_and_overreach",
-        ]);
-        // Only blocking defects enter the regression checklist, with zero sibling identity leakage
-        assert.equal(reviewer.regressionChecklist.length, 1);
-        assert.equal(reviewer.regressionChecklist[0]?.id, "def-r1");
-        assert.equal(reviewer.regressionChecklist[0]?.filePath, "src/ledger/redaction.ts");
-        assert.equal(reviewer.regressionChecklist[0]?.line, 24);
-        assert.equal(reviewer.regressionChecklist[0]?.recommendation, "Strip tokens before formatting");
-        const serialized = JSON.stringify(reviewer);
-        assert.doesNotMatch(serialized, /Sibling reviewer already failed/);
-        const siblingSeat =
-          reviewer.seatId === "reviewer-claude"
-            ? "reviewer-codex"
-            : "reviewer-claude";
-        assert.doesNotMatch(serialized, new RegExp(siblingSeat));
-      }
-
-      const verifier = plan.verifiers[0];
-      assertNarrow(verifier !== undefined);
-      assert.equal(verifier.dispatchKind, "verification");
-      assert.equal(verifier.role, "Verifier");
-      assert.equal(verifier.freshContext, true);
-      assert.equal(verifier.stripGitHubWriteCredentials, true);
-      assert.deepEqual(verifier.checkoutContract, {
-        requiredSha: SHA_2,
-        cleanCheckoutRequired: true,
-        forbidDirtyWorkspace: true,
-        forbidImplementerWorktree: true,
-      });
-      assert.deepEqual(verifier.evidenceContract, {
-        requireCommand: true,
-        requireExitCode: true,
-        requireArtifactRefs: true,
-      });
-      assert.equal(verifier.regressionChecklist.length, 1);
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  it("enforces clean-checkout Verifier contract pinned to exact headSha and rejects dirty or reused workspaces", () => {
-    const clean = validateVerifierCheckout(
-      {
-        checkoutSha: SHA_1,
-        isClean: true,
-        stagedFiles: [],
-        unstagedFiles: [],
-        untrackedFiles: [],
-        isImplementerWorktree: false,
-      },
-      SHA_1,
-    );
-    assertNarrow(clean.valid);
-    assert.equal(clean.checkoutSha, SHA_1);
-    assert.equal(clean.cleanCheckout, true);
-
-    const badSha = validateVerifierCheckout(
-      {
-        checkoutSha: "not-a-sha",
-        isClean: true,
-        stagedFiles: [],
-        unstagedFiles: [],
-        untrackedFiles: [],
-        isImplementerWorktree: false,
-      },
-      SHA_1,
-    );
-    assertNarrow(!badSha.valid);
-    assert.equal(badSha.code, "invalid_sha");
-
-    const mismatchedSha = validateVerifierCheckout(
-      {
-        checkoutSha: SHA_2,
-        isClean: true,
-        stagedFiles: [],
-        unstagedFiles: [],
-        untrackedFiles: [],
-        isImplementerWorktree: false,
-      },
-      SHA_1,
-    );
-    assertNarrow(!mismatchedSha.valid);
-    assert.equal(mismatchedSha.code, "head_sha_mismatch");
-
-    const reusedImplWt = validateVerifierCheckout(
-      {
-        checkoutSha: SHA_1,
-        isClean: true,
-        stagedFiles: [],
-        unstagedFiles: [],
-        untrackedFiles: [],
-        isImplementerWorktree: true,
-      },
-      SHA_1,
-    );
-    assertNarrow(!reusedImplWt.valid);
-    assert.equal(reusedImplWt.code, "implementer_worktree_forbidden");
-
-    const dirtyWorkspace = validateVerifierCheckout(
-      {
-        checkoutSha: SHA_1,
-        isClean: false,
-        stagedFiles: [],
-        unstagedFiles: ["src/dirty.ts"],
-        untrackedFiles: ["tmp.log"],
-        isImplementerWorktree: false,
-      },
-      SHA_1,
-    );
-    assertNarrow(!dirtyWorkspace.valid);
-    assert.equal(dirtyWorkspace.code, "dirty_workspace");
-  });
-});
-
-describe("Multi-round convergence state machine & ub-mode Attack the Premise", () => {
-  it("validates initial convergence state and approves immediately when Round 1 achieves all-seat PASS", () => {
-    assert.equal(DEFAULT_MAX_FIX_ROUNDS, 3);
-    assert.throws(
-      () =>
-        createConvergenceState({
-          runId: "",
-          ticketId: "ticket-5",
-          initialHeadSha: SHA_1,
-        }),
-      ConvergenceValidationError,
-    );
-    assert.throws(
-      () =>
-        createConvergenceState({
-          runId: "run-1",
-          ticketId: "ticket-5",
-          initialHeadSha: "bad-sha",
-        }),
-      ConvergenceValidationError,
-    );
-    assert.throws(
-      () =>
-        createConvergenceState({
-          runId: "run-1",
-          ticketId: "ticket-5",
-          initialHeadSha: SHA_1,
-          maxFixRounds: 0,
-        }),
-      ConvergenceValidationError,
-    );
-
-    const initial = createConvergenceState({
-      runId: "run-r1-pass",
-      ticketId: "ticket-5",
-      initialHeadSha: SHA_1,
-    });
-    assert.equal(initial.status, "awaiting_round");
-    assert.equal(initial.currentRound, 1);
-    assert.equal(initial.fixRoundsUsed, 0);
-
-    const passed = recordRoundEvaluation(initial, {
-      verdict: "PASS",
-      runId: "run-r1-pass",
-      ticketId: "ticket-5",
-      round: 1,
-      headSha: SHA_1,
-      reason: "All required seats passed",
-      passedSeatIds: ["reviewer-claude", "reviewer-codex", "verifier-1"],
-      failedSeatIds: [],
-      missingSeatIds: [],
-      blockingDefects: [],
-    });
-
-    assertNarrow(passed.ok);
-    assertNarrow(passed.state.status === "approved");
-    assert.equal(passed.state.approvedRound, 1);
-    assert.equal(passed.state.approvedHeadSha, SHA_1);
-    assert.equal(passed.state.fixRoundsUsed, 0);
-
-    // Cannot start a fix round after approval
-    const afterApprove = startFixAttempt(passed.state, { nextHeadSha: SHA_2 });
-    assertNarrow(!afterApprove.ok);
-    assert.equal(afterApprove.code, "invalid_state_transition");
-  });
-
-  it("caps code-fix attempts at 3 rounds (review rounds 2..4), carries regression checklists, and triggers circuit_breaker after 3rd fix fails", () => {
-    let state: ConvergenceState = createConvergenceState({
-      runId: "run-cap-3",
-      ticketId: "ticket-5",
-      initialHeadSha: SHA_1,
-    });
-
-    const steps: readonly (readonly [string, string, string | undefined])[] = [
-      [SHA_1, "initial missing check", SHA_2],
-      [SHA_2, "fix 1 assumed sync write", SHA_3],
-      [SHA_3, "fix 2 assumed lockless read", SHA_4],
-      [SHA_4, "fix 3 assumed single seat", undefined],
-    ];
-
-    for (const [i, [headSha, premise, nextHeadSha]] of steps.entries()) {
-      const roundNum = i + 1;
-      const defect = makeBlockingDefect({
-        id: `def-r${roundNum}`,
-        gate: "spec_fit",
-        premise,
-        summary: `Round ${roundNum} failure`,
-      });
-
-      const evalStep = recordRoundEvaluation(state, {
-        verdict: "FAIL",
-        runId: "run-cap-3",
-        ticketId: "ticket-5",
-        round: roundNum,
-        headSha,
-        reason: `Round ${roundNum} failed`,
-        passedSeatIds: ["reviewer-codex"],
-        failedSeatIds: ["reviewer-claude"],
-        missingSeatIds: [],
-        blockingDefects: [defect],
-      });
-      assertNarrow(evalStep.ok);
-
-      if (nextHeadSha !== undefined) {
-        assertNarrow(evalStep.state.status === "needs_fix");
-        assert.equal(evalStep.state.nextFixRound, roundNum);
-        assert.deepEqual(evalStep.state.regressionChecklist, [defect]);
-
-        const started = startFixAttempt(evalStep.state, {
-          nextHeadSha,
-        });
-        assertNarrow(started.ok);
-        assert.equal(started.state.status, "awaiting_round");
-        assert.equal(started.state.currentRound, roundNum + 1);
-        assert.equal(started.state.fixRoundsUsed, roundNum);
-        assert.deepEqual(started.state.regressionChecklist, [defect]);
-        state = started.state;
-      } else {
-        assertNarrow(evalStep.state.status === "circuit_breaker");
-        assert.equal(evalStep.state.scope, "ticket");
-        assert.equal(evalStep.state.breakerReason, "max_fix_rounds_exceeded");
-        assert.equal(evalStep.state.fixRoundsUsed, 3);
-        assert.equal(evalStep.state.lastFailedRound, 4);
-        assert.deepEqual(evalStep.state.blockingDefects, [defect]);
-        state = evalStep.state;
-      }
-    }
-
-    // Circuit breaker is terminal
-    const blockedFix = startFixAttempt(state, { nextHeadSha: SHA_4 });
-    assertNarrow(!blockedFix.ok);
-    assert.equal(blockedFix.code, "invalid_state_transition");
-  });
-
-  it("mandates ub-mode Attack the Premise after 2 consecutive fix attempts fail the same (gate, premise), blocks fix 3 until removed, and allows recovery", () => {
-    const repeatedDefect = makeBlockingDefect({
-      id: "def-premise",
-      gate: "verification_runtime",
-      premise: "reuses cached build state across checkouts",
-      summary: "Clean checkout verification fails due to stale build cache assumption",
-    });
-
-    // Round 1 (initial review) fails
-    let state: ConvergenceState = createConvergenceState({
-      runId: "run-premise-1",
-      ticketId: "ticket-5",
-      initialHeadSha: SHA_1,
-    });
-    const r1 = recordRoundEvaluation(state, {
-      verdict: "FAIL",
-      runId: "run-premise-1",
-      ticketId: "ticket-5",
-      round: 1,
-      headSha: SHA_1,
-      reason: "Round 1 failed",
-      passedSeatIds: ["reviewer-claude", "reviewer-codex"],
-      failedSeatIds: ["verifier-1"],
-      missingSeatIds: [],
-      blockingDefects: [repeatedDefect],
-    });
-    assertNarrow(r1.ok);
-    assert.equal(r1.state.status, "needs_fix");
-
-    // Fix attempt 1 -> Round 2 fails on same (gate, premise) twice across two seats (counts as 1 fix failure!)
-    const f1 = startFixAttempt(r1.state, { nextHeadSha: SHA_2 });
-    assertNarrow(f1.ok);
-    const r2 = recordRoundEvaluation(f1.state, {
-      verdict: "FAIL",
-      runId: "run-premise-1",
-      ticketId: "ticket-5",
-      round: 2,
-      headSha: SHA_2,
-      reason: "Round 2 failed",
-      passedSeatIds: [],
-      failedSeatIds: ["reviewer-claude", "verifier-1"],
-      missingSeatIds: [],
-      blockingDefects: [
-        repeatedDefect,
-        { ...repeatedDefect, id: "def-premise-dup", premise: "  Reuses Cached Build State Across Checkouts  " },
-      ],
-    });
-    assertNarrow(r2.ok);
-    assert.equal(r2.state.status, "needs_fix"); // only 1 fix attempt failed so far
-
-    // Fix attempt 2 -> Round 3 fails AGAIN on same (gate, premise) => 2 consecutive fix failures!
-    const f2 = startFixAttempt(r2.state, { nextHeadSha: SHA_3 });
-    assertNarrow(f2.ok);
-    const r3 = recordRoundEvaluation(f2.state, {
-      verdict: "FAIL",
-      runId: "run-premise-1",
-      ticketId: "ticket-5",
-      round: 3,
-      headSha: SHA_3,
-      reason: "Round 3 failed on same premise",
-      passedSeatIds: ["reviewer-claude", "reviewer-codex"],
-      failedSeatIds: ["verifier-1"],
-      missingSeatIds: [],
-      blockingDefects: [repeatedDefect],
-    });
-    assertNarrow(r3.ok);
-    assertNarrow(r3.state.status === "needs_premise_attack");
-    assert.equal(r3.state.triggeredPremises.length, 1);
-    assert.equal(r3.state.triggeredPremises[0]?.gate, "verification_runtime");
-    assert.equal(r3.state.triggeredPremises[0]?.consecutiveFailures, 2);
-
-    // Attempting to start fix attempt 3 without attacking the premise is blocked!
-    const blockedFix3 = startFixAttempt(r3.state, { nextHeadSha: SHA_4 });
-    assertNarrow(!blockedFix3.ok);
-    assert.equal(blockedFix3.code, "premise_attack_required");
-
-    // Submitting incomplete premise attack is rejected
-    const badAttack = recordPremiseAttack(r3.state, {
-      gate: "verification_runtime",
-      premise: repeatedDefect.premise,
-      premiseStatement: " ",
-      removalAction: "Delete cache assumption",
-      recordedAt: "2026-12-04T00:10:00.000Z",
-    });
-    assertNarrow(!badAttack.ok);
-    assert.equal(badAttack.code, "invalid_premise_attack");
-
-    // Submitting attack for wrong gate/premise is rejected
-    const wrongAttack = recordPremiseAttack(r3.state, {
-      gate: "security",
-      premise: "unrelated premise",
-      premiseStatement: "Wrong premise",
-      removalAction: "Wrong removal",
-      recordedAt: "2026-12-04T00:10:00.000Z",
-    });
-    assertNarrow(!wrongAttack.ok);
-    assert.equal(wrongAttack.code, "premise_not_triggered");
-
-    // Submitting complete written premise statement + removal unlocks fix attempt 3!
-    const attacked = recordPremiseAttack(r3.state, {
-      gate: "verification_runtime",
-      premise: repeatedDefect.premise,
-      premiseStatement: "The verifier assumed incremental build artifacts from the implementer worktree exist.",
-      removalAction: "Generate fixtures self-contained inside the test run without shared build cache.",
-      imbalanceActors: ["Implementer", "Verifier"],
-      recordedAt: "2026-12-04T00:11:00.000Z",
-    });
-    assertNarrow(attacked.ok);
-    assert.equal(attacked.state.status, "needs_fix");
-    assert.equal(attacked.state.premiseAttacks.length, 1);
-    assert.deepEqual(attacked.state.premiseAttacks[0]?.imbalanceActors, [
-      "Implementer",
-      "Verifier",
-    ]);
-
-    // Now Fix 3 runs and Round 4 PASS converges to approved!
-    const f3 = startFixAttempt(attacked.state, { nextHeadSha: SHA_4 });
-    assertNarrow(f3.ok);
-    const r4 = recordRoundEvaluation(f3.state, {
-      verdict: "PASS",
-      runId: "run-premise-1",
-      ticketId: "ticket-5",
-      round: 4,
-      headSha: SHA_4,
-      reason: "All seats passed after premise removal",
-      passedSeatIds: ["reviewer-claude", "reviewer-codex", "verifier-1"],
-      failedSeatIds: [],
-      missingSeatIds: [],
-      blockingDefects: [],
-    });
-    assertNarrow(r4.ok);
-    assertNarrow(r4.state.status === "approved");
-    assert.equal(r4.state.approvedRound, 4);
-    assert.equal(r4.state.approvedHeadSha, SHA_4);
-    assert.equal(r4.state.fixRoundsUsed, 3);
-    assert.equal(r4.state.premiseAttacks.length, 1);
-    state = r4.state;
-    assert.equal(state.rounds.length, 4);
-  });
-
-  it("integrates Run Ledger, blind dispatch planning, and multi-round convergence end-to-end across a fail -> fix -> pass cycle", () => {
-    const env = createTestControlPlane("run-e2e-1");
-    try {
-      let convergence = createConvergenceState({
-        runId: "run-e2e-1",
-        ticketId: "ticket-5",
-        initialHeadSha: SHA_1,
-      });
-
-      // Round 1 open & dispatch
-      const open1 = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-e2e-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(open1.opened);
-      const plan1 = planRoundDispatches({
-        contract: open1.round.contract,
-        priorBlockingDefects: convergence.regressionChecklist,
-      });
-      assert.equal(plan1.reviewers[0]?.regressionChecklist.length, 0);
-
-      // Round 1: reviewer-codex finds a blocking defect; others PASS
-      recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-e2e-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-claude",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Spec fit looks good",
-          defects: [],
-        },
-      });
-      recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-e2e-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "reviewer-codex",
-          role: "Reviewer",
-          verdict: "FAIL",
-          summary: "Found blocking boundary flaw",
-          defects: [
-            makeBlockingDefect({
-              id: "def-boundary",
-              gate: "ub_mode",
-              premise: "unvalidated optional field",
-              summary: "Missing boundary validation for filePath",
-            }),
-          ],
-        },
-      });
-      recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-e2e-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "verifier-1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Runtime tests green",
-          defects: [],
-          evidence: makeCleanEvidence(SHA_1, 0),
-        },
-      });
-
-      const eval1 = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
-        runId: "run-e2e-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-      });
-      assert.equal(eval1.verdict, "FAIL");
-
-      const step1 = recordRoundEvaluation(convergence, eval1);
-      assertNarrow(step1.ok);
-      assert.equal(step1.state.status, "needs_fix");
-
-      // Fix 1 -> Round 2
-      const fix1 = startFixAttempt(step1.state, { nextHeadSha: SHA_2 });
-      assertNarrow(fix1.ok);
-      convergence = fix1.state;
-
-      const open2 = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-e2e-1",
-        ticketId: "ticket-5",
-        round: 2,
-        headSha: SHA_2,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(open2.opened);
-
-      const plan2 = planRoundDispatches({
-        contract: open2.round.contract,
-        priorBlockingDefects: convergence.regressionChecklist,
-      });
-      assert.equal(plan2.reviewers[0]?.regressionChecklist[0]?.id, "def-boundary");
-      assert.equal(plan2.reviewers[1]?.regressionChecklist[0]?.id, "def-boundary");
-      assert.deepEqual(plan2.reviewers[0]?.siblingVerdicts, []);
-
-      // Round 2 all seats PASS
-      for (const seat of DEFAULT_SEATS) {
-        const res = recordSeatVerdict({
-          controlPlane: env.controlPlane,
-          expectedEpoch: 1,
-          verdict: {
-            runId: "run-e2e-1",
-            ticketId: "ticket-5",
-            round: 2,
-            headSha: SHA_2,
-            seatId: seat.seatId,
-            role: seat.role,
-            verdict: "PASS",
-            summary: "Regression fixed and verified",
-            defects: [],
-            ...(seat.role === "Verifier"
-              ? { evidence: makeCleanEvidence(SHA_2, 0) }
-              : {}),
-          },
-        });
-        assert.equal(res.accepted, true);
-      }
-
-      const eval2 = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
-        runId: "run-e2e-1",
-        ticketId: "ticket-5",
-        round: 2,
-        headSha: SHA_2,
-      });
-      assert.equal(eval2.verdict, "PASS");
-
-      const step2 = recordRoundEvaluation(convergence, eval2);
-      assertNarrow(step2.ok);
-      assertNarrow(step2.state.status === "approved");
-      assert.equal(step2.state.approvedRound, 2);
-      assert.equal(step2.state.approvedHeadSha, SHA_2);
-      assert.equal(step2.state.fixRoundsUsed, 1);
-    } finally {
-      env.cleanup();
-    }
-  });
-});
-
-describe("Boundary validation, tamper defense-in-depth, and multi-premise edge cases", () => {
-  it("validates round contract fields, seat uniqueness/roles, optional seat metadata, and ledger document schema", () => {
-    const env = createTestControlPlane("run-contract-edge");
-    try {
-      // Missing Reviewer (only Verifier) rejected
-      const missingReviewer = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-contract-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: [{ seatId: "v1", role: "Verifier" }],
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(!missingReviewer.opened);
-      assert.equal(missingReviewer.code, "invalid_contract");
-
-      // Duplicate seatId rejected
-      const duplicateSeat = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-contract-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: [
-          { seatId: "dup", role: "Reviewer" },
-          { seatId: "dup", role: "Verifier" },
-        ],
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(!duplicateSeat.opened);
-      assert.equal(duplicateSeat.code, "invalid_contract");
-
-      // Blank seatId and invalid role rejected
-      const badSeatId = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-contract-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: [
-          { seatId: " ", role: "Reviewer" },
-          { seatId: "v1", role: "Verifier" },
-        ],
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(!badSeatId.opened);
-      assert.equal(badSeatId.code, "invalid_contract");
-
-      const untrustedSeats: readonly RequiredSeatSpec[] = JSON.parse(
-        JSON.stringify([
-          { seatId: "r1", role: "Implementer" },
-          { seatId: "v1", role: "Verifier" },
-        ]),
-      );
-      const badSeatRole = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-contract-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: untrustedSeats,
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(!badSeatRole.opened);
-      assert.equal(badSeatRole.code, "invalid_contract");
-
-      // Invalid ticketId, round, headSha, policyVersion each individually rejected
-      const badContracts = [
-        { ticketId: "", round: 1, headSha: SHA_1, policyVersion: "v1" },
-        { ticketId: "ticket-5", round: 0, headSha: SHA_1, policyVersion: "v1" },
-        { ticketId: "ticket-5", round: 1, headSha: "not-hex", policyVersion: "v1" },
-        { ticketId: "ticket-5", round: 1, headSha: SHA_1, policyVersion: " " },
-      ];
-      for (const bad of badContracts) {
-        const res = openReviewRound({
-          controlPlane: env.controlPlane,
-          expectedEpoch: 1,
-          runId: "run-contract-edge",
-          requiredSeats: DEFAULT_SEATS,
-          ...bad,
-        });
-        assertNarrow(!res.opened);
-        assert.equal(res.code, "invalid_contract");
-      }
-
-      // Preserves optional model/cli when present and omits when absent
-      const opened = openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-contract-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: [
-          { seatId: "rev-meta", role: "Reviewer", model: "claude-opus-4-6", cli: "claude" },
-          { seatId: "ver-bare", role: "Verifier" },
-        ],
-        policyVersion: "policy-v1",
-      });
-      assertNarrow(opened.opened);
-      assert.equal(opened.round.contract.requiredSeats[0]?.model, "claude-opus-4-6");
-      assert.equal(opened.round.contract.requiredSeats[0]?.cli, "claude");
-      assert.equal("model" in (opened.round.contract.requiredSeats[1] ?? {}), false);
-      assert.equal("cli" in (opened.round.contract.requiredSeats[1] ?? {}), false);
-
-      // Finalize non-existent round -> round_not_found
-      const missingFin = finalizeReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        ticketId: "ticket-5",
-        round: 99,
-      });
-      assertNarrow(!missingFin.finalized);
-      assert.equal(missingFin.code, "round_not_found");
-
-      // Finalize round at index 0 with default reason, then idempotent re-finalize
-      const finDefault = finalizeReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        ticketId: "ticket-5",
-        round: 1,
-      });
-      assertNarrow(finDefault.finalized);
-      assert.equal(finDefault.round.finalizationReason, "finalized_with_missing_seats");
-
-      const finIdempotent = finalizeReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        ticketId: "ticket-5",
-        round: 1,
-        reason: "ignored_because_already_finalized",
-      });
-      assertNarrow(finIdempotent.finalized);
-      assert.equal(finIdempotent.round.finalizationReason, "finalized_with_missing_seats");
-
-      // Ledger file schema errors (each root and nested round field broken individually)
-      const validRound = loadRunLedger(env.controlPlane).rounds[0];
-      assertNarrow(validRound !== undefined);
-      const validReviewerVerdict = {
-        runId: "run-contract-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        seatId: "r-min",
-        role: "Reviewer",
-        verdict: "PASS",
-        summary: "clean review",
-        defects: [],
-        recordedAt: "2026-12-04T00:00:05.000Z",
-        recordedAtEpoch: 1,
-      };
-      const validVerifierVerdict = {
-        runId: "run-contract-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        seatId: "v-min",
-        role: "Verifier",
-        verdict: "PASS",
-        summary: "tests pass",
-        defects: [],
-        evidence: makeCleanEvidence(SHA_1, 0),
-        recordedAt: "2026-12-04T00:00:06.000Z",
-        recordedAtEpoch: 1,
-      };
-      const populatedRound = {
-        ...validRound,
-        status: "passed",
-        verdicts: { "r-min": validReviewerVerdict, "v-min": validVerifierVerdict },
-        finalizedAt: "2026-12-04T00:00:07.000Z",
-        finalizationReason: "all_required_seats_passed",
-      };
-      writeFileSync(
-        env.paths.ledgerFile,
-        JSON.stringify({ schemaVersion: 1, runId: "run-contract-edge", rounds: [populatedRound] }),
-        "utf8",
-      );
-      assert.equal(loadRunLedger(env.controlPlane).rounds.length, 1);
-
-      // Structural load preserves single-seat contracts and empty artifactRefs so Merge Gate can classify semantic rejections
-      writeFileSync(
-        env.paths.ledgerFile,
-        JSON.stringify({
-          schemaVersion: 1,
-          runId: "run-contract-edge",
-          rounds: [
-            {
-              ...populatedRound,
-              contract: {
-                ...populatedRound.contract,
-                requiredSeats: [{ seatId: "r-min", role: "Reviewer" }],
-              },
-              verdicts: {
-                ...populatedRound.verdicts,
-                "v-min": {
-                  ...validVerifierVerdict,
-                  evidence: {
-                    ...validVerifierVerdict.evidence,
-                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [] }],
-                  },
-                },
-              },
-            },
-          ],
-        }),
-        "utf8",
-      );
-      assert.equal(loadRunLedger(env.controlPlane).rounds.length, 1);
-
-      const corruptDocs: readonly unknown[] = [
-        "not-an-object",
-        { schemaVersion: 2, runId: "run-contract-edge", rounds: [] },
-        { schemaVersion: 1, runId: "wrong-run", rounds: [] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: "not-array" },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [null] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, status: "bogus" }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, finalizedAt: "" }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, finalizationReason: " " }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: null }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, runId: "wrong-run" } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, ticketId: "" } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, round: 0 } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, headSha: "bad-sha" } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, policyVersion: "" } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, openedAt: "" } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, openedAtEpoch: 0 } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [] } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [null] } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [{ seatId: "", role: "Reviewer" }] } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [{ seatId: "r1", role: "Implementer" }] } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [{ seatId: "r1", role: "Reviewer", model: "" }] } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, contract: { ...populatedRound.contract, requiredSeats: [{ seatId: "r1", role: "Reviewer", cli: "" }] } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: [] }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": null } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, seatId: "other-seat" } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, summary: "" } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, verdict: "MAYBE" } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, recordedAt: "" } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, recordedAtEpoch: 0 } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "r-min": { ...validReviewerVerdict, defects: "bad" } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: null } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: { ...validVerifierVerdict.evidence, cleanCheckout: false } } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: { ...validVerifierVerdict.evidence, checkoutSha: "not-a-sha" } } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: { ...validVerifierVerdict.evidence, commands: [] } } } }] },
-        { schemaVersion: 1, runId: "run-contract-edge", rounds: [{ ...populatedRound, verdicts: { "v-min": { ...validVerifierVerdict, evidence: { ...validVerifierVerdict.evidence, commands: [{ command: "node --test", exitCode: 0, artifactRefs: [""] }] } } } }] },
-      ];
-      for (const doc of corruptDocs) {
-        writeFileSync(env.paths.ledgerFile, JSON.stringify(doc), "utf8");
-        assert.throws(() => loadRunLedger(env.controlPlane), LedgerValidationError);
-      }
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  it("validates defect fields, envelope fields, Verifier command evidence, duplicate Verifier conflicts, and failing PR comment formatting", () => {
-    const env = createTestControlPlane("run-verdict-edge");
-    try {
-      openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-verdict-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: DEFAULT_SEATS,
-        policyVersion: "policy-v1",
-      });
-
-      const baseValid = {
-        runId: "run-verdict-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        seatId: "reviewer-claude",
-        role: "Reviewer",
-        verdict: "PASS",
-        summary: "Looks clean",
-        defects: [],
-      };
-
-      // Each malformed envelope field rejected with invalid_schema
-      const badEnvelopes = [
-        { ...baseValid, runId: "" },
-        { ...baseValid, ticketId: "" },
-        { ...baseValid, round: 0 },
-        { ...baseValid, headSha: "bad-sha" },
-        { ...baseValid, seatId: "" },
-        { ...baseValid, role: "Coordinator" },
-        { ...baseValid, summary: " " },
-        { ...baseValid, defects: "not-array" },
-      ];
-      for (const payload of badEnvelopes) {
-        const res = recordSeatVerdict({ controlPlane: env.controlPlane, expectedEpoch: 1, verdict: payload });
-        assertNarrow(!res.accepted);
-        assert.equal(res.code, "invalid_schema");
-      }
-
-      // Each malformed defect field rejected with invalid_schema
-      const baseDefect = makeBlockingDefect({
-        filePath: "src/a.ts",
-        line: 10,
-        recommendation: "Fix it",
-      });
-      const badDefects: readonly unknown[] = [
-        "not-an-object",
-        { ...baseDefect, id: "" },
-        { ...baseDefect, gate: "" },
-        { ...baseDefect, premise: "" },
-        { ...baseDefect, summary: "" },
-        { ...baseDefect, severity: "critical" },
-        { ...baseDefect, filePath: "" },
-        { ...baseDefect, line: 0 },
-        { ...baseDefect, recommendation: " " },
-      ];
-      for (const defect of badDefects) {
-        const res = recordSeatVerdict({
-          controlPlane: env.controlPlane,
-          expectedEpoch: 1,
-          verdict: { ...baseValid, verdict: "FAIL", defects: [defect] },
-        });
-        assertNarrow(!res.accepted);
-        assert.equal(res.code, "invalid_schema");
-      }
-
-      // Malformed Verifier evidence cases
-      const verifierBase = {
-        runId: "run-verdict-edge",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        seatId: "verifier-1",
-        role: "Verifier",
-        verdict: "PASS",
-        summary: "Checked",
-        defects: [],
-      };
-      const badEvidenceCases: readonly { evidence: unknown; code: string }[] = [
-        { evidence: { cleanCheckout: true, checkoutSha: "not-sha", commands: [{ command: "t", exitCode: 0, artifactRefs: ["a"] }] }, code: "head_sha_mismatch" },
-        { evidence: { cleanCheckout: true, checkoutSha: SHA_1, commands: [] }, code: "missing_verifier_evidence" },
-        { evidence: { cleanCheckout: true, checkoutSha: SHA_1, commands: ["bad-cmd"] }, code: "missing_verifier_evidence" },
-        { evidence: { cleanCheckout: true, checkoutSha: SHA_1, commands: [{ command: "", exitCode: 0, artifactRefs: ["a"] }] }, code: "missing_verifier_evidence" },
-        { evidence: { cleanCheckout: true, checkoutSha: SHA_1, commands: [{ command: "test", exitCode: 1.5, artifactRefs: ["a"] }] }, code: "missing_verifier_evidence" },
-        { evidence: { cleanCheckout: true, checkoutSha: SHA_1, commands: [{ command: "test", exitCode: 0, artifactRefs: [] }] }, code: "missing_verifier_evidence" },
-        { evidence: { cleanCheckout: true, checkoutSha: SHA_1, commands: [{ command: "test", exitCode: 0, artifactRefs: [""] }] }, code: "missing_verifier_evidence" },
-      ];
-      for (const item of badEvidenceCases) {
-        const res = recordSeatVerdict({
-          controlPlane: env.controlPlane,
-          expectedEpoch: 1,
-          verdict: { ...verifierBase, evidence: item.evidence },
-        });
-        assertNarrow(!res.accepted);
-        assert.equal(res.code, item.code);
-      }
-
-      // Valid Reviewer FAIL with full optional defect fields + non-blocking defect
-      const blockingWithOptionals = makeBlockingDefect({
-        id: "def-opt",
-        gate: "security",
-        premise: "leaks /Users/alice/secret.key",
-        summary: "Exposed ghp_1234567890abcdef",
-        filePath: "src/auth.ts",
-        line: 42,
-        recommendation: "Redact output",
-      });
-      const nonBlocking = makeBlockingDefect({
-        id: "def-nb",
-        severity: "non_blocking",
-        summary: "Minor style nit",
-      });
-      const revFail = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          ...baseValid,
-          verdict: "FAIL",
-          summary: "Found security issue",
-          defects: [blockingWithOptionals, nonBlocking],
-        },
-      });
-      assertNarrow(revFail.accepted);
-      assert.equal(revFail.verdict.defects[0]?.filePath, "src/auth.ts");
-      assert.equal(revFail.verdict.defects[0]?.line, 42);
-      assert.equal(revFail.verdict.defects[0]?.recommendation, "Redact output");
-
-      // Partial failing PR comment shows MISSING seats, redacted blocking defect, excludes non-blocking defect and empty evidence section
-      const partialComment = formatRedactedPrComment(revFail.round);
-      assert.match(partialComment, /\*\*MISSING\*\*/);
-      assert.match(partialComment, /#### Blocking Defects/);
-      assert.match(partialComment, /\[REDACTED:PATH\]/);
-      assert.match(partialComment, /\[REDACTED:TOKEN\]/);
-      assert.doesNotMatch(partialComment, /Minor style nit/);
-      assert.doesNotMatch(partialComment, /#### Verification Evidence/);
-
-      // Duplicate Verifier verdict: identical deduplicates, changed evidence rejected
-      const verPayload = {
-        ...verifierBase,
-        evidence: makeCleanEvidence(SHA_1, 0),
-      };
-      const v1 = recordSeatVerdict({ controlPlane: env.controlPlane, expectedEpoch: 1, verdict: verPayload });
-      assertNarrow(v1.accepted);
-      assert.equal(v1.deduplicated, false);
-
-      const vDupSame = recordSeatVerdict({ controlPlane: env.controlPlane, expectedEpoch: 1, verdict: verPayload });
-      assertNarrow(vDupSame.accepted);
-      assert.equal(vDupSame.deduplicated, true);
-
-      const vDupChangedEvidence = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          ...verPayload,
-          evidence: {
-            checkoutSha: SHA_1,
-            cleanCheckout: true,
-            commands: [
-              { command: "different-cmd", exitCode: 0, artifactRefs: ["other.log"] },
-            ],
-          },
-        },
-      });
-      assertNarrow(!vDupChangedEvidence.accepted);
-      assert.equal(vDupChangedEvidence.code, "conflicting_duplicate_verdict");
-
-      // Passing round PR comment has NO Blocking Defects section
-      openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-verdict-edge",
-        ticketId: "ticket-9",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: [
-          { seatId: "r1", role: "Reviewer" },
-          { seatId: "v1", role: "Verifier" },
-        ],
-        policyVersion: "policy-v1",
-      });
-      recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-verdict-edge",
-          ticketId: "ticket-9",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "r1",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "Clean",
-          defects: [],
-        },
-      });
-      const vPass = recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-verdict-edge",
-          ticketId: "ticket-9",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "v1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Clean",
-          defects: [],
-          evidence: makeCleanEvidence(SHA_1, 0),
-        },
-      });
-      assertNarrow(vPass.accepted);
-      const passComment = formatRedactedPrComment(vPass.round);
-      assert.doesNotMatch(passComment, /#### Blocking Defects/);
-      assert.match(passComment, /#### Verification Evidence/);
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  it("rejects tampered ledger verdicts during evaluateRoundLedger (defense-in-depth)", () => {
-    const env = createTestControlPlane("run-tamper-1");
-    try {
-      openReviewRound({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        runId: "run-tamper-1",
-        ticketId: "ticket-5",
-        round: 1,
-        headSha: SHA_1,
-        requiredSeats: [
-          { seatId: "r1", role: "Reviewer" },
-          { seatId: "v1", role: "Verifier" },
-        ],
-        policyVersion: "policy-v1",
-      });
-      recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-tamper-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "r1",
-          role: "Reviewer",
-          verdict: "PASS",
-          summary: "ok",
-          defects: [],
-        },
-      });
-      recordSeatVerdict({
-        controlPlane: env.controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId: "run-tamper-1",
-          ticketId: "ticket-5",
-          round: 1,
-          headSha: SHA_1,
-          seatId: "v1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "ok",
-          defects: [],
-          evidence: makeCleanEvidence(SHA_1, 0),
-        },
-      });
-
-      const validLedger = loadRunLedger(env.controlPlane);
-      const query = { runId: "run-tamper-1", ticketId: "ticket-5", round: 1, headSha: SHA_1 };
-
-      // Missing round fails evaluation
-      assert.equal(
-        evaluateRoundLedger(validLedger, { ...query, round: 99 }).verdict,
-        "FAIL",
-      );
-
-      // Each tampered stored field causes evaluateRoundLedger to FAIL
-      const baseRound = validLedger.rounds[0];
-      if (baseRound === undefined) {
-        assert.fail("Expected initial round in ledger");
-      }
-      const r1 = baseRound.verdicts.r1;
-      const v1 = baseRound.verdicts.v1;
-      if (r1 === undefined || v1 === undefined) {
-        assert.fail("Expected recorded r1 and v1 verdicts");
-      }
-      assertNarrow(v1.role === "Verifier");
-      const tamperedVerdicts: readonly Readonly<Record<string, RecordedSeatVerdict>>[] = [
-        { r1: { ...r1, runId: "tampered-run" }, v1 },
-        { r1: { ...r1, ticketId: "tampered-ticket" }, v1 },
-        { r1: { ...r1, round: 99 }, v1 },
-        { r1: { ...r1, headSha: SHA_2 }, v1 },
-        { r1: { ...r1, seatId: "wrong-seat" }, v1 },
-        { r1: { ...r1, role: "Verifier", evidence: v1.evidence }, v1 },
-        { r1, v1: { ...v1, evidence: { ...v1.evidence, checkoutSha: SHA_2 } } },
-        { r1, v1: { ...v1, evidence: { ...v1.evidence, commands: [] } } },
-        { r1, v1: { ...v1, evidence: makeCleanEvidence(SHA_1, 2) } },
-      ];
-
-      for (const verdicts of tamperedVerdicts) {
-        const tamperedLedger: typeof validLedger = {
-          ...validLedger,
-          rounds: [{ ...baseRound, verdicts }],
-        };
-        assert.equal(evaluateRoundLedger(tamperedLedger, query).verdict, "FAIL");
-      }
-
-      // Deserialized untrusted ledger with cleanCheckout: false also fails defense-in-depth evaluation
-      const dirtyDeserializedLedger: typeof validLedger = JSON.parse(
-        JSON.stringify({
-          ...validLedger,
-          rounds: [
-            {
-              ...baseRound,
-              verdicts: {
-                r1,
-                v1: { ...v1, evidence: { ...v1.evidence, cleanCheckout: false } },
-              },
-            },
-          ],
-        }),
-      );
-      assert.equal(evaluateRoundLedger(dirtyDeserializedLedger, query).verdict, "FAIL");
-    } finally {
-      env.cleanup();
-    }
-  });
-
-  it("enforces dispatch metadata, single-cause dirty checkouts, evaluation guards, and multi-premise Attack the Premise", () => {
-    // Dispatch metadata with & without model/cli and omitted priorBlockingDefects
-    const contract = {
-      runId: "run-conv-edge",
-      ticketId: "ticket-5",
-      round: 1,
-      headSha: SHA_1,
-      requiredSeats: [
-        { seatId: "r-full", role: "Reviewer" as const, model: "gpt-5.4", cli: "codex" },
-        { seatId: "v-bare", role: "Verifier" as const },
-      ],
-      policyVersion: "policy-v1",
-      openedAt: "2026-12-04T00:00:00.000Z",
-      openedAtEpoch: 1,
-    };
-    const plan = planRoundDispatches({ contract });
-    assert.equal(plan.reviewers[0]?.model, "gpt-5.4");
-    assert.equal(plan.reviewers[0]?.cli, "codex");
-    assert.equal("model" in (plan.verifiers[0] ?? {}), false);
-    assert.equal("cli" in (plan.verifiers[0] ?? {}), false);
-    assert.deepEqual(plan.reviewers[0]?.regressionChecklist, []);
-
-    // Each dirty checkout condition independently fails
-    const cleanBase: VerifierCheckoutState = {
+  it("validates Verifier checkout purity across SHA, worktree isolation, and dirty workspace signals", () => {
+    const cleanState: VerifierCheckoutState = {
       checkoutSha: SHA_1,
       isClean: true,
       stagedFiles: [],
@@ -2333,146 +620,1306 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       untrackedFiles: [],
       isImplementerWorktree: false,
     };
-    const dirtyVariants = [
-      { ...cleanBase, isClean: false },
-      { ...cleanBase, stagedFiles: ["staged.ts"] },
-      { ...cleanBase, unstagedFiles: ["unstaged.ts"] },
-      { ...cleanBase, untrackedFiles: ["untracked.ts"] },
-    ];
-    for (const variant of dirtyVariants) {
-      const check = validateVerifierCheckout(variant, SHA_1);
-      assertNarrow(!check.valid);
-      assert.equal(check.code, "dirty_workspace");
+    assert.deepEqual(validateVerifierCheckout(cleanState, SHA_1), {
+      valid: true,
+      checkoutSha: SHA_1,
+      cleanCheckout: true,
+    });
+
+    const badSha = validateVerifierCheckout({ ...cleanState, checkoutSha: "bad-sha" }, SHA_1);
+    assertNarrow(!badSha.valid);
+    assert.equal(badSha.code, "invalid_sha");
+
+    const mismatch = validateVerifierCheckout({ ...cleanState, checkoutSha: SHA_2 }, SHA_1);
+    assertNarrow(!mismatch.valid);
+    assert.equal(mismatch.code, "head_sha_mismatch");
+
+    const implWt = validateVerifierCheckout({ ...cleanState, isImplementerWorktree: true }, SHA_1);
+    assertNarrow(!implWt.valid);
+    assert.equal(implWt.code, "implementer_worktree_forbidden");
+
+    for (const dirtyPatch of [
+      { isClean: false },
+      { stagedFiles: ["src/a.ts"] },
+      { unstagedFiles: ["src/b.ts"] },
+      { untrackedFiles: ["tmp.log"] },
+    ]) {
+      const dirty = validateVerifierCheckout({ ...cleanState, ...dirtyPatch }, SHA_1);
+      assertNarrow(!dirty.valid);
+      assert.equal(dirty.code, "dirty_workspace");
     }
+  });
+});
 
-    // Convergence evaluation state/identity/round/sha guards & invalid startFixAttempt SHA
-    const state = createConvergenceState({
-      runId: "run-conv-edge",
-      ticketId: "ticket-5",
-      initialHeadSha: SHA_1,
-    });
-    const baseEval = {
-      verdict: "FAIL" as const,
-      runId: "run-conv-edge",
-      ticketId: "ticket-5",
-      round: 1,
-      headSha: SHA_1,
-      reason: "failed",
-      passedSeatIds: [],
-      failedSeatIds: ["r1"],
-      missingSeatIds: [],
-      blockingDefects: [makeBlockingDefect()],
-    };
+describe("Atomic verdict recording, autoFinalize modes, immutability & redacted PR comment", () => {
+  it("validates batch verdicts per-payload, handles autoFinalize: false vs true & failedDispatchReason, preserves immutability, and redacts PR comments", () => {
+    const env = createTestControlPlane("run-record-1");
+    try {
+      // Pre-validation rejects bad scalar inputs and unopened rounds
+      const badInput = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: " ",
+        round: 1,
+        verdicts: [],
+      });
+      assertNarrow(!badInput.ok);
+      assert.equal(badInput.code, "invalid_contract");
 
-    assert.equal(
-      recordRoundEvaluation(state, { ...baseEval, runId: "wrong-run" }).ok,
-      false,
-    );
-    assert.equal(
-      recordRoundEvaluation(state, { ...baseEval, ticketId: "wrong-ticket" }).ok,
-      false,
-    );
-    const wrongRound = recordRoundEvaluation(state, { ...baseEval, round: 2 });
-    assertNarrow(!wrongRound.ok);
-    assert.equal(wrongRound.code, "round_mismatch");
+      const missingRound = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        round: 1,
+        verdicts: [],
+      });
+      assertNarrow(!missingRound.ok);
+      assert.equal(missingRound.code, "round_not_found");
 
-    const wrongSha = recordRoundEvaluation(state, { ...baseEval, headSha: SHA_2 });
-    assertNarrow(!wrongSha.ok);
-    assert.equal(wrongSha.code, "head_sha_mismatch");
+      const opened = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-record-1",
+        ticketId: "ticket-5",
+        headSha: SHA_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(opened.ok);
 
-    const afterR1 = recordRoundEvaluation(state, baseEval);
-    assertNarrow(afterR1.ok);
-    assert.equal(afterR1.state.status, "needs_fix");
+      const failClaudPayload = makeReviewerPayload({
+        runId: "run-record-1",
+        ticketId: "ticket-5",
+        round: 1,
+        headSha: SHA_1,
+        seatId: "reviewer-claude",
+        verdict: "FAIL",
+        summary: "Found leak GITHUB_TOKEN=ghp_secret99999999 at /Users/alice/src/auth.ts",
+        defects: [
+          makeBlockingDefect({
+            gate: "security",
+            premise: "trust client input",
+            summary: "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig accepted from /Users/alice/app",
+            filePath: "src/auth.ts",
+            line: 42,
+            recommendation: "Verify signature",
+          }),
+        ],
+      });
 
-    // Evaluating while in needs_fix rejected
-    const evalWrongState = recordRoundEvaluation(afterR1.state, baseEval);
-    assertNarrow(!evalWrongState.ok);
-    assert.equal(evalWrongState.code, "invalid_state_transition");
+      // Mixed batch: valid FAIL + duplicate identical + conflicting duplicate + all invalid variants, with autoFinalize: false
+      const partialRes = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        round: 1,
+        autoFinalize: false,
+        verdicts: [
+          undefined,
+          "not-an-object",
+          { ...failClaudPayload, verdict: "APPROVE" },
+          { ...failClaudPayload, runId: "wrong-run" },
+          { ...failClaudPayload, round: 9 },
+          { ...failClaudPayload, headSha: SHA_2 },
+          { ...failClaudPayload, seatId: "rogue-seat" },
+          {
+            ...makeVerifierPayload({
+              runId: "run-record-1",
+              ticketId: "ticket-5",
+              round: 1,
+              headSha: SHA_1,
+            }),
+            seatId: "reviewer-claude",
+          },
+          { ...failClaudPayload, verdict: "PASS" }, // PASS with blocking defect -> contradictory
+          {
+            ...failClaudPayload,
+            verdict: "FAIL",
+            defects: [makeBlockingDefect({ severity: "non_blocking" })],
+          }, // FAIL without blocking defect -> contradictory
+          {
+            ...failClaudPayload,
+            defects: [{ id: "bad", gate: "g", premise: "p", severity: "blocking", summary: "s", line: 0 }],
+          },
+          {
+            ...failClaudPayload,
+            defects: [{ id: "", gate: "g", premise: "p", severity: "critical", summary: "s" }],
+          },
+          {
+            runId: "run-record-1",
+            ticketId: "ticket-5",
+            round: 1,
+            headSha: SHA_1,
+            seatId: "verifier-1",
+            role: "Verifier",
+            verdict: "PASS",
+            summary: "Missing evidence",
+            defects: [],
+          },
+          {
+            runId: "run-record-1",
+            ticketId: "ticket-5",
+            round: 1,
+            headSha: SHA_1,
+            seatId: "verifier-1",
+            role: "Verifier",
+            verdict: "PASS",
+            summary: "Dirty",
+            defects: [],
+            evidence: {
+              checkoutSha: SHA_1,
+              cleanCheckout: false,
+              commands: [{ command: "npm test", exitCode: 0, artifactRefs: ["a.log"] }],
+            },
+          },
+          {
+            runId: "run-record-1",
+            ticketId: "ticket-5",
+            round: 1,
+            headSha: SHA_1,
+            seatId: "verifier-1",
+            role: "Verifier",
+            verdict: "PASS",
+            summary: "Wrong checkout SHA",
+            defects: [],
+            evidence: makeCleanEvidence(SHA_2, 0),
+          },
+          {
+            runId: "run-record-1",
+            ticketId: "ticket-5",
+            round: 1,
+            headSha: SHA_1,
+            seatId: "verifier-1",
+            role: "Verifier",
+            verdict: "PASS",
+            summary: "Empty artifactRefs",
+            defects: [],
+            evidence: makeCleanEvidence(SHA_1, 0, []),
+          },
+          {
+            runId: "run-record-1",
+            ticketId: "ticket-5",
+            round: 1,
+            headSha: SHA_1,
+            seatId: "verifier-1",
+            role: "Verifier",
+            verdict: "PASS",
+            summary: "Non-zero exit with PASS",
+            defects: [],
+            evidence: makeCleanEvidence(SHA_1, 1),
+          },
+          failClaudPayload,
+          failClaudPayload, // idempotent duplicate in same batch
+          { ...failClaudPayload, verdict: "PASS", defects: [], summary: "Overwrite attempt" },
+        ],
+      });
+      assertNarrow(partialRes.ok);
+      assert.equal(partialRes.roundStatus, "open");
+      assertNarrow(partialRes.outcome.status === "open");
+      assert.deepEqual(partialRes.outcome.missingSeatIds, ["reviewer-codex", "verifier-1"]);
+      assert.deepEqual(
+        partialRes.rejectedVerdicts.map((r) => r.code),
+        [
+          "invalid_schema",
+          "invalid_verdict",
+          "run_id_mismatch",
+          "invalid_schema",
+          "head_sha_mismatch",
+          "unknown_seat",
+          "role_mismatch",
+          "contradictory_verdict",
+          "contradictory_verdict",
+          "invalid_schema",
+          "invalid_schema",
+          "missing_verifier_evidence",
+          "dirty_checkout_rejected",
+          "head_sha_mismatch",
+          "missing_verifier_evidence",
+          "contradictory_verdict",
+          "conflicting_duplicate_verdict",
+        ],
+      );
+      // Redacted PR comment strips secrets & local paths while showing MISSING seats
+      assert.match(partialRes.redactedPrComment, /Read-Only/);
+      assert.match(partialRes.redactedPrComment, /`reviewer-codex` \(Reviewer\): \*\*MISSING\*\*/);
+      assert.match(partialRes.redactedPrComment, /`verifier-1` \(Verifier\): \*\*MISSING\*\*/);
+      assert.doesNotMatch(partialRes.redactedPrComment, /ghp_secret99999999/);
+      assert.doesNotMatch(partialRes.redactedPrComment, /eyJhbGciOiJIUzI1NiJ9/);
+      assert.doesNotMatch(partialRes.redactedPrComment, /\/Users\/alice/);
+      assert.match(partialRes.redactedPrComment, /\[REDACTED:ENV\]/);
+      assert.match(partialRes.redactedPrComment, /\[REDACTED:AUTH\]/);
+      assert.match(partialRes.redactedPrComment, /\[REDACTED:PATH\]/);
 
-    // Premise attack when not required rejected
-    const prematureAttack = recordPremiseAttack(afterR1.state, {
-      gate: "spec_fit",
-      premise: "p",
-      premiseStatement: "s",
-      removalAction: "r",
-      recordedAt: "2026-12-04T00:00:01.000Z",
-    });
-    assertNarrow(!prematureAttack.ok);
-    assert.equal(prematureAttack.code, "premise_attack_not_required");
+      // Complete remaining seats -> auto-finalizes round as "failed" (blocking seat failure)
+      const codexPayload = makeReviewerPayload({
+        runId: "run-record-1",
+        ticketId: "ticket-5",
+        round: 1,
+        headSha: SHA_1,
+        seatId: "reviewer-codex",
+        verdict: "PASS",
+      });
+      const verPayload = makeVerifierPayload({
+        runId: "run-record-1",
+        ticketId: "ticket-5",
+        round: 1,
+        headSha: SHA_1,
+        artifactRefs: ["/Users/alice/evidence/r1.log"],
+      });
+      const finalized = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        round: 1,
+        verdicts: [codexPayload, verPayload],
+      });
+      assertNarrow(finalized.ok);
+      assert.equal(finalized.roundStatus, "failed");
+      assert.equal(finalized.evaluation.verdict, "FAIL");
+      assert.deepEqual(finalized.evaluation.passedSeatIds, ["reviewer-codex", "verifier-1"]);
+      assert.deepEqual(finalized.evaluation.failedSeatIds, ["reviewer-claude"]);
+      assertNarrow(finalized.outcome.status === "needs_fix");
+      assert.match(finalized.redactedPrComment, /#### Verification Evidence/);
+      assert.doesNotMatch(finalized.redactedPrComment, /\/Users\/alice/);
 
-    // Invalid nextHeadSha rejected
-    const badNextSha = startFixAttempt(afterR1.state, { nextHeadSha: "invalid" });
-    assertNarrow(!badNextSha.ok);
-    assert.equal(badNextSha.code, "invalid_head_sha");
-
-    // Trigger TWO distinct (gate, premise) signatures simultaneously after Fix 1 & Fix 2
-    const defectA = makeBlockingDefect({ id: "a", gate: "spec_fit", premise: "premise A" });
-    const defectB = makeBlockingDefect({ id: "b", gate: "security", premise: "premise B" });
-
-    const f1 = startFixAttempt(afterR1.state, { nextHeadSha: SHA_2 });
-    assertNarrow(f1.ok);
-    const r2 = recordRoundEvaluation(f1.state, {
-      ...baseEval,
-      round: 2,
-      headSha: SHA_2,
-      blockingDefects: [defectA, defectB],
-    });
-    assertNarrow(r2.ok);
-    assert.equal(r2.state.status, "needs_fix");
-
-    const f2 = startFixAttempt(r2.state, { nextHeadSha: SHA_3 });
-    assertNarrow(f2.ok);
-    const r3 = recordRoundEvaluation(f2.state, {
-      ...baseEval,
-      round: 3,
-      headSha: SHA_3,
-      blockingDefects: [defectA, defectB],
-    });
-    assertNarrow(r3.ok);
-    assertNarrow(r3.state.status === "needs_premise_attack");
-    assert.equal(r3.state.triggeredPremises.length, 2);
-
-    // Invalid premise attack inputs (each required field & bad imbalanceActors)
-    const validAttackA = {
-      gate: "spec_fit",
-      premise: "premise A",
-      premiseStatement: "Premise A statement",
-      removalAction: "Remove premise A",
-      recordedAt: "2026-12-04T00:05:00.000Z",
-    };
-    const invalidAttacks = [
-      { ...validAttackA, gate: "" },
-      { ...validAttackA, premise: "" },
-      { ...validAttackA, premiseStatement: "" },
-      { ...validAttackA, removalAction: "" },
-      { ...validAttackA, recordedAt: "" },
-      { ...validAttackA, imbalanceActors: [] },
-      { ...validAttackA, imbalanceActors: [" "] },
-    ];
-    for (const bad of invalidAttacks) {
-      const res = recordPremiseAttack(r3.state, bad);
-      assertNarrow(!res.ok);
-      assert.equal(res.code, "invalid_premise_attack");
+      // Idempotent replay on finalized round succeeds cleanly; altered replay returns round_finalized
+      const replayRes = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        round: 1,
+        verdicts: [
+          failClaudPayload,
+          verPayload,
+          { ...verPayload, evidence: makeCleanEvidence(SHA_1, 0, ["other.log"]) },
+          { ...codexPayload, headSha: SHA_2 },
+        ],
+      });
+      assertNarrow(replayRes.ok);
+      assert.equal(replayRes.roundStatus, "failed");
+      assert.deepEqual(
+        replayRes.rejectedVerdicts.map((r) => r.code),
+        ["round_finalized", "round_finalized"],
+      );
+    } finally {
+      env.cleanup();
     }
+  });
 
-    // Attacking premise A (without imbalanceActors) leaves premise B pending
-    const afterAttackA = recordPremiseAttack(r3.state, validAttackA);
-    assertNarrow(afterAttackA.ok);
-    assertNarrow(afterAttackA.state.status === "needs_premise_attack");
-    assert.equal(afterAttackA.state.triggeredPremises.length, 1);
-    assert.equal(afterAttackA.state.triggeredPremises[0]?.gate, "security");
+  it("auto-finalizes incomplete rounds (autoFinalize: true) and failedDispatchReason rounds, and maps paused runs to run_not_running", () => {
+    const env = createTestControlPlane("run-autofail-1");
+    try {
+      // Ticket A: incomplete verdicts with default autoFinalize: true -> failed
+      const startA = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-a",
+        headSha: SHA_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "v1",
+      });
+      assertNarrow(startA.ok);
+      const incompleteA = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-a",
+        round: 1,
+        verdicts: [
+          makeReviewerPayload({
+            runId: "run-autofail-1",
+            ticketId: "ticket-a",
+            round: 1,
+            headSha: SHA_1,
+            seatId: "reviewer-claude",
+            verdict: "PASS",
+          }),
+        ],
+      });
+      assertNarrow(incompleteA.ok);
+      assert.equal(incompleteA.roundStatus, "failed");
+      assert.equal(incompleteA.evaluation.verdict, "FAIL");
+      assert.deepEqual(incompleteA.evaluation.missingSeatIds, ["reviewer-codex", "verifier-1"]);
+      assertNarrow(incompleteA.outcome.status === "needs_fix");
 
-    // Attacking premise B with single actor unlocks needs_fix
-    const afterAttackB = recordPremiseAttack(afterAttackA.state, {
-      gate: "security",
-      premise: "premise B",
-      premiseStatement: "Premise B statement",
-      removalAction: "Remove premise B",
-      imbalanceActors: ["Implementer"],
-      recordedAt: "2026-12-04T00:06:00.000Z",
-    });
-    assertNarrow(afterAttackB.ok);
-    assert.equal(afterAttackB.state.status, "needs_fix");
-    assert.equal(afterAttackB.state.premiseAttacks.length, 2);
+      // Ticket B: explicit failedDispatchReason overrides autoFinalize: false -> failed
+      const startB = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-b",
+        headSha: SHA_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "v1",
+      });
+      assertNarrow(startB.ok);
+      const failedDispatchB = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-b",
+        round: 1,
+        autoFinalize: false,
+        failedDispatchReason: "completion_timeout",
+        verdicts: [],
+      });
+      assertNarrow(failedDispatchB.ok);
+      assert.equal(failedDispatchB.roundStatus, "failed");
+      assertNarrow(failedDispatchB.outcome.status === "needs_fix");
+
+      // Paused run -> run_not_running
+      env.controlPlane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-paused",
+        tier: "primary",
+        expectedCurrentEpoch: 1,
+        status: "paused",
+        pauseReason: {
+          code: "budget_exceeded",
+          message: "Budget limit hit",
+          pausedAt: "2026-12-04T00:02:00.000Z",
+        },
+      });
+      const pausedRecord = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 2,
+        ticketId: "ticket-b",
+        round: 1,
+        verdicts: [],
+      });
+      assertNarrow(!pausedRecord.ok);
+      assert.equal(pausedRecord.code, "run_not_running");
+      assert.equal(pausedRecord.inactiveStatus, "paused");
+    } finally {
+      env.cleanup();
+    }
+  });
+});
+
+describe("Multi-round convergence, maxFixRounds=3 circuit breaker & persisted Attack the Premise", () => {
+  it("enforces Attack the Premise on consecutive fix failures, requires all triggered premises atomically, resets non-repeating streaks, and supports approval or circuit_breaker at maxFixRounds=3", () => {
+    const envPass = createTestControlPlane("run-conv-pass");
+    const envBreaker = createTestControlPlane("run-conv-breaker");
+    try {
+      // submitPremiseReflections rejects invalid_contract and awaiting_round
+      const badReflect = submitPremiseReflections({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: " ",
+        attacks: [],
+      });
+      assertNarrow(!badReflect.ok);
+      assert.equal(badReflect.code, "invalid_contract");
+
+      const awaitingReflect = submitPremiseReflections({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        attacks: [],
+      });
+      assertNarrow(!awaitingReflect.ok);
+      assert.equal(awaitingReflect.code, "premise_attack_not_required");
+
+      // Round 1 FAIL -> needs_fix (fixRoundsUsed=0, premiseStreaks={} because initial Round 1 does not start streaks)
+      const defectA = makeBlockingDefect({
+        id: "d-a",
+        gate: "spec_fit",
+        premise: "shared mutex",
+        filePath: "src/lock.ts",
+        line: 10,
+        recommendation: "Isolate queues",
+      });
+      const defectB = makeBlockingDefect({
+        id: "d-b",
+        gate: "security",
+        premise: "trust caller",
+      });
+      const defectTransient = makeBlockingDefect({
+        id: "d-t",
+        gate: "style",
+        premise: "transient issue",
+      });
+
+      const r1 = executeRoundWithVerdicts({
+        controlPlane: envPass.controlPlane,
+        runId: "run-conv-pass",
+        ticketId: "ticket-5",
+        headSha: SHA_1,
+        claudeVerdict: "FAIL",
+        claudeDefects: [defectA, makeBlockingDefect({ id: "nb-1", severity: "non_blocking" })],
+      });
+      assertNarrow(r1.recorded.outcome.status === "needs_fix");
+      assert.equal(r1.recorded.outcome.fixRoundsUsed, 0);
+      assert.equal(r1.recorded.outcome.roundsExecuted, 1);
+      assert.deepEqual(r1.recorded.outcome.premiseStreaks, {});
+      assert.equal(r1.recorded.outcome.regressionChecklist.length, 1);
+      assert.equal(r1.recorded.outcome.regressionChecklist[0]?.filePath, "src/lock.ts");
+      assert.equal(r1.recorded.outcome.regressionChecklist[0]?.line, 10);
+
+      // Resuming when needs_fix reports action: "needs_fix"; submitPremiseReflections is a no-op
+      const resumeR1 = startOrResumeReviewRound({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        headSha: SHA_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(resumeR1.ok && resumeR1.action === "needs_fix");
+      const noopReflect = submitPremiseReflections({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        attacks: [],
+      });
+      assertNarrow(noopReflect.ok);
+      assert.equal(noopReflect.persistedCount, 0);
+
+      const unexpectedReflect = submitPremiseReflections({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        attacks: [
+          {
+            gate: "concurrency",
+            premise: "shared mutex",
+            premiseStatement: "Unrequested premise claim",
+            removalAction: "Should be rejected when needs_fix",
+            recordedAt: "2026-12-04T00:04:00.000Z",
+          },
+        ],
+      });
+      assertNarrow(!unexpectedReflect.ok);
+      assert.equal(unexpectedReflect.code, "premise_attack_not_required");
+
+      // Fix 1 (Round 2) FAIL on defectA, defectB, defectTransient -> streak=1 for all 3
+      const r2 = executeRoundWithVerdicts({
+        controlPlane: envPass.controlPlane,
+        runId: "run-conv-pass",
+        ticketId: "ticket-5",
+        headSha: SHA_2,
+        mode: "open_fix_round",
+        claudeVerdict: "FAIL",
+        claudeDefects: [defectA, defectTransient],
+        codexVerdict: "FAIL",
+        codexDefects: [defectB],
+      });
+      assertNarrow(r2.recorded.outcome.status === "needs_fix");
+      assert.equal(r2.recorded.outcome.fixRoundsUsed, 1);
+      assert.deepEqual(r2.recorded.outcome.premiseStreaks, {
+        "spec_fit::shared mutex": 1,
+        "style::transient issue": 1,
+        "security::trust caller": 1,
+      });
+
+      // Fix 2 (Round 3) FAIL on defectA (different casing/spacing) & defectB, dropping defectTransient
+      const r3 = executeRoundWithVerdicts({
+        controlPlane: envPass.controlPlane,
+        runId: "run-conv-pass",
+        ticketId: "ticket-5",
+        headSha: SHA_3,
+        mode: "open_fix_round",
+        claudeVerdict: "FAIL",
+        claudeDefects: [makeBlockingDefect({ gate: " Spec_Fit ", premise: "Shared   Mutex" })],
+        codexVerdict: "FAIL",
+        codexDefects: [defectB],
+      });
+      assertNarrow(r3.recorded.outcome.status === "needs_premise_attack");
+      assert.equal(r3.recorded.outcome.fixRoundsUsed, 2);
+      assert.equal(r3.recorded.outcome.triggeredPremises.length, 2);
+      assert.equal(r3.recorded.outcome.premiseStreaks["style::transient issue"], undefined);
+
+      // Resume reports needs_premise_attack; open_fix_round blocked by premise_attack_required
+      const resumeR3 = startOrResumeReviewRound({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        headSha: SHA_3,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(resumeR3.ok && resumeR3.action === "needs_premise_attack");
+      const blockedR4 = startOrResumeReviewRound({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        headSha: SHA_4,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "open_fix_round",
+      });
+      assertNarrow(!blockedR4.ok);
+      assert.equal(blockedR4.code, "premise_attack_required");
+
+      const validAttackA = {
+        gate: "spec_fit",
+        premise: "shared mutex",
+        premiseStatement: "Shared mutex causes lock inversion",
+        removalAction: "Replaced with per-worker queues",
+        imbalanceActors: ["Implementer", "Reviewer"],
+        recordedAt: "2026-12-04T00:05:00.000Z",
+      };
+      const validAttackB = {
+        gate: "security",
+        premise: "trust caller",
+        premiseStatement: "Caller payload cannot be trusted",
+        removalAction: "Added strict schema validation",
+        recordedAt: "2026-12-04T00:05:01.000Z",
+      };
+
+      // Reject malformed attack (including imbalanceActors: [])
+      for (const badAttack of [
+        { ...validAttackA, gate: "" },
+        { ...validAttackA, imbalanceActors: [] },
+        { ...validAttackA, imbalanceActors: ["  "] },
+      ]) {
+        const badRes = submitPremiseReflections({
+          controlPlane: envPass.controlPlane,
+          expectedEpoch: 1,
+          ticketId: "ticket-5",
+          attacks: [badAttack],
+        });
+        assertNarrow(!badRes.ok);
+        assert.equal(badRes.code, "invalid_premise_attack");
+      }
+
+      // Reject untriggered premise
+      const untriggered = submitPremiseReflections({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        attacks: [{ ...validAttackA, premise: "unrelated premise" }],
+      });
+      assertNarrow(!untriggered.ok);
+      assert.equal(untriggered.code, "premise_not_triggered");
+
+      // Partial attack (1 of 2) fails atomically with premise_attack_required and commits nothing
+      const partialAttack = submitPremiseReflections({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        attacks: [validAttackA],
+      });
+      assertNarrow(!partialAttack.ok);
+      assert.equal(partialAttack.code, "premise_attack_required");
+
+      // Submitting all triggered premises persists atomically and unlocks needs_fix
+      const committedAttacks = submitPremiseReflections({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        attacks: [validAttackA, validAttackB],
+      });
+      assertNarrow(committedAttacks.ok);
+      assert.equal(committedAttacks.status, "needs_fix");
+      assert.equal(committedAttacks.persistedCount, 2);
+      assert.deepEqual(committedAttacks.premiseStreaks, {});
+      assert.equal(committedAttacks.premiseAttacks.length, 2);
+      assert.equal(committedAttacks.premiseAttacks[0]?.afterRound, 3);
+      assert.equal(committedAttacks.premiseAttacks[0]?.recordedAtEpoch, 1);
+
+      // Fix 3 (Round 4) PASS -> approved
+      const r4Pass = executeRoundWithVerdicts({
+        controlPlane: envPass.controlPlane,
+        runId: "run-conv-pass",
+        ticketId: "ticket-5",
+        headSha: SHA_4,
+        mode: "open_fix_round",
+      });
+      assertNarrow(r4Pass.recorded.outcome.status === "approved");
+      assert.equal(r4Pass.recorded.outcome.approvedRound, 4);
+      assert.equal(r4Pass.recorded.outcome.approvedHeadSha, SHA_4);
+      assert.equal(r4Pass.recorded.outcome.fixRoundsUsed, 3);
+      assert.equal(r4Pass.recorded.outcome.premiseAttacks.length, 2);
+
+      const resumeApproved = startOrResumeReviewRound({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        headSha: SHA_4,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(resumeApproved.ok && resumeApproved.action === "approved");
+
+      const reflectAfterApproved = submitPremiseReflections({
+        controlPlane: envPass.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        attacks: [],
+      });
+      assertNarrow(!reflectAfterApproved.ok);
+      assert.equal(reflectAfterApproved.code, "premise_attack_not_required");
+
+      // Separate run: Fix 3 (Round 4) FAIL -> circuit_breaker max_fix_rounds_exceeded
+      executeRoundWithVerdicts({
+        controlPlane: envBreaker.controlPlane,
+        runId: "run-conv-breaker",
+        ticketId: "ticket-5",
+        headSha: SHA_1,
+        claudeVerdict: "FAIL",
+        claudeDefects: [defectA],
+      });
+      executeRoundWithVerdicts({
+        controlPlane: envBreaker.controlPlane,
+        runId: "run-conv-breaker",
+        ticketId: "ticket-5",
+        headSha: SHA_2,
+        mode: "open_fix_round",
+        claudeVerdict: "FAIL",
+        claudeDefects: [defectA],
+      });
+      executeRoundWithVerdicts({
+        controlPlane: envBreaker.controlPlane,
+        runId: "run-conv-breaker",
+        ticketId: "ticket-5",
+        headSha: SHA_3,
+        mode: "open_fix_round",
+        claudeVerdict: "FAIL",
+        claudeDefects: [defectA],
+      });
+      const unlocked = submitPremiseReflections({
+        controlPlane: envBreaker.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        attacks: [validAttackA],
+      });
+      assertNarrow(unlocked.ok);
+      const r4Fail = executeRoundWithVerdicts({
+        controlPlane: envBreaker.controlPlane,
+        runId: "run-conv-breaker",
+        ticketId: "ticket-5",
+        headSha: SHA_4,
+        mode: "open_fix_round",
+        claudeVerdict: "FAIL",
+        claudeDefects: [defectA],
+      });
+      assertNarrow(r4Fail.recorded.outcome.status === "circuit_breaker");
+      assert.equal(r4Fail.recorded.outcome.scope, "ticket");
+      assert.equal(r4Fail.recorded.outcome.breakerReason, "max_fix_rounds_exceeded");
+      assert.equal(r4Fail.recorded.outcome.lastFailedRound, 4);
+      assert.equal(r4Fail.recorded.outcome.fixRoundsUsed, 3);
+      assert.equal(r4Fail.recorded.outcome.roundsExecuted, 4);
+      assert.equal(r4Fail.recorded.outcome.premiseAttacks.length, 1);
+
+      const resumeBreaker = startOrResumeReviewRound({
+        controlPlane: envBreaker.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-5",
+        headSha: SHA_4,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(resumeBreaker.ok && resumeBreaker.action === "circuit_breaker");
+
+      // Paused run check on submitPremiseReflections
+      envBreaker.controlPlane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-paused",
+        tier: "primary",
+        expectedCurrentEpoch: 1,
+        status: "paused",
+        pauseReason: {
+          code: "human_intervention",
+          message: "Paused",
+          pausedAt: "2026-12-04T00:06:00.000Z",
+        },
+      });
+      const pausedReflect = submitPremiseReflections({
+        controlPlane: envBreaker.controlPlane,
+        expectedEpoch: 2,
+        ticketId: "ticket-5",
+        attacks: [],
+      });
+      assertNarrow(!pausedReflect.ok);
+      assert.equal(pausedReflect.code, "run_not_running");
+    } finally {
+      envPass.cleanup();
+      envBreaker.cleanup();
+    }
+  });
+});
+
+describe("v1 backward compatibility, corruption/OS I/O guards & Coordinator takeover", () => {
+  it("loads legacy v1 ledgers without premiseAttacks, throws LedgerValidationError on corruption, and never masks OS I/O errors", () => {
+    const env = createTestControlPlane("run-compat-1");
+    try {
+      // Legacy schemaVersion: 1 JSON on disk WITHOUT premiseAttacks field
+      const legacyV1Ledger = {
+        schemaVersion: 1,
+        runId: "run-compat-1",
+        rounds: [
+          {
+            contract: {
+              runId: "run-compat-1",
+              ticketId: "ticket-legacy",
+              round: 1,
+              headSha: SHA_1,
+              requiredSeats: DEFAULT_SEATS,
+              policyVersion: "policy-v1",
+              openedAt: "2026-12-04T00:00:01.000Z",
+              openedAtEpoch: 1,
+            },
+            status: "failed",
+            finalizedAt: "2026-12-04T00:00:02.000Z",
+            finalizationReason: "blocking_seat_failure",
+            verdicts: {
+              "reviewer-claude": {
+                ...makeReviewerPayload({
+                  runId: "run-compat-1",
+                  ticketId: "ticket-legacy",
+                  round: 1,
+                  headSha: SHA_1,
+                  seatId: "reviewer-claude",
+                  verdict: "FAIL",
+                }),
+                recordedAt: "2026-12-04T00:00:02.000Z",
+                recordedAtEpoch: 1,
+              },
+            },
+          },
+        ],
+      };
+      writeFileSync(env.paths.ledgerFile, JSON.stringify(legacyV1Ledger, null, 2), "utf8");
+
+      const resumedLegacy = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-legacy",
+        headSha: SHA_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(resumedLegacy.ok && resumedLegacy.action === "needs_fix");
+      assert.equal(resumedLegacy.lastFailedRound, 1);
+      assert.deepEqual(resumedLegacy.premiseAttacks, []);
+
+      // Corrupted JSON and malformed schema / premiseAttacks throw LedgerValidationError
+      for (const badContent of [
+        "{broken-json",
+        JSON.stringify({ schemaVersion: 2, runId: "run-compat-1", rounds: [] }),
+        JSON.stringify({ schemaVersion: 1, runId: "wrong-run", rounds: [] }),
+        JSON.stringify({ schemaVersion: 1, runId: "run-compat-1", rounds: [{ bad: true }] }),
+        JSON.stringify({
+          ...legacyV1Ledger,
+          rounds: [
+            {
+              ...legacyV1Ledger.rounds[0],
+              verdicts: {
+                "reviewer-claude": {
+                  ...legacyV1Ledger.rounds[0]?.verdicts["reviewer-claude"],
+                  seatId: "wrong-seat-key",
+                },
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          ...legacyV1Ledger,
+          premiseAttacks: "not-an-array",
+        }),
+        JSON.stringify({
+          ...legacyV1Ledger,
+          premiseAttacks: [
+            {
+              ticketId: "ticket-legacy",
+              afterRound: 1,
+              gate: "g",
+              premise: "p",
+              premiseStatement: "s",
+              removalAction: "r",
+              imbalanceActors: [],
+              recordedAt: "2026-12-04T00:00:03.000Z",
+              recordedAtEpoch: 1,
+            },
+          ],
+        }),
+      ]) {
+        writeFileSync(env.paths.ledgerFile, badContent, "utf8");
+        assert.throws(
+          () => queryRedactedRetroLedgerSummaries(env.controlPlane),
+          LedgerValidationError,
+        );
+      }
+
+      // OS I/O errors (EISDIR, EACCES) must NEVER be masked as LedgerValidationError
+      rmSync(env.paths.ledgerFile, { force: true });
+      mkdirSync(env.paths.ledgerFile, { recursive: true });
+      assert.throws(
+        () => queryRedactedRetroLedgerSummaries(env.controlPlane),
+        (err: unknown) =>
+          err instanceof Error &&
+          !(err instanceof LedgerValidationError) &&
+          "code" in err &&
+          err.code === "EISDIR",
+      );
+
+      if (typeof process.getuid === "function" && process.getuid() !== 0) {
+        rmSync(env.paths.ledgerFile, { recursive: true, force: true });
+        writeFileSync(env.paths.ledgerFile, JSON.stringify(legacyV1Ledger), "utf8");
+        chmodSync(env.paths.ledgerFile, 0o000);
+        try {
+          assert.throws(
+            () => queryRedactedRetroLedgerSummaries(env.controlPlane),
+            (err: unknown) =>
+              err instanceof Error &&
+              !(err instanceof LedgerValidationError) &&
+              "code" in err &&
+              err.code === "EACCES",
+          );
+        } finally {
+          chmodSync(env.paths.ledgerFile, 0o600);
+        }
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("reconstructs exact convergence state across Coordinator takeover mid-fix-round-2 and post-reflection crash", () => {
+    const env = createTestControlPlane("run-takeover-1");
+    try {
+      const defect = makeBlockingDefect({
+        id: "def-takeover",
+        gate: "gate_a",
+        premise: "premise_a",
+        summary: "Still broken",
+      });
+
+      // Coordinator 1 (epoch 1): Round 1 FAIL -> Fix 1 Round 2 FAIL on (gate_a, premise_a)
+      executeRoundWithVerdicts({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-takeover-1",
+        ticketId: "ticket-9",
+        headSha: SHA_1,
+        claudeVerdict: "FAIL",
+        claudeDefects: [defect],
+      });
+      executeRoundWithVerdicts({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-takeover-1",
+        ticketId: "ticket-9",
+        headSha: SHA_2,
+        mode: "open_fix_round",
+        claudeVerdict: "FAIL",
+        claudeDefects: [defect],
+      });
+
+      // Coordinator 1 opens Round 3 (fixRoundsUsed=2) and records ONLY reviewer-claude with autoFinalize: false
+      const openR3 = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        holderId: "coord-primary",
+        runId: "run-takeover-1",
+        ticketId: "ticket-9",
+        headSha: SHA_3,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "open_fix_round",
+      });
+      assertNarrow(openR3.ok && openR3.action === "dispatch_round");
+      assert.equal(openR3.round, 3);
+      assert.equal(openR3.fixRoundsUsed, 2);
+
+      const partialR3 = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        holderId: "coord-primary",
+        ticketId: "ticket-9",
+        round: 3,
+        autoFinalize: false,
+        verdicts: [
+          makeReviewerPayload({
+            runId: "run-takeover-1",
+            ticketId: "ticket-9",
+            round: 3,
+            headSha: SHA_3,
+            seatId: "reviewer-claude",
+            verdict: "PASS",
+          }),
+        ],
+      });
+      assertNarrow(partialR3.ok);
+      assert.equal(partialR3.roundStatus, "open");
+
+      // Coordinator 1 crashes; epoch bumped to 2 for Coordinator 2
+      env.controlPlane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-secondary",
+        tier: "secondary",
+        expectedCurrentEpoch: 1,
+      });
+
+      // Stale Coordinator 1 is fenced out on all mutating ledger APIs
+      assert.throws(
+        () =>
+          startOrResumeReviewRound({
+            controlPlane: env.controlPlane,
+            expectedEpoch: 1,
+            ticketId: "ticket-9",
+            headSha: SHA_3,
+            requiredSeats: DEFAULT_SEATS,
+            policyVersion: "policy-v1",
+          }),
+        StaleLeaseEpochError,
+      );
+      assert.throws(
+        () =>
+          recordRoundVerdictsAndFinalize({
+            controlPlane: env.controlPlane,
+            expectedEpoch: 1,
+            ticketId: "ticket-9",
+            round: 3,
+            verdicts: [],
+          }),
+        StaleLeaseEpochError,
+      );
+      assert.throws(
+        () =>
+          submitPremiseReflections({
+            controlPlane: env.controlPlane,
+            expectedEpoch: 1,
+            ticketId: "ticket-9",
+            attacks: [],
+          }),
+        StaleLeaseEpochError,
+      );
+
+      // Fresh Coordinator 2 resumes mid-fix-round-2 cleanly
+      const takeoverR3 = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 2,
+        holderId: "coord-secondary",
+        runId: "run-takeover-1",
+        ticketId: "ticket-9",
+        headSha: SHA_3,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(takeoverR3.ok && takeoverR3.action === "dispatch_round");
+      assert.equal(takeoverR3.idempotent, true);
+      assert.equal(takeoverR3.round, 3);
+      assert.equal(takeoverR3.headSha, SHA_3);
+      assert.equal(takeoverR3.fixRoundsUsed, 2);
+      assert.equal(takeoverR3.roundsExecuted, 2);
+      assert.deepEqual(takeoverR3.premiseStreaks, { "gate_a::premise_a": 1 });
+      assert.equal(takeoverR3.regressionChecklist.length, 1);
+      assert.equal(takeoverR3.regressionChecklist[0]?.gate, "gate_a");
+      // Blind dispatchPlan contains ONLY missing seats (reviewer-codex + verifier-1), never reviewer-claude
+      assert.deepEqual(
+        takeoverR3.dispatchPlan.reviewers.map((r) => r.seatId),
+        ["reviewer-codex"],
+      );
+      assert.deepEqual(
+        takeoverR3.dispatchPlan.verifiers.map((v) => v.seatId),
+        ["verifier-1"],
+      );
+      assert.deepEqual(takeoverR3.dispatchPlan.reviewers[0]?.siblingVerdicts, []);
+      assert.deepEqual(takeoverR3.dispatchPlan.reviewers[0]?.siblingSeatIds, []);
+
+      // Coordinator 2 finishes Round 3 (FAIL on gate_a, premise_a) -> needs_premise_attack -> commits reflection
+      const finishR3 = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 2,
+        holderId: "coord-secondary",
+        ticketId: "ticket-9",
+        round: 3,
+        verdicts: [
+          makeReviewerPayload({
+            runId: "run-takeover-1",
+            ticketId: "ticket-9",
+            round: 3,
+            headSha: SHA_3,
+            seatId: "reviewer-codex",
+            verdict: "FAIL",
+            defects: [defect],
+          }),
+          makeVerifierPayload({
+            runId: "run-takeover-1",
+            ticketId: "ticket-9",
+            round: 3,
+            headSha: SHA_3,
+          }),
+        ],
+      });
+      assertNarrow(finishR3.ok);
+      assert.equal(finishR3.roundStatus, "failed");
+      assertNarrow(finishR3.outcome.status === "needs_premise_attack");
+
+      const reflected = submitPremiseReflections({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 2,
+        holderId: "coord-secondary",
+        ticketId: "ticket-9",
+        attacks: [
+          {
+            gate: "gate_a",
+            premise: "premise_a",
+            premiseStatement: "Assumption A fails",
+            removalAction: "Removed assumption A",
+            recordedAt: "2026-12-04T00:08:00.000Z",
+          },
+        ],
+      });
+      assertNarrow(reflected.ok);
+
+      // Coordinator 2 crashes before Round 4 opens; Coordinator 3 takes over at epoch 3
+      env.controlPlane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-tertiary",
+        tier: "secondary",
+        expectedCurrentEpoch: 2,
+      });
+      const takeoverAfterAttack = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 3,
+        holderId: "coord-tertiary",
+        runId: "run-takeover-1",
+        ticketId: "ticket-9",
+        headSha: SHA_3,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(takeoverAfterAttack.ok && takeoverAfterAttack.action === "needs_fix");
+      assert.equal(takeoverAfterAttack.lastFailedRound, 3);
+      assert.equal(takeoverAfterAttack.nextFixRound, 3);
+      assert.equal(takeoverAfterAttack.fixRoundsUsed, 2);
+      assert.equal(takeoverAfterAttack.roundsExecuted, 3);
+      assert.deepEqual(takeoverAfterAttack.premiseStreaks, {});
+      assert.equal(takeoverAfterAttack.premiseAttacks.length, 1);
+      assert.equal(takeoverAfterAttack.premiseAttacks[0]?.afterRound, 3);
+      assert.equal(takeoverAfterAttack.premiseAttacks[0]?.recordedAtEpoch, 2);
+    } finally {
+      env.cleanup();
+    }
+  });
+});
+
+describe("Three read-only domain queries (verifyMergeGateRelease, queryApprovedRoundEvidencePaths, queryRedactedRetroLedgerSummaries)", () => {
+  it("enforces all Merge Gate ledger release checks and resolves approved evidence paths & redacted retro summaries", () => {
+    const env = createTestControlPlane("run-queries-1");
+    try {
+      // Missing ledger file returns [] for retro summaries and [] for evidence paths
+      assert.deepEqual(queryRedactedRetroLedgerSummaries(env.controlPlane), []);
+      assert.deepEqual(
+        queryApprovedRoundEvidencePaths(env.controlPlane, { ticketId: "t1", round: 1 }),
+        [],
+      );
+
+      // Passed Round 1 on ticket-pass (with relative + absolute evidence refs + secret in summary)
+      const absEvidence = join(env.paths.evidenceDir, "abs-verify.log");
+      const openPass = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-pass",
+        headSha: SHA_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "v1",
+      });
+      assertNarrow(openPass.ok);
+      const recPass = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-pass",
+        round: 1,
+        verdicts: [
+          makeReviewerPayload({
+            runId: "run-queries-1",
+            ticketId: "ticket-pass",
+            round: 1,
+            headSha: SHA_1,
+            seatId: "reviewer-claude",
+            verdict: "PASS",
+            summary: "Approved ghp_1234567890abcdef",
+            defects: [makeBlockingDefect({ severity: "non_blocking" })],
+          }),
+          makeReviewerPayload({
+            runId: "run-queries-1",
+            ticketId: "ticket-pass",
+            round: 1,
+            headSha: SHA_1,
+            seatId: "reviewer-codex",
+            verdict: "PASS",
+          }),
+          makeVerifierPayload({
+            runId: "run-queries-1",
+            ticketId: "ticket-pass",
+            round: 1,
+            headSha: SHA_1,
+            artifactRefs: ["evidence/rel-verify.log", absEvidence],
+          }),
+        ],
+      });
+      assertNarrow(recPass.ok);
+
+      // Open Round 1 on ticket-open (missing verifier seat)
+      const openIncomplete = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-open",
+        headSha: SHA_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "v1",
+      });
+      assertNarrow(openIncomplete.ok);
+      recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "ticket-open",
+        round: 1,
+        autoFinalize: false,
+        verdicts: [
+          makeReviewerPayload({
+            runId: "run-queries-1",
+            ticketId: "ticket-open",
+            round: 1,
+            headSha: SHA_2,
+            seatId: "reviewer-claude",
+            verdict: "PASS",
+          }),
+        ],
+      });
+
+      // Failed Round 1 on ticket-fail
+      executeRoundWithVerdicts({
+        controlPlane: env.controlPlane,
+        runId: "run-queries-1",
+        ticketId: "ticket-fail",
+        headSha: SHA_3,
+        claudeVerdict: "FAIL",
+        claudeDefects: [makeBlockingDefect()],
+      });
+
+      // 1. verifyMergeGateRelease checks
+      const releaseOk = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-queries-1",
+        ticketId: "ticket-pass",
+        round: 1,
+        headSha: SHA_1,
+      });
+      assertNarrow(releaseOk.ok);
+      assert.equal(releaseOk.evaluation.verdict, "PASS");
+      assert.equal(releaseOk.hasCompleteVerifierEvidence, true);
+
+      const wrongRun = verifyMergeGateRelease(env.controlPlane, {
+        runId: "wrong-run",
+        ticketId: "missing",
+        round: 99,
+        headSha: SHA_1,
+      });
+      assertNarrow(!wrongRun.ok);
+      assert.equal(wrongRun.code, "run_id_mismatch");
+      assert.equal(wrongRun.evaluation?.verdict, "FAIL");
+
+      const notFound = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-queries-1",
+        ticketId: "unknown-ticket",
+        round: 1,
+        headSha: SHA_1,
+      });
+      assertNarrow(!notFound.ok);
+      assert.equal(notFound.code, "ledger_round_not_found");
+
+      const shaMismatch = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-queries-1",
+        ticketId: "ticket-pass",
+        round: 1,
+        headSha: SHA_2,
+      });
+      assertNarrow(!shaMismatch.ok);
+      assert.equal(shaMismatch.code, "ledger_head_sha_mismatch");
+
+      const missingSeat = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-queries-1",
+        ticketId: "ticket-open",
+        round: 1,
+        headSha: SHA_2,
+      });
+      assertNarrow(!missingSeat.ok);
+      assert.equal(missingSeat.code, "ledger_missing_seat");
+
+      const seatFailed = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-queries-1",
+        ticketId: "ticket-fail",
+        round: 1,
+        headSha: SHA_3,
+      });
+      assertNarrow(!seatFailed.ok);
+      assert.equal(seatFailed.code, "ledger_seat_failed");
+
+      // 2. queryApprovedRoundEvidencePaths checks
+      assert.deepEqual(
+        queryApprovedRoundEvidencePaths(env.controlPlane, {
+          ticketId: "ticket-pass",
+          round: 1,
+          headSha: SHA_1,
+        }),
+        [join(env.paths.runDir, "evidence/rel-verify.log"), absEvidence],
+      );
+      assert.deepEqual(
+        queryApprovedRoundEvidencePaths(env.controlPlane, {
+          ticketId: "ticket-pass",
+          round: 1,
+          headSha: SHA_2,
+        }),
+        [],
+      );
+      assert.deepEqual(
+        queryApprovedRoundEvidencePaths(env.controlPlane, { ticketId: "ticket-open", round: 1 }),
+        [],
+      );
+      assert.deepEqual(
+        queryApprovedRoundEvidencePaths(env.controlPlane, { ticketId: "ticket-fail", round: 1 }),
+        [],
+      );
+
+      // 3. queryRedactedRetroLedgerSummaries checks
+      const retroSummaries = queryRedactedRetroLedgerSummaries(env.controlPlane);
+      assert.equal(retroSummaries.length, 3);
+      const passSummary = retroSummaries[0];
+      assert.equal(passSummary?.status, "passed");
+      const claudeSummary = passSummary?.seatVerdicts.find((s) => s.seatId === "reviewer-claude");
+      assert.equal(claudeSummary?.blockingDefectCount, 0);
+      assert.doesNotMatch(claudeSummary?.summary ?? "", /ghp_1234567890abcdef/);
+      assert.match(claudeSummary?.summary ?? "", /\[REDACTED:TOKEN\]/);
+      const verifierSummary = passSummary?.seatVerdicts.find((s) => s.seatId === "verifier-1");
+      assert.deepEqual(verifierSummary?.verifiedCommands, [
+        "node --test tests/ledger-convergence.test.ts (exit=0)",
+      ]);
+
+      // Tamper disk ledger for contradictory PASS and empty artifactRefs checks
+      const rawJson: unknown = JSON.parse(readFileSync(env.paths.ledgerFile, "utf8"));
+      assertNarrow(isPlainRecord(rawJson) && Array.isArray(rawJson.rounds));
+      const round0 = rawJson.rounds[0];
+      assertNarrow(isPlainRecord(round0) && isPlainRecord(round0.verdicts));
+      const verifierEntry = round0.verdicts["verifier-1"];
+      assertNarrow(
+        isPlainRecord(verifierEntry) &&
+          isPlainRecord(verifierEntry.evidence) &&
+          Array.isArray(verifierEntry.evidence.commands),
+      );
+      const firstCmd = verifierEntry.evidence.commands[0];
+      assertNarrow(isPlainRecord(firstCmd));
+      firstCmd.artifactRefs = [];
+      writeFileSync(env.paths.ledgerFile, JSON.stringify(rawJson), "utf8");
+      const noArtifactsRelease = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-queries-1",
+        ticketId: "ticket-pass",
+        round: 1,
+        headSha: SHA_1,
+      });
+      assertNarrow(noArtifactsRelease.ok);
+      assert.equal(noArtifactsRelease.hasCompleteVerifierEvidence, false);
+
+      const codexEntry = round0.verdicts["reviewer-codex"];
+      assertNarrow(isPlainRecord(codexEntry));
+      codexEntry.defects = [makeBlockingDefect()];
+      writeFileSync(env.paths.ledgerFile, JSON.stringify(rawJson), "utf8");
+      const contradictoryRelease = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-queries-1",
+        ticketId: "ticket-pass",
+        round: 1,
+        headSha: SHA_1,
+      });
+      assertNarrow(!contradictoryRelease.ok);
+      assert.equal(contradictoryRelease.code, "ledger_contradictory_verdict");
+    } finally {
+      env.cleanup();
+    }
   });
 });

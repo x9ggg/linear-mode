@@ -24,11 +24,13 @@ import {
   normalizeRepoPath,
   RedLineValidationError,
 } from "../src/gate/redline.ts";
+import { isPlainRecord } from "../src/domain/guards.ts";
 import {
-  loadRunLedger,
-  openReviewRound,
-  recordSeatVerdict,
+  queryRedactedRetroLedgerSummaries,
+  recordRoundVerdictsAndFinalize,
   type RequiredSeatSpec,
+  startOrResumeReviewRound,
+  verifyMergeGateRelease,
 } from "../src/ledger/ledger.ts";
 import {
   CheckpointLockError,
@@ -711,96 +713,88 @@ function createPassingMergeGateFixture(
     { seatId: "ver-1", role: "Verifier", cli: "codex", model: "gpt-5.4" },
   ];
 
-  const opened = openReviewRound({
+  const opened = startOrResumeReviewRound({
     controlPlane,
     expectedEpoch: 1,
     runId,
     ticketId,
-    round,
     headSha: ledgerHeadSha,
     requiredSeats,
     policyVersion: "v1",
   });
-  assert.equal(opened.opened, true);
+  assert.equal(opened.ok, true);
 
-  assert.equal(
-    recordSeatVerdict({
-      controlPlane,
-      expectedEpoch: 1,
-      verdict: {
-        runId,
-        ticketId,
-        round,
-        headSha: ledgerHeadSha,
-        seatId: "rev-codex",
-        role: "Reviewer",
-        verdict: overrides.failReviewer ? "FAIL" : "PASS",
-        summary: overrides.failReviewer ? "Blocking spec defect" : "Clean review",
-        defects: overrides.failReviewer
-          ? [
-              {
-                id: "def-1",
-                gate: "spec-fit",
-                premise: "missing-check",
-                severity: "blocking",
-                summary: "Missing required validation",
-              },
-            ]
-          : [],
-      },
-    }).accepted,
-    true,
-  );
-
-  assert.equal(
-    recordSeatVerdict({
-      controlPlane,
-      expectedEpoch: 1,
-      verdict: {
-        runId,
-        ticketId,
-        round,
-        headSha: ledgerHeadSha,
-        seatId: "rev-claude",
-        role: "Reviewer",
-        verdict: "PASS",
-        summary: "No defects found",
-        defects: [],
-      },
-    }).accepted,
-    true,
-  );
+  const verdicts: unknown[] = [
+    {
+      runId,
+      ticketId,
+      round,
+      headSha: ledgerHeadSha,
+      seatId: "rev-codex",
+      role: "Reviewer",
+      verdict: overrides.failReviewer ? "FAIL" : "PASS",
+      summary: overrides.failReviewer ? "Blocking spec defect" : "Clean review",
+      defects: overrides.failReviewer
+        ? [
+            {
+              id: "def-1",
+              gate: "spec-fit",
+              premise: "missing-check",
+              severity: "blocking",
+              summary: "Missing required validation",
+            },
+          ]
+        : [],
+    },
+    {
+      runId,
+      ticketId,
+      round,
+      headSha: ledgerHeadSha,
+      seatId: "rev-claude",
+      role: "Reviewer",
+      verdict: "PASS",
+      summary: "No defects found",
+      defects: [],
+    },
+  ];
 
   if (!overrides.skipVerifierVerdict) {
-    assert.equal(
-      recordSeatVerdict({
-        controlPlane,
-        expectedEpoch: 1,
-        verdict: {
-          runId,
-          ticketId,
-          round,
-          headSha: ledgerHeadSha,
-          seatId: "ver-1",
-          role: "Verifier",
-          verdict: "PASS",
-          summary: "Tests passed on clean checkout",
-          defects: [],
-          evidence: {
-            checkoutSha: ledgerHeadSha,
-            cleanCheckout: true,
-            commands: [
-              {
-                command: "node --test tests/*.test.ts",
-                exitCode: 0,
-                artifactRefs: [join(paths.evidenceDir, "ver-1.log")],
-              },
-            ],
+    verdicts.push({
+      runId,
+      ticketId,
+      round,
+      headSha: ledgerHeadSha,
+      seatId: "ver-1",
+      role: "Verifier",
+      verdict: "PASS",
+      summary: "Tests passed on clean checkout",
+      defects: [],
+      evidence: {
+        checkoutSha: ledgerHeadSha,
+        cleanCheckout: true,
+        commands: [
+          {
+            command: "node --test tests/*.test.ts",
+            exitCode: 0,
+            artifactRefs: [join(paths.evidenceDir, "ver-1.log")],
           },
-        },
-      }).accepted,
-      true,
-    );
+        ],
+      },
+    });
+  }
+
+  const recorded = recordRoundVerdictsAndFinalize({
+    controlPlane,
+    expectedEpoch: 1,
+    ticketId,
+    round,
+    verdicts,
+    ...(overrides.skipVerifierVerdict ? { autoFinalize: false } : {}),
+  });
+  assert.equal(recorded.ok, true);
+  if (recorded.ok) {
+    assert.deepEqual(recorded.rejectedVerdicts, []);
   }
 
   const pr: PullRequestSnapshot = {
@@ -1181,13 +1175,14 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
 
       // Tamper stored PASS verdict on disk to add a blocking defect (contradictory!)
       const ledgerPath = tamperedFixture.controlPlane.inspect.paths.ledgerFile;
-      const loadedLedger = loadRunLedger(tamperedFixture.controlPlane);
-      const firstRound = loadedLedger.rounds[0];
-      assert.ok(firstRound !== undefined);
+      const rawTampered: unknown = JSON.parse(readFileSync(ledgerPath, "utf8"));
+      assert.ok(isPlainRecord(rawTampered) && Array.isArray(rawTampered.rounds));
+      const firstRound = rawTampered.rounds[0];
+      assert.ok(isPlainRecord(firstRound) && isPlainRecord(firstRound.verdicts));
       const codexVerdict = firstRound.verdicts["rev-codex"];
-      assert.ok(codexVerdict !== undefined);
+      assert.ok(isPlainRecord(codexVerdict) && Array.isArray(codexVerdict.defects));
       const contradictoryLedger = {
-        ...loadedLedger,
+        ...rawTampered,
         rounds: [
           {
             ...firstRound,
@@ -1219,7 +1214,7 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
 
       // Restore clean defects but tamper round status to "open" -> rejected as ledger_seat_failed
       const openStatusLedger = {
-        ...loadedLedger,
+        ...rawTampered,
         rounds: [{ ...firstRound, status: "open" as const }],
       };
       writeFileSync(ledgerPath, JSON.stringify(openStatusLedger, null, 2), "utf8");
@@ -1267,15 +1262,26 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
 
       // Tamper Verifier evidence to drop artifactRefs -> ciMode: "none" MUST reject!
       const ledgerPath = fixture.controlPlane.inspect.paths.ledgerFile;
-      const loadedLedger = loadRunLedger(fixture.controlPlane);
-      const firstRound = loadedLedger.rounds[0];
-      assert.ok(firstRound !== undefined);
+      const rawLedger: unknown = JSON.parse(readFileSync(ledgerPath, "utf8"));
+      assert.ok(isPlainRecord(rawLedger) && Array.isArray(rawLedger.rounds));
+      const firstRound = rawLedger.rounds[0];
+      assert.ok(
+        isPlainRecord(firstRound) &&
+          isPlainRecord(firstRound.contract) &&
+          Array.isArray(firstRound.contract.requiredSeats) &&
+          isPlainRecord(firstRound.verdicts),
+      );
       const verifierVerdict = firstRound.verdicts["ver-1"];
-      assert.ok(verifierVerdict !== undefined && verifierVerdict.role === "Verifier");
+      assert.ok(
+        isPlainRecord(verifierVerdict) &&
+          verifierVerdict.role === "Verifier" &&
+          isPlainRecord(verifierVerdict.evidence) &&
+          Array.isArray(verifierVerdict.evidence.commands),
+      );
       const firstCommand = verifierVerdict.evidence.commands[0];
-      assert.ok(firstCommand !== undefined);
+      assert.ok(isPlainRecord(firstCommand));
       const missingArtifactsLedger = {
-        ...loadedLedger,
+        ...rawLedger,
         rounds: [
           {
             ...firstRound,
@@ -1307,14 +1313,14 @@ describe("Deterministic pre-merge gate evaluation (fault injection & CI modes)",
       // Tamper ledger to remove Verifier seat -> ciMode: "none" MUST reject missing Verifier evidence!
       const { "ver-1": _removedVerifier, ...nonVerifierVerdicts } = firstRound.verdicts;
       const noVerifierLedger = {
-        ...loadedLedger,
+        ...rawLedger,
         rounds: [
           {
             ...firstRound,
             contract: {
               ...firstRound.contract,
               requiredSeats: firstRound.contract.requiredSeats.filter(
-                (seat) => seat.seatId !== "ver-1",
+                (seat) => isPlainRecord(seat) && seat.seatId !== "ver-1",
               ),
             },
             verdicts: nonVerifierVerdicts,
@@ -3039,9 +3045,19 @@ describe("Separate retryable post-merge cleanup & external artifact preservation
       assert.ok(deletedBranches.includes("ticket/6-clean"));
 
       // Verify external Run Ledger and raw evidence are directly readable post-cleanup
-      const ledgerAfterCleanup = loadRunLedger(fixture.controlPlane);
-      assert.equal(ledgerAfterCleanup.rounds.length, 1);
-      assert.equal(ledgerAfterCleanup.rounds[0]?.status, "passed");
+      const releaseAfterCleanup = verifyMergeGateRelease(fixture.controlPlane, {
+        runId: fixture.runId,
+        ticketId: fixture.ticketId,
+        round: fixture.round,
+        headSha: fixture.headSha,
+      });
+      assert.equal(releaseAfterCleanup.ok, true);
+      if (releaseAfterCleanup.ok) {
+        assert.equal(releaseAfterCleanup.hasCompleteVerifierEvidence, true);
+      }
+      const summariesAfterCleanup = queryRedactedRetroLedgerSummaries(fixture.controlPlane);
+      assert.equal(summariesAfterCleanup.length, 1);
+      assert.equal(summariesAfterCleanup[0]?.status, "passed");
       assert.equal(
         readFileSync(evidenceFile, "utf8"),
         "PASS: 78 tests passed on clean checkout\n",

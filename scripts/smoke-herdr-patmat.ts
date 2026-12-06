@@ -39,7 +39,7 @@ import {
   type PullRequestSnapshot,
 } from "../src/gate/merge-gate.ts";
 import type { ChangesetFile } from "../src/gate/redline.ts";
-import { loadRunLedger } from "../src/ledger/ledger.ts";
+import { queryRedactedRetroLedgerSummaries } from "../src/ledger/ledger.ts";
 import {
   optionalRedactedField,
   optionalRedactedObject,
@@ -1539,9 +1539,8 @@ function buildReviewStageCheck(params: {
   readonly allSiblingsIsolated: boolean;
   readonly prComments: readonly string[];
 }): SmokeStageCheck {
-  const ledgerRound = loadRunLedger(params.controlPlane).rounds[0];
-  const seatCount =
-    ledgerRound !== undefined ? Object.keys(ledgerRound.verdicts).length : 0;
+  const ledgerRound = queryRedactedRetroLedgerSummaries(params.controlPlane)[0];
+  const seatCount = ledgerRound?.seatVerdicts.length ?? 0;
   const mirrorPosted = params.prComments.some((body) =>
     body.includes("Review & Verification Mirror"),
   );

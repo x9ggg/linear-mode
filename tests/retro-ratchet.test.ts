@@ -15,7 +15,10 @@ import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { buildAuditDigest } from "../src/audit/digest.ts";
 import { isPlainRecord } from "../src/domain/guards.ts";
-import { openReviewRound, recordSeatVerdict } from "../src/ledger/ledger.ts";
+import {
+  recordRoundVerdictsAndFinalize,
+  startOrResumeReviewRound,
+} from "../src/ledger/ledger.ts";
 import { openRunControlPlane } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 import {
@@ -156,12 +159,11 @@ function seedRunWithLedgerAndDigest(options: {
       now: () => options.generatedAt,
     });
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
-    openReviewRound({
+    const opened = startOrResumeReviewRound({
       controlPlane,
       expectedEpoch: 1,
       runId: options.runId,
       ticketId: "T-1",
-      round: 1,
       headSha: options.landedSha,
       requiredSeats: [
         { seatId: "reviewer-1", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
@@ -169,55 +171,57 @@ function seedRunWithLedgerAndDigest(options: {
       ],
       policyVersion: "snap-1",
     });
-    recordSeatVerdict({
+    assert.equal(opened.ok, true);
+    const recorded = recordRoundVerdictsAndFinalize({
       controlPlane,
       expectedEpoch: 1,
-      verdict: {
-        runId: options.runId,
-        ticketId: "T-1",
-        round: 1,
-        headSha: options.landedSha,
-        seatId: "reviewer-1",
-        role: "Reviewer",
-        verdict: "PASS",
-        summary: "Reviewed diff with token GH_TOKEN=ghp_secret1234567890 at /Users/alice/repo",
-        defects: [
-          {
-            id: "nb-1",
-            gate: "style",
-            premise: "nit",
-            severity: "non_blocking",
-            summary: "Consider extracting constant",
-          },
-        ],
-      },
-    });
-    recordSeatVerdict({
-      controlPlane,
-      expectedEpoch: 1,
-      verdict: {
-        runId: options.runId,
-        ticketId: "T-1",
-        round: 1,
-        headSha: options.landedSha,
-        seatId: "verifier-1",
-        role: "Verifier",
-        verdict: "PASS",
-        summary: "Tests pass cleanly",
-        defects: [],
-        evidence: {
-          checkoutSha: options.landedSha,
-          cleanCheckout: true,
-          commands: [
+      ticketId: "T-1",
+      round: 1,
+      verdicts: [
+        {
+          runId: options.runId,
+          ticketId: "T-1",
+          round: 1,
+          headSha: options.landedSha,
+          seatId: "reviewer-1",
+          role: "Reviewer",
+          verdict: "PASS",
+          summary: "Reviewed diff with token GH_TOKEN=ghp_secret1234567890 at /Users/alice/repo",
+          defects: [
             {
-              command: "node --test tests/smoke.test.ts",
-              exitCode: 0,
-              artifactRefs: ["evidence/t1-test.log"],
+              id: "nb-1",
+              gate: "style",
+              premise: "nit",
+              severity: "non_blocking",
+              summary: "Consider extracting constant",
             },
           ],
         },
-      },
+        {
+          runId: options.runId,
+          ticketId: "T-1",
+          round: 1,
+          headSha: options.landedSha,
+          seatId: "verifier-1",
+          role: "Verifier",
+          verdict: "PASS",
+          summary: "Tests pass cleanly",
+          defects: [],
+          evidence: {
+            checkoutSha: options.landedSha,
+            cleanCheckout: true,
+            commands: [
+              {
+                command: "node --test tests/smoke.test.ts",
+                exitCode: 0,
+                artifactRefs: ["evidence/t1-test.log"],
+              },
+            ],
+          },
+        },
+      ],
     });
+    assert.equal(recorded.ok, true);
     writeFileSync(
       join(paths.evidenceDir, "t1-test.log"),
       "ok 1 - smoke passed\n",

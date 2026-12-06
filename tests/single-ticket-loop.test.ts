@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -27,7 +27,11 @@ import {
   type NativeSubagentRequest,
   type NativeSubagentRunner,
 } from "../src/dispatch/native-fallback.ts";
-import { loadRunLedger, openReviewRound } from "../src/ledger/ledger.ts";
+import { isPlainRecord } from "../src/domain/guards.ts";
+import {
+  queryRedactedRetroLedgerSummaries,
+  startOrResumeReviewRound,
+} from "../src/ledger/ledger.ts";
 import { createSerializedVerificationLock } from "../src/orchestrator/parallel.ts";
 import {
   buildUbModeDisciplineContext,
@@ -56,6 +60,30 @@ import {
   createFakeGh,
   createTempGitRepo,
 } from "./helpers/fakes.ts";
+
+function readPersistedLedgerJson(controlPlane: RunControlPlane): Record<string, unknown> {
+  const raw: unknown = JSON.parse(readFileSync(controlPlane.inspect.paths.ledgerFile, "utf8"));
+  assert.equal(isPlainRecord(raw), true);
+  if (!isPlainRecord(raw)) {
+    throw new Error("Expected persisted Run Ledger object");
+  }
+  return raw;
+}
+
+function readPersistedRoundSeats(
+  controlPlane: RunControlPlane,
+  roundIndex = 0,
+): readonly Record<string, unknown>[] {
+  const ledger = readPersistedLedgerJson(controlPlane);
+  assert.equal(Array.isArray(ledger.rounds), true);
+  if (!Array.isArray(ledger.rounds)) return [];
+  const round = ledger.rounds[roundIndex];
+  assert.equal(isPlainRecord(round), true);
+  if (!isPlainRecord(round) || !isPlainRecord(round.contract)) return [];
+  assert.equal(Array.isArray(round.contract.requiredSeats), true);
+  if (!Array.isArray(round.contract.requiredSeats)) return [];
+  return round.contract.requiredSeats.filter(isPlainRecord);
+}
 
 function requireDefined<T>(value: T | undefined | null, label: string): T {
   if (value === undefined || value === null) {
@@ -1510,11 +1538,11 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       );
       assert.notEqual(round1Sha, round2Sha);
 
-      // Authoritative Run Ledger contains both rounds with exact SHAs
-      const ledger = loadRunLedger(controlPlane);
-      assert.equal(ledger.rounds.length, 2);
-      assert.equal(requireDefined(ledger.rounds[0], "round 1").status, "failed");
-      assert.equal(requireDefined(ledger.rounds[1], "round 2").status, "passed");
+      // Authoritative Run Ledger contains both rounds
+      const ledgerSummaries = queryRedactedRetroLedgerSummaries(controlPlane);
+      assert.equal(ledgerSummaries.length, 2);
+      assert.equal(requireDefined(ledgerSummaries[0], "round 1").status, "failed");
+      assert.equal(requireDefined(ledgerSummaries[1], "round 2").status, "passed");
 
       // Redacted PR comments were mirrored without leaking secrets
       const pr = requireDefined(gh.viewPr(result.prNumber), "created PR");
@@ -1954,6 +1982,20 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           assert.equal(res.fixRoundsUsed, 3);
         }
         assert.equal(gh.recordedMergeCommands.length, 0);
+        const persistedLedger = readPersistedLedgerJson(controlPlane);
+        assert.equal(Array.isArray(persistedLedger.premiseAttacks), true);
+        if (Array.isArray(persistedLedger.premiseAttacks)) {
+          assert.equal(persistedLedger.premiseAttacks.length, 1);
+          const attack = persistedLedger.premiseAttacks[0];
+          assert.equal(isPlainRecord(attack), true);
+          if (isPlainRecord(attack)) {
+            assert.equal(attack.ticketId, "t-maxfix");
+            assert.equal(attack.afterRound, 3);
+            assert.equal(attack.gate, "spec_fit");
+            assert.equal(attack.premise, "shared mutex solves deadlock");
+            assert.equal(attack.recordedAtEpoch, 1);
+          }
+        }
       }
 
       // 3. candidate_pr_only mode stops cleanly after Round-1 PASS without merging
@@ -2470,12 +2512,11 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             : {}),
         });
         if (overrides.conflictLedgerRound1) {
-          openReviewRound({
+          startOrResumeReviewRound({
             controlPlane,
             expectedEpoch: 1,
             runId,
             ticketId: overrides.ticket?.ticketId ?? "t-edge",
-            round: 1,
             headSha: "1".repeat(40),
             requiredSeats: [
               { seatId: "rev-openai", role: "Reviewer" },
@@ -3463,7 +3504,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       );
       assert.equal(revOpenAiSpec?.cli, "grok");
       assert.equal(revOpenAiSpec?.model, "grok-4");
-      const ledgerSeat = loadRunLedger(seatResolved.controlPlane).rounds[0]?.contract.requiredSeats.find(
+      const ledgerSeat = readPersistedRoundSeats(seatResolved.controlPlane, 0).find(
         (s) => s.seatId === "rev-openai",
       );
       assert.equal(ledgerSeat?.cli, "grok");
@@ -3889,7 +3930,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         assert.equal(customRuleRes.code, "red_line_blocked");
       }
 
-      // Preserved imbalanceActors: [] on a triggered Attack the Premise is forwarded to recordPremiseAttack and rejected as invalid_premise_attack
+      // Preserved imbalanceActors: [] on a triggered Attack the Premise is forwarded to submitPremiseReflections and rejected as invalid_premise_attack
       const emptyActorsPlane = openRunControlPlane({
         runId: "run-p-empty-actors",
         stateRoot,
@@ -4272,9 +4313,9 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       ]);
 
       // Run Ledger requiredSeats recorded resolved cli & model (never literal "inherit-parent")
-      const ledger = loadRunLedger(controlPlane);
+      const persistedSeats = readPersistedRoundSeats(controlPlane, 0);
       assert.deepEqual(
-        requireDefined(ledger.rounds[0], "round 0").contract.requiredSeats.map((s) => ({
+        persistedSeats.map((s) => ({
           seatId: s.seatId,
           cli: s.cli,
           model: s.model,
