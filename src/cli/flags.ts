@@ -8,7 +8,6 @@ import {
   isPositiveInteger,
 } from "../domain/guards.ts";
 import type {
-  CliProbeTransport,
   PreflightBranchProtectionProbe,
   PreflightCredentialProbe,
   PreflightRepoProbe,
@@ -16,6 +15,7 @@ import type {
   PreflightWorktreeParentProbe,
 } from "../preflight/probe.ts";
 import type { ModelTierLevel } from "../state/checkpoint.ts";
+import type { HerdrPatmatTransport } from "../transport/types.ts";
 
 export interface CliPreflightDeps {
   readonly repoProbe?: PreflightRepoProbe;
@@ -23,7 +23,7 @@ export interface CliPreflightDeps {
   readonly credentialProbe?: PreflightCredentialProbe;
   readonly skillProbe?: PreflightSkillProbe;
   readonly worktreeParentProbe?: PreflightWorktreeParentProbe;
-  readonly cliTransport?: CliProbeTransport;
+  readonly transport?: HerdrPatmatTransport;
 }
 
 export interface CliIo {

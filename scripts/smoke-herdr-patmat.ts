@@ -9,7 +9,6 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createHerdrPatmatPreflightTransport } from "../src/adapters/live/herdr-patmat-probe.ts";
 import {
   createSpawnLiveRunner,
   type LiveCommandResult,
@@ -22,7 +21,6 @@ import {
   buildAuditDigest,
   deliverAuditDigestAndNotify,
   type DeliverAuditDigestResult,
-  type HerdrNotificationPayload,
   parseAuditDigest,
 } from "../src/audit/digest.ts";
 import {
@@ -32,9 +30,7 @@ import {
 import {
   buildRoleEnv,
   GITHUB_WRITE_TOKEN_ENV_VARS,
-  type HerdrPatmatTransport,
-  type RoleSpawnSpec,
-  type SpawnedSubagentHandle,
+  resolveReadOnlySandboxArgs,
 } from "../src/dispatch/herdr-patmat.ts";
 import { isNonEmptyString, isPlainRecord } from "../src/domain/guards.ts";
 import type { LinearModeConfig } from "../src/domain/types.ts";
@@ -63,8 +59,6 @@ import {
   type FrozenRunSnapshot,
 } from "../src/preflight/gate.ts";
 import {
-  type CliProbeHandle,
-  type CliProbeTransport,
   createEnvCredentialProbe,
   createFsSkillProbe,
   createFsWorktreeParentProbe,
@@ -73,6 +67,19 @@ import {
   type PreflightReport,
   runPreflight,
 } from "../src/preflight/probe.ts";
+import {
+  type AgentSession,
+  createInMemoryTransport,
+  type InMemoryAgentMessageContext,
+  type NotificationPort,
+  type RosterEntry,
+  type SpawnAgentRequest,
+} from "../src/transport/index.ts";
+import { createHerdrTransportWithRunner } from "../src/transport/internal/herdr-driver.ts";
+import {
+  parseHerdrTabCreateIds,
+  parseRosterEntries,
+} from "../src/transport/internal/herdr-parse.ts";
 import {
   applyRatchetToRepo,
   createRetroOutputs,
@@ -182,6 +189,7 @@ export interface SmokeVerificationReport {
 
 interface HerdrPatmatProbeSummary {
   readonly herdrAvailable: boolean;
+  readonly herdrStatusOk: boolean;
   readonly herdrVersion?: string;
   readonly herdrStatus: string;
   readonly patmatAvailable: boolean;
@@ -288,53 +296,6 @@ function seedSmokeSkillsDir(baseTempDir: string): string {
     );
   }
   return skillsDir;
-}
-
-function readNestedRecord(
-  parent: Record<string, unknown> | undefined,
-  key: string,
-): Record<string, unknown> | undefined {
-  if (parent === undefined) {
-    return undefined;
-  }
-  const value = parent[key];
-  return isPlainRecord(value) ? value : undefined;
-}
-
-function readFirstKey(
-  records: readonly (Record<string, unknown> | undefined)[],
-  key: string,
-): string | undefined {
-  for (const record of records) {
-    if (record !== undefined && isNonEmptyString(record[key])) {
-      return record[key].trim();
-    }
-  }
-  return undefined;
-}
-
-export function parseHerdrTabCreateIds(stdout: string): {
-  readonly tabId?: string;
-  readonly paneId?: string;
-} {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    return {};
-  }
-  const root = isPlainRecord(parsed) ? parsed : undefined;
-  const result = readNestedRecord(root, "result");
-  const tab = readNestedRecord(result, "tab") ?? readNestedRecord(root, "tab");
-  const rootPane = readNestedRecord(result, "root_pane");
-  const pane =
-    readNestedRecord(result, "pane") ?? readNestedRecord(root, "pane");
-  const tabId = readFirstKey([tab, result, root], "tab_id");
-  const paneId = readFirstKey([rootPane, pane, result, root], "pane_id");
-  return {
-    ...(tabId !== undefined ? { tabId } : {}),
-    ...(paneId !== undefined ? { paneId } : {}),
-  };
 }
 
 function summarizeRunnerError(result: LiveCommandResult): string {
@@ -446,88 +407,69 @@ function runLiveHerdrTabExercise(
   };
 }
 
-function parseJsonArrayRecords(
-  stdout: string,
-): readonly Record<string, unknown>[] {
+function parseWhoRoster(stdout: string): readonly RosterEntry[] {
   try {
     const parsed: unknown = JSON.parse(stdout);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    return parsed.filter((item): item is Record<string, unknown> =>
-      isPlainRecord(item),
-    );
+    return parseRosterEntries(parsed);
   } catch {
     return [];
   }
 }
 
-function pickFirstNonEmpty(values: readonly unknown[]): string | undefined {
-  for (const value of values) {
-    if (isNonEmptyString(value)) {
-      return value.trim();
-    }
-  }
-  return undefined;
-}
-
-function getPatmatEntryTokens(
-  entry: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  return isPlainRecord(entry.tokens) ? entry.tokens : undefined;
+function firstNonEmptyValue(
+  ...values: readonly (string | undefined)[]
+): string | undefined {
+  return values.find((value) => isNonEmptyString(value));
 }
 
 function toPatmatCardSnapshot(
-  entry: Record<string, unknown>,
+  entry: RosterEntry,
 ): PatmatCardSnapshot | undefined {
-  const tokens = getPatmatEntryTokens(entry);
-  const name = pickFirstNonEmpty([tokens?.short, tokens?.name, entry.name]);
-  const role = pickFirstNonEmpty([tokens?.role, entry.role]);
+  const name = firstNonEmptyValue(
+    entry.tokens?.short,
+    entry.tokens?.name,
+    entry.name,
+  );
+  const role = firstNonEmptyValue(entry.tokens?.role, entry.role);
   if (name === undefined || role === undefined) {
     return undefined;
   }
-  const doing = pickFirstNonEmpty([tokens?.doing, entry.doing]);
+  const doing = firstNonEmptyValue(entry.tokens?.doing, entry.doing);
   return doing !== undefined ? { name, role, doing } : { name, role };
 }
 
-function findEntryById(
-  entries: readonly Record<string, unknown>[],
-  envValue: string | undefined,
-  keys: readonly string[],
-): Record<string, unknown> | undefined {
-  if (!isNonEmptyString(envValue)) {
+function findRosterEntryByValue(
+  entries: readonly RosterEntry[],
+  expected: string | undefined,
+  select: (entry: RosterEntry) => string | undefined,
+): RosterEntry | undefined {
+  if (!isNonEmptyString(expected)) {
     return undefined;
   }
-  return entries.find((item) => keys.some((key) => item[key] === envValue));
+  return entries.find((item) => select(item) === expected);
 }
 
 function findPriorPatmatCard(
   whoStdout: string,
   env: Readonly<Record<string, string | undefined>>,
 ): PatmatCardSnapshot | undefined {
-  const entries = parseJsonArrayRecords(whoStdout);
+  const entries = parseWhoRoster(whoStdout);
   const entry =
-    findEntryById(entries, env.HERDR_PANE_ID, ["pane_id", "pane"]) ??
-    findEntryById(entries, env.HC_TERMINAL_ID, ["terminal_id"]) ??
+    findRosterEntryByValue(entries, env.HERDR_PANE_ID, (item) => item.paneId) ??
+    findRosterEntryByValue(
+      entries,
+      env.HC_TERMINAL_ID,
+      (item) => item.terminalId,
+    ) ??
     entries.find((item) => item.focused === true);
   return entry !== undefined ? toPatmatCardSnapshot(entry) : undefined;
 }
 
-function entryHasCardMarker(
-  entry: Record<string, unknown>,
-  marker: string,
-): boolean {
-  const tokenDoing = getPatmatEntryTokens(entry)?.doing;
-  if (isNonEmptyString(tokenDoing) && tokenDoing.includes(marker)) {
-    return true;
-  }
-  return isNonEmptyString(entry.doing) && entry.doing.includes(marker);
-}
-
 function hasCardMarkerInWho(whoStdout: string, marker: string): boolean {
-  return parseJsonArrayRecords(whoStdout).some((entry) =>
-    entryHasCardMarker(entry, marker),
-  );
+  return parseWhoRoster(whoStdout).some((entry) => {
+    const doing = entry.tokens?.doing ?? entry.doing;
+    return isNonEmptyString(doing) && doing.includes(marker);
+  });
 }
 
 function restorePriorPatmatCard(
@@ -610,6 +552,7 @@ function probeHerdrAndPatmat(
   const patmatDoctor = runner("patmat", ["doctor"]);
   return {
     herdrAvailable: ver.ok,
+    herdrStatusOk: status.ok,
     ...(ver.ok ? { herdrVersion: ver.stdout.trim() } : {}),
     herdrStatus: formatProbeText(status),
     patmatAvailable: patmatWho.ok,
@@ -785,10 +728,19 @@ interface SmokePreflightState {
   paneSeq: number;
   readonly activePeers: Map<
     string,
-    { readonly paneId: string; readonly name: string }
+    { readonly paneId: string; readonly name: string; readonly shortName: string }
   >;
   readonly tokenByPane: Map<string, string>;
   readonly stats: { spawned: number; asked: number; dismissed: number };
+}
+
+function readSmokeFlag(
+  args: readonly string[],
+  flag: string,
+  fallback: string,
+): string {
+  const index = args.indexOf(flag);
+  return (index >= 0 ? args[index + 1] : undefined) ?? fallback;
 }
 
 function handleSmokePatmatSpawn(
@@ -796,11 +748,11 @@ function handleSmokePatmatSpawn(
   state: SmokePreflightState,
 ) {
   state.paneSeq += 1;
-  const nameIdx = args.indexOf("--name");
-  const argName = nameIdx >= 0 ? args[nameIdx + 1] : undefined;
-  const fullName = argName !== undefined ? argName : `probe-${state.paneSeq}`;
+  const fallback = `probe-${state.paneSeq}`;
+  const fullName = readSmokeFlag(args, "--full-name", fallback);
+  const shortName = readSmokeFlag(args, "--name", fullName);
   const paneId = `w9:p${state.paneSeq}`;
-  state.activePeers.set(fullName, { paneId, name: fullName });
+  state.activePeers.set(fullName, { paneId, name: fullName, shortName });
   state.stats.spawned += 1;
   return okLiveResult(`spawned ${fullName}`);
 }
@@ -831,7 +783,13 @@ function handleSmokePatmatCommand(
   if (sub === "who") {
     const entries = [...state.activePeers.values()].map((peer) => ({
       pane_id: peer.paneId,
-      tokens: { short: peer.name, name: peer.name, role: "probe", doing: "ready" },
+      name: peer.name,
+      tokens: {
+        short: peer.shortName,
+        name: peer.name,
+        role: "probe",
+        doing: "ready",
+      },
     }));
     return okLiveResult(JSON.stringify(entries));
   }
@@ -849,11 +807,13 @@ function handleSmokeHerdrCommand(
 ) {
   if (args[0] === "pane" && args[1] === "read") {
     const token = state.tokenByPane.get(args[2] ?? "") ?? "";
-    const echoed = `Reply verbatim with "${token}" and perform zero file edits.`;
+    const echoed = `Reply verbatim with ${token} and perform zero file edits.`;
     return okLiveResult(`${echoed}\n${token}\n`);
   }
   if (args[0] === "agent" && args[1] === "wait") {
-    return okLiveResult(JSON.stringify({ state: "done" }));
+    return okLiveResult(
+      JSON.stringify({ result: { agent: { agent_status: "done" } } }),
+    );
   }
   return okLiveResult("herdr running");
 }
@@ -883,27 +843,54 @@ function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isExpectedProbeReply(
-  reply: { readonly timedOut: boolean; readonly reply?: string },
-  expectedToken: string,
-): boolean {
-  return (
-    !reply.timedOut &&
-    reply.reply !== undefined &&
-    reply.reply.includes(expectedToken)
-  );
+interface LiveProbeSessionState {
+  spawned: boolean;
+  askSent: boolean;
+  ackVerified: boolean;
+  replyVerified: boolean;
+  detail: string;
 }
 
-async function cleanupLiveProbeSafe(
-  transport: CliProbeTransport,
-  handle: CliProbeHandle,
-): Promise<{ readonly dismissed: boolean; readonly error?: string }> {
-  try {
-    await transport.cleanupProbe(handle);
-    return { dismissed: true };
-  } catch (error) {
-    return { dismissed: false, error: formatErrorMessage(error) };
+async function verifyLiveProbeReply(
+  session: AgentSession,
+  expectedToken: string,
+): Promise<boolean> {
+  const reply = await session.wait({
+    until: "settled",
+    timeoutMs: 60_000,
+  });
+  if (!reply.ok || !reply.satisfied) {
+    return false;
   }
+  if (reply.reply?.includes(expectedToken) === true) {
+    return true;
+  }
+  const outRes = await session.readOutput({ lines: 80 });
+  return outRes.ok && outRes.text.includes(expectedToken);
+}
+
+async function runLiveProbeSessionRoundTrip(
+  session: AgentSession,
+  probeId: string,
+  expectedToken: string,
+  cli: string,
+  state: LiveProbeSessionState,
+): Promise<void> {
+  state.spawned = true;
+  const askRes = await session.ask({
+    subject: `preflight-probe ${probeId}`,
+    body: `Reply verbatim with ${expectedToken} and perform zero file edits.`,
+    timeoutMs: 15_000,
+  });
+  state.askSent = askRes.ok;
+  if (!askRes.ok) {
+    state.detail = askRes.message;
+    return;
+  }
+  const ack = await session.wait({ until: "active", timeoutMs: 15_000 });
+  state.ackVerified = ack.ok && ack.satisfied;
+  state.replyVerified = await verifyLiveProbeReply(session, expectedToken);
+  state.detail = `cli=${cli}, askSent=${String(state.askSent)}, ackVerified=${String(state.ackVerified)}, replyVerified=${String(state.replyVerified)}`;
 }
 
 async function runLivePatmatTransportExercise(params: {
@@ -914,21 +901,44 @@ async function runLivePatmatTransportExercise(params: {
   readonly runner: LiveCommandRunner;
   readonly env: Readonly<Record<string, string | undefined>>;
 }): Promise<PatmatLiveTransportExercise> {
-  const transport = createHerdrPatmatPreflightTransport(
+  const transport = createHerdrTransportWithRunner(
     { env: params.env, defaultTimeoutMs: 30_000 },
     params.runner,
   );
   const probeId = `smoke-live-${params.runId}`;
   const expectedToken = `PONG:${probeId}`;
   const model = isNonEmptyString(params.model) ? params.model.trim() : "auto";
-  const spawned = await transport.spawnProbe({
-    probeId,
-    cli: params.cli,
-    model,
-    afkArgs: [],
-    cwd: params.probeCwd,
-  });
-  if (!spawned.ok) {
+  const state: LiveProbeSessionState = {
+    spawned: false,
+    askSent: false,
+    ackVerified: false,
+    replyVerified: false,
+    detail: "",
+  };
+
+  const withResult = await transport.withAgent(
+    {
+      cli: params.cli,
+      model,
+      args: [],
+      name: probeId,
+      fullName: probeId,
+      role: "preflight-probe",
+      cwd: params.probeCwd,
+      timeoutMs: 30_000,
+    },
+    (session) =>
+      runLiveProbeSessionRoundTrip(
+        session,
+        probeId,
+        expectedToken,
+        params.cli,
+        state,
+      ),
+    { spawnTimeoutMs: 30_000, reclaimTimeoutMs: 30_000 },
+  );
+
+  if (!withResult.ok) {
     return {
       mode: "live_cli",
       cli: params.cli,
@@ -937,40 +947,22 @@ async function runLivePatmatTransportExercise(params: {
       ackVerified: false,
       replyVerified: false,
       dismissed: false,
-      detail: `patmat spawn ${params.cli} failed: ${spawned.error}`,
+      detail: `patmat spawn ${params.cli} failed: ${withResult.error.message}`,
     };
   }
-  let askSent = false;
-  let ackVerified = false;
-  let replyVerified = false;
-  let detail = "";
-  let cleanup: { readonly dismissed: boolean; readonly error?: string } = {
-    dismissed: false,
-  };
-  try {
-    await transport.sendProbePing(spawned.handle, expectedToken);
-    askSent = true;
-    const ack = await transport.waitForAck(spawned.handle, 15_000);
-    ackVerified = ack.acked === true && !ack.timedOut;
-    const reply = await transport.waitForReply(spawned.handle, 60_000);
-    replyVerified = isExpectedProbeReply(reply, expectedToken);
-    detail = `cli=${params.cli}, askSent=${String(askSent)}, ackVerified=${String(ackVerified)}, replyVerified=${String(replyVerified)}`;
-  } catch (error) {
-    detail = formatErrorMessage(error);
-  } finally {
-    cleanup = await cleanupLiveProbeSafe(transport, spawned.handle);
-  }
-  const cleanupSuffix =
-    cleanup.error !== undefined ? `, cleanupError=${cleanup.error}` : "";
+  const dismissed = withResult.reclaim.ok;
+  const cleanupSuffix = !withResult.reclaim.ok
+    ? `, cleanupError=${withResult.reclaim.reason}`
+    : "";
   return {
     mode: "live_cli",
     cli: params.cli,
-    spawned: true,
-    askSent,
-    ackVerified,
-    replyVerified,
-    dismissed: cleanup.dismissed,
-    detail: `${detail}, dismissed=${String(cleanup.dismissed)}${cleanupSuffix}`,
+    spawned: state.spawned,
+    askSent: state.askSent,
+    ackVerified: state.ackVerified,
+    replyVerified: state.replyVerified,
+    dismissed,
+    detail: `${state.detail}, dismissed=${String(dismissed)}${cleanupSuffix}`,
   };
 }
 
@@ -1022,10 +1014,7 @@ async function runPreflightStage(
     }),
     skillProbe: createFsSkillProbe([skillsDir]),
     worktreeParentProbe: createFsWorktreeParentProbe([worktreeParentDir]),
-    cliTransport: createHerdrPatmatPreflightTransport(
-      {},
-      smokeTransport.runner,
-    ),
+    transport: createHerdrTransportWithRunner({}, smokeTransport.runner),
   });
   const ok =
     preflightReport.status === "ready" &&
@@ -1039,7 +1028,7 @@ async function runPreflightStage(
     ackVerified: ok,
     replyVerified: ok,
     dismissed: smokeTransport.stats.dismissed === smokeTransport.stats.spawned,
-    detail: `createHerdrPatmatPreflightTransport verified spawn/who(tokens)/ask/ACK/reply/dismiss (count=${smokeTransport.stats.spawned}, zero LLM quota; pass --live-patmat-cli <cli> for live LLM agent spawn)`,
+    detail: `createHerdrTransportWithRunner verified spawn/who(tokens)/ask/ACK/reply/dismiss (count=${smokeTransport.stats.spawned}, zero LLM quota; pass --live-patmat-cli <cli> for live LLM agent spawn)`,
   };
   return {
     config,
@@ -1121,7 +1110,12 @@ function executeSmokeImplementerWork(
 }
 
 function executeSmokeReviewerCheck(
-  spec: RoleSpawnSpec,
+  params: {
+    readonly cli: string;
+    readonly cwd: string;
+    readonly seat: string;
+    readonly readOnlySandbox: boolean;
+  },
   promptBody: string,
   candidateHeadSha: string,
 ): {
@@ -1129,23 +1123,23 @@ function executeSmokeReviewerCheck(
   readonly summary: string;
   readonly siblingIsolated: boolean;
 } {
-  const source = runGit(spec.cwd, [
+  const source = runGit(params.cwd, [
     "show",
     `${candidateHeadSha}:src/greeting.ts`,
   ]);
   const siblingSeat =
-    spec.taskTag.seat === "reviewer-1" ? "reviewer-2" : "reviewer-1";
+    params.seat === "reviewer-1" ? "reviewer-2" : "reviewer-1";
   const siblingIsolated = !promptBody.includes(siblingSeat);
   const passed = [
     source.includes("export function greet(name: string): string"),
     !source.includes(" as "),
     !source.includes("ghp_"),
     siblingIsolated,
-    spec.readOnlySandbox,
+    params.readOnlySandbox,
   ].every(Boolean);
   return {
     verdict: passed ? "PASS" : "FAIL",
-    summary: `Blind read-only review (${spec.cli}) on ${candidateHeadSha.slice(0, 12)}:src/greeting.ts (passed=${String(passed)}, siblingIsolated=${String(siblingIsolated)}, readOnly=${String(spec.readOnlySandbox)}).`,
+    summary: `Blind read-only review (${params.cli}) on ${candidateHeadSha.slice(0, 12)}:src/greeting.ts (passed=${String(passed)}, siblingIsolated=${String(siblingIsolated)}, readOnly=${String(params.readOnlySandbox)}).`,
     siblingIsolated,
   };
 }
@@ -1264,8 +1258,46 @@ function createSmokeWorkspaceAdapter(params: {
   };
 }
 
+interface ParsedSmokeTaskTag {
+  readonly formattedTag: string;
+  readonly ticketId: string;
+  readonly attempt: number;
+  readonly seat: string;
+}
+
+function requireSmokeTaskTagMatch(body: string): RegExpExecArray {
+  const match =
+    /\[linear-mode\s+run=([^\s\]]+)\s+ticket=([^\s\]]+)\s+attempt=(\d+)\s+seat=([^\s\]]+)\]/.exec(
+      body,
+    );
+  if (match === null) {
+    throw new Error("Expected [linear-mode ...] task tag in subagent prompt");
+  }
+  return match;
+}
+
+function readCaptureGroup(
+  match: RegExpExecArray,
+  index: number,
+  fallback: string,
+): string {
+  const value = match[index];
+  return value !== undefined ? value : fallback;
+}
+
+function parseSmokeTaskTag(body: string): ParsedSmokeTaskTag {
+  const match = requireSmokeTaskTagMatch(body);
+  return {
+    formattedTag: match[0],
+    ticketId: readCaptureGroup(match, 2, "T-1"),
+    attempt: Number(readCaptureGroup(match, 3, "1")),
+    seat: readCaptureGroup(match, 4, "unknown"),
+  };
+}
+
 function buildVerifierCompletionPayload(params: {
-  readonly spec: RoleSpawnSpec;
+  readonly cwd: string;
+  readonly tag: ParsedSmokeTaskTag;
   readonly runId: string;
   readonly paths: RunStatePaths;
   readonly state: {
@@ -1275,7 +1307,7 @@ function buildVerifierCompletionPayload(params: {
 }): string {
   const evidenceFile = join(params.paths.evidenceDir, "t1-verifier-round1.log");
   const verified = executeSmokeVerifierNodeCheck(
-    params.spec.cwd,
+    params.cwd,
     evidenceFile,
     params.state.candidateHeadSha,
   );
@@ -1285,10 +1317,10 @@ function buildVerifierCompletionPayload(params: {
     : `Clean detached checkout verification failed (exit=${verified.exitCode}).`;
   return JSON.stringify({
     runId: params.runId,
-    ticketId: params.spec.taskTag.ticketId,
-    round: params.spec.taskTag.attempt,
+    ticketId: params.tag.ticketId,
+    round: params.tag.attempt,
     headSha: params.state.candidateHeadSha,
-    seatId: params.spec.taskTag.seat,
+    seatId: params.tag.seat,
     role: "Verifier",
     verdict: verified.passed ? "PASS" : "FAIL",
     summary,
@@ -1307,8 +1339,19 @@ function buildVerifierCompletionPayload(params: {
   });
 }
 
+function isReviewerReadOnlyRequest(request: SpawnAgentRequest): boolean {
+  const args = request.args ?? [];
+  const expectedReadOnly = resolveReadOnlySandboxArgs(request.cli);
+  return (
+    expectedReadOnly.every((flag) => args.includes(flag)) &&
+    !args.includes("--full-auto") &&
+    !args.includes("--dangerously-skip-permissions")
+  );
+}
+
 function buildRoleCompletionPayload(params: {
-  readonly spec: RoleSpawnSpec;
+  readonly request: SpawnAgentRequest;
+  readonly tag: ParsedSmokeTaskTag;
   readonly promptBody: string;
   readonly runId: string;
   readonly ticketBranch: string;
@@ -1320,8 +1363,8 @@ function buildRoleCompletionPayload(params: {
     allSiblingsIsolated: boolean;
   };
 }): string {
-  const { spec, paths, state } = params;
-  if (spec.role === "Researcher") {
+  const { request, tag, paths, state } = params;
+  if (request.role === "Researcher") {
     const notesPath = join(paths.evidenceDir, "t1-research-notes.md");
     writeFileSync(
       notesPath,
@@ -1333,8 +1376,8 @@ function buildRoleCompletionPayload(params: {
       interfaceDesignSummary: "Export pure greet(name: string): string in src/greeting.ts",
     });
   }
-  if (spec.role === "Implementer") {
-    const impl = executeSmokeImplementerWork(spec.cwd, params.ticketBranch);
+  if (request.role === "Implementer") {
+    const impl = executeSmokeImplementerWork(request.cwd, params.ticketBranch);
     state.candidateHeadSha = impl.headSha;
     state.changeset = impl.changeset;
     return JSON.stringify({
@@ -1351,9 +1394,14 @@ function buildRoleCompletionPayload(params: {
       ],
     });
   }
-  if (spec.role === "Reviewer") {
+  if (request.role === "Reviewer") {
     const review = executeSmokeReviewerCheck(
-      spec,
+      {
+        cli: request.cli,
+        cwd: request.cwd,
+        seat: tag.seat,
+        readOnlySandbox: isReviewerReadOnlyRequest(request),
+      },
       params.promptBody,
       state.candidateHeadSha,
     );
@@ -1361,133 +1409,85 @@ function buildRoleCompletionPayload(params: {
       state.allSiblingsIsolated && review.siblingIsolated;
     return JSON.stringify({
       runId: params.runId,
-      ticketId: spec.taskTag.ticketId,
-      round: spec.taskTag.attempt,
+      ticketId: tag.ticketId,
+      round: tag.attempt,
       headSha: state.candidateHeadSha,
-      seatId: spec.taskTag.seat,
+      seatId: tag.seat,
       role: "Reviewer",
       verdict: review.verdict,
       summary: review.summary,
       defects: [],
     });
   }
-  return buildVerifierCompletionPayload(params);
+  return buildVerifierCompletionPayload({
+    cwd: request.cwd,
+    tag,
+    runId: params.runId,
+    paths,
+    state,
+  });
 }
 
-function createSmokeOrchestratorTransport(params: {
+function createSmokeAgentHandler(params: {
   readonly runId: string;
-  readonly workDir: string;
   readonly ticketBranch: string;
   readonly paths: RunStatePaths;
-  readonly verifierCheckouts: Set<string>;
   readonly state: {
     candidateHeadSha: string;
     changeset: readonly ChangesetFile[];
     verifierOutcome?: SmokeVerifierOutcome;
     allSiblingsIsolated: boolean;
   };
-}): {
-  readonly transport: HerdrPatmatTransport;
-  readonly spawnedSpecs: readonly RoleSpawnSpec[];
-  readonly dismissedHandles: readonly SpawnedSubagentHandle[];
-} {
-  let seq = 0;
-  const spawnedSpecs: RoleSpawnSpec[] = [];
-  const dismissedHandles: SpawnedSubagentHandle[] = [];
-  const specByName = new Map<string, RoleSpawnSpec>();
-  const ackTagByName = new Map<string, string>();
-  const promptByName = new Map<string, string>();
-
-  const transport: HerdrPatmatTransport = {
-    spawn(spec) {
-      seq += 1;
-      spawnedSpecs.push(spec);
-      specByName.set(spec.fullName, spec);
-      return {
-        agentId: spec.fullName,
-        fullName: spec.fullName,
-        paneId: `w1:p-smoke-${seq}`,
-        creatorPaneId: spec.creatorPaneId,
-      };
-    },
-    sendTask(handle, message) {
-      ackTagByName.set(handle.fullName, message.formattedTag);
-      promptByName.set(handle.fullName, message.body);
-      return { askId: `ask-${handle.fullName}` };
-    },
-    waitForAck(handle) {
-      const tag = ackTagByName.get(handle.fullName) ?? "";
-      return {
-        acked: true,
-        source: "patmat_card",
-        tagText: `ACK ${tag}`,
-      };
-    },
-    waitForCompletion(handle) {
-      const spec = specByName.get(handle.fullName);
-      if (spec === undefined) {
-        return {
-          completed: false,
-          timedOut: false,
-          state: "unknown",
-          error: `Unknown spawned spec for ${handle.fullName}`,
-        };
-      }
-      const replyBody = buildRoleCompletionPayload({
-        spec,
-        promptBody: promptByName.get(handle.fullName) ?? "",
-        runId: params.runId,
-        ticketBranch: params.ticketBranch,
-        paths: params.paths,
-        state: params.state,
-      });
-      return { completed: true, timedOut: false, state: "done", replyBody };
-    },
-    dismiss(handle) {
-      dismissedHandles.push(handle);
-      const spec = specByName.get(handle.fullName);
-      if (spec !== undefined && params.verifierCheckouts.has(spec.cwd)) {
-        removeWorktreeForceSafe(params.workDir, spec.cwd);
-        params.verifierCheckouts.delete(spec.cwd);
-      }
-    },
+}): (ctx: InMemoryAgentMessageContext) => void {
+  return (ctx) => {
+    const tag = parseSmokeTaskTag(ctx.body);
+    ctx.setState("working");
+    ctx.setCard({ doing: `ACK ${tag.formattedTag}` });
+    const replyBody = buildRoleCompletionPayload({
+      request: ctx.request,
+      tag,
+      promptBody: ctx.body,
+      runId: params.runId,
+      ticketBranch: params.ticketBranch,
+      paths: params.paths,
+      state: params.state,
+    });
+    ctx.setReply(replyBody);
+    ctx.setState("done");
   };
-
-  return { transport, spawnedSpecs, dismissedHandles };
 }
 
-function isSpecTokensStripped(spec: RoleSpawnSpec): boolean {
+function isPaneWriteTokensStripped(
+  paneEnv: Readonly<Record<string, string | undefined>> | undefined,
+): boolean {
   return (
-    spec.gitHubWriteTokensStripped &&
-    GITHUB_WRITE_TOKEN_ENV_VARS.every((key) => !(key in spec.env))
+    paneEnv !== undefined &&
+    GITHUB_WRITE_TOKEN_ENV_VARS.every((key) => paneEnv[key] === undefined)
   );
 }
 
-function isReviewerReadOnlySpec(spec: RoleSpawnSpec): boolean {
-  return [
-    spec.readOnlySandbox,
-    spec.readOnlySandboxArgs.length > 0,
-    !spec.args.includes("--full-auto"),
-    !spec.args.includes("--dangerously-skip-permissions"),
-  ].every(Boolean);
-}
-
-function verifyTrustBoundaries(
-  spawnedSpecs: readonly RoleSpawnSpec[],
-  coordinatorEnv: Readonly<Record<string, string>>,
-): { readonly ok: boolean; readonly detail: string } {
-  const coordPreserved = isNonEmptyString(coordinatorEnv.GH_TOKEN);
+function verifyTrustBoundaries(params: {
+  readonly spawnedRequests: readonly SpawnAgentRequest[];
+  readonly spawnedPaneEnvs: readonly (Readonly<Record<string, string | undefined>> | undefined)[];
+  readonly coordinatorEnv: Readonly<Record<string, string>>;
+}): { readonly ok: boolean; readonly detail: string } {
+  const coordPreserved = isNonEmptyString(params.coordinatorEnv.GH_TOKEN);
   const subagentsStripped =
-    spawnedSpecs.length === 5 && spawnedSpecs.every(isSpecTokensStripped);
-  const reviewerSpecs = spawnedSpecs.filter((spec) => spec.role === "Reviewer");
+    params.spawnedRequests.length === 5 &&
+    params.spawnedPaneEnvs.length === 5 &&
+    params.spawnedPaneEnvs.every(isPaneWriteTokensStripped);
+  const reviewerRequests = params.spawnedRequests.filter(
+    (req) => req.role === "Reviewer",
+  );
   const reviewersReadOnly =
-    reviewerSpecs.length === 2 && reviewerSpecs.every(isReviewerReadOnlySpec);
+    reviewerRequests.length === 2 &&
+    reviewerRequests.every(isReviewerReadOnlyRequest);
   const ok = [coordPreserved, subagentsStripped, reviewersReadOnly].every(
     Boolean,
   );
   return {
     ok,
-    detail: `spawns=${spawnedSpecs.length}, coordWriteAuth=${String(coordPreserved)}, subagentWriteAuthStripped=${String(subagentsStripped)}, reviewersReadOnly=${String(reviewersReadOnly)}`,
+    detail: `spawns=${params.spawnedRequests.length}, coordWriteAuth=${String(coordPreserved)}, subagentWriteAuthStripped=${String(subagentsStripped)}, reviewersReadOnly=${String(reviewersReadOnly)}`,
   };
 }
 
@@ -1496,18 +1496,23 @@ function buildImplementationStageCheck(params: {
   readonly controlPlane: RunControlPlane;
   readonly baseSha: string;
   readonly ticketBranch: string;
-  readonly spawnedSpecs: readonly RoleSpawnSpec[];
-  readonly dismissedCount: number;
+  readonly spawnedRequests: readonly SpawnAgentRequest[];
+  readonly spawnedPaneEnvs: readonly (Readonly<Record<string, string | undefined>> | undefined)[];
+  readonly openPaneCount: number;
   readonly coordinatorEnv: Readonly<Record<string, string>>;
 }): SmokeStageCheck {
-  const trust = verifyTrustBoundaries(params.spawnedSpecs, params.coordinatorEnv);
+  const trust = verifyTrustBoundaries({
+    spawnedRequests: params.spawnedRequests,
+    spawnedPaneEnvs: params.spawnedPaneEnvs,
+    coordinatorEnv: params.coordinatorEnv,
+  });
   const playbook =
     loadPersistedPlaybookRoutes(params.controlPlane).routes["T-1"]?.playbook;
   const ok = [
     trust.ok,
     playbook === "feature",
     params.loopResult.headSha !== params.baseSha,
-    params.dismissedCount === params.spawnedSpecs.length,
+    params.openPaneCount === 0,
   ].every(Boolean);
   return {
     stage: "implementation",
@@ -1589,8 +1594,9 @@ function buildOrchestratedChecks(params: {
   readonly baseSha: string;
   readonly ticketBranch: string;
   readonly ticketWorktree: string;
-  readonly spawnedSpecs: readonly RoleSpawnSpec[];
-  readonly dismissedCount: number;
+  readonly spawnedRequests: readonly SpawnAgentRequest[];
+  readonly spawnedPaneEnvs: readonly (Readonly<Record<string, string | undefined>> | undefined)[];
+  readonly openPaneCount: number;
   readonly coordinatorEnv: Readonly<Record<string, string>>;
   readonly verifierOutcome: SmokeVerifierOutcome | undefined;
   readonly allSiblingsIsolated: boolean;
@@ -1680,15 +1686,19 @@ async function runOrchestratedTicketStage(params: {
     workDir: params.workDir,
     baseSha: params.baseSha,
   });
-  const { transport, spawnedSpecs, dismissedHandles } =
-    createSmokeOrchestratorTransport({
+  const spawnedPaneIds: string[] = [];
+  const { transport, control } = createInMemoryTransport({
+    daemonEnv: smokeBaseEnv,
+    onSpawn: (ctx) => {
+      spawnedPaneIds.push(ctx.handle.paneId);
+    },
+    agentHandler: createSmokeAgentHandler({
       runId: params.runId,
-      workDir: params.workDir,
       ticketBranch,
       paths,
-      verifierCheckouts,
       state,
-    });
+    }),
+  });
 
   let loopResult: SingleTicketLoopResult;
   try {
@@ -1730,6 +1740,9 @@ async function runOrchestratedTicketStage(params: {
     );
   }
 
+  const spawnedPaneEnvs = spawnedPaneIds.map((paneId) =>
+    control.getPaneEnv(paneId),
+  );
   const checks = buildOrchestratedChecks({
     loopResult,
     controlPlane,
@@ -1737,8 +1750,9 @@ async function runOrchestratedTicketStage(params: {
     baseSha: params.baseSha,
     ticketBranch,
     ticketWorktree,
-    spawnedSpecs,
-    dismissedCount: dismissedHandles.length,
+    spawnedRequests: control.getSpawnedRequests(),
+    spawnedPaneEnvs,
+    openPaneCount: control.getOpenPanes().length,
     coordinatorEnv,
     verifierOutcome: state.verifierOutcome,
     allSiblingsIsolated: state.allSiblingsIsolated,
@@ -1763,6 +1777,7 @@ async function runAuditDigestNotifyStage(params: {
   readonly paths: RunStatePaths;
   readonly liveNotify: boolean;
   readonly herdrAvailable: boolean;
+  readonly herdrStatusOk: boolean;
   readonly runner: LiveCommandRunner;
 }): Promise<{
   readonly digest: AuditDigest;
@@ -1827,26 +1842,16 @@ async function runAuditDigestNotifyStage(params: {
   const parsedSaved = parseAuditDigest(
     JSON.parse(readFileSync(savedDigestPath, "utf8")),
   );
-  let notificationSent = false;
+  const useLiveNotifier =
+    params.liveNotify && params.herdrAvailable && params.herdrStatusOk;
+  const notifier: NotificationPort = useLiveNotifier
+    ? createHerdrTransportWithRunner({}, params.runner)
+    : createInMemoryTransport().transport;
   const delivered = await deliverAuditDigestAndNotify({
     digest,
-    notifier: {
-      show: (payload: HerdrNotificationPayload) => {
-        if (params.liveNotify && params.herdrAvailable) {
-          const notifyRes = params.runner("herdr", [
-            "notification",
-            "show",
-            payload.title,
-            "--body",
-            payload.body,
-            "--sound",
-            payload.sound,
-          ]);
-          notificationSent = notifyRes.ok;
-        }
-      },
-    },
+    notifier,
   });
+  const notificationSent = useLiveNotifier && delivered.notified;
   return {
     digest,
     delivered,
@@ -2314,7 +2319,7 @@ function formatControlledTransportLine(
   if (exercise !== undefined && exercise.mode === "real_adapter_zero_quota") {
     return `- Preflight \`patmat\` transport verification (zero LLM quota spend): [${exercise.mode}] ${exercise.detail}.`;
   }
-  return "- Preflight CLI connectivity probe ran through the real `createHerdrPatmatPreflightTransport` adapter against a local Herdr 0.9.5 command responder (zero LLM quota spend; pass `--live-patmat-cli <cli>` to execute live `patmat spawn -> ask -> reply -> dismiss` against a real coding agent CLI).";
+  return "- Preflight CLI connectivity probe ran through the real `HerdrPatmatTransport` adapter against a local Herdr 0.9.5 command responder (zero LLM quota spend; pass `--live-patmat-cli <cli>` to execute live `patmat spawn -> ask -> reply -> dismiss` against a real coding agent CLI).";
 }
 
 export function formatSmokeReportMarkdown(
@@ -2720,6 +2725,7 @@ export async function runSmokeVerification(
       paths: ticket.paths,
       liveNotify: cfg.liveNotify,
       herdrAvailable: cliProbes.herdrAvailable,
+      herdrStatusOk: cliProbes.herdrStatusOk,
       runner: cfg.runner,
     });
     const cliStage = runRealCliSubcommandsStage({

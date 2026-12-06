@@ -5,9 +5,11 @@ import {
   dispatchSubagent,
   resolveReadOnlySandboxArgs,
   resolveTierCliArgs,
-  type HerdrPatmatTransport,
-  type RoleSpawnSpec,
 } from "../src/dispatch/herdr-patmat.ts";
+import {
+  createInMemoryTransport,
+  DEFAULT_IN_MEMORY_DAEMON_ENV,
+} from "../src/transport/index.ts";
 
 function makeBaseEnv(): Record<string, string | undefined> {
   return {
@@ -243,39 +245,20 @@ describe("Issue #7 dispatch security: Reviewer read-only sandbox flag enforcemen
     assert.deepEqual(verifier.args, ["--yolo"]);
   });
 
-  it("delivers sanitized read-only args to transport.spawn during Reviewer dispatchSubagent", async () => {
-    const spawnedSpecs: RoleSpawnSpec[] = [];
-    const transport: HerdrPatmatTransport = {
-      spawn(spec) {
-        spawnedSpecs.push(spec);
-        return {
-          agentId: spec.fullName,
-          fullName: spec.fullName,
-          paneId: "w1:p9",
-          creatorPaneId: spec.creatorPaneId,
-        };
+  it("delivers sanitized read-only args and strips GH_TOKEN on Reviewer pane while preserving GH_TOKEN on Coordinator pane via createInMemoryTransport", async () => {
+    const { transport, control } = createInMemoryTransport({
+      agentHandler: (ctx) => {
+        const tagMatch = /\[linear-mode[^\]]+\]/.exec(ctx.body);
+        ctx.setState("working");
+        if (tagMatch !== null) {
+          ctx.setCard({ doing: `ACK ${tagMatch[0]}` });
+        }
+        ctx.setReply('{"verdict":"PASS"}');
+        ctx.setState("done");
       },
-      sendTask() {
-        return { askId: "ask-1" };
-      },
-      waitForAck(_handle, expectedTag) {
-        return {
-          acked: true,
-          source: "patmat_card",
-          tagText: `ACK ${expectedTag}`,
-        };
-      },
-      waitForCompletion() {
-        return {
-          completed: true,
-          timedOut: false,
-          state: "done",
-          replyBody: '{"verdict":"PASS"}',
-        };
-      },
-    };
+    });
 
-    const spec = buildRoleSpawnSpec({
+    const reviewerSpec = buildRoleSpawnSpec({
       role: "Reviewer",
       cli: "claude",
       model: "claude-opus-4-6",
@@ -286,22 +269,48 @@ describe("Issue #7 dispatch security: Reviewer read-only sandbox flag enforcemen
       baseEnv: makeBaseEnv(),
     });
 
-    const result = await dispatchSubagent({
-      spec,
+    const reviewerResult = await dispatchSubagent({
+      spec: reviewerSpec,
       from: "coordinator",
       subject: "Review candidate",
       prompt: "Audit diff strictly read-only",
-      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
+      timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
       transport,
     });
 
-    assert.equal(result.ok, true);
-    assert.equal(spawnedSpecs.length, 1);
-    const spawned = spawnedSpecs[0];
-    if (spawned === undefined) {
-      throw new Error("Expected spawned spec");
-    }
+    assert.equal(reviewerResult.ok, true);
+    if (!reviewerResult.ok) return;
+    const spawned = control.getSpawnedRequests()[0];
+    assert.ok(spawned !== undefined);
     assert.deepEqual(spawned.args, ["--permission-mode", "plan"]);
-    assert.equal("GH_TOKEN" in spawned.env, false);
+    const reviewerPaneEnv = control.getPaneEnv(reviewerResult.handle.paneId);
+    assert.equal(reviewerPaneEnv?.GH_TOKEN, undefined);
+    assert.equal(reviewerPaneEnv?.PATH, DEFAULT_IN_MEMORY_DAEMON_ENV.PATH);
+
+    const coordSpec = buildRoleSpawnSpec({
+      role: "Coordinator",
+      cli: "claude",
+      model: "claude-opus-4-6",
+      afkArgs: "auto",
+      cwd: "/tmp/wt/ticket-7",
+      creatorPaneId: "w1:p1",
+      taskTag: { ...BASE_TAG, seat: "coord-1" },
+      baseEnv: makeBaseEnv(),
+    });
+
+    const coordResult = await dispatchSubagent({
+      spec: coordSpec,
+      from: "coordinator",
+      subject: "Coordinate ticket",
+      prompt: "Coordinate remaining work",
+      timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+      transport,
+    });
+
+    assert.equal(coordResult.ok, true);
+    if (!coordResult.ok) return;
+    const coordPaneEnv = control.getPaneEnv(coordResult.handle.paneId);
+    assert.equal(coordPaneEnv?.GH_TOKEN, DEFAULT_IN_MEMORY_DAEMON_ENV.GH_TOKEN);
+    assert.deepEqual(control.getOpenPanes(), []);
   });
 });

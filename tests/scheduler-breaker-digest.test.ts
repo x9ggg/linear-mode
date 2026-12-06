@@ -45,7 +45,8 @@ import {
   openRunControlPlane,
   StaleLeaseEpochError,
 } from "../src/state/checkpoint.ts";
-import { createFakeGh, createFakeHerdr } from "./helpers/fakes.ts";
+import { createInMemoryTransport } from "../src/transport/index.ts";
+import { createFakeGh } from "./helpers/fakes.ts";
 
 function makeTempStateRoot(): string {
   return mkdtempSync(join(tmpdir(), "linear-mode-ticket9-"));
@@ -1022,7 +1023,7 @@ describe("Redacted Audit Digest, impact-sorted Human Queue & Herdr notification"
   });
 
   it("delivers redacted Herdr notifications with request sound when open/halted and done sound when closed_accepted", async () => {
-    const herdr = createFakeHerdr();
+    const { transport, control } = createInMemoryTransport();
 
     const openDigest = buildAuditDigest({
       runId: "run-notify-1",
@@ -1071,15 +1072,16 @@ describe("Redacted Audit Digest, impact-sorted Human Queue & Herdr notification"
 
     const openDelivery = await deliverAuditDigestAndNotify({
       digest: openDigest,
-      notifier: herdr.notifications,
+      notifier: transport,
     });
     assert.equal(openDelivery.notified, true);
     assert.equal(openDelivery.notification.sound, "request");
     assert.match(openDelivery.notification.title, /^Linear Mode Human Queue: spec-1/);
-    assert.match(openDelivery.notification.body, /Top blocker: B /);
-    assert.equal(openDelivery.notification.body.includes("Top blocker: Z"), false);
-    assert.equal(openDelivery.notification.body.includes("ghp_secretsecret1234"), false);
-    assert.equal(openDelivery.notification.body.includes("/Users/alice"), false);
+    const openBody = openDelivery.notification.body ?? "";
+    assert.match(openBody, /Top blocker: B /);
+    assert.equal(openBody.includes("Top blocker: Z"), false);
+    assert.equal(openBody.includes("ghp_secretsecret1234"), false);
+    assert.equal(openBody.includes("/Users/alice"), false);
 
     const haltedEmptyQueueDigest = buildAuditDigest({
       runId: "run-notify-halted",
@@ -1099,11 +1101,11 @@ describe("Redacted Audit Digest, impact-sorted Human Queue & Herdr notification"
     });
     const haltedDelivery = await deliverAuditDigestAndNotify({
       digest: haltedEmptyQueueDigest,
-      notifier: herdr.notifications,
+      notifier: transport,
     });
     assert.equal(haltedDelivery.notification.sound, "request");
     assert.match(haltedDelivery.notification.title, /^Linear Mode Halted: spec-1/);
-    assert.equal(haltedDelivery.notification.body.includes("Top blocker:"), false);
+    assert.equal((haltedDelivery.notification.body ?? "").includes("Top blocker:"), false);
 
     const closedDigest = buildAuditDigest({
       runId: "run-notify-2",
@@ -1133,12 +1135,12 @@ describe("Redacted Audit Digest, impact-sorted Human Queue & Herdr notification"
 
     const closedDelivery = await deliverAuditDigestAndNotify({
       digest: closedDigest,
-      notifier: herdr.notifications,
+      notifier: transport,
     });
     assert.equal(closedDelivery.notified, true);
     assert.equal(closedDelivery.notification.sound, "done");
     assert.match(closedDelivery.notification.title, /^Linear Mode Complete: spec-1/);
-    assert.equal(herdr.notifications.list().length, 3);
+    assert.equal(control.getNotifications().length, 3);
   });
 });
 
@@ -1551,7 +1553,7 @@ describe("Paginated issue fetching & strict dependency unlock semantics", () => 
 
 describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Closeout (Testing Decision #4)", () => {
   it("runs 4-ticket DAG (A merges, B -> Human Queue / breaker, C blocked by B, D independent merges), keeps Spec OPEN, emits redacted Digest + Herdr notification, then finishes C and closes Spec after B lands + cross-ticket acceptance passes", async () => {
-    const herdr = createFakeHerdr();
+    const { transport, control } = createInMemoryTransport();
     const specCriteria = [
       { id: "AC-A", description: "Slice A behavior" },
       { id: "AC-B", description: "Slice B behavior" },
@@ -1610,7 +1612,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       baseBranch: "main",
       initialBaseSha: "0000000aaaa",
       tickets: initialTickets,
-      notifier: herdr.notifications,
+      notifier: transport,
       now: () => "2026-12-04T16:00:00.000Z",
       executeTicket: (ticket) => {
         if (ticket.ticketId === "A") {
@@ -1706,8 +1708,8 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     );
     assert.equal(pass1.auditDigestMarkdown.includes("/Users/dev"), false);
     assert.equal(pass1.notificationSent, true);
-    assert.equal(herdr.notifications.list().length, 1);
-    assert.equal(herdr.notifications.list()[0]?.sound, "request");
+    assert.equal(control.getNotifications().length, 1);
+    assert.equal(control.getNotifications()[0]?.sound, "request");
 
     // Pass 2: Human resolves and lands B with verified MERGED + landedSha; now C unlocks, merges, cross-ticket acceptance passes on integrated SHA, and Spec closes!
     const resumedTickets: readonly SchedulerTicketNode[] = pass1.tickets.map(
@@ -1738,7 +1740,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       baseBranch: "main",
       initialBaseSha: "bbbb2222222",
       tickets: resumedTickets,
-      notifier: herdr.notifications,
+      notifier: transport,
       now: () => "2026-12-04T16:30:00.000Z",
       executeTicket: (ticket) => {
         assert.equal(ticket.ticketId, "C");
@@ -1788,8 +1790,8 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(pass2.auditDigest.specClosed, true);
     assert.equal(pass2.auditDigest.specAcceptance?.integratedBaseSha, "cccc3333333");
     assert.equal(pass2.auditDigest.specAcceptance?.verifiedCriteriaCount, 4);
-    assert.equal(herdr.notifications.list().length, 2);
-    assert.equal(herdr.notifications.list()[1]?.sound, "done");
+    assert.equal(control.getNotifications().length, 2);
+    assert.equal(control.getNotifications()[1]?.sound, "done");
   });
 
   it("enforces all 3 Circuit Breaker scopes: ticket isolates subgraph, cli_capability falls back or limits impact, and run halts all external side effects immediately", async () => {

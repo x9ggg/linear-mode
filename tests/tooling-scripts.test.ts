@@ -19,6 +19,9 @@ import {
   CONTRACT_FIXTURE_PATH,
   loadHerdrPatmatContract,
   runLiveContractCheck,
+  validateHerdrAgentStartHelpContract,
+  validateHerdrNotificationShowHelpContract,
+  validateHerdrTabCreateHelpContract,
   validateHerdrWaitHelpContract,
   validatePatmatHelpContract,
   validatePatmatWhoContract,
@@ -39,8 +42,8 @@ import {
   resolveTypecheckToolchain,
   runTypecheck,
 } from "../scripts/typecheck.ts";
-import { createHerdrPatmatPreflightTransport } from "../src/adapters/live/herdr-patmat-probe.ts";
 import { createSpawnLiveRunner } from "../src/adapters/live/runner.ts";
+import { createHerdrTransportWithRunner } from "../src/transport/internal/herdr-driver.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TYPECHECK_SCRIPT = join(REPO_ROOT, "scripts", "typecheck.ts");
@@ -1000,13 +1003,17 @@ describe("package.json and .github/workflows/ci.yml contract", () => {
 });
 
 describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixture", () => {
-  it("loads the captured contract fixture and validates patmat help, herdr agent wait --help, and patmat who --json shapes", () => {
+  it("loads the captured contract fixture and validates all 6 Herdr/patmat contract shapes", () => {
     const fixturePath = join(REPO_ROOT, CONTRACT_FIXTURE_PATH);
     assert.equal(statSync(fixturePath).isFile(), true);
     const contract = loadHerdrPatmatContract(fixturePath);
     assert.equal(contract.schemaVersion, "herdr-0.9.5-patmat-0.1.0");
     assert.ok(contract.patmatHelpRequiredFlags.includes("--full-name"));
     assert.ok(contract.patmatHelpRequiredFlags.includes("--force"));
+    assert.ok(contract.herdrTabCreateRequiredFlags.includes("--env"));
+    assert.ok(contract.herdrAgentStartRequiredFlags.includes("--pane"));
+    assert.ok(contract.herdrNotificationShowRequiredFlags.includes("--sound"));
+    assert.deepEqual(contract.herdrNotificationSounds, ["none", "done", "request"]);
 
     const validHelp =
       "patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT]\npatmat dismiss <full name> [--force]\n";
@@ -1020,6 +1027,39 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
       "--until <STATUS> [possible values: idle, working, blocked, done, unknown]\n--timeout <MS>\n";
     assert.deepEqual(validateHerdrWaitHelpContract(validWaitHelp, contract), []);
     assert.equal(validateHerdrWaitHelpContract("--timeout", contract).length, 6);
+
+    const validTabCreateHelp =
+      "herdr tab create [--cwd DIR] [--label NAME] [--env KEY=VALUE] [--no-focus]\n";
+    assert.deepEqual(
+      validateHerdrTabCreateHelpContract(validTabCreateHelp, contract),
+      [],
+    );
+    assert.equal(
+      validateHerdrTabCreateHelpContract("--cwd --label", contract).length,
+      2,
+    );
+
+    const validAgentStartHelp =
+      "herdr agent start <NAME> [--kind CLI] [--pane PANE] [--timeout MS]\n";
+    assert.deepEqual(
+      validateHerdrAgentStartHelpContract(validAgentStartHelp, contract),
+      [],
+    );
+    assert.equal(
+      validateHerdrAgentStartHelpContract("--kind", contract).length,
+      2,
+    );
+
+    const validNotifyHelp =
+      "herdr notification show <TITLE> [--body TEXT] [--sound none|done|request]\n";
+    assert.deepEqual(
+      validateHerdrNotificationShowHelpContract(validNotifyHelp, contract),
+      [],
+    );
+    assert.equal(
+      validateHerdrNotificationShowHelpContract("--body done", contract).length,
+      3,
+    );
 
     const rawFixture: unknown = JSON.parse(readFileSync(fixturePath, "utf8"));
     assert.equal(isRecord(rawFixture), true);
@@ -1050,32 +1090,60 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
     assert.throws(() => loadHerdrPatmatContract(badPath));
   });
 
-  it("handles pass, skip-when-unavailable, fail-closed --require-live, and real fixture round-trip against createHerdrPatmatPreflightTransport", async () => {
+  it("handles pass, skip-when-unavailable across all 6 probes, fail-closed --require-live, and real fixture round-trip against createHerdrTransportWithRunner", async () => {
     const contract = loadHerdrPatmatContract();
+    const okRunner = (cmd: string, args: readonly string[]) => {
+      if (cmd === "patmat" && args[0] === "help") {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: "--name --full-name --role --cwd --force",
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: "--until --timeout idle working blocked done unknown",
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (cmd === "herdr" && args[0] === "tab" && args[1] === "create") {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: "--cwd --label --env --no-focus",
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "start") {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: "--kind --pane --timeout",
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (cmd === "herdr" && args[0] === "notification" && args[1] === "show") {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: "--body --sound none done request",
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { ok: true, exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
+    };
     const okRun = runLiveContractCheck({
       contract,
       requireLive: true,
-      runner: (cmd, args) => {
-        if (cmd === "patmat" && args[0] === "help") {
-          return {
-            ok: true,
-            exitCode: 0,
-            stdout: "--name --full-name --role --cwd --force",
-            stderr: "",
-            timedOut: false,
-          };
-        }
-        if (cmd === "herdr" && args[0] === "agent") {
-          return {
-            ok: true,
-            exitCode: 0,
-            stdout: "--until --timeout idle working blocked done unknown",
-            stderr: "",
-            timedOut: false,
-          };
-        }
-        return { ok: true, exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
-      },
+      runner: okRunner,
     });
     assert.equal(okRun.ok, true);
     assert.equal(okRun.skipped, false);
@@ -1096,6 +1164,29 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
     assert.equal(skippedRun.ok, true);
     assert.equal(skippedRun.skipped, true);
 
+    for (const [failCmdName, failSubcmd] of [
+      ["herdr", "tab"],
+      ["herdr", "notification"],
+      ["patmat", "who"],
+    ] as const) {
+      const partialSkipped = runLiveContractCheck({
+        contract,
+        requireLive: false,
+        runner: (cmd, args) =>
+          cmd === failCmdName && args[0] === failSubcmd
+            ? {
+                ok: false,
+                exitCode: 1,
+                stdout: "",
+                stderr: "socket unavailable",
+                timedOut: false,
+              }
+            : okRunner(cmd, args),
+      });
+      assert.equal(partialSkipped.ok, true);
+      assert.equal(partialSkipped.skipped, true);
+    }
+
     const strictFail = runLiveContractCheck({
       contract,
       requireLive: true,
@@ -1109,7 +1200,7 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
     });
     assert.equal(strictFail.ok, false);
     assert.equal(strictFail.exitCode, 1);
-    assert.equal(strictFail.violations.length, 3);
+    assert.equal(strictFail.violations.length, 6);
 
     const defaultRunner = createSpawnLiveRunner(5_000);
     const nodeOk = defaultRunner(process.execPath, [
@@ -1132,7 +1223,7 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
     if (!isRecord(rawFixture)) return;
     let whoCalls = 0;
     let waitCalls = 0;
-    const transport = createHerdrPatmatPreflightTransport({}, (cmd, args) => {
+    const transport = createHerdrTransportWithRunner({}, (cmd, args) => {
       if (cmd === "herdr" && args[0] === "status") {
         return { ok: true, exitCode: 0, stdout: "running\n", stderr: "", timedOut: false };
       }
@@ -1150,8 +1241,26 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
         assert.ok(args.includes("--full-name"));
         return { ok: true, exitCode: 0, stdout: "Started sub-agent probe-contract\n", stderr: "", timedOut: false };
       }
+      if (cmd === "herdr" && args[0] === "tab" && args[1] === "create") {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: JSON.stringify(rawFixture.sampleHerdrTabCreate),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "start") {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: JSON.stringify(rawFixture.sampleHerdrAgentStart),
+          stderr: "",
+          timedOut: false,
+        };
+      }
       if (cmd === "patmat" && args[0] === "ask") {
-        return { ok: true, exitCode: 0, stdout: "Delivered ask\n", stderr: "", timedOut: false };
+        return { ok: true, exitCode: 0, stdout: "ask-contract-1\n", stderr: "", timedOut: false };
       }
       if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
         waitCalls += 1;
@@ -1182,27 +1291,71 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
         }
         return { ok: true, exitCode: 0, stdout: "Closed\n", stderr: "", timedOut: false };
       }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+        return { ok: true, exitCode: 0, stdout: "Closed pane\n", stderr: "", timedOut: false };
+      }
+      if (cmd === "herdr" && args[0] === "notification" && args[1] === "show") {
+        return { ok: true, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      }
       return { ok: false, exitCode: 1, stdout: "", stderr: "unexpected", timedOut: false };
     });
 
-    const spawned = await transport.spawnProbe({
-      probeId: "probe-contract",
+    const spawned = await transport.spawn({
       cli: "agy",
       model: "auto",
-      afkArgs: [],
+      args: [],
+      name: "probe-contract",
+      fullName: "probe-contract",
+      role: "preflight-probe",
       cwd: "/workspace/linear-mode",
     });
     assert.equal(spawned.ok, true);
     if (!spawned.ok) return;
-    assert.equal(spawned.handle.paneId, "w8:p14");
-    await transport.sendProbePing(spawned.handle, "PONG:probe-contract");
-    const ack = await transport.waitForAck(spawned.handle, 500);
-    assert.equal(ack.acked, true);
+    assert.equal(spawned.session.handle.paneId, "w8:p14");
+
+    const askRes = await spawned.session.ask({
+      subject: "probe",
+      body: "Reply verbatim with PONG:probe-contract",
+    });
+    assert.deepEqual(askRes, { ok: true, askId: "ask-contract-1" });
+
+    const ack = await spawned.session.wait({ until: "active", timeoutMs: 500 });
+    assert.equal(ack.ok, true);
+    assert.equal(ack.satisfied, true);
     assert.equal(ack.state, "working");
-    const reply = await transport.waitForReply(spawned.handle, 500);
-    assert.equal(reply.state, "idle");
-    assert.equal(reply.reply, "PONG:probe-contract");
-    await transport.cleanupProbe(spawned.handle);
+
+    const done = await spawned.session.wait({ until: "settled", timeoutMs: 500 });
+    assert.equal(done.ok, true);
+    assert.equal(done.satisfied, true);
+    assert.equal(done.state, "idle");
+
+    const output = await spawned.session.readOutput();
+    assert.deepEqual(output, { ok: true, text: "PONG:probe-contract" });
+
+    const reclaimRes = await spawned.session.reclaim();
+    assert.deepEqual(reclaimRes, { ok: true, method: "patmat_dismiss_force" });
+
+    // Path B round-trip using sampleHerdrTabCreate + sampleHerdrAgentStart
+    const pathBSpawn = await transport.spawn({
+      cli: "codex",
+      name: "probe-contract",
+      fullName: "probe-contract",
+      role: "reviewer",
+      cwd: "/workspace/linear-mode",
+      env: { unset: ["GH_TOKEN"] },
+    });
+    assert.equal(pathBSpawn.ok, true);
+    if (pathBSpawn.ok) {
+      assert.equal(pathBSpawn.session.handle.paneId, "w8:p15");
+      assert.equal(pathBSpawn.session.handle.fullName, "probe-contract");
+    }
+
+    const notifyRes = await transport.notify({
+      title: "Contract check",
+      body: "All probes ok",
+      sound: "done",
+    });
+    assert.deepEqual(notifyRes, { ok: true });
   });
 });
 

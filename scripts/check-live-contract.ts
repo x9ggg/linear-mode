@@ -12,6 +12,10 @@ export interface HerdrPatmatContractSpec {
   readonly patmatHelpRequiredFlags: readonly string[];
   readonly herdrAgentWaitRequiredFlags: readonly string[];
   readonly herdrAgentWaitStates: readonly string[];
+  readonly herdrTabCreateRequiredFlags: readonly string[];
+  readonly herdrAgentStartRequiredFlags: readonly string[];
+  readonly herdrNotificationShowRequiredFlags: readonly string[];
+  readonly herdrNotificationSounds: readonly string[];
 }
 
 export interface LiveContractCheckOptions {
@@ -67,47 +71,76 @@ export function loadHerdrPatmatContract(
       "herdrAgentWaitRequiredFlags",
     ),
     herdrAgentWaitStates: readStringArray(parsed, "herdrAgentWaitStates"),
+    herdrTabCreateRequiredFlags: readStringArray(
+      parsed,
+      "herdrTabCreateRequiredFlags",
+    ),
+    herdrAgentStartRequiredFlags: readStringArray(
+      parsed,
+      "herdrAgentStartRequiredFlags",
+    ),
+    herdrNotificationShowRequiredFlags: readStringArray(
+      parsed,
+      "herdrNotificationShowRequiredFlags",
+    ),
+    herdrNotificationSounds: readStringArray(
+      parsed,
+      "herdrNotificationSounds",
+    ),
   };
 }
 
 function findMissingTokens(
   text: string,
-  requiredTokens: readonly string[],
+  requiredGroups: readonly (readonly string[])[],
   label: string,
 ): readonly string[] {
-  return requiredTokens
-    .filter((token) => !text.includes(token))
-    .map((token) => `${label} missing expected token "${token}"`);
-}
-
-export function validatePatmatHelpContract(
-  stdout: string,
-  contract: HerdrPatmatContractSpec,
-): readonly string[] {
-  return findMissingTokens(
-    stdout,
-    contract.patmatHelpRequiredFlags,
-    "patmat help",
+  return requiredGroups.flatMap((tokens) =>
+    tokens
+      .filter((token) => !text.includes(token))
+      .map((token) => `${label} missing expected token "${token}"`),
   );
 }
 
-export function validateHerdrWaitHelpContract(
+type HelpContractValidator = (
   stdout: string,
   contract: HerdrPatmatContractSpec,
-): readonly string[] {
-  return [
-    ...findMissingTokens(
-      stdout,
-      contract.herdrAgentWaitRequiredFlags,
-      "herdr agent wait --help",
-    ),
-    ...findMissingTokens(
-      stdout,
-      contract.herdrAgentWaitStates,
-      "herdr agent wait --help",
-    ),
-  ];
+) => readonly string[];
+
+function createHelpValidator(
+  label: string,
+  selectGroups: (
+    contract: HerdrPatmatContractSpec,
+  ) => readonly (readonly string[])[],
+): HelpContractValidator {
+  return (stdout, contract) =>
+    findMissingTokens(stdout, selectGroups(contract), label);
 }
+
+export const validatePatmatHelpContract = createHelpValidator(
+  "patmat help",
+  (c) => [c.patmatHelpRequiredFlags],
+);
+
+export const validateHerdrWaitHelpContract = createHelpValidator(
+  "herdr agent wait --help",
+  (c) => [c.herdrAgentWaitRequiredFlags, c.herdrAgentWaitStates],
+);
+
+export const validateHerdrTabCreateHelpContract = createHelpValidator(
+  "herdr tab create --help",
+  (c) => [c.herdrTabCreateRequiredFlags],
+);
+
+export const validateHerdrAgentStartHelpContract = createHelpValidator(
+  "herdr agent start --help",
+  (c) => [c.herdrAgentStartRequiredFlags],
+);
+
+export const validateHerdrNotificationShowHelpContract = createHelpValidator(
+  "herdr notification show --help",
+  (c) => [c.herdrNotificationShowRequiredFlags, c.herdrNotificationSounds],
+);
 
 function validateRosterEntryShape(
   entry: unknown,
@@ -216,9 +249,19 @@ export function runLiveContractCheck(
 
   const patmatHelp = runner("patmat", ["help"]);
   const herdrWaitHelp = runner("herdr", ["agent", "wait", "--help"]);
+  const herdrTabCreateHelp = runner("herdr", ["tab", "create", "--help"]);
+  const herdrAgentStartHelp = runner("herdr", ["agent", "start", "--help"]);
+  const herdrNotifyHelp = runner("herdr", ["notification", "show", "--help"]);
   const patmatWho = runner("patmat", ["who", "--json"]);
 
-  const probes = [patmatHelp, herdrWaitHelp, patmatWho];
+  const probes = [
+    patmatHelp,
+    herdrWaitHelp,
+    herdrTabCreateHelp,
+    herdrAgentStartHelp,
+    herdrNotifyHelp,
+    patmatWho,
+  ];
   if (!requireLive && probes.some((res) => !res.ok && isUnavailableError(res))) {
     return buildSkippedResult(
       "herdr/patmat CLI or host socket unavailable; pass --require-live outside sandbox to enforce",
@@ -231,6 +274,21 @@ export function runLiveContractCheck(
     ),
     ...checkCommandResult("herdr agent wait --help", herdrWaitHelp, (out) =>
       validateHerdrWaitHelpContract(out, contract),
+    ),
+    ...checkCommandResult(
+      "herdr tab create --help",
+      herdrTabCreateHelp,
+      (out) => validateHerdrTabCreateHelpContract(out, contract),
+    ),
+    ...checkCommandResult(
+      "herdr agent start --help",
+      herdrAgentStartHelp,
+      (out) => validateHerdrAgentStartHelpContract(out, contract),
+    ),
+    ...checkCommandResult(
+      "herdr notification show --help",
+      herdrNotifyHelp,
+      (out) => validateHerdrNotificationShowHelpContract(out, contract),
     ),
     ...checkCommandResult("patmat who --json", patmatWho, (out) =>
       validatePatmatWhoContract(out),

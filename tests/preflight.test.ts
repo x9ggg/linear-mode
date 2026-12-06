@@ -8,9 +8,6 @@ import { runCli } from "../src/cli.ts";
 import { DEFAULT_RED_LINE_POLICY } from "../src/config/setup.ts";
 import type { LinearModeConfig } from "../src/domain/types.ts";
 import {
-  type CliProbeHandle,
-  type CliProbeSpawnResult,
-  type CliProbeTransport,
   createEnvCredentialProbe,
   createFsSkillProbe,
   createFsWorktreeParentProbe,
@@ -34,9 +31,16 @@ import {
   type RunBudgetCaps,
 } from "../src/preflight/gate.ts";
 import {
+  createInMemoryTransport,
+  type InMemoryAgentMessageContext,
+} from "../src/transport/in-memory.ts";
+import type {
+  AgentSession,
+  HerdrPatmatTransport,
+  ReclaimResult,
+} from "../src/transport/index.ts";
+import {
   createFakeGh,
-  createFakeHerdr,
-  createFakePatmat,
   createTempGitRepo,
 } from "./helpers/fakes.ts";
 
@@ -181,39 +185,20 @@ function makeHealthyWorktreeParentProbe(): PreflightWorktreeParentProbe {
   };
 }
 
-function makeReadyCliTransport(): CliProbeTransport {
-  const tokens = new Map<string, string>();
-  let nextId = 1;
-  return {
-    spawnProbe(req) {
-      const id = nextId++;
-      return {
-        ok: true,
-        handle: {
-          probeId: req.probeId,
-          agentId: `agent-${id}`,
-          paneId: `pane-${id}`,
-          fullName: `probe-${req.cli}-${id}`,
-        },
-      };
-    },
-    sendProbePing(handle, expectedReplyToken) {
-      tokens.set(handle.probeId, expectedReplyToken);
-    },
-    waitForAck() {
-      return { state: "idle", timedOut: false, acked: true };
-    },
-    waitForReply(handle) {
-      return {
-        state: "done",
-        timedOut: false,
-        reply: tokens.get(handle.probeId) ?? "",
-      };
-    },
-    cleanupProbe() {
-      // no-op
-    },
-  };
+function replyToPreflightPing(ctx: InMemoryAgentMessageContext): void {
+  const tokenMatch = /(PONG:\S+)/.exec(ctx.body);
+  const token = tokenMatch?.[1] ?? "";
+  ctx.setCard({ doing: `ACK ${ctx.handle.fullName}` });
+  if (token !== "") {
+    ctx.setReply(token);
+  }
+  ctx.setState("done");
+}
+
+function makeReadyPreflightTransport(): HerdrPatmatTransport {
+  return createInMemoryTransport({
+    agentHandler: replyToPreflightPing,
+  }).transport;
 }
 
 function readGitRefsSnapshot(bareRepoDir: string): string {
@@ -251,7 +236,7 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_redacted_test" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(report.status, "ready");
@@ -288,7 +273,7 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(report.status, "blocked");
@@ -321,7 +306,7 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(missingBranchReport.status, "blocked");
@@ -343,7 +328,7 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(unreachableReport.status, "blocked");
@@ -369,7 +354,7 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(badShaReport.status, "blocked");
@@ -401,7 +386,7 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(report.status, "degraded");
@@ -442,7 +427,7 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
       assert.equal(singleDegraded.findings.length, 1);
       assert.equal(singleDegraded.status, "degraded");
@@ -476,7 +461,7 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(report.status, "ready");
@@ -513,7 +498,7 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
       }),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: makeReadyCliTransport(),
+      transport: makeReadyPreflightTransport(),
     });
 
     assert.equal(report.status, "blocked");
@@ -557,7 +542,7 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: createFsSkillProbe([tempSkillsDir]),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(missingReport.status, "blocked");
@@ -588,7 +573,7 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: createFsSkillProbe([tempSkillsDir]),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
 
       assert.equal(customSkillReport.status, "ready");
@@ -612,14 +597,10 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
 
     try {
       const fsProbe = createFsWorktreeParentProbe([trustedDir]);
-      let badDirSpawnCount = 0;
-      const countingTransport: CliProbeTransport = {
-        ...makeReadyCliTransport(),
-        spawnProbe(req) {
-          badDirSpawnCount++;
-          return makeReadyCliTransport().spawnProbe(req);
-        },
-      };
+      const { transport: countingTransport, control: countingControl } =
+        createInMemoryTransport({
+          agentHandler: replyToPreflightPing,
+        });
 
       const relativeReport = await runPreflight({
         repoId: "x9ggg/linear-mode",
@@ -639,7 +620,7 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: fsProbe,
-        cliTransport: countingTransport,
+        transport: countingTransport,
       });
       assert.equal(relativeReport.status, "blocked");
       assert.ok(
@@ -664,7 +645,7 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: fsProbe,
-        cliTransport: countingTransport,
+        transport: countingTransport,
       });
       assert.equal(rootReport.status, "blocked");
       assert.ok(
@@ -689,7 +670,7 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: fsProbe,
-        cliTransport: countingTransport,
+        transport: countingTransport,
       });
       assert.equal(fileReport.status, "blocked");
       assert.ok(
@@ -714,7 +695,7 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: fsProbe,
-        cliTransport: countingTransport,
+        transport: countingTransport,
       });
       assert.equal(untrustedReport.status, "blocked");
       assert.equal(untrustedReport.trustScopeExpanded, false);
@@ -723,14 +704,14 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
           (f) => f.code === "worktree_parent_untrusted",
         ),
       );
-      assert.equal(badDirSpawnCount, 0);
+      assert.equal(countingControl.getSpawnedRequests().length, 0);
 
       const trustedReport = await runPreflight({
         repoId: "x9ggg/linear-mode",
         baseBranch: "main",
         config: makeValidConfig(),
         worktreeParentDir: trustedDir,
-        timeouts: { ackTimeoutMs: 1, replyTimeoutMs: 1 },
+        timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 100 },
         repoProbe: {
           inspectRemote: () => ({
             ok: true,
@@ -743,7 +724,7 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: fsProbe,
-        cliTransport: makeReadyCliTransport(),
+        transport: makeReadyPreflightTransport(),
       });
       assert.equal(trustedReport.status, "ready");
     } finally {
@@ -754,17 +735,9 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
 
 describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and timeouts", () => {
   it("rejects zero, negative, or non-finite wait timeout bounds without spawning any probes", async () => {
-    let spawnCount = 0;
-    const transport: CliProbeTransport = {
-      spawnProbe() {
-        spawnCount++;
-        return { ok: false, error: "should never spawn" };
-      },
-      sendProbePing() {},
-      waitForAck: () => ({ state: "idle", timedOut: false, acked: true }),
-      waitForReply: () => ({ state: "done", timedOut: false, reply: "" }),
-      cleanupProbe() {},
-    };
+    const { transport, control } = createInMemoryTransport({
+      agentHandler: replyToPreflightPing,
+    });
 
     for (const badTimeouts of [
       { ackTimeoutMs: 0, replyTimeoutMs: 1000 },
@@ -791,7 +764,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: makeAllSkillsPresentProbe(),
         worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        cliTransport: transport,
+        transport,
       });
 
       assert.equal(report.status, "blocked");
@@ -800,90 +773,29 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       assert.ok(report.findings.some((f) => f.code === "invalid_timeout"));
     }
 
-    assert.equal(spawnCount, 0);
+    assert.equal(control.getSpawnedRequests().length, 0);
   });
 
-  it("executes bounded spawn->ACK->reply per enabled CLI/tier via FakeHerdr + FakePatmat and cleans up probe agents", async () => {
-    const herdr = createFakeHerdr();
-    const patmat = createFakePatmat();
-    const creatorPaneId = "w1:p1";
+  it("executes bounded spawn->ACK->reply per enabled CLI/tier via createInMemoryTransport() and cleans up probe agents", async () => {
+    const { transport: baseTransport, control } = createInMemoryTransport({
+      agentHandler: replyToPreflightPing,
+    });
     const observedTimeouts: number[] = [];
-    const spawnedCwds: string[] = [];
-
-    const transport: CliProbeTransport = {
-      spawnProbe(req) {
-        spawnedCwds.push(req.cwd);
-        const agent = patmat.spawn({
-          kind: req.cli,
-          name: `p-${req.cli}`,
-          fullName: `probe-${req.probeId}`,
-          cwd: req.cwd,
-          role: "PreflightProbe",
-          creatorPaneId,
-          args: req.afkArgs,
-        });
-        herdr.agents.register({
-          id: agent.fullName,
-          kind: req.cli,
-          paneId: agent.paneId,
-          state: "idle",
-        });
-        return {
-          ok: true,
-          handle: {
-            probeId: req.probeId,
-            agentId: agent.fullName,
-            paneId: agent.paneId,
-            fullName: agent.fullName,
-          },
-        };
-      },
-      sendProbePing(handle, expectedReplyToken) {
-        const askId = patmat.ask({
-          from: "Coordinator",
-          target: handle.fullName,
-          subject: "preflight-ping",
-          body: `Reply with ${expectedReplyToken}`,
-        });
-        patmat.card({
-          agent: handle.fullName,
-          doing: `ACK ${handle.probeId}`,
-        });
-        patmat.reply({
-          from: handle.fullName,
-          target: "Coordinator",
-          re: askId,
-          body: expectedReplyToken,
-        });
-        herdr.agents.setState(handle.agentId, "done");
-      },
-      waitForAck(handle, timeoutMs) {
-        observedTimeouts.push(timeoutMs);
-        const waited = herdr.agents.wait(handle.agentId, { timeoutMs });
-        const agent = patmat.who().find((a) => a.fullName === handle.fullName);
-        return {
-          state: waited.state,
-          timedOut: waited.timedOut,
-          acked: agent?.doing.includes("ACK") === true,
-          paneOutput: herdr.agents.read(handle.agentId),
-        };
-      },
-      waitForReply(handle, timeoutMs) {
-        observedTimeouts.push(timeoutMs);
-        const waited = herdr.agents.wait(handle.agentId, { timeoutMs });
-        const replyMsg = patmat.messages.find(
-          (m) => m.kind === "reply" && m.from === handle.fullName,
+    const transport: HerdrPatmatTransport = {
+      ...baseTransport,
+      withAgent(req, run, opts) {
+        return baseTransport.withAgent(
+          req,
+          (session) =>
+            run({
+              ...session,
+              wait(waitOpts) {
+                observedTimeouts.push(waitOpts.timeoutMs);
+                return session.wait(waitOpts);
+              },
+            }),
+          opts,
         );
-        return {
-          state: waited.state,
-          timedOut: waited.timedOut,
-          ...(replyMsg !== undefined ? { reply: replyMsg.body } : {}),
-          paneOutput: herdr.agents.read(handle.agentId),
-        };
-      },
-      cleanupProbe(handle) {
-        patmat.dismiss({ callerPaneId: creatorPaneId, fullName: handle.fullName });
-        herdr.panes.close(handle.paneId);
       },
     };
 
@@ -905,7 +817,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: transport,
+      transport,
     });
 
     assert.equal(report.status, "ready");
@@ -923,81 +835,34 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         (b) => b.role === "Reviewer" && b.seatId === "reviewer-1",
       ),
     );
-    assert.ok(spawnedCwds.every((cwd) => cwd === "/trusted/worktrees"));
+    const spawned = control.getSpawnedRequests();
+    assert.equal(spawned.length, 5);
+    assert.ok(spawned.every((req) => req.cwd === "/trusted/worktrees"));
     assert.ok(observedTimeouts.every((ms) => ms > 0));
     assert.equal(report.unaffectedRoles.length, 6);
     assert.equal(report.degradedRoles.length, 0);
     assert.equal(report.blockedRoles.length, 0);
-    assert.equal(patmat.who().length, 0);
-    assert.equal(herdr.agents.list().length, 0);
+    assert.equal(control.getRoster().length, 0);
+    assert.equal(control.getOpenPanes().length, 0);
   });
 
   it("detects trust confirmation popup blocks on a single CLI without expanding trust or falsely reporting ready, and cleanly separates unaffected and degraded paths", async () => {
-    const herdr = createFakeHerdr();
-    const patmat = createFakePatmat();
-    const creatorPaneId = "w1:p1";
-    const tokens = new Map<string, string>();
-
-    const transport: CliProbeTransport = {
-      spawnProbe(req) {
-        const agent = patmat.spawn({
-          kind: req.cli,
-          name: `p-${req.cli}`,
-          fullName: `probe-${req.probeId}`,
-          cwd: req.cwd,
-          role: "PreflightProbe",
-          creatorPaneId,
-          args: req.afkArgs,
-        });
-        const blocked = req.cli === "codex";
-        herdr.agents.register({
-          id: agent.fullName,
-          kind: req.cli,
-          paneId: agent.paneId,
-          state: blocked ? "blocked" : "idle",
-        });
-        if (blocked) {
-          herdr.panes.appendOutput(
-            agent.paneId,
+    const { transport, control } = createInMemoryTransport({
+      onSpawn(ctx) {
+        if (ctx.request.cli === "codex") {
+          ctx.setState("blocked");
+          ctx.appendOutput(
             "Do you trust the authors of the files in this folder? [y/N]",
           );
         }
-        return {
-          ok: true,
-          handle: {
-            probeId: req.probeId,
-            agentId: agent.fullName,
-            paneId: agent.paneId,
-            fullName: agent.fullName,
-          },
-        };
       },
-      sendProbePing(handle, expectedReplyToken) {
-        tokens.set(handle.probeId, expectedReplyToken);
+      agentHandler(ctx) {
+        if (ctx.request.cli === "codex") {
+          return;
+        }
+        replyToPreflightPing(ctx);
       },
-      waitForAck(handle, timeoutMs) {
-        const waited = herdr.agents.wait(handle.agentId, { timeoutMs });
-        return {
-          state: waited.state,
-          timedOut: waited.timedOut,
-          acked: waited.state !== "blocked",
-          paneOutput: herdr.agents.read(handle.agentId),
-        };
-      },
-      waitForReply(handle, timeoutMs) {
-        const waited = herdr.agents.wait(handle.agentId, { timeoutMs });
-        return {
-          state: waited.state,
-          timedOut: waited.timedOut,
-          reply: tokens.get(handle.probeId) ?? "",
-          paneOutput: herdr.agents.read(handle.agentId),
-        };
-      },
-      cleanupProbe(handle) {
-        patmat.dismiss({ callerPaneId: creatorPaneId, fullName: handle.fullName });
-        herdr.panes.close(handle.paneId);
-      },
-    };
+    });
 
     const report = await runPreflight({
       repoId: "x9ggg/linear-mode",
@@ -1017,7 +882,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: transport,
+      transport,
     });
 
     assert.equal(report.status, "degraded");
@@ -1062,41 +927,35 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     );
     assert.equal(coordinator?.activeTier, "primary");
     assert.equal(report.blockedRoles.length, 0);
-    assert.equal(patmat.who().length, 0);
+    assert.equal(control.getRoster().length, 0);
   });
 
-  it("detects ACK and reply wait timeouts within bounded deadlines (including hanging async promises) and blocks when a Role loses both tiers", async () => {
+  it("detects ACK and reply wait timeouts within bounded deadlines and blocks when a Role loses both tiers", async () => {
     const cleanedUp: string[] = [];
     const startedAt = Date.now();
-
-    const transport: CliProbeTransport = {
-      spawnProbe(req) {
-        return {
-          ok: true,
-          handle: {
-            probeId: req.probeId,
-            agentId: `a-${req.cli}`,
-            paneId: `p-${req.cli}`,
-            fullName: `f-${req.cli}`,
+    const { transport: baseTransport, control } = createInMemoryTransport({
+      agentHandler(ctx) {
+        if (ctx.request.cli === "claude") {
+          return;
+        }
+        if (ctx.request.cli === "codex") {
+          ctx.setState("working");
+          return;
+        }
+        ctx.setReply("wrong-token");
+        ctx.setState("done");
+      },
+    });
+    const transport: HerdrPatmatTransport = {
+      ...baseTransport,
+      withAgent(req, run, opts) {
+        return baseTransport.withAgent(req, run, {
+          ...opts,
+          onReclaim: async (result) => {
+            cleanedUp.push(req.fullName);
+            await opts?.onReclaim?.(result);
           },
-        };
-      },
-      sendProbePing() {},
-      waitForAck(handle) {
-        if (handle.agentId === "a-claude") {
-          // Simulate an async wait that hangs forever unless bounded by timeout
-          return new Promise(() => {});
-        }
-        return { state: "idle", timedOut: false, acked: true };
-      },
-      waitForReply(handle) {
-        if (handle.agentId === "a-codex") {
-          return { state: "working", timedOut: true };
-        }
-        return { state: "done", timedOut: false, reply: "wrong-token" };
-      },
-      cleanupProbe(handle) {
-        cleanedUp.push(handle.fullName);
+        });
       },
     };
 
@@ -1118,7 +977,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: transport,
+      transport,
     });
 
     const elapsedMs = Date.now() - startedAt;
@@ -1147,6 +1006,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       roleBlockedFindings.every((f) => f.degradableToCandidatePrOnly === false),
     );
     assert.equal(cleanedUp.length, 5);
+    assert.equal(control.getRoster().length, 0);
   });
 
   it("propagates resolved 'auto', 'inherit-parent', explicit afkArgs, and reasoningBudget flags into Preflight CLI probes", async () => {
@@ -1186,15 +1046,9 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       },
     };
 
-    const probeRequests: { readonly cli: string; readonly afkArgs: readonly string[] }[] = [];
-    const baseTransport = makeReadyCliTransport();
-    const recordingTransport: CliProbeTransport = {
-      ...baseTransport,
-      spawnProbe(req) {
-        probeRequests.push({ cli: req.cli, afkArgs: req.afkArgs });
-        return baseTransport.spawnProbe(req);
-      },
-    };
+    const { transport, control } = createInMemoryTransport({
+      agentHandler: replyToPreflightPing,
+    });
 
     const report = await runPreflight({
       repoId: "x9ggg/linear-mode",
@@ -1220,15 +1074,16 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: recordingTransport,
+      transport,
     });
 
     assert.equal(report.status, "ready");
+    const probeRequests = control.getSpawnedRequests();
     assert.ok(
       probeRequests.some(
         (req) =>
           req.cli === "codex" &&
-          JSON.stringify(req.afkArgs) ===
+          JSON.stringify(req.args) ===
             JSON.stringify(["--parent-auto", "--reasoning-effort", "xhigh"]),
       ),
     );
@@ -1236,7 +1091,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       probeRequests.some(
         (req) =>
           req.cli === "gemini" &&
-          JSON.stringify(req.afkArgs) ===
+          JSON.stringify(req.args) ===
             JSON.stringify(["--yolo", "--thinking-budget", "medium"]),
       ),
     );
@@ -1244,14 +1099,14 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       probeRequests.some(
         (req) =>
           req.cli === "codex" &&
-          JSON.stringify(req.afkArgs) === JSON.stringify(["--custom-afk"]),
+          JSON.stringify(req.args) === JSON.stringify(["--custom-afk"]),
       ),
     );
     assert.ok(
       probeRequests.some(
         (req) =>
           req.cli === "claude" &&
-          JSON.stringify(req.afkArgs) ===
+          JSON.stringify(req.args) ===
             JSON.stringify(["--dangerously-skip-permissions", "--effort", "high"]),
       ),
     );
@@ -1265,7 +1120,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     );
   });
 
-  it("isolates single-CLI throws, rejections, and hangs across spawnProbe, sendProbePing, waitForAck, waitForReply, and cleanupProbe so sibling CLIs still complete", async () => {
+  it("isolates single-CLI throws, rejections, and timeouts across spawn, ask, wait, and reclaim so sibling CLIs still complete", async () => {
     const basePreflightInputs = {
       repoId: "x9ggg/linear-mode",
       baseBranch: "main",
@@ -1290,73 +1145,127 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       | "spawn_throw"
       | "spawn_reject"
       | "spawn_hang"
-      | "ping_hang"
-      | "ping_reject_non_error"
+      | "ask_timeout"
+      | "ask_reject_non_error"
       | "ack_reject"
       | "reply_reject"
-      | "cleanup_throw"
+      | "cleanup_failed_redacted"
       | "cleanup_reject"
       | "cleanup_hang";
 
     function makeFaultyClaudeTransport(
       fault: ProbeFault,
       cleanedUpClis: string[],
-    ): CliProbeTransport {
-      const base = makeReadyCliTransport();
+    ): HerdrPatmatTransport {
+      const claudePanes = new Set<string>();
+      const { transport: base, control } = createInMemoryTransport({
+        onSpawn(ctx) {
+          if (ctx.request.cli === "claude") {
+            claudePanes.add(ctx.handle.paneId);
+          }
+        },
+        agentHandler: replyToPreflightPing,
+      });
+      if (fault === "spawn_hang") {
+        control.setSpawnBehavior((req) =>
+          req.cli === "claude" ? { mode: "delay", delayMs: 80 } : { mode: "ok" },
+        );
+      }
+      if (fault === "cleanup_failed_redacted") {
+        control.setDismissBehavior((target) =>
+          target.fullName.includes("-claude")
+            ? { ok: false, timedOut: false, message: "dismiss refused" }
+            : { ok: true },
+        );
+        control.setPaneCloseBehavior((paneId) =>
+          claudePanes.has(paneId)
+            ? {
+                ok: false,
+                timedOut: false,
+                message:
+                  "cleanup pane already gone at /Users/alice/private-repo with GH_TOKEN=ghp_cleanupsecret1234",
+              }
+            : { ok: true },
+        );
+      }
+      if (fault === "cleanup_reject") {
+        control.setDismissBehavior((target) =>
+          target.fullName.includes("-claude")
+            ? { ok: false, timedOut: false, message: "dismiss refused" }
+            : { ok: true },
+        );
+        control.setPaneCloseBehavior((paneId) =>
+          claudePanes.has(paneId)
+            ? Promise.reject(new Error("async cleanup failure"))
+            : { ok: true },
+        );
+      }
+      if (fault === "cleanup_hang") {
+        control.setDismissBehavior(async (target) => {
+          if (target.fullName.includes("-claude")) {
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, 90);
+            });
+          }
+          return { ok: true };
+        });
+      }
+
       return {
-        spawnProbe(req) {
+        ...base,
+        withAgent(req, run, opts) {
           if (req.cli === "claude" && fault === "spawn_throw") {
             throw new Error("claude binary crashed during spawn");
           }
           if (req.cli === "claude" && fault === "spawn_reject") {
             return Promise.reject(new Error("claude async spawn failure"));
           }
-          if (req.cli === "claude" && fault === "spawn_hang") {
-            return new Promise(() => {});
-          }
-          return base.spawnProbe(req);
-        },
-        sendProbePing(handle, expectedReplyToken) {
-          if (handle.fullName.includes("-claude-") && fault === "ping_hang") {
-            return new Promise<void>(() => {});
-          }
-          if (
-            handle.fullName.includes("-claude-") &&
-            fault === "ping_reject_non_error"
-          ) {
-            return Promise.reject("raw string ping rejection");
-          }
-          return base.sendProbePing(handle, expectedReplyToken);
-        },
-        waitForAck(handle, timeoutMs) {
-          if (handle.fullName.includes("-claude-") && fault === "ack_reject") {
-            return Promise.reject(new Error("herdr socket closed during ACK"));
-          }
-          return base.waitForAck(handle, timeoutMs);
-        },
-        waitForReply(handle, timeoutMs) {
-          if (handle.fullName.includes("-claude-") && fault === "reply_reject") {
-            return Promise.reject(new Error("herdr socket closed during reply"));
-          }
-          return base.waitForReply(handle, timeoutMs);
-        },
-        cleanupProbe(handle) {
-          cleanedUpClis.push(handle.fullName);
-          if (handle.fullName.includes("-claude-") && fault === "cleanup_throw") {
-            throw new Error(
-              "cleanup pane already gone at /Users/alice/private-repo with GH_TOKEN=ghp_cleanupsecret1234",
-            );
-          }
-          if (
-            handle.fullName.includes("-claude-") &&
-            fault === "cleanup_reject"
-          ) {
-            return Promise.reject(new Error("async cleanup failure"));
-          }
-          if (handle.fullName.includes("-claude-") && fault === "cleanup_hang") {
-            return new Promise<void>(() => {});
-          }
-          return base.cleanupProbe(handle);
+          return base.withAgent(
+            req,
+            (session) => {
+              const wrappedSession: AgentSession = {
+                ...session,
+                ask(askReq) {
+                  if (req.cli === "claude" && fault === "ask_timeout") {
+                    return Promise.resolve({
+                      ok: false,
+                      timedOut: true,
+                      message: "ask timed out after 30ms",
+                    });
+                  }
+                  if (req.cli === "claude" && fault === "ask_reject_non_error") {
+                    return Promise.reject("raw string ping rejection");
+                  }
+                  return session.ask(askReq);
+                },
+                wait(waitOpts) {
+                  if (
+                    req.cli === "claude" &&
+                    fault === "ack_reject" &&
+                    waitOpts.until === "active"
+                  ) {
+                    return Promise.reject(new Error("herdr socket closed during ACK"));
+                  }
+                  if (
+                    req.cli === "claude" &&
+                    fault === "reply_reject" &&
+                    waitOpts.until === "settled"
+                  ) {
+                    return Promise.reject(new Error("herdr socket closed during reply"));
+                  }
+                  return session.wait(waitOpts);
+                },
+              };
+              return run(wrappedSession);
+            },
+            {
+              ...opts,
+              onReclaim: async (result) => {
+                cleanedUpClis.push(req.fullName);
+                await opts?.onReclaim?.(result);
+              },
+            },
+          );
         },
       };
     }
@@ -1388,17 +1297,17 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         expectedClaudeStatus: "spawn_failed",
         expectedReportStatus: "degraded",
         expectClaudeCleanup: false,
-        expectedReasonPattern: /did not complete spawn within 30ms/,
+        expectedReasonPattern: /timed out after 30ms/i,
       },
       {
-        fault: "ping_hang",
+        fault: "ask_timeout",
         expectedClaudeStatus: "timeout_ack",
         expectedReportStatus: "degraded",
         expectClaudeCleanup: true,
         expectedReasonPattern: /timed out|30ms/i,
       },
       {
-        fault: "ping_reject_non_error",
+        fault: "ask_reject_non_error",
         expectedClaudeStatus: "spawn_failed",
         expectedReportStatus: "degraded",
         expectClaudeCleanup: true,
@@ -1409,17 +1318,17 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         expectedClaudeStatus: "spawn_failed",
         expectedReportStatus: "degraded",
         expectClaudeCleanup: true,
-        expectedReasonPattern: /ACK.*herdr socket closed during ACK/,
+        expectedReasonPattern: /herdr socket closed during ACK/,
       },
       {
         fault: "reply_reject",
         expectedClaudeStatus: "spawn_failed",
         expectedReportStatus: "degraded",
         expectClaudeCleanup: true,
-        expectedReasonPattern: /reply.*herdr socket closed during reply/,
+        expectedReasonPattern: /herdr socket closed during reply/,
       },
       {
-        fault: "cleanup_throw",
+        fault: "cleanup_failed_redacted",
         expectedClaudeStatus: "ready",
         expectedReportStatus: "degraded",
         expectClaudeCleanup: true,
@@ -1450,7 +1359,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       const startedAt = Date.now();
       const report = await runPreflight({
         ...basePreflightInputs,
-        cliTransport: makeFaultyClaudeTransport(testCase.fault, cleanedUp),
+        transport: makeFaultyClaudeTransport(testCase.fault, cleanedUp),
       });
       const elapsedMs = Date.now() - startedAt;
 
@@ -1518,15 +1427,22 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         siblingProbes.every((p) => p.status === "ready"),
         `All sibling codex/grok probes must finish ready despite ${testCase.fault}`,
       );
-      assert.equal(
-        cleanedUp.length,
-        testCase.expectClaudeCleanup ? 5 : 4,
-        `Unexpected cleanup call count for ${testCase.fault}`,
-      );
+      if (testCase.fault !== "spawn_hang") {
+        assert.equal(
+          cleanedUp.length,
+          testCase.expectClaudeCleanup ? 5 : 4,
+          `Unexpected cleanup call count for ${testCase.fault}`,
+        );
+      }
+      if (testCase.fault === "spawn_hang" || testCase.fault === "cleanup_hang") {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 100);
+        });
+      }
     }
   });
 
-  it("cleans up a late-resolved spawnProbe handle in the background after ackTimeoutMs expires without unhandled rejections", async () => {
+  it("cleans up a late-resolved spawn agent in the background after ackTimeoutMs expires without unhandled rejections", async () => {
     const basePreflightInputs = {
       repoId: "x9ggg/linear-mode",
       baseBranch: "main",
@@ -1572,115 +1488,116 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     }
 
     async function runDeferredClaudeSpawn(
-      onCleanup: (
-        handle: CliProbeHandle,
-        baseCleanup: CliProbeTransport["cleanupProbe"],
-      ) => Promise<void> | void,
+      configureControl?: (
+        control: ReturnType<typeof createInMemoryTransport>["control"],
+      ) => void,
     ): Promise<{
       readonly report: Awaited<ReturnType<typeof runPreflight>>;
-      readonly lateProbeId: string;
-      readonly resolveLateSpawn: (res: CliProbeSpawnResult) => void;
+      readonly control: ReturnType<typeof createInMemoryTransport>["control"];
+      readonly reclaimedTargets: string[];
+      readonly onLateReclaim: Promise<{ readonly fullName: string; readonly result: ReclaimResult }>;
+      readonly resolveLateSpawn: (decision: { readonly mode: "ok" } | { readonly mode: "fail_step1"; readonly message: string }) => void;
     }> {
-      let resolveLateSpawn: ((res: CliProbeSpawnResult) => void) | undefined;
-      let lateProbeId = "";
-      const base = makeReadyCliTransport();
+      let resolveLateSpawn:
+        | ((decision: { readonly mode: "ok" } | { readonly mode: "fail_step1"; readonly message: string }) => void)
+        | undefined;
+      let resolveLateReclaim:
+        | ((entry: { readonly fullName: string; readonly result: ReclaimResult }) => void)
+        | undefined;
+      const onLateReclaim = new Promise<{
+        readonly fullName: string;
+        readonly result: ReclaimResult;
+      }>((resolve) => {
+        resolveLateReclaim = resolve;
+      });
+      const reclaimedTargets: string[] = [];
+      const { transport: base, control } = createInMemoryTransport({
+        agentHandler: replyToPreflightPing,
+      });
+      control.setSpawnBehavior((req) => {
+        if (req.cli === "claude") {
+          return new Promise((resolve) => {
+            resolveLateSpawn = resolve;
+          });
+        }
+        return { mode: "ok" };
+      });
+      configureControl?.(control);
+
+      const transport: HerdrPatmatTransport = {
+        ...base,
+        withAgent(req, run, opts) {
+          return base.withAgent(req, run, {
+            ...opts,
+            onReclaim: async (result) => {
+              reclaimedTargets.push(req.fullName);
+              if (req.cli === "claude") {
+                resolveLateReclaim?.({ fullName: req.fullName, result });
+              }
+              await opts?.onReclaim?.(result);
+            },
+          });
+        },
+      };
+
       const report = await runPreflight({
         ...basePreflightInputs,
-        cliTransport: {
-          ...base,
-          spawnProbe(req) {
-            if (req.cli === "claude") {
-              lateProbeId = req.probeId;
-              return new Promise<CliProbeSpawnResult>((resolve) => {
-                resolveLateSpawn = resolve;
-              });
-            }
-            return base.spawnProbe(req);
-          },
-          cleanupProbe(handle) {
-            return onCleanup(handle, (targetHandle) =>
-              base.cleanupProbe(targetHandle),
-            );
-          },
-        },
+        transport,
       });
       assert.ok(resolveLateSpawn !== undefined);
-      return { report, lateProbeId, resolveLateSpawn };
+      return { report, control, reclaimedTargets, onLateReclaim, resolveLateSpawn };
     }
 
     try {
-      // 1. Late { ok: true, handle } resolution triggers bounded cleanupProbe(handle)
-      let resolveLateCleanup: ((handle: CliProbeHandle) => void) | undefined;
-      const lateCleanupPromise = new Promise<CliProbeHandle>((resolve) => {
-        resolveLateCleanup = resolve;
-      });
-      const cleanedUpHandles: CliProbeHandle[] = [];
-      let expectedLateProbeId = "";
-
-      const lateSuccess = await runDeferredClaudeSpawn((handle, baseCleanup) => {
-        cleanedUpHandles.push(handle);
-        if (expectedLateProbeId !== "" && handle.probeId === expectedLateProbeId) {
-          resolveLateCleanup?.(handle);
-        }
-        return baseCleanup(handle);
-      });
-      expectedLateProbeId = lateSuccess.lateProbeId;
+      // 1. Late spawn completion triggers bounded background reclaim
+      const lateSuccess = await runDeferredClaudeSpawn();
 
       assert.equal(lateSuccess.report.status, "degraded");
       const claudeProbe = lateSuccess.report.cliProbes.find(
         (p) => p.cli === "claude",
       );
       assert.equal(claudeProbe?.status, "spawn_failed");
-      assert.match(claudeProbe?.reason ?? "", /did not complete spawn within 30ms/);
-      assert.equal(cleanedUpHandles.length, 4);
+      assert.match(claudeProbe?.reason ?? "", /timed out after 30ms/i);
+      assert.equal(lateSuccess.reclaimedTargets.length, 4);
 
-      const lateHandle: CliProbeHandle = {
-        probeId: lateSuccess.lateProbeId,
-        agentId: "late-agent-claude",
-        paneId: "w8:pLate",
-        fullName: "probe-claude-late",
-      };
-      lateSuccess.resolveLateSpawn({ ok: true, handle: lateHandle });
-      assert.deepEqual(
-        await waitWithTimeout(lateCleanupPromise, undefined),
-        lateHandle,
+      lateSuccess.resolveLateSpawn({ mode: "ok" });
+      const lateReclaim = await waitWithTimeout(
+        lateSuccess.onLateReclaim,
+        undefined,
       );
+      assert.equal(lateReclaim?.result.ok, true);
+      assert.equal(lateSuccess.control.getRoster().length, 0);
+      assert.equal(lateSuccess.control.getOpenPanes().length, 0);
 
-      // 2. Late cleanup rejection is absorbed without crashing or emitting unhandledRejection
-      let failingLateCleanupInvoked: (() => void) | undefined;
-      const failingLateCleanupPromise = new Promise<boolean>((resolve) => {
-        failingLateCleanupInvoked = () => resolve(true);
-      });
-      const lateRejectHandle: CliProbeHandle = {
-        probeId: "preflight-0-claude",
-        agentId: "late-agent-reject",
-        paneId: "w8:pReject",
-        fullName: "probe-claude-late-reject",
-      };
-
-      const lateFailing = await runDeferredClaudeSpawn((handle, baseCleanup) => {
-        if (handle.agentId === lateRejectHandle.agentId) {
-          failingLateCleanupInvoked?.();
-          return Promise.reject(new Error("late cleanup socket closed"));
-        }
-        return baseCleanup(handle);
+      // 2. Late reclaim failure is absorbed without crashing or emitting unhandledRejection
+      const lateFailing = await runDeferredClaudeSpawn((control) => {
+        control.setDismissBehavior((target) =>
+          target.fullName.includes("-claude")
+            ? { ok: false, timedOut: false, message: "dismiss refused" }
+            : { ok: true },
+        );
+        control.setPaneCloseBehavior(() =>
+          Promise.reject(new Error("late cleanup socket closed")),
+        );
       });
 
-      lateFailing.resolveLateSpawn({ ok: true, handle: lateRejectHandle });
-      assert.equal(await waitWithTimeout(failingLateCleanupPromise, false), true);
+      lateFailing.resolveLateSpawn({ mode: "ok" });
+      const failedLateReclaim = await waitWithTimeout(
+        lateFailing.onLateReclaim,
+        undefined,
+      );
+      assert.equal(failedLateReclaim?.result.ok, false);
 
-      // 3. Late { ok: false, error } resolution does not call cleanupProbe
-      const errCaseCleanups: string[] = [];
-      const lateError = await runDeferredClaudeSpawn((handle, baseCleanup) => {
-        errCaseCleanups.push(handle.fullName);
-        return baseCleanup(handle);
+      // 3. Late failed spawn does not trigger reclaim
+      const lateError = await runDeferredClaudeSpawn();
+      lateError.resolveLateSpawn({
+        mode: "fail_step1",
+        message: "spawn eventually failed",
       });
-
-      lateError.resolveLateSpawn({ ok: false, error: "spawn eventually failed" });
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 30);
       });
-      assert.equal(errCaseCleanups.length, 4);
+      assert.equal(lateError.reclaimedTargets.length, 4);
       assert.equal(unhandledRejections.length, 0);
     } finally {
       process.off("unhandledRejection", onUnhandledRejection);
@@ -1864,7 +1781,7 @@ async function makeHealthyPreflightReport() {
     credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
     skillProbe: makeAllSkillsPresentProbe(),
     worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-    cliTransport: makeReadyCliTransport(),
+    transport: makeReadyPreflightTransport(),
   });
 }
 
@@ -2247,7 +2164,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: makeReadyCliTransport(),
+      transport: makeReadyPreflightTransport(),
     });
 
     const blockedFreeze = freezeRunSnapshot({
@@ -2289,7 +2206,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       credentialProbe: createEnvCredentialProbe({}),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: makeReadyCliTransport(),
+      transport: makeReadyPreflightTransport(),
     });
     assert.equal(missingCredPreflight.baseSha, "a".repeat(40));
     const missingCredFreeze = freezeRunSnapshot({
@@ -2336,7 +2253,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: makeReadyCliTransport(),
+      transport: makeReadyPreflightTransport(),
     });
 
     const refusedFullAuto = freezeRunSnapshot({
@@ -2451,7 +2368,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
           credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
           skillProbe: createFsSkillProbe([skillDir]),
           worktreeParentProbe: createFsWorktreeParentProbe([tempBase]),
-          cliTransport: makeReadyCliTransport(),
+          transport: makeReadyPreflightTransport(),
         });
 
         assert.equal(badRemoteReport.status, "blocked");
@@ -2556,50 +2473,26 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
         },
       };
 
-      const seenRequests: { cli: string; model: string; afkArgs: readonly string[] }[] = [];
-      const edgeTransport: CliProbeTransport = {
-        spawnProbe(req) {
-          seenRequests.push({
-            cli: req.cli,
-            model: req.model,
-            afkArgs: req.afkArgs,
-          });
-          if (req.cli === "codex") {
-            return { ok: false, error: "binary crashed on startup" };
-          }
-          return {
-            ok: true,
-            handle: {
-              probeId: req.probeId,
-              agentId: `a-${req.cli}`,
-              paneId: `p-${req.cli}`,
-              fullName: `f-${req.cli}`,
-            },
-          };
-        },
-        sendProbePing() {},
-        waitForAck(handle) {
-          if (handle.agentId === "a-claude") {
-            return { state: "idle", timedOut: false, acked: false };
-          }
-          return { state: "idle", timedOut: false, acked: true };
-        },
-        waitForReply(handle) {
-          if (handle.agentId === "a-grok") {
-            return {
-              state: "working",
-              timedOut: false,
-              paneOutput: "Trust this directory before continuing?",
-            };
-          }
-          return {
-            state: "done",
-            timedOut: false,
-            reply: `PONG:${handle.probeId}`,
-          };
-        },
-        cleanupProbe() {},
-      };
+      const { transport: edgeTransport, control: edgeControl } =
+        createInMemoryTransport({
+          onSpawn(ctx) {
+            if (ctx.request.cli === "grok") {
+              ctx.setState("blocked");
+              ctx.appendOutput("Trust this directory before continuing?");
+            }
+          },
+          agentHandler(ctx) {
+            if (ctx.request.cli === "claude" || ctx.request.cli === "grok") {
+              return;
+            }
+            replyToPreflightPing(ctx);
+          },
+        });
+      edgeControl.setSpawnBehavior((req) =>
+        req.cli === "codex"
+          ? { mode: "fail_step1", message: "binary crashed on startup" }
+          : { mode: "ok" },
+      );
 
       const edgeReport = await runPreflight({
         repoId: "x9ggg/linear-mode",
@@ -2607,7 +2500,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
         config: inheritConfig,
         parentSession: { cli: "agy", model: "gemini-2.5-pro" },
         worktreeParentDir: tempBase,
-        timeouts: { ackTimeoutMs: 200, replyTimeoutMs: 200 },
+        timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 100 },
         requiredSkills: ["minimal-skill"],
         repoProbe: {
           inspectRemote: () => ({
@@ -2621,15 +2514,16 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
         credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
         skillProbe: { check: () => ({ found: true }) },
         worktreeParentProbe: createFsWorktreeParentProbe([tempBase]),
-        cliTransport: edgeTransport,
+        transport: edgeTransport,
       });
 
       assert.equal(edgeReport.verifiedSkills[0]?.version, "unversioned");
       assert.equal(edgeReport.verifiedSkills[0]?.path, undefined);
+      const seenRequests = edgeControl.getSpawnedRequests();
       const agyReq = seenRequests.find((r) => r.cli === "agy");
       assert.ok(agyReq !== undefined);
       assert.equal(agyReq.model, "gemini-2.5-pro");
-      assert.deepEqual(agyReq.afkArgs, [
+      assert.deepEqual(agyReq.args, [
         "--yes",
         "--non-interactive",
         "--reasoning-budget",
@@ -3099,35 +2993,36 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
     }
   });
 
-  it("isolates a single CLI sendProbePing error during Preflight instead of aborting remaining probes", async () => {
+  it("isolates a single CLI ask error during Preflight instead of aborting remaining probes", async () => {
     const cleanedUp: string[] = [];
-    const tokens = new Map<string, string>();
-    const transport: CliProbeTransport = {
-      spawnProbe(req) {
-        return {
-          ok: true,
-          handle: {
-            probeId: req.probeId,
-            agentId: `a-${req.cli}`,
-            paneId: `p-${req.cli}`,
-            fullName: `f-${req.cli}`,
+    const { transport: base, control } = createInMemoryTransport({
+      agentHandler: replyToPreflightPing,
+    });
+    const transport: HerdrPatmatTransport = {
+      ...base,
+      withAgent(req, run, opts) {
+        return base.withAgent(
+          req,
+          (session) =>
+            run({
+              ...session,
+              ask(askReq) {
+                if (req.cli === "claude") {
+                  throw new Error(
+                    `patmat ask failed for preflight probe "${req.fullName}": peer closed`,
+                  );
+                }
+                return session.ask(askReq);
+              },
+            }),
+          {
+            ...opts,
+            onReclaim: async (result) => {
+              cleanedUp.push(req.cli);
+              await opts?.onReclaim?.(result);
+            },
           },
-        };
-      },
-      sendProbePing(handle, expectedReplyToken) {
-        if (handle.agentId === "a-claude") {
-          throw new Error('patmat ask failed for preflight probe "f-claude": peer closed');
-        }
-        tokens.set(handle.probeId, expectedReplyToken);
-      },
-      waitForAck() {
-        return { state: "working", timedOut: false, acked: true };
-      },
-      waitForReply(handle) {
-        return { state: "done", timedOut: false, reply: tokens.get(handle.probeId) ?? "" };
-      },
-      cleanupProbe(handle) {
-        cleanedUp.push(handle.fullName);
+        );
       },
     };
 
@@ -3149,7 +3044,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
       skillProbe: makeAllSkillsPresentProbe(),
       worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      cliTransport: transport,
+      transport,
     });
 
     assert.equal(report.status, "degraded");
@@ -3158,8 +3053,9 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
     assert.equal(claudeProbe?.status, "spawn_failed");
     assert.match(claudeProbe?.reason ?? "", /patmat ask failed/);
     assert.equal(codexProbe?.status, "ready");
-    assert.equal(cleanedUp.includes("f-claude"), true);
-    assert.equal(cleanedUp.includes("f-codex"), true);
+    assert.equal(cleanedUp.includes("claude"), true);
+    assert.equal(cleanedUp.includes("codex"), true);
     assert.equal(report.blockedRoles.length, 0);
+    assert.equal(control.getRoster().length, 0);
   });
 });

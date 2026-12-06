@@ -5,11 +5,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ModelTierConfig } from "../src/domain/types.ts";
-import type {
-  HerdrPatmatTransport,
-  RoleSpawnSpec,
-  SpawnedSubagentHandle,
-} from "../src/dispatch/herdr-patmat.ts";
+import {
+  type AgentHandle,
+  type BusQueryPort,
+  createInMemoryTransport,
+  type HerdrPatmatTransport,
+  type NotificationPayload,
+  type NotificationPort,
+  type NotificationResult,
+  type RosterEntry,
+  type SpawnAgentRequest,
+} from "../src/transport/index.ts";
 import {
   classifyAgentHealth,
   detectHardExhaustion,
@@ -43,11 +49,7 @@ import {
   StaleLeaseEpochError,
 } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs } from "../src/state/paths.ts";
-import {
-  createFakeHerdr,
-  createFakePatmat,
-  createTempGitRepo,
-} from "./helpers/fakes.ts";
+import { createTempGitRepo } from "./helpers/fakes.ts";
 
 describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", () => {
   it("validates observation fields at the boundary", () => {
@@ -537,51 +539,39 @@ describe("Agent health detector: soft warning vs CLI-specific hard exhaustion", 
 });
 
 function createTestTransport(options: {
-  readonly onSpawn?: (spec: RoleSpawnSpec) => void;
-  readonly onPrompt?: (prompt: string, spec: RoleSpawnSpec) => void;
+  readonly onSpawn?: (req: SpawnAgentRequest) => void;
+  readonly onPrompt?: (prompt: string, req: SpawnAgentRequest) => void;
   readonly failDispatch?: boolean;
 }): HerdrPatmatTransport {
-  let seq = 1;
-  let lastSpec: RoleSpawnSpec | undefined;
-  return {
-    spawn(spec) {
-      lastSpec = spec;
-      options.onSpawn?.(spec);
-      return {
-        agentId: `agent-${seq}`,
-        fullName: spec.fullName,
-        paneId: `w1:p${20 + seq++}`,
-        creatorPaneId: spec.creatorPaneId,
-      };
+  const { transport } = createInMemoryTransport({
+    onSpawn: (ctx) => {
+      options.onSpawn?.(ctx.request);
     },
-    sendTask(_handle, message) {
-      if (lastSpec) {
-        options.onPrompt?.(message.body, lastSpec);
+    agentHandler: (ctx) => {
+      options.onPrompt?.(ctx.body, ctx.request);
+      const tagMatch = /\[linear-mode[^\]]+\]/.exec(ctx.body);
+      ctx.setState("working");
+      if (tagMatch !== null) {
+        ctx.setCard({ doing: `working ${tagMatch[0]}` });
       }
-      return { askId: `ask-${seq}` };
-    },
-    waitForAck(_handle, expectedTag) {
-      return {
-        acked: true,
-        source: "patmat_card",
-        tagText: `working ${expectedTag}`,
-      };
-    },
-    waitForCompletion() {
       if (options.failDispatch) {
-        return {
-          completed: false,
-          timedOut: false,
-          state: "blocked",
-          error: "secondary tier failed",
-        };
+        ctx.setState("blocked");
+        return;
       }
-      return {
-        completed: true,
-        timedOut: false,
-        state: "done",
-        replyBody: "resumed and completed",
-      };
+      ctx.setReply("resumed and completed");
+      ctx.setState("done");
+    },
+  });
+  return transport;
+}
+
+function makeCallbackNotifier(
+  onNotify: (payload: NotificationPayload) => NotificationResult | void,
+): NotificationPort {
+  return {
+    async notify(payload) {
+      const res = onNotify(payload);
+      return res ?? { ok: true };
     },
   };
 }
@@ -1145,7 +1135,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // 2) Successful hard takeover isolates old writer BEFORE spawning Secondary Tier
       const events: string[] = [];
-      let spawnedSpec: RoleSpawnSpec | undefined;
+      let spawnedReq: SpawnAgentRequest | undefined;
       let deliveredPrompt = "";
 
       const hardResult = await executeSubagentTierFallback({
@@ -1163,9 +1153,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         baseEnv: { PATH: "/usr/bin", GH_TOKEN: "ghp_ShouldBeStripped12345" },
         timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
         transport: createTestTransport({
-          onSpawn: (spec) => {
+          onSpawn: (req) => {
             events.push("spawn_secondary");
-            spawnedSpec = spec;
+            spawnedReq = req;
           },
           onPrompt: (prompt) => {
             deliveredPrompt = prompt;
@@ -1201,14 +1191,13 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         hardResult.checkpoint.budget?.tickets["ticket-8"]?.activeTiers.Implementer,
         "secondary",
       );
-      assert.equal(spawnedSpec?.cwd, wtDir);
-      assert.deepEqual(spawnedSpec?.args, [
+      assert.equal(spawnedReq?.cwd, wtDir);
+      assert.deepEqual(spawnedReq?.args, [
         "--non-interactive",
         "--reasoning-budget",
         "medium",
       ]);
-      assert.equal(spawnedSpec?.gitHubWriteTokensStripped, true);
-      assert.equal(spawnedSpec?.env.GH_TOKEN, undefined);
+      assert.equal(spawnedReq?.env?.unset?.includes("GH_TOKEN"), true);
       assert.ok(deliveredPrompt.includes("wip.ts"));
       assert.equal(deliveredPrompt.includes("sk-HardLeak12345678"), false);
       assert.equal(deliveredPrompt.includes("/Users/dev"), false);
@@ -1399,7 +1388,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(noBudgetResult.codeFixRoundsPreserved, 0);
 
       // 3e) Secondary tier with inherit-parent afkArgs and reasoningBudget forwards parentAfkArgs & parentReasoningBudget
-      let inheritedSpec: RoleSpawnSpec | undefined;
+      let inheritedSpec: SpawnAgentRequest | undefined;
       const inheritedResult = await executeSubagentTierFallback({
         controlPlane: noBudgetPlane,
         expectedEpoch: 1,
@@ -1421,8 +1410,8 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         baseEnv: { PATH: "/usr/bin" },
         timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
         transport: createTestTransport({
-          onSpawn: (spec) => {
-            inheritedSpec = spec;
+          onSpawn: (req) => {
+            inheritedSpec = req;
           },
         }),
         nowMs: 9_500,
@@ -1457,7 +1446,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
             fullName: "coord-secondary",
             paneId: "w1:p99",
             creatorPaneId: "w1:p0",
-          } satisfies SpawnedSubagentHandle;
+          } satisfies AgentHandle;
         },
       });
 
@@ -1540,7 +1529,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       ensureRunStateDirs(controlPlane.inspect.paths);
       controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-      let spawnedSpec: RoleSpawnSpec | undefined;
+      let spawnedSpec: SpawnAgentRequest | undefined;
       let deliveredPrompt = "";
       const result = await executeSubagentTierFallback({
         controlPlane,
@@ -2235,44 +2224,46 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
 describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent reclamation", () => {
   it("handles patmat dismiss creator-pane restriction by falling back to recorded pane_id close or safe worktree isolation", async () => {
-    const herdr = createFakeHerdr();
-    const patmat = createFakePatmat();
+    const { transport, control } = createInMemoryTransport({
+      callerPaneId: "w1:p1",
+    });
 
-    const child = patmat.spawn({
-      kind: "codex",
+    const childRes = await transport.spawn({
+      cli: "codex",
       name: "impl-1",
       fullName: "run-w1:t8:impl-1:a1",
       cwd: "/tmp/wt-old-1",
       role: "Implementer",
       creatorPaneId: "w1:p1",
     });
-    herdr.agents.register({
-      id: "agent-child-1",
-      kind: "codex",
-      paneId: child.paneId,
-      state: "blocked",
-    });
+    assert.equal(childRes.ok, true);
+    if (!childRes.ok) return;
+    const child = childRes.session.handle;
+    control.setAgentState(child.paneId, "blocked");
 
     // 1) Creator pane itself can dismiss directly via patmat
-    const child2 = patmat.spawn({
-      kind: "codex",
+    const child2Res = await transport.spawn({
+      cli: "codex",
       name: "impl-2",
       fullName: "run-w1:t8:impl-2:a1",
       cwd: "/tmp/wt-old-2",
       role: "Implementer",
       creatorPaneId: "w1:p1",
     });
+    assert.equal(child2Res.ok, true);
+    if (!child2Res.ok) return;
+    const child2 = child2Res.session.handle;
+
     const directDismiss = await reclaimOrphanedSubagent({
       subagent: {
         fullName: child2.fullName,
         paneId: child2.paneId,
         creatorPaneId: child2.creatorPaneId,
-        workspaceDir: child2.cwd,
+        workspaceDir: "/tmp/wt-old-2",
         ticketId: "t8",
       },
       callerPaneId: "w1:p1",
-      dismissByPatmat: (args) => patmat.dismiss(args),
-      closePaneById: (paneId) => herdr.panes.close(paneId),
+      reclaimPort: transport,
     });
     assert.equal(directDismiss.reclaimed, true);
     if (!directDismiss.reclaimed) {
@@ -2311,29 +2302,37 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         fullName: child.fullName,
         paneId: child.paneId,
         creatorPaneId: child.creatorPaneId,
-        workspaceDir: child.cwd,
+        workspaceDir: "/tmp/wt-old-1",
         ticketId: "t8",
       },
       callerPaneId: "w1:p2",
-      dismissByPatmat: (args) => patmat.dismiss(args),
-      closePaneById: (paneId) => herdr.panes.close(paneId),
+      reclaimPort: transport,
     });
     assert.equal(paneFallback.reclaimed, true);
     if (!paneFallback.reclaimed || paneFallback.strategy !== "pane_close_fallback") {
       throw new Error("Expected pane_close_fallback");
     }
     assert.equal(paneFallback.isolatedOldWorkspace, false);
-    assert.match(paneFallback.patmatError ?? "", /Only creator pane/);
-    assert.equal(herdr.panes.list().includes(child.paneId), false);
+    assert.match(paneFallback.patmatError ?? "", /creator pane mismatch/);
+    assert.equal(control.getOpenPanes().includes(child.paneId), false);
 
     // 3) When pane close also fails/unavailable, safely isolates old worktree and allocates a fresh isolated worktree
-    const child3 = patmat.spawn({
-      kind: "codex",
+    const child3Res = await transport.spawn({
+      cli: "codex",
       name: "impl-3",
       fullName: "run-w1:t8:impl-3:a1",
       cwd: "/tmp/wt-old-3",
       role: "Implementer",
       creatorPaneId: "w1:p1",
+    });
+    assert.equal(child3Res.ok, true);
+    if (!child3Res.ok) return;
+    const child3 = child3Res.session.handle;
+
+    control.setPaneCloseBehavior({
+      ok: false,
+      timedOut: false,
+      message: "pane close failed",
     });
     let receivedTicketId: string | undefined;
     const worktreeFallback = await reclaimOrphanedSubagent({
@@ -2341,12 +2340,11 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         fullName: child3.fullName,
         paneId: child3.paneId,
         creatorPaneId: child3.creatorPaneId,
-        workspaceDir: child3.cwd,
+        workspaceDir: "/tmp/wt-old-3",
         ticketId: "t8",
       },
       callerPaneId: "w1:p2",
-      dismissByPatmat: (args) => patmat.dismiss(args),
-      closePaneById: () => false,
+      reclaimPort: transport,
       isolateAndAllocateWorktree: ({ oldWorkspaceDir, ticketId }) => {
         receivedTicketId = ticketId;
         return {
@@ -2366,7 +2364,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
     assert.equal(worktreeFallback.previousWorkspaceDir, "/tmp/wt-old-3");
     assert.equal(worktreeFallback.workspaceDir, "/tmp/wt-old-3-isolated-fresh");
     assert.equal(receivedTicketId, "t8");
-    assert.match(worktreeFallback.patmatError ?? "", /Only creator pane/);
+    assert.match(worktreeFallback.patmatError ?? "", /creator pane mismatch/);
 
     // 4) Explicit failure when all cleanup strategies fail or no fallback hooks exist
     const allFailed = await reclaimOrphanedSubagent({
@@ -2374,11 +2372,10 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         fullName: child3.fullName,
         paneId: child3.paneId,
         creatorPaneId: child3.creatorPaneId,
-        workspaceDir: child3.cwd,
+        workspaceDir: "/tmp/wt-old-3",
       },
       callerPaneId: "w1:p2",
-      dismissByPatmat: (args) => patmat.dismiss(args),
-      closePaneById: () => false,
+      reclaimPort: transport,
       isolateAndAllocateWorktree: ({ ticketId }) => {
         assert.equal(ticketId, undefined);
         return {
@@ -2393,7 +2390,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
     }
     assert.equal(allFailed.strategy, "failed");
     assert.match(allFailed.reason, /disk full/);
-    assert.match(allFailed.patmatError ?? "", /Only creator pane/);
+    assert.match(allFailed.patmatError ?? "", /creator pane mismatch/);
 
     const noHooksFailed = await reclaimOrphanedSubagent({
       subagent: baseSubagent,
@@ -2412,23 +2409,24 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         fullName: child3.fullName,
         paneId: child3.paneId,
         creatorPaneId: child3.creatorPaneId,
-        workspaceDir: child3.cwd,
+        workspaceDir: "/tmp/wt-old-3",
       },
       callerPaneId: "w1:p2",
-      dismissByPatmat: (args) => patmat.dismiss(args),
+      reclaimPort: transport,
     });
     assert.equal(patmatOnlyFailed.reclaimed, false);
     if (patmatOnlyFailed.reclaimed) {
       throw new Error("Expected patmatOnlyFailed not reclaimed");
     }
-    assert.match(patmatOnlyFailed.reason, /Only creator pane/);
-    assert.match(patmatOnlyFailed.patmatError ?? "", /Only creator pane/);
+    assert.match(patmatOnlyFailed.reason, /creator pane mismatch/);
+    assert.match(patmatOnlyFailed.patmatError ?? "", /creator pane mismatch/);
   });
 
   it("bumps Lease Epoch on Primary hard exhaustion, rejects resurrected old Primary writes/merges, reclaims orphans, and finishes cleanly on Secondary completion", async () => {
     const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-takeover-"));
-    const herdr = createFakeHerdr();
-    const patmat = createFakePatmat();
+    const { transport, control } = createInMemoryTransport({
+      callerPaneId: "w1:p1",
+    });
 
     try {
       const controlPlane = openRunControlPlane({
@@ -2444,20 +2442,18 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       });
 
       // Spawn an orphaned subagent owned by Primary pane w1:p1
-      const orphan = patmat.spawn({
-        kind: "codex",
+      const orphanRes = await transport.spawn({
+        cli: "codex",
         name: "impl-orphan",
         fullName: "run-wd-1:t8:impl:a1",
         cwd: "/Users/alice/worktrees/t8",
         role: "Implementer",
         creatorPaneId: "w1:p1",
       });
-      herdr.agents.register({
-        id: "orphan-agent",
-        kind: "codex",
-        paneId: orphan.paneId,
-        state: "blocked",
-      });
+      assert.equal(orphanRes.ok, true);
+      if (!orphanRes.ok) return;
+      const orphan = orphanRes.session.handle;
+      control.setAgentState(orphan.paneId, "blocked");
 
       // Leave an in-flight pending_intent from Primary before hard crash
       await assert.rejects(
@@ -2517,21 +2513,18 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
             fullName: orphan.fullName,
             paneId: orphan.paneId,
             creatorPaneId: orphan.creatorPaneId,
-            workspaceDir: orphan.cwd,
+            workspaceDir: "/Users/alice/worktrees/t8",
             ticketId: "t8",
           },
         ],
-        reclaimHooks: {
-          dismissByPatmat: (args) => patmat.dismiss(args),
-          closePaneById: (paneId) => herdr.panes.close(paneId),
-        },
+        reclaimPort: transport,
         spawnSecondaryCoordinator: ({ leaseEpoch, handoff, checkpoint }) => {
           spawnedSecondaryEpoch = leaseEpoch;
           capturedHandoff = handoff;
           assert.equal(checkpoint.coordinator.paneId, "w1:p2");
           return { ok: true, paneId: "w1:p2" };
         },
-        notify: (n) => herdr.notifications.show(n),
+        notifier: transport,
       });
 
       assert.deepEqual(observedPaneIds, ["w1:p1", "w1:p2"]);
@@ -2544,7 +2537,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(outcome.leaseEpoch, 2);
       assert.equal(outcome.notificationsSent, 0);
       assert.equal(outcome.reclaimedSubagents[0]?.strategy, "pane_close_fallback");
-      assert.equal(herdr.notifications.list().length, 0);
+      assert.equal(control.getNotifications().length, 0);
       assert.equal(spawnedSecondaryEpoch, 2);
       assert.ok(capturedHandoff);
       if (capturedHandoff === undefined) {
@@ -2594,7 +2587,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
   it("persists recoverable paused state, emits EXACTLY ONE notification, and exits without respawn loops when Secondary Coordinator exhausts or is unavailable", async () => {
     const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-both-"));
-    const herdr = createFakeHerdr();
+    const { transport, control } = createInMemoryTransport();
 
     try {
       // Case A: Primary exhausts -> Secondary spawns -> Secondary also exhausts
@@ -2637,7 +2630,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           secondarySpawnAttempts += 1;
           return { ok: true, paneId: "w1:p2" };
         },
-        notify: (n) => herdr.notifications.show(n),
+        notifier: transport,
       });
 
       assert.equal(outcomeA.status, "paused_both_tiers_exhausted");
@@ -2647,9 +2640,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(outcomeA.reason, "secondary_coordinator_exhausted");
       assert.equal(outcomeA.notificationsSent, 1);
       assert.equal(secondarySpawnAttempts, 1);
-      assert.equal(herdr.notifications.list().length, 1);
+      assert.equal(control.getNotifications().length, 1);
       assert.equal(
-        herdr.notifications.list()[0]?.body?.includes("sk-SecLeak123456"),
+        control.getNotifications()[0]?.body?.includes("sk-SecLeak123456"),
         false,
       );
 
@@ -2672,7 +2665,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           secondarySpawnAttempts += 1;
           return { ok: true };
         },
-        notify: (n) => herdr.notifications.show(n),
+        notifier: transport,
       });
       assert.equal(rerunOutcome.status, "run_finished");
       if (rerunOutcome.status !== "run_finished") {
@@ -2681,11 +2674,11 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(rerunOutcome.finalRunStatus, "paused");
       assert.equal(rerunOutcome.pollsExecuted, 0);
       assert.equal(rerunOutcome.notificationsSent, 0);
-      assert.equal(herdr.notifications.list().length, 1);
+      assert.equal(control.getNotifications().length, 1);
       assert.equal(secondarySpawnAttempts, 1);
 
       // Case B: Primary exhausts -> Secondary spawn throws (unavailable) -> pauses cleanly with exactly 1 notification
-      const herdrB = createFakeHerdr();
+      const { transport: transportB, control: controlB } = createInMemoryTransport();
       const planeB = openRunControlPlane({
         runId: "run-wd-both-b",
         stateRoot,
@@ -2724,7 +2717,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           assert.equal(checkpoint.coordinator.paneId, undefined);
           throw new Error("secondary CLI binary not reachable at /Users/bob/bin/agy");
         },
-        notify: (n) => herdrB.notifications.show(n),
+        notifier: transportB,
       });
 
       assert.equal(observedUndefinedPane, true);
@@ -2736,9 +2729,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(outcomeB.takeoverOccurred, true);
       assert.equal(outcomeB.notificationsSent, 1);
       assert.equal(outcomeB.reclaimedSubagents[0]?.reclaimed, false);
-      assert.equal(herdrB.notifications.list().length, 1);
+      assert.equal(controlB.getNotifications().length, 1);
       assert.equal(
-        herdrB.notifications.list()[0]?.body?.includes("/Users/bob"),
+        controlB.getNotifications()[0]?.body?.includes("/Users/bob"),
         false,
       );
       assert.equal(planeB.inspect.checkpoint().status, "paused");
@@ -2821,9 +2814,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           waitedPolls.push(poll);
         },
         spawnSecondaryCoordinator: () => ({ ok: true }),
-        notify: () => {
+        notifier: makeCallbackNotifier(() => {
           throw new Error("should not notify during soft handoff or poll limit");
-        },
+        }),
       });
 
       assert.deepEqual(observedPolls, [1, 2, 3]);
@@ -2858,7 +2851,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           turnTimeoutMs: 30_000,
         }),
         spawnSecondaryCoordinator: () => ({ ok: true }),
-        notify: () => {},
+        notifier: makeCallbackNotifier(() => {}),
       });
       assert.equal(healthyLimit.status, "poll_limit_reached");
       assert.equal(healthyLimit.takeoverOccurred, false);
@@ -2879,7 +2872,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 1_000,
             }),
             spawnSecondaryCoordinator: () => ({ ok: true }),
-            notify: () => {},
+            notifier: makeCallbackNotifier(() => {}),
           }),
         WatchdogValidationError,
       );
@@ -2897,7 +2890,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 1_000,
             }),
             spawnSecondaryCoordinator: () => ({ ok: true }),
-            notify: () => {},
+            notifier: makeCallbackNotifier(() => {}),
           }),
         WatchdogValidationError,
       );
@@ -2977,9 +2970,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           spawnCallsA += 1;
           return { ok: true };
         },
-        notify: () => {
+        notifier: makeCallbackNotifier(() => {
           notifyCallsA += 1;
-        },
+        }),
       });
 
       if (outcomeA.status !== "run_finished") {
@@ -3039,7 +3032,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           spawnCallsB += 1;
           return { ok: true };
         },
-        notify: () => {},
+        notifier: makeCallbackNotifier(() => {}),
       });
       assert.equal(outcomeB.status, "run_finished");
       assert.equal(spawnCallsB, 0);
@@ -3088,9 +3081,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           };
         },
         spawnSecondaryCoordinator: () => ({ ok: true }),
-        notify: () => {
+        notifier: makeCallbackNotifier(() => {
           notifyCallsC += 1;
-        },
+        }),
       });
       assert.equal(outcomeC.status, "run_finished");
       assert.equal(notifyCallsC, 0);
@@ -3125,11 +3118,11 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           turnTimeoutMs: 30_000,
         }),
         spawnSecondaryCoordinator: () => ({ ok: true }),
-        notify: () => {
+        notifier: makeCallbackNotifier(() => {
           const snap = planeOk.inspect.checkpoint();
           statusDuringNotify = snap.status;
           sentFlagDuringNotify = snap.watchdog?.notificationSent;
-        },
+        }),
       });
       assert.equal(statusDuringNotify, "paused");
       assert.equal(sentFlagDuringNotify, false);
@@ -3164,9 +3157,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 30_000,
             }),
             spawnSecondaryCoordinator: () => ({ ok: true }),
-            notify: () => {
+            notifier: makeCallbackNotifier(() => {
               throw new Error("herdr notification bus down");
-            },
+            }),
           }),
         /herdr notification bus down/,
       );
@@ -3202,9 +3195,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           turnTimeoutMs: 30_000,
         }),
         spawnSecondaryCoordinator: () => ({ ok: true }),
-        notify: () => {
+        notifier: makeCallbackNotifier(() => {
           dupNotifyCalls += 1;
-        },
+        }),
       });
       assert.equal(dupNotifyCalls, 0);
       assert.equal(dupOutcome.status, "paused_both_tiers_exhausted");
@@ -3266,9 +3259,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           assert.equal(checkpoint.coordinator.paneId, undefined);
           return { ok: true, paneId: "w2:p99" };
         },
-        notify: () => {
+        notifier: makeCallbackNotifier(() => {
           throw new Error("should not notify on healthy secondary completion");
-        },
+        }),
       });
 
       assert.equal(outcomeA.status, "run_finished");
@@ -3320,7 +3313,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           };
         },
         spawnSecondaryCoordinator: () => ({ ok: true, paneId: "w2:p100" }),
-        notify: () => {},
+        notifier: makeCallbackNotifier(() => {}),
       });
 
       assert.equal(outcomeB.status, "run_finished");
@@ -3366,7 +3359,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           };
         },
         spawnSecondaryCoordinator: () => ({ ok: true }),
-        notify: () => {},
+        notifier: makeCallbackNotifier(() => {}),
       });
 
       assert.equal(outcomeC.status, "run_finished");
@@ -3442,6 +3435,23 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         /simulated crash before commit/,
       );
 
+      const { transport: redactTransport, control: redactControl } =
+        createInMemoryTransport({ callerPaneId: "w1:p1" });
+      redactControl.setDismissBehavior(({ fullName }) =>
+        fullName === "impl-1"
+          ? { ok: true }
+          : {
+              ok: false,
+              timedOut: false,
+              message: "dismiss failed with sk-secretKey123456",
+            },
+      );
+      redactControl.setPaneCloseBehavior({
+        ok: false,
+        timedOut: false,
+        message: "pane close failed",
+      });
+
       let capturedHandoff: CoordinatorTakeoverHandoff | undefined;
       const outcome = await runCoordinatorWatchdog({
         controlPlane,
@@ -3486,22 +3496,16 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
             ticketId: "T-2",
           },
         ],
-        reclaimHooks: {
-          dismissByPatmat: ({ fullName }) =>
-            fullName === "impl-1"
-              ? { ok: true }
-              : { ok: false, error: "dismiss failed with sk-secretKey123456" },
-          closePaneById: () => false,
-          isolateAndAllocateWorktree: () => ({
-            ok: true,
-            newWorkspaceDir: "/Users/alice/wt-2-isolated",
-          }),
-        },
+        reclaimPort: redactTransport,
+        isolateAndAllocateWorktree: () => ({
+          ok: true,
+          newWorkspaceDir: "/Users/alice/wt-2-isolated",
+        }),
         spawnSecondaryCoordinator: ({ handoff }) => {
           capturedHandoff = handoff;
           return { ok: true, paneId: "w1:p2" };
         },
-        notify: () => {},
+        notifier: redactTransport,
       });
 
       assert.equal(outcome.status, "run_finished");
@@ -3518,6 +3522,231 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.ok(serialized.includes("[REDACTED:ENV]"));
       assert.ok(serialized.includes("[REDACTED:API_KEY]"));
       assert.ok(serialized.includes("[REDACTED:PATH]"));
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers orphaned subagents via bus.roster() fallback while excluding Coordinator, other-parent, and malformed entries and degrading cleanly on roster failure", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-wd-bus-roster-"));
+    try {
+      const runTakeoverWithBus = async (
+        runId: string,
+        bus: BusQueryPort,
+        secondaryPaneId: string,
+        reclaimPort: HerdrPatmatTransport,
+      ): Promise<CoordinatorTakeoverHandoff> => {
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
+          now: () => "2026-12-06T08:40:00.000Z",
+        });
+        ensureRunStateDirs(controlPlane.inspect.paths);
+        controlPlane.lifecycle.init({
+          holderId: "coord-primary",
+          tier: "primary",
+          paneId: "w1:p1",
+        });
+        let capturedHandoff: CoordinatorTakeoverHandoff | undefined;
+        const outcome = await runCoordinatorWatchdog({
+          controlPlane,
+          maxPolls: 4,
+          secondaryHolderId: "coord-secondary",
+          secondaryPaneId,
+          observeCoordinator: ({ tier, leaseEpoch }) => {
+            if (tier === "primary") {
+              return {
+                cli: "codex",
+                state: "blocked",
+                paneOutput: "",
+                cliStderr: "Error: insufficient_quota",
+                elapsedSinceLastProgressMs: 1_000,
+                turnTimeoutMs: 30_000,
+              };
+            }
+            controlPlane.lease(leaseEpoch, "coord-secondary").finish({
+              status: "completed",
+            });
+            return {
+              cli: "agy",
+              state: "done",
+              paneOutput: "completed",
+              elapsedSinceLastProgressMs: 100,
+              turnTimeoutMs: 30_000,
+            };
+          },
+          bus,
+          reclaimPort,
+          spawnSecondaryCoordinator: ({ handoff }) => {
+            capturedHandoff = handoff;
+            return { ok: true, paneId: secondaryPaneId };
+          },
+          notifier: reclaimPort,
+        });
+        assert.equal(outcome.status, "run_finished");
+        assert.ok(capturedHandoff !== undefined);
+        return capturedHandoff;
+      };
+
+      const { transport, control } = createInMemoryTransport({
+        callerPaneId: "w1:p1",
+      });
+      const spawnAgent = async (
+        req: SpawnAgentRequest,
+      ): Promise<AgentHandle> => {
+        const res = await transport.spawn(req);
+        if (!res.ok) {
+          throw new Error(res.message);
+        }
+        return res.session.handle;
+      };
+
+      await spawnAgent({
+        cli: "claude",
+        model: "claude-opus-4-6",
+        name: "coord-role",
+        fullName: "coord-role",
+        role: "Coordinator",
+        cwd: "/tmp/wt-coord-role",
+        creatorPaneId: "w1:p1",
+      });
+      const secondaryHandle = await spawnAgent({
+        cli: "agy",
+        model: "gemini-2.5-pro",
+        name: "coord-sec",
+        fullName: "coord-sec",
+        role: "Reviewer",
+        cwd: "/tmp/wt-coord-sec",
+        creatorPaneId: "w1:p1",
+      });
+      await spawnAgent({
+        cli: "codex",
+        model: "gpt-5.4",
+        name: "other-parent-sub",
+        fullName: "other-parent-sub",
+        role: "Implementer",
+        cwd: "/tmp/wt-other-parent",
+        creatorPaneId: "w9:p9",
+      });
+      await spawnAgent({
+        cli: "codex",
+        model: "gpt-5.4",
+        name: "sub-path-a",
+        fullName: "sub-path-a",
+        role: "Implementer",
+        cwd: "/tmp/wt-path-a",
+        creatorPaneId: "w1:p1",
+      });
+      await spawnAgent({
+        cli: "claude",
+        model: "claude-opus-4-6",
+        name: "sub-path-b",
+        fullName: "sub-path-b",
+        role: "Reviewer",
+        cwd: "/tmp/wt-path-b",
+        env: { unset: ["GH_TOKEN"] },
+      });
+
+      const syntheticEntries: readonly RosterEntry[] = [
+        {
+          name: "no-pane-entry",
+          fullName: "no-pane-entry",
+          role: "Implementer",
+          agentStatus: "idle",
+        },
+        {
+          name: "primary-pane-entry",
+          fullName: "primary-pane-entry",
+          paneId: "w1:p1",
+          role: "Implementer",
+          agentStatus: "idle",
+        },
+        {
+          name: "token-coord-entry",
+          fullName: "token-coord-entry",
+          paneId: "w1:p88",
+          tokens: { role: "Coordinator", parent: "w1:p1" },
+          agentStatus: "idle",
+        },
+        {
+          name: "path-b-no-cwd",
+          fullName: "path-b-no-cwd",
+          paneId: "w1:p99",
+          role: "Verifier",
+          agentStatus: "idle",
+        },
+      ];
+      const rosterBus: BusQueryPort = {
+        ...transport,
+        roster: async () => {
+          const base = await transport.roster();
+          if (!base.ok) {
+            return base;
+          }
+          return { ok: true, entries: [...base.entries, ...syntheticEntries] };
+        },
+      };
+
+      const reclaimPort: HerdrPatmatTransport = {
+        ...transport,
+        reclaim: (req) =>
+          req.fullName === "path-b-no-cwd"
+            ? Promise.resolve({ ok: true, method: "patmat_dismiss" })
+            : transport.reclaim(req),
+      };
+
+      const handoff = await runTakeoverWithBus(
+        "run-wd-bus-ok",
+        rosterBus,
+        secondaryHandle.paneId,
+        reclaimPort,
+      );
+      assert.deepEqual(
+        handoff.reclaimedSubagents.map((r) => r.fullName),
+        ["sub-path-a", "sub-path-b", "path-b-no-cwd"],
+      );
+      assert.ok(handoff.reclaimedSubagents.every((r) => r.reclaimed));
+      const pathAReclaim = handoff.reclaimedSubagents.find(
+        (r) => r.fullName === "sub-path-a",
+      );
+      const pathBReclaim = handoff.reclaimedSubagents.find(
+        (r) => r.fullName === "sub-path-b",
+      );
+      const noCwdReclaim = handoff.reclaimedSubagents.find(
+        (r) => r.fullName === "path-b-no-cwd",
+      );
+      assert.equal(
+        pathAReclaim?.reclaimed ? pathAReclaim.workspaceDir : undefined,
+        "/tmp/wt-path-a",
+      );
+      assert.equal(
+        pathBReclaim?.reclaimed ? pathBReclaim.workspaceDir : undefined,
+        "/tmp/wt-path-b",
+      );
+      assert.equal(
+        noCwdReclaim?.reclaimed ? noCwdReclaim.workspaceDir : undefined,
+        "(unknown-cwd)",
+      );
+      assert.deepEqual(
+        control.getRoster().map((entry) => entry.name),
+        ["coord-role", "coord-sec", "other-parent-sub"],
+      );
+
+      const failingBus: BusQueryPort = {
+        ...transport,
+        roster: async () => ({
+          ok: false,
+          timedOut: false,
+          message: "patmat roster command failed",
+        }),
+      };
+      const failedRosterHandoff = await runTakeoverWithBus(
+        "run-wd-bus-fail",
+        failingBus,
+        secondaryHandle.paneId,
+        transport,
+      );
+      assert.deepEqual(failedRosterHandoff.reclaimedSubagents, []);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }

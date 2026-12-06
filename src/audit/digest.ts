@@ -27,6 +27,10 @@ import {
   redactSensitiveText,
   redactStringList,
 } from "../ledger/redaction.ts";
+import type {
+  NotificationPayload,
+  NotificationPort,
+} from "../transport/types.ts";
 
 export type SpecLifecycleStatus =
   | "open_awaiting_human"
@@ -152,26 +156,17 @@ export interface AuditDigest {
   readonly degradation?: DegradedAuditSection;
 }
 
-export interface HerdrNotificationPayload {
-  readonly title: string;
-  readonly body: string;
-  readonly sound: "done" | "request" | "none";
-}
-
-export interface HerdrNotifier {
-  show(payload: HerdrNotificationPayload): void | Promise<void>;
-}
-
 export interface DeliverAuditDigestOptions {
   readonly digest: AuditDigest;
-  readonly notifier: HerdrNotifier;
+  readonly notifier: NotificationPort;
 }
 
 export interface DeliverAuditDigestResult {
   readonly digest: AuditDigest;
   readonly markdown: string;
-  readonly notification: HerdrNotificationPayload;
-  readonly notified: true;
+  readonly notification: NotificationPayload;
+  readonly notified: boolean;
+  readonly notificationError?: string;
 }
 
 export type AuditDigestParseResult<T> =
@@ -1127,7 +1122,7 @@ export function formatAuditDigestMarkdown(digest: AuditDigest): string {
 
 function buildHerdrNotificationPayload(
   digest: AuditDigest,
-): HerdrNotificationPayload {
+): NotificationPayload {
   if (digest.specStatus === "closed_accepted") {
     return {
       title: redactSensitiveText(
@@ -1164,11 +1159,20 @@ export async function deliverAuditDigestAndNotify(
 ): Promise<DeliverAuditDigestResult> {
   const markdown = formatAuditDigestMarkdown(options.digest);
   const notification = buildHerdrNotificationPayload(options.digest);
-  await options.notifier.show(notification);
+  const notifyRes = await options.notifier.notify(notification);
+  if (notifyRes.ok) {
+    return {
+      digest: options.digest,
+      markdown,
+      notification,
+      notified: true,
+    };
+  }
   return {
     digest: options.digest,
     markdown,
     notification,
-    notified: true,
+    notified: false,
+    notificationError: notifyRes.message,
   };
 }
