@@ -3,6 +3,12 @@ import type {
   RoutedCandidatePrSummary,
 } from "../dispatch/native-fallback.ts";
 import {
+  isNonEmptyString,
+  isNonNegativeInteger,
+  isPlainRecord,
+  isPositiveInteger,
+} from "../domain/guards.ts";
+import {
   AUTO_MERGE_REQUIRED_CAPABILITIES,
   type AutoMergeRequiredCapability,
   CAPABILITY_KEYS,
@@ -21,12 +27,6 @@ import {
   redactSensitiveText,
   redactStringList,
 } from "../ledger/redaction.ts";
-import {
-  isNonEmptyString,
-  isNonNegativeInteger,
-  isPlainRecord,
-  isPositiveInteger,
-} from "../state/checkpoint.ts";
 
 export type SpecLifecycleStatus =
   | "open_awaiting_human"

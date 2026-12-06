@@ -1,14 +1,10 @@
-import { isNonEmptyString } from "../ledger/ledger.ts";
+import { isNonEmptyString } from "../domain/guards.ts";
 import {
-  bumpLeaseEpoch,
-  type CheckpointStore,
-  createCheckpointStore,
-  initCheckpoint,
-  loadCheckpoint,
   type ModelTierLevel,
+  openRunControlPlane,
   type RunCheckpoint,
+  type RunControlPlane,
 } from "../state/checkpoint.ts";
-import { resolveRunStatePaths } from "../state/paths.ts";
 import {
   type CliIo,
   type CliResult,
@@ -139,18 +135,18 @@ function parseCheckpointCommand(
 
 function executeCheckpointCommand(
   command: CheckpointCommand,
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
 ): RunCheckpoint {
   if (command.action === "inspect") {
-    return loadCheckpoint(store);
+    return controlPlane.inspect.checkpoint();
   }
   if (command.action === "init") {
-    return initCheckpoint(store, {
+    return controlPlane.lifecycle.init({
       holderId: command.holderId,
       tier: command.tier,
     });
   }
-  return bumpLeaseEpoch(store, {
+  return controlPlane.lifecycle.bumpLeaseEpoch({
     nextHolderId: command.holderId,
     tier: command.tier,
     ...(command.expectedCurrentEpoch !== undefined
@@ -201,12 +197,11 @@ export function handleCheckpoint(flags: ParsedFlags, io: CliIo): CliResult {
     return { exitCode: 1, command: "checkpoint" };
   }
   try {
-    const paths = resolveRunStatePaths({
+    const controlPlane = openRunControlPlane({
       runId: header.runId,
       stateRoot: header.stateRoot,
     });
-    const store = createCheckpointStore({ paths });
-    const checkpoint = executeCheckpointCommand(commandRes.command, store);
+    const checkpoint = executeCheckpointCommand(commandRes.command, controlPlane);
     io.stdout(
       `${formatCheckpointOutput(checkpoint, flags.booleans.has("--json"))}\n`,
     );

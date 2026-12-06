@@ -14,8 +14,11 @@ import {
 } from "../audit/digest.ts";
 import {
   isNonEmptyString,
-  isPositiveSafeInt,
+  isPlainRecord,
+  isPositiveInteger,
   isValidGitSha,
+} from "../domain/guards.ts";
+import {
   loadRunLedger,
   type RecordedSeatVerdict,
   type ReviewRoundRecord,
@@ -28,17 +31,11 @@ import {
   TICKET_TYPE_LABEL,
 } from "../planner/splitter.ts";
 import type { FrozenRunSnapshot } from "../preflight/gate.ts";
-import {
-  createCheckpointStore,
-  isPlainRecord,
-  writeJsonAtomic,
-} from "../state/checkpoint.ts";
+import { openRunControlPlane } from "../state/checkpoint.ts";
 import {
   resolveRunStatePaths,
   type RunStatePaths,
 } from "../state/paths.ts";
-
-const AUDIT_DIGEST_FILENAME = "audit-digest.json";
 
 const RATCHET_TARGETS = [
   "glossary",
@@ -290,16 +287,17 @@ export type RatchetApplicabilitySnapshot = Pick<FrozenRunSnapshot, "frozenAt"> &
 };
 
 export function getAuditDigestPath(paths: RunStatePaths): string {
-  return join(paths.runDir, AUDIT_DIGEST_FILENAME);
+  return paths.auditDigestFile;
 }
 
 export function saveAuditDigest(
   paths: RunStatePaths,
   digest: AuditDigest,
 ): string {
-  const filePath = getAuditDigestPath(paths);
-  writeJsonAtomic(filePath, redactAuditDigest(digest));
-  return filePath;
+  return openRunControlPlane({
+    runId: paths.runId,
+    stateRoot: paths.stateRoot,
+  }).lifecycle.writeAuditDigestOffline(redactAuditDigest(digest));
 }
 
 function readAuditDigestText(
@@ -523,7 +521,12 @@ function loadRedactedLedgerEvidence(
   if (!existsSync(paths.ledgerFile)) {
     return [];
   }
-  const ledger = loadRunLedger(createCheckpointStore({ paths }));
+  const ledger = loadRunLedger(
+    openRunControlPlane({
+      runId: paths.runId,
+      stateRoot: paths.stateRoot,
+    }),
+  );
   return ledger.rounds.map((roundRecord: ReviewRoundRecord) => ({
     ticketId: redactSensitiveText(roundRecord.contract.ticketId),
     round: roundRecord.contract.round,
@@ -792,7 +795,7 @@ function parseCodeTicketProvenance(
 ): { readonly parentPrNumber?: number; readonly landedSha?: string } {
   const result: { parentPrNumber?: number; landedSha?: string } = {};
   const { parentPrNumber, landedSha } = record;
-  if (isPositiveSafeInt(parentPrNumber)) {
+  if (isPositiveInteger(parentPrNumber)) {
     result.parentPrNumber = parentPrNumber;
   }
   if (isValidGitSha(landedSha)) {

@@ -42,18 +42,11 @@ import {
 import type { FrozenRunSnapshot } from "../src/preflight/gate.ts";
 import { createRunBudgetState } from "../src/state/budget.ts";
 import {
-  bumpLeaseEpoch,
-  createCheckpointStore,
-  initCheckpoint,
-  loadCheckpoint,
+  openRunControlPlane,
+  type RunControlPlane,
   StaleLeaseEpochError,
-  withLeaseWrite,
 } from "../src/state/checkpoint.ts";
-import { executeIdempotentWrite, loadIntentJournal } from "../src/state/intents.ts";
-import {
-  ensureRunStateDirs,
-  resolveRunStatePaths,
-} from "../src/state/paths.ts";
+import { ensureRunStateDirs } from "../src/state/paths.ts";
 import {
   createFakeGh,
   createFakeHerdr,
@@ -755,22 +748,22 @@ describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
 });
 
 
-function createTestRunStore(runId: string): {
+function createTestControlPlane(runId: string): {
   readonly stateRoot: string;
-  readonly store: ReturnType<typeof createCheckpointStore>;
+  readonly controlPlane: RunControlPlane;
   readonly cleanup: () => void;
 } {
   const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-t7-state-"));
-  const paths = resolveRunStatePaths({ runId, stateRoot });
-  ensureRunStateDirs(paths);
-  const store = createCheckpointStore({
-    paths,
+  const controlPlane = openRunControlPlane({
+    runId,
+    stateRoot,
     now: () => "2026-12-04T14:00:00.000Z",
   });
-  initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+  ensureRunStateDirs(controlPlane.inspect.paths);
+  controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
   return {
     stateRoot,
-    store,
+    controlPlane,
     cleanup() {
       rmSync(stateRoot, { recursive: true, force: true });
     },
@@ -779,7 +772,7 @@ function createTestRunStore(runId: string): {
 
 describe("Single-shot persisted 5-Playbook router, optional modes & investigation closure", () => {
   it("routes each of the 5 Playbooks, persists outside worktrees, loads mandatory checklists, and locks against mid-ticket oscillation or drift", () => {
-    const env = createTestRunStore("run-playbook-1");
+    const env = createTestControlPlane("run-playbook-1");
     try {
       const cases = [
         {
@@ -832,7 +825,7 @@ describe("Single-shot persisted 5-Playbook router, optional modes & investigatio
 
       for (const tc of cases) {
         const res = routeTicketPlaybook({
-          store: env.store,
+          controlPlane: env.controlPlane,
           expectedEpoch: 1,
           ticket: {
             ticketId: tc.ticketId,
@@ -857,7 +850,7 @@ describe("Single-shot persisted 5-Playbook router, optional modes & investigatio
 
       // Re-routing mid-ticket with mutated labels/body returns the locked decision (zero oscillation)
       const reread = routeTicketPlaybook({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticket: {
           ticketId: "T-feat",
@@ -875,7 +868,7 @@ describe("Single-shot persisted 5-Playbook router, optional modes & investigatio
 
       // Explicitly attempting to switch Playbook mid-ticket rejects drift and leaves persisted route untouched
       const drift = routeTicketPlaybook({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticket: {
           ticketId: "T-feat",
@@ -891,7 +884,7 @@ describe("Single-shot persisted 5-Playbook router, optional modes & investigatio
       }
 
       // Persisted routes file survives outside worktree and matches locked decisions
-      const persisted = loadPersistedPlaybookRoutes(env.store);
+      const persisted = loadPersistedPlaybookRoutes(env.controlPlane);
       assert.equal(persisted.routes["T-feat"]?.playbook, "feature");
       assert.equal(persisted.routes["T-inv"]?.nonCodeInvestigation, true);
 
@@ -1334,17 +1327,15 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       const baseSha = requireDefined(repo.headSha(), "repo HEAD sha");
       const config = makeTestConfig();
       const snapshot = makeFrozenSnapshot(config, baseSha);
-      const paths = resolveRunStatePaths({
+      const controlPlane = openRunControlPlane({
         runId,
         stateRoot,
         worktreePaths: [repo.workDir, worktreesDir],
-      });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-04T14:10:00.000Z",
       });
-      initCheckpoint(store, {
+      const paths = controlPlane.inspect.paths;
+      ensureRunStateDirs(paths);
+      controlPlane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         budget: createRunBudgetState({
@@ -1649,7 +1640,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       const result = await runSingleTicketLoop({
         snapshot,
         config,
-        store,
+        controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "w1:p1",
         baseEnv: makeBaseEnv(),
@@ -1701,7 +1692,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       assert.notEqual(round1Sha, round2Sha);
 
       // Authoritative Run Ledger contains both rounds with exact SHAs
-      const ledger = loadRunLedger(store);
+      const ledger = loadRunLedger(controlPlane);
       assert.equal(ledger.rounds.length, 2);
       assert.equal(requireDefined(ledger.rounds[0], "round 1").status, "failed");
       assert.equal(requireDefined(ledger.rounds[1], "round 2").status, "passed");
@@ -1737,10 +1728,10 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       assert.equal(round2AnthropicPrompt.body.includes("rev-openai"), false);
 
       // Playbook persisted outside worktrees, PR url recorded in intent journal, & subjects match attempts
-      assert.equal(loadPersistedPlaybookRoutes(store).routes[ticketId]?.playbook, "feature");
+      assert.equal(loadPersistedPlaybookRoutes(controlPlane).routes[ticketId]?.playbook, "feature");
       assert.deepEqual(result.ubModeDiscipline.repoExplicitStandards, ["AGENTS.md"]);
       assert.ok(result.actionLog.length >= 6);
-      const createPrIntent = loadIntentJournal(store).intents.find(
+      const createPrIntent = controlPlane.inspect.intents().intents.find(
         (entry) => entry.kind === "create_pr",
       );
       assert.ok(createPrIntent && createPrIntent.status === "committed");
@@ -1777,13 +1768,14 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       const baseSha = "0".repeat(40);
       const config = makeTestConfig();
       const snapshot = makeFrozenSnapshot(config, baseSha);
-      const paths = resolveRunStatePaths({ runId, stateRoot });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId,
+        stateRoot,
         now: () => "2026-12-04T14:20:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+      const paths = controlPlane.inspect.paths;
+      ensureRunStateDirs(paths);
+      controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
       const gh = createFakeGh();
       const { remote, closedIssues, createdPrNumbers, mergeCommands } =
@@ -1863,7 +1855,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       const result = await runSingleTicketLoop({
         snapshot,
         config,
-        store,
+        controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "w1:p1",
         baseEnv: makeBaseEnv(),
@@ -1908,10 +1900,13 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       // 1. Pre-side-effect Red Line violation triggers Ticket Circuit Breaker BEFORE PR creation
       {
         const runId = "run-redline-block";
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({ paths, now: () => "2026-12-04T14:30:00.000Z" });
-        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
+          now: () => "2026-12-04T14:30:00.000Z",
+        });
+        ensureRunStateDirs(controlPlane.inspect.paths);
+        controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const gh = createFakeGh();
         const { remote, createdPrNumbers } = makeRemoteAdapter(gh, baseSha);
 
@@ -1961,7 +1956,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -2018,10 +2013,13 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       // 2. Attack the Premise + max fix rounds (3) exceeded -> Ticket Circuit Breaker, ZERO merges
       {
         const runId = "run-max-fix";
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({ paths, now: () => "2026-12-04T14:35:00.000Z" });
-        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
+          now: () => "2026-12-04T14:35:00.000Z",
+        });
+        ensureRunStateDirs(controlPlane.inspect.paths);
+        controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const gh = createFakeGh();
         const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
 
@@ -2141,7 +2139,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -2197,10 +2195,13 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       // 3. candidate_pr_only mode stops cleanly after Round-1 PASS without merging
       {
         const runId = "run-candidate-only";
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({ paths, now: () => "2026-12-04T14:40:00.000Z" });
-        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
+          now: () => "2026-12-04T14:40:00.000Z",
+        });
+        ensureRunStateDirs(controlPlane.inspect.paths);
+        controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const gh = createFakeGh();
         const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
         const candidateSha = "e".repeat(40);
@@ -2290,7 +2291,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             authorizedWrites: ["push_branch", "create_pr", "comment_pr"],
           }),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -2470,10 +2471,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       assert.deepEqual(noBudget.missingRequirements, ["budget_cap"]);
     }
 
-    const env = createTestRunStore("run-router-edge");
+    const env = createTestControlPlane("run-router-edge");
     try {
       const blankId = routeTicketPlaybook({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticket: { ticketId: " ", title: "Title", body: "" },
       });
@@ -2490,7 +2491,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           }),
         );
       const badExplicit = routeTicketPlaybook({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticket: badExplicitTicket,
       });
@@ -2498,7 +2499,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       if (!badExplicit.ok) assert.equal(badExplicit.code, "invalid_input");
 
       const explicitOk = routeTicketPlaybook({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticket: {
           ticketId: "t-explicit",
@@ -2514,7 +2515,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       }
 
       const defaultFeature = routeTicketPlaybook({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticket: {
           ticketId: "t-default",
@@ -2530,7 +2531,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       }
 
       const validDecision = requireDefined(
-        loadPersistedPlaybookRoutes(env.store).routes["t-default"],
+        loadPersistedPlaybookRoutes(env.controlPlane).routes["t-default"],
         "persisted route for t-default",
       );
       const validEnabledOptionalMode = {
@@ -2553,7 +2554,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         reason: "Missing budget_cap",
       };
 
-      const routesFile = join(env.store.paths.runDir, "playbook-routes.json");
+      const routesFile = join(env.controlPlane.inspect.paths.runDir, "playbook-routes.json");
       writeFileSync(
         routesFile,
         JSON.stringify({
@@ -2581,12 +2582,12 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         "utf8",
       );
       assert.equal(
-        loadPersistedPlaybookRoutes(env.store).routes["t-enabled"]?.optionalMode.enabled,
+        loadPersistedPlaybookRoutes(env.controlPlane).routes["t-enabled"]?.optionalMode.enabled,
         true,
       );
 
       writeFileSync(routesFile, "{not-valid-json", "utf8");
-      assert.throws(() => loadPersistedPlaybookRoutes(env.store), /malformed JSON/);
+      assert.throws(() => loadPersistedPlaybookRoutes(env.controlPlane), /malformed JSON/);
 
       const wrapRoute = (entry: unknown) => ({
         schemaVersion: 1,
@@ -2630,7 +2631,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         wrapRoute({ ...validDecision, optionalMode: { ...validEnabledOptionalMode, budgetCap: { ...validEnabledOptionalMode.budgetCap, maxIterations: 0 } } }),
       ]) {
         writeFileSync(routesFile, JSON.stringify(badDoc), "utf8");
-        assert.throws(() => loadPersistedPlaybookRoutes(env.store), /schemaVersion 1/);
+        assert.throws(() => loadPersistedPlaybookRoutes(env.controlPlane), /schemaVersion 1/);
       }
     } finally {
       env.cleanup();
@@ -2726,13 +2727,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           readonly sleepLog?: number[];
         },
       ) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-04T15:00:00.000Z",
         });
-        initCheckpoint(store, {
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({
           holderId: "coord",
           tier: "primary",
           ...(overrides.budgetMaxSpawns !== undefined
@@ -2751,7 +2753,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         });
         if (overrides.conflictLedgerRound1) {
           openReviewRound({
-            store,
+            controlPlane,
             expectedEpoch: 1,
             runId,
             ticketId: overrides.ticket?.ticketId ?? "t-edge",
@@ -2766,7 +2768,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         }
         if (overrides.preLockedPlaybook !== undefined) {
           routeTicketPlaybook({
-            store,
+            controlPlane,
             expectedEpoch: 1,
             ticket: {
               ticketId: overrides.ticket?.ticketId ?? "t-edge",
@@ -2940,7 +2942,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         return runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha, overrides.snapshot),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -3411,13 +3413,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           readonly unackSeat?: string;
         },
       ) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-04T15:40:00.000Z",
         });
-        initCheckpoint(store, {
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({
           holderId: "coord",
           tier: "primary",
           budget: createRunBudgetState({
@@ -3524,7 +3527,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -3566,7 +3569,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           nowMs: () => 2_000,
         });
 
-        return { result, store, implementerCalls };
+        return { result, controlPlane, implementerCalls };
       }
 
       // 1. Reviewer delivery_unacked -> circuit_breaker(delivery_unacked), techRetries >= 1, codeFixRounds === 0, zero fix-round Implementer spawns
@@ -3581,7 +3584,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         assert.equal(unackedReviewer.result.roundsExecuted, 0);
       }
       assert.equal(unackedReviewer.implementerCalls, 1);
-      const unackedBudget = loadCheckpoint(unackedReviewer.store).budget?.tickets["t-tf"];
+      const unackedBudget = unackedReviewer.controlPlane.inspect.checkpoint().budget?.tickets["t-tf"];
       assert.equal(unackedBudget?.codeFixRounds, 0);
       assert.equal(unackedBudget?.techRetries, 1);
 
@@ -3597,7 +3600,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         assert.equal(verifierBudget.result.fixRoundsUsed, 0);
       }
       assert.equal(verifierBudget.implementerCalls, 1);
-      const budgetTicket = loadCheckpoint(verifierBudget.store).budget?.tickets["t-tf"];
+      const budgetTicket = verifierBudget.controlPlane.inspect.checkpoint().budget?.tickets["t-tf"];
       assert.equal(budgetTicket?.codeFixRounds, 0);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
@@ -3623,13 +3626,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           readonly failReviewerRound1?: boolean;
         },
       ) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-04T15:45:00.000Z",
         });
-        initCheckpoint(store, {
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({
           holderId: "coord",
           tier: "primary",
           budget: createRunBudgetState({
@@ -3778,7 +3782,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -3827,7 +3831,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             : {}),
         });
 
-        return { result, store, spawned };
+        return { result, controlPlane, spawned };
       }
 
       // 1. activeTiers routes Implementer directly to secondary tier (claude-sonnet-4-6)
@@ -3850,7 +3854,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       );
       assert.equal(revOpenAiSpec?.cli, "grok");
       assert.equal(revOpenAiSpec?.model, "grok-4");
-      const ledgerSeat = loadRunLedger(seatResolved.store).rounds[0]?.contract.requiredSeats.find(
+      const ledgerSeat = loadRunLedger(seatResolved.controlPlane).rounds[0]?.contract.requiredSeats.find(
         (s) => s.seatId === "rev-openai",
       );
       assert.equal(ledgerSeat?.cli, "grok");
@@ -3896,7 +3900,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         implSpawns.map((s) => `${s.taskTag.attempt}:${s.cli}`),
         ["1:codex", "1:claude", "2:claude"],
       );
-      const switchedTicketBudget = loadCheckpoint(fallbackMerged.store).budget?.tickets["t-tier"];
+      const switchedTicketBudget = fallbackMerged.controlPlane.inspect.checkpoint().budget?.tickets["t-tier"];
       assert.equal(switchedTicketBudget?.activeTiers.Implementer, "secondary");
       assert.equal(switchedTicketBudget?.techRetries, 1);
       assert.equal(switchedTicketBudget?.codeFixRounds, 1);
@@ -3963,13 +3967,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         researcherReply: string,
         implementerReply?: string,
       ) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-04T15:50:00.000Z",
         });
-        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const gh = createFakeGh();
         const { remote } = makeRemoteAdapter(gh, baseSha);
         const evidenceFile = join(paths.evidenceDir, "parse-ver.log");
@@ -4043,7 +4048,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         return runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -4222,13 +4227,13 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       }
 
       // Preserved matchedCustomRules triggers Red Line when rule is configured in effectiveRedLine
-      const customRulePaths = resolveRunStatePaths({ runId: "run-p-custom-rl", stateRoot });
-      ensureRunStateDirs(customRulePaths);
-      const customRuleStore = createCheckpointStore({
-        paths: customRulePaths,
+      const customRulePlane = openRunControlPlane({
+        runId: "run-p-custom-rl",
+        stateRoot,
         now: () => "2026-12-04T15:51:00.000Z",
       });
-      initCheckpoint(customRuleStore, { holderId: "coord", tier: "primary" });
+      ensureRunStateDirs(customRulePlane.inspect.paths);
+      customRulePlane.lifecycle.init({ holderId: "coord", tier: "primary" });
       const customRuleGh = createFakeGh();
       const { remote: customRuleRemote } = makeRemoteAdapter(customRuleGh, baseSha);
       const customRuleRes = await runSingleTicketLoop({
@@ -4239,7 +4244,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           },
         }),
         config,
-        store: customRuleStore,
+        controlPlane: customRulePlane,
         expectedEpoch: 1,
         creatorPaneId: "w1:p1",
         baseEnv: makeBaseEnv(),
@@ -4311,13 +4316,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       }
 
       // Preserved imbalanceActors: [] on a triggered Attack the Premise is forwarded to recordPremiseAttack and rejected as invalid_premise_attack
-      const emptyActorsPaths = resolveRunStatePaths({ runId: "run-p-empty-actors", stateRoot });
-      ensureRunStateDirs(emptyActorsPaths);
-      const emptyActorsStore = createCheckpointStore({
-        paths: emptyActorsPaths,
+      const emptyActorsPlane = openRunControlPlane({
+        runId: "run-p-empty-actors",
+        stateRoot,
         now: () => "2026-12-04T15:52:00.000Z",
       });
-      initCheckpoint(emptyActorsStore, { holderId: "coord", tier: "primary" });
+      const emptyActorsPaths = emptyActorsPlane.inspect.paths;
+      ensureRunStateDirs(emptyActorsPaths);
+      emptyActorsPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
       const emptyActorsGh = createFakeGh();
       const { remote: emptyActorsRemote } = makeRemoteAdapter(emptyActorsGh, baseSha);
       const emptyActorsEvidence = join(emptyActorsPaths.evidenceDir, "ea.log");
@@ -4325,7 +4331,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       const emptyActorsRes = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, baseSha),
         config,
-        store: emptyActorsStore,
+        controlPlane: emptyActorsPlane,
         expectedEpoch: 1,
         creatorPaneId: "w1:p1",
         baseEnv: makeBaseEnv(),
@@ -4507,13 +4513,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         },
       };
 
-      const paths = resolveRunStatePaths({ runId: "run-inherit-parent", stateRoot });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId: "run-inherit-parent",
+        stateRoot,
         now: () => "2026-12-04T16:30:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+      const paths = controlPlane.inspect.paths;
+      ensureRunStateDirs(paths);
+      controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
 
       const gh = createFakeGh();
       const { remote } = makeRemoteAdapter(gh, baseSha);
@@ -4528,7 +4535,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           executionMode: "candidate_pr_only",
         }),
         config,
-        store,
+        controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "w1:p1",
         baseEnv: makeBaseEnv(),
@@ -4746,7 +4753,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       ]);
 
       // Run Ledger requiredSeats recorded resolved cli & model (never literal "inherit-parent")
-      const ledger = loadRunLedger(store);
+      const ledger = loadRunLedger(controlPlane);
       assert.deepEqual(
         requireDefined(ledger.rounds[0], "round 0").contract.requiredSeats.map((s) => ({
           seatId: s.seatId,
@@ -4775,13 +4782,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         matrixOverrides?: Parameters<typeof buildCapabilityMatrix>[0]["overrides"],
         failResearch?: boolean,
       ) => {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-04T17:00:00.000Z",
         });
-        initCheckpoint(store, {
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({
           holderId: "coord",
           tier: "primary",
           budget: createRunBudgetState({
@@ -4894,7 +4902,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             removeWorktree: () => ({ ok: true }),
           },
         };
-        return { store, remote, matrix, runner, requests, workspace };
+        return { controlPlane, remote, matrix, runner, requests, workspace };
       };
 
       // 1. Degraded native host with full_auto requested MUST lock to candidate_pr_only and never merge
@@ -4910,7 +4918,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       const degradedRes = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
         config,
-        store: degraded.store,
+        controlPlane: degraded.controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "native-host",
         baseEnv: makeBaseEnv(),
@@ -4952,7 +4960,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       const failRes = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
         config,
-        store: failing.store,
+        controlPlane: failing.controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "native-host",
         baseEnv: makeBaseEnv(),
@@ -4976,7 +4984,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         assert.equal(failRes.reason, "host subagent crashed");
       }
       assert.equal(
-        loadCheckpoint(failing.store).budget?.tickets["t-native"]?.techRetries,
+        failing.controlPlane.inspect.checkpoint().budget?.tickets["t-native"]?.techRetries,
         1,
       );
 
@@ -4989,7 +4997,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       const eligibleRes = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
         config,
-        store: eligible.store,
+        controlPlane: eligible.controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "native-host",
         baseEnv: makeBaseEnv(),
@@ -5024,45 +5032,39 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       const config = makeTestConfig();
 
       function setupNoBudgetRun(runId: string) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-05T06:00:00.000Z",
         });
-        initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "ver.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
-        return { paths, store, evidenceFile };
+        return { paths, controlPlane, evidenceFile };
       }
 
-      function pauseRun(store: ReturnType<typeof createCheckpointStore>, message: string) {
-        withLeaseWrite(
-          store,
-          1,
-          (current) => ({
-            ...current,
-            status: "paused",
-            pauseReason: {
-              code: "human_pause",
-              message,
-              pausedAt: "2026-12-05T06:01:00.000Z",
-            },
-          }),
-          "human-controller",
-        );
+      function pauseRun(controlPlane: RunControlPlane, message: string) {
+        controlPlane.lifecycle.humanPause.begin({
+          expectedEpoch: 1,
+          holderId: "human-controller",
+          message,
+          baseline: {
+            specId: "s",
+            specSnapshotHash: "h",
+            baseBranch: "main",
+            baseSha: "0".repeat(40),
+            tickets: [],
+          },
+        });
       }
 
       function markRunStatus(
-        store: ReturnType<typeof createCheckpointStore>,
+        controlPlane: RunControlPlane,
         status: "completed" | "failed",
       ) {
-        withLeaseWrite(
-          store,
-          1,
-          (current) => ({ ...current, status }),
-          "coord-primary",
-        );
+        controlPlane.lease(1, "coord-primary").finish({ status });
       }
 
       function makeSimpleWorkspace(runId: string): SingleTicketWorkspaceAdapter {
@@ -5095,7 +5097,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       // 1a. Paused without budget before Implementer dispatch halts cleanly without spawning Implementer
       {
         const runId = "run-fence-pause-nobudget";
-        const { store } = setupNoBudgetRun(runId);
+        const { controlPlane } = setupNoBudgetRun(runId);
         const gh = createFakeGh();
         const { remote } = makeRemoteAdapter(gh, baseSha);
         const spawnedRoles: string[] = [];
@@ -5114,7 +5116,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
           waitForCompletion: (handle) => {
             if (handle.fullName.includes(":researcher:")) {
-              pauseRun(store, "Human requested pause after research");
+              pauseRun(controlPlane, "Human requested pause after research");
               return {
                 completed: true,
                 timedOut: false,
@@ -5132,7 +5134,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -5164,8 +5166,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       // 1b. Completed / failed checkpoint without budget halts cleanly as stopped before any dispatch
       for (const terminalStatus of ["completed", "failed"] as const) {
         const runId = `run-fence-${terminalStatus}`;
-        const { store } = setupNoBudgetRun(runId);
-        markRunStatus(store, terminalStatus);
+        const { controlPlane } = setupNoBudgetRun(runId);
+        markRunStatus(controlPlane, terminalStatus);
         const gh = createFakeGh();
         const { remote } = makeRemoteAdapter(gh, baseSha);
         let spawns = 0;
@@ -5188,7 +5190,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -5218,7 +5220,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       // 1c. Stale Lease Epoch without budget throws StaleLeaseEpochError before Implementer dispatch
       {
         const runId = "run-fence-epoch-nobudget";
-        const { store } = setupNoBudgetRun(runId);
+        const { controlPlane } = setupNoBudgetRun(runId);
         const gh = createFakeGh();
         const { remote } = makeRemoteAdapter(gh, baseSha);
         const spawnedRoles: string[] = [];
@@ -5237,7 +5239,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           waitForAck: (_h, tag) => ({ acked: true, source: "patmat_card", tagText: tag }),
           waitForCompletion: (handle) => {
             if (handle.fullName.includes(":researcher:")) {
-              bumpLeaseEpoch(store, {
+              controlPlane.lifecycle.bumpLeaseEpoch({
                 nextHolderId: "coord-secondary",
                 tier: "secondary",
                 expectedCurrentEpoch: 1,
@@ -5261,7 +5263,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             runSingleTicketLoop({
               snapshot: makeFrozenSnapshot(config, baseSha),
               config,
-              store,
+              controlPlane,
               expectedEpoch: 1,
               creatorPaneId: "w1:p1",
               baseEnv: makeBaseEnv(),
@@ -5286,7 +5288,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       // 2a. Fenced closeTicketIssue: paused or stale epoch after investigation Verifier approves MUST NOT close issue
       for (const mode of ["pause", "stale_epoch"] as const) {
         const runId = `run-fence-close-${mode}`;
-        const { store } = setupNoBudgetRun(runId);
+        const { controlPlane } = setupNoBudgetRun(runId);
         const gh = createFakeGh();
         const { remote, closedIssues } = makeRemoteAdapter(gh, baseSha);
 
@@ -5322,9 +5324,9 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
               };
             }
             if (mode === "pause") {
-              pauseRun(store, "Paused before closing investigation issue");
+              pauseRun(controlPlane, "Paused before closing investigation issue");
             } else {
-              bumpLeaseEpoch(store, {
+              controlPlane.lifecycle.bumpLeaseEpoch({
                 nextHolderId: "coord-secondary",
                 tier: "secondary",
                 expectedCurrentEpoch: 1,
@@ -5343,7 +5345,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           runSingleTicketLoop({
             snapshot: makeFrozenSnapshot(config, baseSha),
             config,
-            store,
+            controlPlane,
             expectedEpoch: 1,
             creatorPaneId: "w1:p1",
             baseEnv: makeBaseEnv(),
@@ -5376,7 +5378,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       // 2b. Fenced updatePullRequestHead: paused or stale epoch right before PR head update MUST NOT push update
       for (const mode of ["pause", "stale_epoch"] as const) {
         const runId = `run-fence-update-pr-${mode}`;
-        const { store, evidenceFile } = setupNoBudgetRun(runId);
+        const { controlPlane, evidenceFile } = setupNoBudgetRun(runId);
         const gh = createFakeGh();
         const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
         let updateHeadCalls = 0;
@@ -5413,9 +5415,9 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
               const isFix = handle.fullName.endsWith(":a2");
               if (isFix) {
                 if (mode === "pause") {
-                  pauseRun(store, "Paused right before updatePullRequestHead");
+                  pauseRun(controlPlane, "Paused right before updatePullRequestHead");
                 } else {
-                  bumpLeaseEpoch(store, {
+                  controlPlane.lifecycle.bumpLeaseEpoch({
                     nextHolderId: "coord-secondary",
                     tier: "secondary",
                     expectedCurrentEpoch: 1,
@@ -5497,7 +5499,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           runSingleTicketLoop({
             snapshot: makeFrozenSnapshot(config, baseSha),
             config,
-            store,
+            controlPlane,
             expectedEpoch: 1,
             creatorPaneId: "w1:p1",
             baseEnv: makeBaseEnv(),
@@ -5529,7 +5531,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       // 2c. Fenced commentPullRequest & submitGateMerge: pausing right before PR comment or Merge Gate halts cleanly with zero remote writes
       for (const stage of ["before_create_pr", "before_comment_pr", "before_merge"] as const) {
         const runId = `run-fence-${stage}`;
-        const { store, evidenceFile } = setupNoBudgetRun(runId);
+        const { controlPlane, evidenceFile } = setupNoBudgetRun(runId);
         const gh = createFakeGh();
         const { remote: baseRemote, createdPrNumbers, mergeCommands } = makeRemoteAdapter(
           gh,
@@ -5541,7 +5543,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           commentPullRequest(prNumber, body) {
             commentCalls += 1;
             if (stage === "before_merge") {
-              pauseRun(store, "Paused right before Merge Gate");
+              pauseRun(controlPlane, "Paused right before Merge Gate");
             }
             return baseRemote.commentPullRequest(prNumber, body);
           },
@@ -5570,7 +5572,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             }
             if (handle.fullName.includes(":implementer:")) {
               if (stage === "before_create_pr") {
-                pauseRun(store, "Paused right before createPullRequest");
+                pauseRun(controlPlane, "Paused right before createPullRequest");
               }
               return {
                 completed: true,
@@ -5589,7 +5591,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             const seatId = parseHandleSeat(handle.fullName);
             if (seatId.startsWith("ver-")) {
               if (stage === "before_comment_pr") {
-                pauseRun(store, "Paused right before commentPullRequest");
+                pauseRun(controlPlane, "Paused right before commentPullRequest");
               }
               return {
                 completed: true,
@@ -5637,7 +5639,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const res = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -5678,13 +5680,14 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       const config = makeTestConfig();
 
       const runId = "run-dynamic-base";
-      const paths = resolveRunStatePaths({ runId, stateRoot });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId,
+        stateRoot,
         now: () => "2026-12-05T06:10:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+      const paths = controlPlane.inspect.paths;
+      ensureRunStateDirs(paths);
+      controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
       const evidenceFile = join(paths.evidenceDir, "dyn-ver.log");
       writeFileSync(evidenceFile, "PASS\n", "utf8");
 
@@ -5788,7 +5791,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         targetBaseBranch: "integration/spec-42",
         targetBaseSha: liveBaseSha,
         config,
-        store,
+        controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "w1:p1",
         baseEnv: makeBaseEnv(),
@@ -5851,13 +5854,14 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       const sharedLock = createSerializedVerificationLock({ enabled: true });
 
       async function runWithLock(runId: string, ticketId: string, delayMs: number) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-05T06:20:00.000Z",
         });
-        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "ver.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
         const gh = createFakeGh();
@@ -5948,7 +5952,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         return runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha, { serializeVerification: true }),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -6028,13 +6032,14 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           readonly enableFallback: boolean;
         },
       ) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-05T06:25:00.000Z",
         });
-        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "ver-h.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
         const gh = createFakeGh();
@@ -6176,7 +6181,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -6387,13 +6392,14 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         runId: string,
         transportContext: Parameters<typeof runSingleTicketLoop>[0]["transportContext"],
       ) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-05T06:30:00.000Z",
         });
-        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "tc-ver.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
         const gh = createFakeGh();
@@ -6475,7 +6481,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha, { executionMode: "full_auto" }),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "native-host",
           baseEnv: makeBaseEnv(),
@@ -6588,13 +6594,14 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           readonly resolveChangeset?: Parameters<typeof runSingleTicketLoop>[0]["resolveChangeset"];
         },
       ) {
-        const paths = resolveRunStatePaths({ runId, stateRoot });
-        ensureRunStateDirs(paths);
-        const store = createCheckpointStore({
-          paths,
+        const controlPlane = openRunControlPlane({
+          runId,
+          stateRoot,
           now: () => "2026-12-05T06:35:00.000Z",
         });
-        initCheckpoint(store, { holderId: "coord", tier: "primary" });
+        const paths = controlPlane.inspect.paths;
+        ensureRunStateDirs(paths);
+        controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "cs-ver.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
         const gh = createFakeGh();
@@ -6707,7 +6714,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const result = await runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha),
           config,
-          store,
+          controlPlane,
           expectedEpoch: 1,
           creatorPaneId: "w1:p1",
           baseEnv: makeBaseEnv(),
@@ -6878,13 +6885,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         },
       };
       const runId = "run-empty-verifier";
-      const paths = resolveRunStatePaths({ runId, stateRoot });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId,
+        stateRoot,
         now: () => "2026-12-05T06:40:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+      ensureRunStateDirs(controlPlane.inspect.paths);
+      controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
       const gh = createFakeGh();
       const { remote, closedIssues } = makeRemoteAdapter(gh, baseSha);
 
@@ -6921,7 +6928,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       const res = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(emptyVerifierConfig, baseSha),
         config: emptyVerifierConfig,
-        store,
+        controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "w1:p1",
         baseEnv: makeBaseEnv(),
@@ -6985,22 +6992,21 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       const landedSha = "f".repeat(40);
       const config = makeTestConfig();
       const runId = "run-reconcile-head-sha";
-      const paths = resolveRunStatePaths({ runId, stateRoot });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId,
+        stateRoot,
         now: () => "2026-12-05T13:00:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord", tier: "primary" });
+      const paths = controlPlane.inspect.paths;
+      ensureRunStateDirs(paths);
+      controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
       const evidenceFile = join(paths.evidenceDir, "ver-sha.log");
       writeFileSync(evidenceFile, "OK\n", "utf8");
 
       // Seed an unrelated stale pending merge_pr intent on PR #1 for an older head SHA
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          controlPlane.lease(1, "coord").executeExternalWrite({
             precondition: {
               kind: "merge_pr",
               ticketId: "t-sha",
@@ -7126,7 +7132,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       const res = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, baseSha),
         config,
-        store,
+        controlPlane,
         expectedEpoch: 1,
         creatorPaneId: "w1:p1",
         baseEnv: makeBaseEnv(),
@@ -7173,7 +7179,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       }
       assert.equal(statusPolls, 1);
 
-      const mergeIntents = loadIntentJournal(store).intents.filter(
+      const mergeIntents = controlPlane.inspect.intents().intents.filter(
         (entry) => entry.precondition.kind === "merge_pr",
       );
       const staleIntent = mergeIntents.find(

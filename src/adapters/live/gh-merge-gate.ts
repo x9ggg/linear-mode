@@ -1,3 +1,8 @@
+import {
+  isNonEmptyString,
+  isPlainRecord,
+  isValidGitSha,
+} from "../../domain/guards.ts";
 import type {
   CiCheckConclusion,
   CiCheckRun,
@@ -8,9 +13,7 @@ import type {
   RemoteMergeExecutionResult,
   RemotePrMergeStatus,
 } from "../../gate/merge-gate.ts";
-import { isNonEmptyString, isValidGitSha } from "../../ledger/ledger.ts";
 import type { PreflightBranchProtectionProbe } from "../../preflight/probe.ts";
-import { isPlainRecord } from "../../state/checkpoint.ts";
 import {
   createGhBranchProtectionProbe,
   isValidRepoSlug,

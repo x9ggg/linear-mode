@@ -1,10 +1,13 @@
-import { isNonEmptyString } from "../../ledger/ledger.ts";
+import {
+  isNonEmptyString,
+  isNonNegativeInteger,
+  isPlainRecord,
+} from "../../domain/guards.ts";
 import type {
   BranchProtectionPolicy,
   PreflightBranchProtectionProbe,
   PreflightFinding,
 } from "../../preflight/probe.ts";
-import { isNonNegativeInteger, isPlainRecord } from "../../state/checkpoint.ts";
 import { parseJsonSafe } from "./json-helpers.ts";
 import {
   buildCommandOptions,

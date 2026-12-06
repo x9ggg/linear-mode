@@ -17,9 +17,7 @@ import {
   type ValidatedSplitManifest,
   validateSplitPlan,
 } from "../src/planner/splitter.ts";
-import { createCheckpointStore, initCheckpoint } from "../src/state/checkpoint.ts";
-import { loadIntentJournal } from "../src/state/intents.ts";
-import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
+import { openRunControlPlane } from "../src/state/checkpoint.ts";
 
 function makeInherentHumanPlan(
   overrides: Partial<SplitPlanInput> = {},
@@ -178,17 +176,16 @@ describe("Splitter fail-loud invariants (materializeSplitPlan corrupt manifest g
     return validated.manifest;
   }
 
-  function createTempCheckpointStore(runId: string) {
+  function createTempControlPlane(runId: string) {
     const stateRoot = mkdtempSync(join(tmpdir(), "linear-splitter-inv-"));
-    const paths = resolveRunStatePaths({ runId, stateRoot });
-    ensureRunStateDirs(paths);
-    const store = createCheckpointStore({
-      paths,
+    const controlPlane = openRunControlPlane({
+      runId,
+      stateRoot,
       now: () => "2026-12-05T12:00:00.000Z",
     });
-    initCheckpoint(store, { holderId: "coord-1", tier: "primary" });
+    controlPlane.lifecycle.init({ holderId: "coord-1", tier: "primary" });
     return {
-      store,
+      controlPlane,
       cleanup: () => rmSync(stateRoot, { recursive: true, force: true }),
     };
   }
@@ -199,14 +196,14 @@ describe("Splitter fail-loud invariants (materializeSplitPlan corrupt manifest g
       ...baseManifest,
       topologicalOrder: ["T-1", "T-MISSING", "T-2"],
     };
-    const { store, cleanup } = createTempCheckpointStore("run-missing-key");
+    const { controlPlane, cleanup } = createTempControlPlane("run-missing-key");
     const createdKeys: string[] = [];
     try {
       await assert.rejects(
         () =>
           materializeSplitPlan({
             manifest: corruptManifest,
-            store,
+            controlPlane,
             expectedEpoch: 1,
             remote: {
               createIssue(input) {
@@ -262,7 +259,7 @@ describe("Splitter fail-loud invariants (materializeSplitPlan corrupt manifest g
       ["unknown blocker", unknownBlockerManifest, "T-UNKNOWN"],
       ["prototype key blocker", protoBlockerManifest, "toString"],
     ] as const) {
-      const { store, cleanup } = createTempCheckpointStore(
+      const { controlPlane, cleanup } = createTempControlPlane(
         `run-unmat-${label.replaceAll(" ", "-")}`,
       );
       const createdKeys: string[] = [];
@@ -271,7 +268,7 @@ describe("Splitter fail-loud invariants (materializeSplitPlan corrupt manifest g
           () =>
             materializeSplitPlan({
               manifest: corruptManifest,
-              store,
+              controlPlane,
               expectedEpoch: 1,
               remote: {
                 createIssue(input) {
@@ -349,14 +346,14 @@ describe("Splitter fail-loud invariants (materializeSplitPlan corrupt manifest g
     expectedErrorPredicate: (error: Error) => boolean,
     label: string,
   ): Promise<void> {
-    const { store, cleanup } = createTempCheckpointStore(runId);
+    const { controlPlane, cleanup } = createTempControlPlane(runId);
     let createIssueCalls = 0;
     try {
       await assert.rejects(
         () =>
           materializeSplitPlan({
             manifest,
-            store,
+            controlPlane,
             expectedEpoch: 1,
             remote: {
               createIssue() {
@@ -374,7 +371,7 @@ describe("Splitter fail-loud invariants (materializeSplitPlan corrupt manifest g
         `Expected 0 remote.createIssue calls for ${label}`,
       );
       assert.deepEqual(
-        loadIntentJournal(store).intents,
+        controlPlane.inspect.intents().intents,
         [],
         `Expected 0 persisted write intents for ${label}`,
       );

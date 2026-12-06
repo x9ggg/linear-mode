@@ -44,7 +44,7 @@ import {
   loadPersistedPlaybookRoutes,
   PlaybookRouterValidationError,
 } from "../src/playbook/router.ts";
-import { createCheckpointStore } from "../src/state/checkpoint.ts";
+import { openRunControlPlane } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 import {
   createFakeCliProbe,
@@ -284,10 +284,13 @@ describe("Real CLI probe, setup defaults, host-sync decoupling, and router I/O s
         stateRoot: tempDir,
       });
       ensureRunStateDirs(paths);
-      const store = createCheckpointStore({ paths });
+      const controlPlane = openRunControlPlane({
+        runId: "run-router-io",
+        stateRoot: tempDir,
+      });
 
       // Missing routes file (ENOENT) returns empty store cleanly
-      const empty = loadPersistedPlaybookRoutes(store);
+      const empty = loadPersistedPlaybookRoutes(controlPlane);
       assert.deepEqual(empty, {
         schemaVersion: 1,
         runId: "run-router-io",
@@ -298,7 +301,7 @@ describe("Real CLI probe, setup defaults, host-sync decoupling, and router I/O s
       const routesPath = join(paths.runDir, "playbook-routes.json");
       mkdirSync(routesPath);
       assert.throws(
-        () => loadPersistedPlaybookRoutes(store),
+        () => loadPersistedPlaybookRoutes(controlPlane),
         (error: unknown) => {
           assert.equal(error instanceof PlaybookRouterValidationError, false);
           return (
@@ -314,7 +317,7 @@ describe("Real CLI probe, setup defaults, host-sync decoupling, and router I/O s
       // Malformed JSON still raises PlaybookRouterValidationError
       writeFileSync(routesPath, "{not-valid-json", "utf8");
       assert.throws(
-        () => loadPersistedPlaybookRoutes(store),
+        () => loadPersistedPlaybookRoutes(controlPlane),
         (error: unknown) =>
           error instanceof PlaybookRouterValidationError &&
           /malformed JSON/.test(error.message),

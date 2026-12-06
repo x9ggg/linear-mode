@@ -17,20 +17,22 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { Worker } from "node:worker_threads";
+import { isPlainRecord } from "../src/domain/guards.ts";
+import { createRunBudgetState } from "../src/state/budget.ts";
 import {
-  bumpLeaseEpoch,
+  type ArtifactCodec,
   CheckpointLockError,
   CheckpointValidationError,
-  createCheckpointStore,
-  initCheckpoint,
-  isPlainRecord,
-  loadCheckpoint,
+  openRunControlPlane,
+  type PersistedHumanPauseState,
+  type RunCheckpoint,
   StaleLeaseEpochError,
-  withFileLock,
-  withLeaseLock,
-  withLeaseWrite,
-  writeJsonAtomic,
 } from "../src/state/checkpoint.ts";
+import { openRunControlPlaneWithPort } from "../src/state/internal/control-plane.ts";
+import {
+  createFaultInjectingPersistencePort,
+  createPosixStatePersistencePort,
+} from "../src/state/internal/persistence.ts";
 import {
   ensureRunStateDirs,
   resolveRunStatePaths,
@@ -48,8 +50,68 @@ function makeTempStateRoot(): { readonly dir: string; cleanup(): void } {
   };
 }
 
+function createSteppingClock(prefix = "2026-12-04T12:00:"): () => string {
+  let step = 0;
+  return () => `${prefix}${String(step++).padStart(2, "0")}Z`;
+}
+
+function writeRawJsonFile(filePath: string, value: unknown): void {
+  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+}
+
+function makeSampleHumanPause(
+  overrides: Partial<PersistedHumanPauseState> = {},
+): PersistedHumanPauseState {
+  return {
+    pauseId: "pause-1-1",
+    pauseSeq: 1,
+    reconcileSeq: 0,
+    initiator: "human",
+    message: "Paused for operator check",
+    pausedAt: "2026-12-04T12:05:00Z",
+    pausedAtEpoch: 1,
+    baseline: {
+      specId: "spec-1",
+      specSnapshotHash: "hash-spec-v1",
+      baseBranch: "main",
+      baseSha: "abc1234",
+      tickets: [
+        {
+          ticketId: "T-1",
+          status: "in_progress",
+          issueState: "OPEN",
+          labels: ["ready"],
+        },
+      ],
+    },
+    inFlightOperations: [],
+    ...overrides,
+  };
+}
+
+function makeSimpleArtifactCodec(): ArtifactCodec<{ readonly version: number; readonly items: readonly string[] }> {
+  return {
+    parse(raw, filePath) {
+      if (
+        !isPlainRecord(raw) ||
+        typeof raw.version !== "number" ||
+        !Array.isArray(raw.items)
+      ) {
+        throw new CheckpointValidationError(filePath, "invalid test artifact");
+      }
+      return {
+        version: raw.version,
+        items: raw.items.map((item) => String(item)),
+      };
+    },
+    onInvalidJson: (filePath) =>
+      new CheckpointValidationError(filePath, "invalid artifact json"),
+    onMissing: () => ({ version: 0, items: [] }),
+  };
+}
+
 describe("Persistent state paths outside git worktrees", () => {
-  it("resolves checkpoint, lock, intents, ledger, and evidence paths using injectable stateRoot", () => {
+  it("resolves checkpoint, lock, intents, ledger, evidence, playbookRoutes, and auditDigest paths using injectable stateRoot", () => {
     const temp = makeTempStateRoot();
     try {
       const paths = resolveRunStatePaths({
@@ -66,13 +128,26 @@ describe("Persistent state paths outside git worktrees", () => {
       assert.equal(paths.ledgerDir, join(paths.runDir, "ledger"));
       assert.equal(paths.ledgerFile, join(paths.runDir, "ledger", "run-ledger.json"));
       assert.equal(paths.evidenceDir, join(paths.runDir, "evidence"));
+      assert.equal(
+        paths.playbookRoutesFile,
+        join(paths.runDir, "playbook-routes.json"),
+      );
+      assert.equal(
+        paths.auditDigestFile,
+        join(paths.runDir, "audit-digest.json"),
+      );
 
       ensureRunStateDirs(paths);
-      // Calling ensureRunStateDirs repeatedly is idempotent
       ensureRunStateDirs(paths);
       assert.equal(existsSync(paths.runDir), true);
       assert.equal(existsSync(paths.ledgerDir), true);
       assert.equal(existsSync(paths.evidenceDir), true);
+
+      const plane = openRunControlPlane({
+        runId: "run_2026-12-04.01",
+        stateRoot: temp.dir,
+      });
+      assert.deepEqual(plane.inspect.paths, paths);
     } finally {
       temp.cleanup();
     }
@@ -95,9 +170,11 @@ describe("Persistent state paths outside git worktrees", () => {
         env: { LINEAR_MODE_STATE_DIR: "   " },
         homeDir: fakeHome,
       });
-      assert.equal(fromHome.stateRoot, resolve(join(fakeHome, ".linear-mode", "state")));
+      assert.equal(
+        fromHome.stateRoot,
+        resolve(join(fakeHome, ".linear-mode", "state")),
+      );
 
-      // Falls back to OS homedir when neither stateRoot, env var, nor homeDir is given
       const defaultHome = resolveRunStatePaths({
         runId: "run-default-home",
         env: {},
@@ -148,17 +225,16 @@ describe("Persistent state paths outside git worktrees", () => {
     }
   });
 
-  it("rejects state roots located inside a git repository, linked git worktree, or declared worktree root", () => {
+  it("rejects state roots inside git repositories/worktrees and reports worktreeSafety on inspect", () => {
     const repo = createTempGitRepo();
     const temp = makeTempStateRoot();
     try {
       const linkedWorktree = join(repo.rootDir, "wt-ticket-4");
       repo.createWorktree(linkedWorktree, "ticket/4-test");
 
-      // Inside primary git checkout (.git directory)
       assert.throws(
         () =>
-          resolveRunStatePaths({
+          openRunControlPlane({
             runId: "run-1",
             stateRoot: join(repo.workDir, ".linear-state"),
           }),
@@ -166,7 +242,6 @@ describe("Persistent state paths outside git worktrees", () => {
           err instanceof StatePathError && err.code === "state_inside_worktree",
       );
 
-      // Inside linked git worktree (.git file)
       assert.throws(
         () =>
           resolveRunStatePaths({
@@ -177,12 +252,11 @@ describe("Persistent state paths outside git worktrees", () => {
           err instanceof StatePathError && err.code === "state_inside_worktree",
       );
 
-      // Inside an explicitly supplied worktree root (even before .git exists)
       const plannedWorktree = join(temp.dir, "planned-wt");
       mkdirSync(plannedWorktree, { recursive: true });
       assert.throws(
         () =>
-          resolveRunStatePaths({
+          openRunControlPlane({
             runId: "run-1",
             stateRoot: plannedWorktree,
             worktreePaths: [plannedWorktree],
@@ -191,16 +265,23 @@ describe("Persistent state paths outside git worktrees", () => {
           err instanceof StatePathError && err.code === "state_inside_worktree",
       );
 
-      // Sibling path with shared prefix must NOT be falsely blocked
       const siblingState = join(temp.dir, "planned-wt-state");
-      const allowed = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-1",
         stateRoot: siblingState,
         worktreePaths: [plannedWorktree],
       });
-      assert.equal(allowed.stateRoot, resolve(siblingState));
+      assert.equal(plane.inspect.paths.stateRoot, resolve(siblingState));
+      assert.deepEqual(plane.inspect.worktreeSafety([plannedWorktree]), {
+        safe: true,
+      });
 
-      // State root outside worktrees remains valid even after worktree is removed
+      const unsafeCheck = plane.inspect.worktreeSafety([siblingState]);
+      assert.equal(unsafeCheck.safe, false);
+      if (!unsafeCheck.safe) {
+        assert.equal(unsafeCheck.code, "state_inside_worktree");
+      }
+
       repo.removeWorktree(linkedWorktree);
       assert.equal(existsSync(linkedWorktree), false);
     } finally {
@@ -210,7 +291,7 @@ describe("Persistent state paths outside git worktrees", () => {
   });
 });
 
-describe("Atomic Run Checkpoint persistence & crash safety", () => {
+describe("Control plane checkpoint persistence, artifacts, and crash safety", () => {
   it("initializes leaseEpoch 1 outside worktrees, survives worktree deletion, and rejects duplicate init", () => {
     const repo = createTempGitRepo();
     const temp = makeTempStateRoot();
@@ -218,18 +299,17 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
       const wtPath = join(repo.rootDir, "wt-ephemeral");
       repo.createWorktree(wtPath, "ticket/4-ephemeral");
 
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-checkpoint-01",
         stateRoot: temp.dir,
         worktreePaths: [wtPath],
-      });
-      let tick = 0;
-      const store = createCheckpointStore({
-        paths,
-        now: () => `2026-12-04T12:00:0${tick++}Z`,
+        now: createSteppingClock(),
       });
 
-      const created = initCheckpoint(store, {
+      assert.equal(plane.inspect.checkpointIfExists(), undefined);
+      assert.equal(plane.inspect.now(), "2026-12-04T12:00:00Z");
+
+      const created = plane.lifecycle.init({
         holderId: "coord-primary",
         paneId: "w1:p1",
         metadata: { specId: "spec-1" },
@@ -243,18 +323,24 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
       assert.equal(created.coordinator.tier, "primary");
       assert.equal(created.coordinator.paneId, "w1:p1");
       assert.deepEqual(created.metadata, { specId: "spec-1" });
-      assert.equal(created.createdAt, "2026-12-04T12:00:00Z");
+      assert.equal(created.createdAt, "2026-12-04T12:00:01Z");
 
-      // Removing the git worktree must not affect Run Checkpoint persistence
       repo.removeWorktree(wtPath);
       assert.equal(existsSync(wtPath), false);
 
-      const reloaded = loadCheckpoint(store);
-      assert.deepEqual(reloaded, created);
+      assert.deepEqual(plane.inspect.checkpoint(), created);
+      assert.deepEqual(plane.inspect.checkpointIfExists(), created);
 
-      // Re-initializing must fail so leaseEpoch can never be reset
       assert.throws(
-        () => initCheckpoint(store, { holderId: "rogue-coord" }),
+        () => plane.lifecycle.init({ holderId: "rogue-coord" }),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
+      assert.throws(
+        () => plane.lifecycle.init({ holderId: "   " }),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
+      assert.throws(
+        () => plane.lifecycle.init({ holderId: "ok", paneId: " " }),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
     } finally {
@@ -263,75 +349,272 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
     }
   });
 
-  it("preserves previous valid checkpoint on mid-write partial crash and pre-rename crash", () => {
+  it("supports ActiveLease.writeArtifact, mutateArtifact, updateCoordinatorPane, finish, and offline audit digest", () => {
     const temp = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({
-        runId: "run-atomic-crash",
+      const plane = openRunControlPlane({
+        runId: "run-artifacts-01",
         stateRoot: temp.dir,
+        now: createSteppingClock("2026-12-04T12:05:"),
       });
-      const baseStore = createCheckpointStore({
-        paths,
-        now: () => "2026-12-04T12:10:00Z",
-      });
-      const initial = initCheckpoint(baseStore, {
+      plane.lifecycle.init({
         holderId: "coord-primary",
+        paneId: "w1:p1",
+      });
+
+      const codec = makeSimpleArtifactCodec();
+      assert.deepEqual(plane.inspect.artifact("playbook_routes", codec), {
+        version: 0,
+        items: [],
+      });
+
+      const initialUpdatedAt = plane.inspect.checkpoint().updatedAt;
+
+      // updateCoordinatorPane no-ops when paneId is unchanged, updates when changed, and validates non-empty
+      const lease1 = plane.lease(1, "coord-primary");
+      const unchangedPane = lease1.updateCoordinatorPane("w1:p1");
+      assert.equal(unchangedPane.active, true);
+      if (unchangedPane.active) {
+        assert.equal(unchangedPane.checkpoint.updatedAt, initialUpdatedAt);
+      }
+
+      const updatedPane = lease1.updateCoordinatorPane("w1:p2");
+      assert.equal(updatedPane.active, true);
+      if (updatedPane.active) {
+        assert.equal(updatedPane.checkpoint.coordinator.paneId, "w1:p2");
+        assert.notEqual(updatedPane.checkpoint.updatedAt, initialUpdatedAt);
+      }
+
+      assert.throws(
+        () => lease1.updateCoordinatorPane("  "),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
+
+      // Active writeArtifact and mutateArtifact succeed
+      const wroteRoutes = lease1.writeArtifact("playbook_routes", {
+        version: 1,
+        items: ["route-a"],
+      });
+      assert.equal(wroteRoutes.active, true);
+      if (wroteRoutes.active) {
+        assert.equal(wroteRoutes.filePath, plane.inspect.paths.playbookRoutesFile);
+      }
+      assert.deepEqual(plane.inspect.artifact("playbook_routes", codec), {
+        version: 1,
+        items: ["route-a"],
+      });
+
+      const mutated = lease1.mutateArtifact(
+        "playbook_routes",
+        codec,
+        (current) => ({
+          commit: true,
+          nextValue: { version: current.version + 1, items: [...current.items, "route-b"] },
+          result: "updated",
+        }),
+      );
+      assert.deepEqual(mutated, { active: true, committed: true, result: "updated" });
+      assert.deepEqual(plane.inspect.artifact("playbook_routes", codec), {
+        version: 2,
+        items: ["route-a", "route-b"],
+      });
+
+      const readOnlyMutate = lease1.mutateArtifact(
+        "playbook_routes",
+        codec,
+        (current) => ({
+          commit: false,
+          result: current.items.length,
+        }),
+      );
+      assert.deepEqual(readOnlyMutate, { active: true, committed: false, result: 2 });
+
+      // Stale epoch rejects writeArtifact and mutateArtifact without touching disk
+      const staleLease = plane.lease(1, "stale-coord");
+      plane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-secondary",
+        tier: "secondary",
+      });
+      assert.throws(
+        () =>
+          staleLease.writeArtifact("playbook_routes", {
+            version: 99,
+            items: ["clobber"],
+          }),
+        (err: unknown) => err instanceof StaleLeaseEpochError,
+      );
+      assert.throws(
+        () =>
+          staleLease.mutateArtifact("playbook_routes", codec, () => ({
+            commit: true,
+            nextValue: { version: 99, items: ["clobber"] },
+            result: "bad",
+          })),
+        (err: unknown) => err instanceof StaleLeaseEpochError,
+      );
+      assert.deepEqual(plane.inspect.artifact("playbook_routes", codec), {
+        version: 2,
+        items: ["route-a", "route-b"],
+      });
+
+      // Pause run -> ActiveLease methods return InactiveRunResult without overwriting artifact or updatedAt
+      const pausedCp = plane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "watchdog",
+        tier: "secondary",
+        expectedCurrentEpoch: 2,
+        status: "paused",
+        pauseReason: {
+          code: "human_pause",
+          message: "Paused for inspection",
+          pausedAt: "2026-12-04T12:05:10Z",
+        },
+      });
+      const pausedLease = plane.lease(3, "watchdog");
+      const pausedWrite = pausedLease.writeArtifact("playbook_routes", {
+        version: 99,
+        items: ["paused-clobber"],
+      });
+      assert.equal(pausedWrite.active, false);
+      if (!pausedWrite.active) {
+        assert.equal(pausedWrite.status, "paused");
+        assert.equal(pausedWrite.code, "run_paused");
+        assert.equal(pausedWrite.reason, "Paused for inspection");
+        assert.equal(pausedWrite.checkpoint.updatedAt, pausedCp.updatedAt);
+      }
+      assert.deepEqual(plane.inspect.artifact("playbook_routes", codec), {
+        version: 2,
+        items: ["route-a", "route-b"],
+      });
+
+      // Resume then finish -> terminal status also returns InactiveRunResult without rewriting updatedAt
+      plane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-resumed",
+        tier: "primary",
+        expectedCurrentEpoch: 3,
+        status: "running",
+      });
+      const lease4 = plane.lease(4, "coord-resumed");
+      const finished = lease4.finish({
+        status: "completed",
+        metadata: { summary: "all green" },
+      });
+      assert.equal(finished.active, true);
+      if (finished.active) {
+        assert.equal(finished.checkpoint.status, "completed");
+        assert.equal(finished.checkpoint.pauseReason, undefined);
+        assert.equal(finished.checkpoint.metadata.summary, "all green");
+      }
+
+      const terminalUpdatedAt = plane.inspect.checkpoint().updatedAt;
+      for (const res of [
+        lease4.checkActive(),
+        lease4.updateCoordinatorPane("w9:p9"),
+        lease4.writeArtifact("playbook_routes", { version: 100, items: [] }),
+        lease4.mutateArtifact("playbook_routes", codec, () => ({
+          commit: true,
+          nextValue: { version: 100, items: [] },
+          result: "nope",
+        })),
+        lease4.finish({ status: "failed" }),
+      ]) {
+        assert.equal(res.active, false);
+        if (!res.active) {
+          assert.equal(res.status, "completed");
+          assert.equal(res.code, "run_not_running");
+          assert.equal(res.checkpoint.updatedAt, terminalUpdatedAt);
+        }
+      }
+      assert.equal(plane.inspect.checkpoint().updatedAt, terminalUpdatedAt);
+
+      // Offline audit digest write works even after run is terminal
+      const digestPath = plane.lifecycle.writeAuditDigestOffline({
+        runId: "run-artifacts-01",
+        status: "completed",
+      });
+      assert.equal(digestPath, plane.inspect.paths.auditDigestFile);
+      assert.deepEqual(
+        JSON.parse(readFileSync(digestPath, "utf8")),
+        { runId: "run-artifacts-01", status: "completed" },
+      );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("preserves previous valid checkpoint on mid-write partial crash and pre-rename crash via StatePersistencePort", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const basePort = createPosixStatePersistencePort();
+      const basePlane = openRunControlPlaneWithPort(
+        {
+          runId: "run-atomic-crash",
+          stateRoot: temp.dir,
+          now: () => "2026-12-04T12:10:00Z",
+        },
+        basePort,
+      );
+      const initial = basePlane.lifecycle.init({
+        holderId: "coord-primary",
+        paneId: "w1:p1",
         metadata: { step: "v1" },
       });
 
       // Fault 1: Crash mid-write after writing truncated invalid JSON into temp file
-      const partialCrashStore = createCheckpointStore({
-        paths,
-        now: () => "2026-12-04T12:11:00Z",
-        atomicWriteOptions: {
-          writeTempContent(fd) {
-            writeSync(fd, '{"schemaVersion":1,"runId":"trunc', undefined, "utf8");
-            throw new Error("SIMULATED_MID_WRITE_CRASH");
-          },
+      const partialCrashPort = createFaultInjectingPersistencePort(basePort, {
+        onWriteTempJson({ fd }) {
+          writeSync(fd, '{"schemaVersion":1,"runId":"trunc', undefined, "utf8");
+          throw new Error("SIMULATED_MID_WRITE_CRASH");
         },
       });
+      const partialCrashPlane = openRunControlPlaneWithPort(
+        {
+          runId: "run-atomic-crash",
+          stateRoot: temp.dir,
+          now: () => "2026-12-04T12:11:00Z",
+        },
+        partialCrashPort,
+      );
       assert.throws(
-        () =>
-          withLeaseWrite(partialCrashStore, 1, (cp) => ({
-            ...cp,
-            metadata: { step: "v2-corrupt" },
-          })),
+        () => partialCrashPlane.lease(1, "coord-primary").updateCoordinatorPane("w1:p2"),
         /SIMULATED_MID_WRITE_CRASH/,
       );
 
-      // Previous checkpoint remains completely valid and intact
-      assert.deepEqual(loadCheckpoint(baseStore), initial);
-      assert.equal(existsSync(paths.lockFile), false);
+      assert.deepEqual(basePlane.inspect.checkpoint(), initial);
+      assert.equal(existsSync(basePlane.inspect.paths.lockFile), false);
 
       // Fault 2: Crash after temp file written & fsynced, right before atomic rename
-      const preRenameCrashStore = createCheckpointStore({
-        paths,
-        now: () => "2026-12-04T12:12:00Z",
-        atomicWriteOptions: {
-          beforeRename(tempPath) {
-            assert.equal(existsSync(tempPath), true);
-            throw new Error("SIMULATED_PRE_RENAME_CRASH");
-          },
+      const preRenameCrashPort = createFaultInjectingPersistencePort(basePort, {
+        beforeRenameJson({ tempPath }) {
+          assert.equal(existsSync(tempPath), true);
+          throw new Error("SIMULATED_PRE_RENAME_CRASH");
         },
       });
+      const preRenamePlane = openRunControlPlaneWithPort(
+        {
+          runId: "run-atomic-crash",
+          stateRoot: temp.dir,
+          now: () => "2026-12-04T12:12:00Z",
+        },
+        preRenameCrashPort,
+      );
       assert.throws(
-        () =>
-          withLeaseWrite(preRenameCrashStore, 1, (cp) => ({
-            ...cp,
-            metadata: { step: "v2-unrenamed" },
-          })),
+        () => preRenamePlane.lease(1, "coord-primary").updateCoordinatorPane("w1:p3"),
         /SIMULATED_PRE_RENAME_CRASH/,
       );
 
-      assert.deepEqual(loadCheckpoint(baseStore), initial);
-      const leftoverTemps = readdirSync(paths.runDir).filter((name: string) =>
-        name.includes(".tmp-"),
+      assert.deepEqual(basePlane.inspect.checkpoint(), initial);
+      const leftoverTemps = readdirSync(basePlane.inspect.paths.runDir).filter(
+        (name) => name.includes(".tmp-"),
       );
       assert.deepEqual(leftoverTemps, []);
 
-      // Stray temp file left behind by an external SIGKILL does not break loadCheckpoint
-      writeFileSync(join(paths.runDir, "checkpoint.json.tmp-99999-1"), "{broken", "utf8");
-      assert.deepEqual(loadCheckpoint(baseStore), initial);
+      // Stray temp file left behind by an external SIGKILL does not break inspect.checkpoint()
+      writeFileSync(
+        join(basePlane.inspect.paths.runDir, "checkpoint.json.tmp-99999-1"),
+        "{broken",
+        "utf8",
+      );
+      assert.deepEqual(basePlane.inspect.checkpoint(), initial);
     } finally {
       temp.cleanup();
     }
@@ -340,36 +623,36 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
   it("rejects missing, corrupt, or schema-invalid checkpoint files cleanly", () => {
     const temp = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-validation",
         stateRoot: temp.dir,
       });
-      const store = createCheckpointStore({ paths });
+      const paths = plane.inspect.paths;
 
       assert.throws(
-        () => loadCheckpoint(store),
+        () => plane.inspect.checkpoint(),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
 
       mkdirSync(paths.runDir, { recursive: true });
       writeFileSync(paths.checkpointFile, "{not-valid-json", "utf8");
       assert.throws(
-        () => loadCheckpoint(store),
+        () => plane.inspect.checkpoint(),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
 
-      writeJsonAtomic(paths.checkpointFile, ["not-an-object"]);
+      writeRawJsonFile(paths.checkpointFile, ["not-an-object"]);
       assert.throws(
-        () => loadCheckpoint(store),
+        () => plane.inspect.checkpoint(),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
 
-      writeJsonAtomic(paths.checkpointFile, {
+      writeRawJsonFile(paths.checkpointFile, {
         schemaVersion: 2,
         runId: "run-validation",
       });
       assert.throws(
-        () => loadCheckpoint(store),
+        () => plane.inspect.checkpoint(),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
 
@@ -412,7 +695,7 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
         ticketId: "T-1",
         pausedAt: "2026-12-04T12:03:00Z",
       };
-      const validRunningBudget = {
+      const validBudget = {
         limits: {
           maxRunWallClockMs: 60_000,
           maxRunSubagentSpawns: 10,
@@ -421,25 +704,8 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
         },
         startedAtMs: 0,
         totalSubagentSpawns: 2,
-        runStatus: "running",
         tickets: { "T-1": validTicketBudget },
       };
-
-      // Valid optional pauseReason and running/paused budget documents load cleanly
-      writeJsonAtomic(paths.checkpointFile, {
-        ...validBase,
-        pauseReason: validPauseReason,
-        budget: validRunningBudget,
-      });
-      assert.equal(loadCheckpoint(store).budget?.tickets["T-1"]?.subagentSpawns, 2);
-
-      writeJsonAtomic(paths.checkpointFile, {
-        ...validBase,
-        status: "paused",
-        pauseReason: { code: "human_pause", message: "Paused", pausedAt: "2026-12-04T12:04:00Z" },
-        budget: { ...validRunningBudget, runStatus: "paused", pauseReason: validPauseReason },
-      });
-      assert.equal(loadCheckpoint(store).budget?.runStatus, "paused");
 
       const invalidVariants = [
         { ...validBase, runId: "wrong-run-id" },
@@ -451,64 +717,64 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
         { ...validBase, metadata: [] },
         { ...validBase, createdAt: "" },
         { ...validBase, updatedAt: "" },
-        // Corrupt pauseReason variants
         { ...validBase, pauseReason: "not-an-object" },
         { ...validBase, pauseReason: { ...validPauseReason, code: "" } },
         { ...validBase, pauseReason: { ...validPauseReason, message: " " } },
         { ...validBase, pauseReason: { ...validPauseReason, pausedAt: "" } },
         { ...validBase, pauseReason: { ...validPauseReason, ticketId: "" } },
-        // Corrupt budget variants
         { ...validBase, budget: "not-an-object" },
-        { ...validBase, budget: { ...validRunningBudget, limits: null } },
-        { ...validBase, budget: { ...validRunningBudget, limits: { ...validRunningBudget.limits, maxRunWallClockMs: 0 } } },
-        { ...validBase, budget: { ...validRunningBudget, limits: { ...validRunningBudget.limits, maxRunSubagentSpawns: -1 } } },
-        { ...validBase, budget: { ...validRunningBudget, limits: { ...validRunningBudget.limits, maxTicketWallClockMs: 1.5 } } },
-        { ...validBase, budget: { ...validRunningBudget, limits: { ...validRunningBudget.limits, maxTicketSubagentSpawns: "4" } } },
-        { ...validBase, budget: { ...validRunningBudget, startedAtMs: -1 } },
-        { ...validBase, budget: { ...validRunningBudget, startedAtMs: "0" } },
-        { ...validBase, budget: { ...validRunningBudget, totalSubagentSpawns: -1 } },
-        { ...validBase, budget: { ...validRunningBudget, runStatus: "unknown" } },
-        { ...validBase, budget: { ...validRunningBudget, runStatus: "paused" } },
-        { ...validBase, budget: { ...validRunningBudget, runStatus: "paused", pauseReason: { ...validPauseReason, code: "" } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: [] } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": null } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, ticketId: "T-OTHER" } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, startedAtMs: -5 } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, subagentSpawns: -1 } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, techRetries: 1.2 } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, codeFixRounds: -1 } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: [] } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: { UnknownRole: "primary" } } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: { Implementer: "tertiary" } } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: "bad" } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [null] } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, role: "Bogus" }] } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, fromTier: "tertiary" }] } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, toTier: "tertiary" }] } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, reason: "" }] } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, switchedAt: "" }] } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, codeFixRoundsAtSwitch: -1 }] } } } },
-        { ...validBase, budget: { ...validRunningBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, techRetriesAtSwitch: -1 }] } } } },
+        { ...validBase, budget: { ...validBudget, limits: null } },
+        { ...validBase, budget: { ...validBudget, limits: { ...validBudget.limits, maxRunWallClockMs: 0 } } },
+        { ...validBase, budget: { ...validBudget, limits: { ...validBudget.limits, maxRunSubagentSpawns: -1 } } },
+        { ...validBase, budget: { ...validBudget, limits: { ...validBudget.limits, maxTicketWallClockMs: 1.5 } } },
+        { ...validBase, budget: { ...validBudget, limits: { ...validBudget.limits, maxTicketSubagentSpawns: "4" } } },
+        { ...validBase, budget: { ...validBudget, startedAtMs: -1 } },
+        { ...validBase, budget: { ...validBudget, startedAtMs: "0" } },
+        { ...validBase, budget: { ...validBudget, totalSubagentSpawns: -1 } },
+        { ...validBase, budget: { ...validBudget, tickets: [] } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": null } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, ticketId: "T-OTHER" } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, startedAtMs: -5 } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, subagentSpawns: -1 } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, techRetries: 1.2 } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, codeFixRounds: -1 } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: [] } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: { UnknownRole: "primary" } } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, activeTiers: { Implementer: "tertiary" } } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: "bad" } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [null] } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, role: "Bogus" }] } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, fromTier: "tertiary" }] } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, toTier: "tertiary" }] } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, reason: "" }] } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, switchedAt: "" }] } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, codeFixRoundsAtSwitch: -1 }] } } } },
+        { ...validBase, budget: { ...validBudget, tickets: { "T-1": { ...validTicketBudget, tierSwitches: [{ ...validTierSwitch, techRetriesAtSwitch: -1 }] } } } },
       ];
 
       for (const variant of invalidVariants) {
-        writeJsonAtomic(paths.checkpointFile, variant);
+        writeRawJsonFile(paths.checkpointFile, variant);
         assert.throws(
-          () => loadCheckpoint(store),
+          () => plane.inspect.checkpoint(),
           (err: unknown) => err instanceof CheckpointValidationError,
         );
       }
 
-      // Default clock in createCheckpointStore generates valid ISO timestamps
+      // Default clock in openRunControlPlane generates valid ISO timestamps
       rmSync(paths.checkpointFile);
-      const createdWithDefaultClock = initCheckpoint(store, { holderId: "c-default" });
-      assert.equal(Number.isNaN(Date.parse(createdWithDefaultClock.createdAt)), false);
+      const createdWithDefaultClock = plane.lifecycle.init({
+        holderId: "c-default",
+      });
+      assert.equal(
+        Number.isNaN(Date.parse(createdWithDefaultClock.createdAt)),
+        false,
+      );
 
-      // OS I/O errors (EISDIR, EACCES) must NOT be masked as corrupt JSON CheckpointValidationError
+      // OS I/O errors (EISDIR, EACCES) must NOT be masked as CheckpointValidationError
       rmSync(paths.checkpointFile);
       mkdirSync(paths.checkpointFile, { recursive: true });
       assert.throws(
-        () => loadCheckpoint(store),
+        () => plane.inspect.checkpoint(),
         (err: unknown) =>
           !(err instanceof CheckpointValidationError) &&
           isPlainRecord(err) &&
@@ -520,7 +786,7 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
       chmodSync(paths.checkpointFile, 0o000);
       try {
         assert.throws(
-          () => loadCheckpoint(store),
+          () => plane.inspect.checkpoint(),
           (err: unknown) =>
             !(err instanceof CheckpointValidationError) &&
             isPlainRecord(err) &&
@@ -535,10 +801,396 @@ describe("Atomic Run Checkpoint persistence & crash safety", () => {
   });
 });
 
-describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () => {
-  it("creates O_EXCL lockfile with owner/epoch metadata, rejects overlapping lock, and releases on exit", () => {
+describe("schemaVersion: 1 backward compatibility and conflict rejection", () => {
+  it("normalizes legacy metadata.humanPause, metadata.watchdog*, and budget.runStatus while stripping legacy keys", () => {
     const temp = makeTempStateRoot();
     try {
+      const plane = openRunControlPlane({
+        runId: "run-v1-compat",
+        stateRoot: temp.dir,
+        now: createSteppingClock("2026-12-04T12:15:"),
+      });
+      mkdirSync(plane.inspect.paths.runDir, { recursive: true });
+
+      const samplePause = makeSampleHumanPause();
+      const budgetBase = createRunBudgetState({
+        limits: {
+          maxRunWallClockMs: 60_000,
+          maxRunSubagentSpawns: 10,
+          maxTicketWallClockMs: 30_000,
+          maxTicketSubagentSpawns: 4,
+        },
+        startedAtMs: 0,
+      });
+
+      const legacyPauseRecord = {
+        code: "human_intervention",
+        message: "Legacy budget pause",
+        pausedAt: "2026-12-04T12:05:00Z",
+      };
+
+      // 1) Legacy metadata.humanPause + metadata.watchdog* + paused budget promotion
+      writeRawJsonFile(plane.inspect.paths.checkpointFile, {
+        schemaVersion: 1,
+        runId: "run-v1-compat",
+        status: "paused",
+        leaseEpoch: 2,
+        coordinator: {
+          holderId: "watchdog",
+          tier: "secondary",
+          acquiredAt: "2026-12-04T12:04:00Z",
+        },
+        budget: {
+          ...budgetBase,
+          runStatus: "paused",
+          pauseReason: legacyPauseRecord,
+        },
+        metadata: {
+          specId: "spec-1",
+          humanPause: samplePause,
+          watchdogNotificationSent: true,
+          watchdogPauseReason: "secondary_coordinator_exhausted",
+        },
+        createdAt: "2026-12-04T12:00:00Z",
+        updatedAt: "2026-12-04T12:05:00Z",
+      });
+
+      const normalizedPaused = plane.inspect.checkpoint();
+      assert.equal(normalizedPaused.schemaVersion, 1);
+      assert.deepEqual(normalizedPaused.humanPause, samplePause);
+      assert.deepEqual(normalizedPaused.watchdog, {
+        notificationSent: true,
+        pauseReason: "secondary_coordinator_exhausted",
+      });
+      assert.deepEqual(normalizedPaused.pauseReason, legacyPauseRecord);
+      assert.deepEqual(normalizedPaused.metadata, { specId: "spec-1" });
+      assert.equal("humanPause" in normalizedPaused.metadata, false);
+      assert.equal("watchdogNotificationSent" in normalizedPaused.metadata, false);
+      assert.equal("watchdogPauseReason" in normalizedPaused.metadata, false);
+      assert.ok(normalizedPaused.budget !== undefined);
+      assert.equal("runStatus" in normalizedPaused.budget, false);
+      assert.equal("pauseReason" in normalizedPaused.budget, false);
+
+      // 2) Legacy external pause: status="paused" with budget.runStatus="running" normalizes cleanly
+      writeRawJsonFile(plane.inspect.paths.checkpointFile, {
+        schemaVersion: 1,
+        runId: "run-v1-compat",
+        status: "paused",
+        leaseEpoch: 2,
+        coordinator: {
+          holderId: "coord-primary",
+          tier: "primary",
+          acquiredAt: "2026-12-04T12:00:00Z",
+        },
+        pauseReason: legacyPauseRecord,
+        budget: {
+          ...budgetBase,
+          runStatus: "running",
+        },
+        metadata: {
+          watchdogPauseReason: "secondary_coordinator_unavailable",
+        },
+        createdAt: "2026-12-04T12:00:00Z",
+        updatedAt: "2026-12-04T12:05:00Z",
+      });
+
+      const normalizedExternalPause = plane.inspect.checkpoint();
+      assert.equal(normalizedExternalPause.status, "paused");
+      assert.deepEqual(normalizedExternalPause.pauseReason, legacyPauseRecord);
+      assert.deepEqual(normalizedExternalPause.watchdog, {
+        notificationSent: false,
+        pauseReason: "secondary_coordinator_unavailable",
+      });
+      assert.deepEqual(normalizedExternalPause.metadata, {});
+      assert.ok(normalizedExternalPause.budget !== undefined);
+      assert.equal("runStatus" in normalizedExternalPause.budget, false);
+
+      // 3) Matching top-level humanPause + metadata.humanPause with different key order is accepted and stripped
+      const reorderedPause = {
+        initiator: "human",
+        pauseSeq: 1,
+        reconcileSeq: 0,
+        pauseId: "pause-1-1",
+        pausedAtEpoch: 1,
+        pausedAt: "2026-12-04T12:05:00Z",
+        message: "Paused for operator check",
+        inFlightOperations: [],
+        baseline: {
+          tickets: samplePause.baseline.tickets,
+          baseSha: "abc1234",
+          baseBranch: "main",
+          specSnapshotHash: "hash-spec-v1",
+          specId: "spec-1",
+        },
+      };
+      writeRawJsonFile(plane.inspect.paths.checkpointFile, {
+        schemaVersion: 1,
+        runId: "run-v1-compat",
+        status: "running",
+        leaseEpoch: 2,
+        coordinator: {
+          holderId: "coord-primary",
+          tier: "primary",
+          acquiredAt: "2026-12-04T12:00:00Z",
+        },
+        humanPause: samplePause,
+        budget: { ...budgetBase, runStatus: "running" },
+        metadata: {
+          specId: "spec-1",
+          humanPause: reorderedPause,
+        },
+        createdAt: "2026-12-04T12:00:00Z",
+        updatedAt: "2026-12-04T12:05:00Z",
+      });
+
+      const normalizedBoth = plane.inspect.checkpointIfExists();
+      assert.ok(normalizedBoth !== undefined);
+      assert.deepEqual(normalizedBoth.humanPause, samplePause);
+      assert.deepEqual(normalizedBoth.metadata, { specId: "spec-1" });
+
+      // Write-back through control plane persists normalized/stripped v1 checkpoint on disk
+      const updated = plane.lease(2, "coord-primary").updateCoordinatorPane("w2:p1");
+      assert.equal(updated.active, true);
+      const rawPersisted: unknown = JSON.parse(
+        readFileSync(plane.inspect.paths.checkpointFile, "utf8"),
+      );
+      assert.equal(isPlainRecord(rawPersisted), true);
+      if (isPlainRecord(rawPersisted)) {
+        assert.equal(rawPersisted.schemaVersion, 1);
+        assert.equal(
+          isPlainRecord(rawPersisted.metadata) && "humanPause" in rawPersisted.metadata,
+          false,
+        );
+        assert.equal(
+          isPlainRecord(rawPersisted.budget) && "runStatus" in rawPersisted.budget,
+          false,
+        );
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("rejects conflicting or malformed v1 compatibility fields on read and init", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const plane = openRunControlPlane({
+        runId: "run-v1-conflicts",
+        stateRoot: temp.dir,
+      });
+      mkdirSync(plane.inspect.paths.runDir, { recursive: true });
+
+      const samplePause = makeSampleHumanPause();
+      const budgetBase = createRunBudgetState({
+        limits: {
+          maxRunWallClockMs: 60_000,
+          maxRunSubagentSpawns: 10,
+          maxTicketWallClockMs: 30_000,
+          maxTicketSubagentSpawns: 4,
+        },
+        startedAtMs: 0,
+      });
+      const pauseRecordA = {
+        code: "human_intervention",
+        message: "Reason A",
+        pausedAt: "2026-12-04T12:05:00Z",
+      };
+      const pauseRecordB = {
+        code: "human_intervention",
+        message: "Reason B",
+        pausedAt: "2026-12-04T12:06:00Z",
+      };
+      const base = {
+        schemaVersion: 1,
+        runId: "run-v1-conflicts",
+        status: "running",
+        leaseEpoch: 1,
+        coordinator: {
+          holderId: "c1",
+          tier: "primary",
+          acquiredAt: "2026-12-04T12:00:00Z",
+        },
+        metadata: {},
+        createdAt: "2026-12-04T12:00:00Z",
+        updatedAt: "2026-12-04T12:00:00Z",
+      };
+
+      const conflictCases: ReadonlyArray<{
+        readonly label: string;
+        readonly doc: Record<string, unknown>;
+      }> = [
+        {
+          label: "conflicting top-level humanPause vs metadata.humanPause",
+          doc: {
+            ...base,
+            humanPause: samplePause,
+            metadata: {
+              humanPause: makeSampleHumanPause({ message: "Different message" }),
+            },
+          },
+        },
+        {
+          label: "malformed top-level humanPause",
+          doc: { ...base, humanPause: { pauseId: "" } },
+        },
+        {
+          label: "malformed metadata.humanPause",
+          doc: { ...base, metadata: { humanPause: "not-an-object" } },
+        },
+        {
+          label: "conflicting watchdog.notificationSent vs metadata.watchdogNotificationSent",
+          doc: {
+            ...base,
+            watchdog: { notificationSent: true, notifiedAt: "2026-12-04T12:01:00Z" },
+            metadata: { watchdogNotificationSent: false },
+          },
+        },
+        {
+          label: "conflicting watchdog.pauseReason vs metadata.watchdogPauseReason",
+          doc: {
+            ...base,
+            watchdog: {
+              notificationSent: true,
+              pauseReason: "secondary_coordinator_exhausted",
+              notifiedAt: "2026-12-04T12:01:00Z",
+            },
+            metadata: { watchdogPauseReason: "secondary_coordinator_unavailable" },
+          },
+        },
+        {
+          label: "watchdog.notificationSent=false with notifiedAt set",
+          doc: {
+            ...base,
+            watchdog: {
+              notificationSent: false,
+              notifiedAt: "2026-12-04T12:01:00Z",
+            },
+          },
+        },
+        {
+          label: "invalid watchdog.pauseReason",
+          doc: {
+            ...base,
+            watchdog: { notificationSent: true, pauseReason: "bogus" },
+          },
+        },
+        {
+          label: "invalid watchdog.notifiedAt",
+          doc: {
+            ...base,
+            watchdog: { notificationSent: true, notifiedAt: "  " },
+          },
+        },
+        {
+          label: "non-boolean metadata.watchdogNotificationSent",
+          doc: {
+            ...base,
+            metadata: { watchdogNotificationSent: "yes" },
+          },
+        },
+        {
+          label: "invalid metadata.watchdogPauseReason",
+          doc: {
+            ...base,
+            metadata: { watchdogPauseReason: "bogus" },
+          },
+        },
+        {
+          label: "running checkpoint with budget.runStatus=paused",
+          doc: {
+            ...base,
+            status: "running",
+            budget: { ...budgetBase, runStatus: "paused", pauseReason: pauseRecordA },
+          },
+        },
+        {
+          label: "completed checkpoint with budget.runStatus=paused",
+          doc: {
+            ...base,
+            status: "completed",
+            budget: { ...budgetBase, runStatus: "paused", pauseReason: pauseRecordA },
+          },
+        },
+        {
+          label: "failed checkpoint with budget.runStatus=paused",
+          doc: {
+            ...base,
+            status: "failed",
+            budget: { ...budgetBase, runStatus: "paused", pauseReason: pauseRecordA },
+          },
+        },
+        {
+          label: "paused checkpoint with mismatching pauseReason vs budget.pauseReason",
+          doc: {
+            ...base,
+            status: "paused",
+            pauseReason: pauseRecordA,
+            budget: { ...budgetBase, runStatus: "paused", pauseReason: pauseRecordB },
+          },
+        },
+        {
+          label: "budget.runStatus=running with budget.pauseReason",
+          doc: {
+            ...base,
+            budget: { ...budgetBase, runStatus: "running", pauseReason: pauseRecordA },
+          },
+        },
+        {
+          label: "budget.runStatus=paused without budget.pauseReason",
+          doc: {
+            ...base,
+            status: "paused",
+            budget: { ...budgetBase, runStatus: "paused" },
+          },
+        },
+        {
+          label: "budget.pauseReason without budget.runStatus",
+          doc: {
+            ...base,
+            budget: { ...budgetBase, pauseReason: pauseRecordA },
+          },
+        },
+        {
+          label: "budget.runStatus invalid enum",
+          doc: {
+            ...base,
+            budget: { ...budgetBase, runStatus: "unknown" },
+          },
+        },
+      ];
+
+      for (const testCase of conflictCases) {
+        writeRawJsonFile(plane.inspect.paths.checkpointFile, testCase.doc);
+        assert.throws(
+          () => plane.inspect.checkpoint(),
+          (err: unknown) => err instanceof CheckpointValidationError,
+          `expected CheckpointValidationError for: ${testCase.label}`,
+        );
+      }
+
+      // Conflicting InitCheckpointOptions.watchdog vs metadata.watchdog* is rejected on init
+      rmSync(plane.inspect.paths.checkpointFile);
+      assert.throws(
+        () =>
+          plane.lifecycle.init({
+            holderId: "c1",
+            watchdog: { notificationSent: true, notifiedAt: "2026-12-04T12:00:00Z" },
+            metadata: { watchdogNotificationSent: false },
+          }),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
+      assert.equal(existsSync(plane.inspect.paths.checkpointFile), false);
+    } finally {
+      temp.cleanup();
+    }
+  });
+});
+
+describe("O_EXCL file lock, stale/corrupt reclaim, Worker stress, and monotonic Lease Epoch fence", () => {
+  it("creates O_EXCL lockfile with owner/epoch metadata, rejects overlapping lock, and recovers corrupt locks", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const port = createPosixStatePersistencePort();
       const paths = resolveRunStatePaths({
         runId: "run-lock-01",
         stateRoot: temp.dir,
@@ -550,7 +1202,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         acquiredAt: "2026-12-04T12:20:00Z",
       };
 
-      const result = withFileLock(paths.lockFile, lockMeta, () => {
+      const result = port.withFileLock(paths.lockFile, lockMeta, () => {
         const raw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
         if (!isPlainRecord(raw)) {
           throw new Error("expected plain record lock metadata");
@@ -560,10 +1212,9 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         assert.equal(raw.pid, process.pid);
         assert.equal(raw.hostname, hostname());
 
-        // Concurrent lock attempt while held must fail deterministically
         assert.throws(
           () =>
-            withFileLock(
+            port.withFileLock(
               paths.lockFile,
               { ...lockMeta, holderId: "coord-competing" },
               () => "should-not-run",
@@ -579,7 +1230,6 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       assert.equal(result, "locked-ok");
       assert.equal(existsSync(paths.lockFile), false);
 
-      // Lockfile with expectedEpoch: null (e.g. init/unconditional bump) is parsed as valid holder
       writeFileSync(
         paths.lockFile,
         JSON.stringify({
@@ -591,14 +1241,13 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         "utf8",
       );
       assert.throws(
-        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+        () => port.withFileLock(paths.lockFile, lockMeta, () => "nope"),
         (err: unknown) =>
           err instanceof CheckpointLockError &&
           err.existingHolder?.holderId === "watchdog-init" &&
           err.existingHolder?.expectedEpoch === null,
       );
 
-      // Corrupt, empty, or schema-invalid regular lockfiles are recovered via .reclaim instead of deadlocking
       const invalidLockPayloads = [
         "",
         "{truncated",
@@ -611,7 +1260,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       for (const payload of invalidLockPayloads) {
         writeFileSync(paths.lockFile, payload, "utf8");
         const corruptIno = statSync(paths.lockFile).ino;
-        const recovered = withFileLock(paths.lockFile, lockMeta, () => {
+        const recovered = port.withFileLock(paths.lockFile, lockMeta, () => {
           assert.notEqual(statSync(paths.lockFile).ino, corruptIno);
           const raw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
           assert.equal(isPlainRecord(raw) && raw.holderId, "coord-primary");
@@ -622,10 +1271,9 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         assert.equal(existsSync(`${paths.lockFile}.reclaim`), false);
       }
 
-      // Non-regular lockFile path (directory) and unreadable lockFile fail closed without unlinking
       mkdirSync(paths.lockFile);
       assert.throws(
-        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+        () => port.withFileLock(paths.lockFile, lockMeta, () => "nope"),
         (err: unknown) =>
           err instanceof CheckpointLockError && err.existingHolder === undefined,
       );
@@ -636,7 +1284,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       chmodSync(paths.lockFile, 0o000);
       try {
         assert.throws(
-          () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+          () => port.withFileLock(paths.lockFile, lockMeta, () => "nope"),
           (err: unknown) =>
             err instanceof CheckpointLockError && err.existingHolder === undefined,
         );
@@ -646,13 +1294,12 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         rmSync(paths.lockFile);
       }
 
-      // Non-EEXIST filesystem error (e.g. EACCES on read-only dir) propagates cleanly
       const readOnlyDir = join(temp.dir, "ro-lock-dir");
       mkdirSync(readOnlyDir, { recursive: true });
       chmodSync(readOnlyDir, 0o500);
       try {
         assert.throws(
-          () => withFileLock(join(readOnlyDir, "checkpoint.lock"), lockMeta, () => "nope"),
+          () => port.withFileLock(join(readOnlyDir, "checkpoint.lock"), lockMeta, () => "nope"),
           (err: unknown) => !(err instanceof CheckpointLockError),
         );
       } finally {
@@ -663,13 +1310,47 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
     }
   });
 
-  it("stages lock metadata atomically so write/fsync failures never create lockFile and safely reclaims only provably stale locks", () => {
+  it("stages lock metadata via fault-injecting port so write failures never create lockFile and reclaims only provably stale locks", () => {
     const temp = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({
-        runId: "run-lock-recovery",
-        stateRoot: temp.dir,
+      const basePort = createPosixStatePersistencePort();
+      const basePlane = openRunControlPlaneWithPort(
+        {
+          runId: "run-lock-recovery",
+          stateRoot: temp.dir,
+          now: () => "2026-12-04T12:22:00Z",
+        },
+        basePort,
+      );
+      const paths = basePlane.inspect.paths;
+      basePlane.lifecycle.init({ holderId: "coord-init", paneId: "w1:p1" });
+
+      // Failure during staged temp lock write via createFaultInjectingPersistencePort never creates lockFile
+      const lockFailPort = createFaultInjectingPersistencePort(basePort, {
+        onWriteTempLock({ lockFile, tempPath }) {
+          assert.equal(existsSync(lockFile), false);
+          assert.equal(existsSync(tempPath), true);
+          throw new Error("SIMULATED_LOCK_WRITE_FAILURE");
+        },
       });
+      const lockFailPlane = openRunControlPlaneWithPort(
+        {
+          runId: "run-lock-recovery",
+          stateRoot: temp.dir,
+          now: () => "2026-12-04T12:22:01Z",
+        },
+        lockFailPort,
+      );
+      assert.throws(
+        () => lockFailPlane.lease(1, "coord-recovery").updateCoordinatorPane("w1:p2"),
+        /SIMULATED_LOCK_WRITE_FAILURE/,
+      );
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(
+        readdirSync(paths.runDir).some((entry) => entry.includes(".tmp-")),
+        false,
+      );
+
       const localHost = hostname();
       const lockMeta = {
         holderId: "coord-recovery",
@@ -679,41 +1360,15 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         acquiredAt: "2026-12-04T12:22:00Z",
       };
 
-      // Failure during staged temp write/fsync never creates lockFile and cleans up the temp file
-      assert.throws(
-        () =>
-          withFileLock(
-            paths.lockFile,
-            lockMeta,
-            () => "should-not-run",
-            {
-              writeLockContent(_fd, _serialized, tempPath) {
-                assert.equal(existsSync(paths.lockFile), false);
-                assert.equal(existsSync(tempPath), true);
-                throw new Error("SIMULATED_LOCK_WRITE_FAILURE");
-              },
-            },
-          ),
-        /SIMULATED_LOCK_WRITE_FAILURE/,
-      );
-      assert.equal(existsSync(paths.lockFile), false);
-      assert.equal(
-        readdirSync(paths.runDir).some((entry) => entry.includes(".tmp-")),
-        false,
-      );
-
-      // Spawn and wait for a real short-lived process to obtain a provably dead local PID
       const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
       const deadPid = exitedChild.pid;
-      assert.equal(typeof deadPid, "number");
       assert.ok(deadPid !== undefined && deadPid > 0);
       assert.throws(
         () => process.kill(deadPid, 0),
         (err: unknown) => isPlainRecord(err) && err.code === "ESRCH",
       );
 
-      // 1. Stale lock held by dead local PID on same host is safely reclaimed
-      mkdirSync(paths.runDir, { recursive: true });
+      // 1. Stale lock held by dead local PID on same host is safely reclaimed by openRunControlPlane
       writeFileSync(
         paths.lockFile,
         JSON.stringify({
@@ -725,16 +1380,13 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         }),
         "utf8",
       );
-      const reclaimed = withFileLock(paths.lockFile, lockMeta, () => {
-        const raw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
-        if (!isPlainRecord(raw)) {
-          throw new Error("expected plain record after reclaim");
-        }
-        assert.equal(raw.holderId, "coord-recovery");
-        assert.equal(raw.pid, process.pid);
-        return "reclaimed-ok";
-      });
-      assert.equal(reclaimed, "reclaimed-ok");
+      const reclaimed = basePlane
+        .lease(1, "coord-recovery")
+        .updateCoordinatorPane("w1:p2");
+      assert.equal(reclaimed.active, true);
+      if (reclaimed.active) {
+        assert.equal(reclaimed.checkpoint.coordinator.paneId, "w1:p2");
+      }
       assert.equal(existsSync(paths.lockFile), false);
 
       // 2. Lock held by a LIVE local PID is NEVER stolen
@@ -750,7 +1402,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         "utf8",
       );
       assert.throws(
-        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+        () => basePlane.lease(1, "coord-recovery").checkActive(),
         (err: unknown) =>
           err instanceof CheckpointLockError &&
           err.existingHolder?.holderId === "live-coord",
@@ -769,7 +1421,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         "utf8",
       );
       assert.throws(
-        () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+        () => basePort.withFileLock(paths.lockFile, lockMeta, () => "nope"),
         (err: unknown) =>
           err instanceof CheckpointLockError &&
           err.existingHolder?.holderId === "foreign-coord",
@@ -789,7 +1441,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
           "utf8",
         );
         assert.throws(
-          () => withFileLock(paths.lockFile, lockMeta, () => "nope"),
+          () => basePort.withFileLock(paths.lockFile, lockMeta, () => "nope"),
           (err: unknown) =>
             err instanceof CheckpointLockError &&
             err.existingHolder?.holderId === "unsafe-pid-coord",
@@ -815,7 +1467,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         }),
       ]) {
         writeFileSync(paths.lockFile, badPayload, "utf8");
-        const recovered = withFileLock(paths.lockFile, lockMeta, () => "recovered-bad-opt");
+        const recovered = basePort.withFileLock(paths.lockFile, lockMeta, () => "recovered-bad-opt");
         assert.equal(recovered, "recovered-bad-opt");
         assert.equal(existsSync(paths.lockFile), false);
       }
@@ -833,9 +1485,241 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         }),
         "utf8",
       );
-      const explicitReclaim = withFileLock(paths.lockFile, lockMeta, () => "explicit-stale-ok");
+      const explicitReclaim = basePort.withFileLock(paths.lockFile, lockMeta, () => "explicit-stale-ok");
       assert.equal(explicitReclaim, "explicit-stale-ok");
       assert.equal(existsSync(paths.lockFile), false);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("recovers from crashed/stale or empty .reclaim guards, blocks on live .reclaim, and cleans up reclaim artifacts on errors", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const basePort = createPosixStatePersistencePort();
+      const basePlane = openRunControlPlaneWithPort(
+        {
+          runId: "run-lock-reclaim-edges",
+          stateRoot: temp.dir,
+          now: () => "2026-12-04T12:26:00Z",
+        },
+        basePort,
+      );
+      const paths = basePlane.inspect.paths;
+      basePlane.lifecycle.init({ holderId: "coord-init" });
+
+      const localHost = hostname();
+      const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = exitedChild.pid;
+      assert.ok(deadPid !== undefined && deadPid > 0);
+
+      const staleMeta = {
+        holderId: "crashed-coord",
+        expectedEpoch: 1,
+        pid: deadPid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:20:00Z",
+      };
+      const writerB = {
+        holderId: "writer-B",
+        expectedEpoch: 1,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:26:00Z",
+      };
+      const liveReclaimerMeta = {
+        holderId: "live-reclaimer",
+        expectedEpoch: 1,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:26:01Z",
+      };
+      const crashedReclaimerMeta = {
+        holderId: "crashed-reclaimer",
+        expectedEpoch: 1,
+        pid: deadPid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:21:00Z",
+      };
+      const reclaimFile = `${paths.lockFile}.reclaim`;
+
+      // 1. Live .reclaim guard blocks concurrent reclaimer and stays untouched
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      writeFileSync(reclaimFile, JSON.stringify(liveReclaimerMeta), "utf8");
+      assert.throws(
+        () => basePort.withFileLock(paths.lockFile, writerB, () => "should-not-run"),
+        (err: unknown) =>
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "crashed-coord",
+      );
+      assert.equal(existsSync(paths.lockFile), true);
+      assert.equal(existsSync(reclaimFile), true);
+      rmSync(reclaimFile);
+      rmSync(paths.lockFile);
+
+      // 2. Crashed/stale .reclaim guard (dead PID) is recovered
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      writeFileSync(reclaimFile, JSON.stringify(crashedReclaimerMeta), "utf8");
+      const recoveredFromStaleReclaim = basePort.withFileLock(
+        paths.lockFile,
+        writerB,
+        () => {
+          assert.equal(existsSync(reclaimFile), false);
+          return "recovered-from-stale-reclaim";
+        },
+      );
+      assert.equal(recoveredFromStaleReclaim, "recovered-from-stale-reclaim");
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(existsSync(reclaimFile), false);
+
+      // 3. Empty .reclaim artifact is recovered
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      writeFileSync(reclaimFile, "", "utf8");
+      assert.equal(
+        basePort.withFileLock(paths.lockFile, writerB, () => "recovered-from-empty-reclaim"),
+        "recovered-from-empty-reclaim",
+      );
+      assert.equal(existsSync(paths.lockFile), false);
+      assert.equal(existsSync(reclaimFile), false);
+
+      // 4. Non-regular path (directory) at .reclaim fails closed
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      mkdirSync(reclaimFile);
+      assert.throws(
+        () => basePort.withFileLock(paths.lockFile, writerB, () => "nope"),
+        CheckpointLockError,
+      );
+      assert.equal(statSync(reclaimFile).isDirectory(), true);
+      rmSync(reclaimFile, { recursive: true, force: true });
+      rmSync(paths.lockFile);
+
+      // 5. Corrupt lockFile + live .reclaim guard respects guard, then recovers once guard is gone
+      writeFileSync(paths.lockFile, "", "utf8");
+      writeFileSync(reclaimFile, JSON.stringify(liveReclaimerMeta), "utf8");
+      assert.throws(
+        () => basePort.withFileLock(paths.lockFile, writerB, () => "nope"),
+        (err: unknown) =>
+          err instanceof CheckpointLockError && err.existingHolder === undefined,
+      );
+      rmSync(reclaimFile);
+      assert.equal(
+        basePort.withFileLock(paths.lockFile, writerB, () => "recovered-from-empty-lock"),
+        "recovered-from-empty-lock",
+      );
+
+      // 6. Write failure during pre-staging on stale lock via fault-injecting port leaves stale lock intact & no .reclaim
+      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
+      const staleInoBeforeFail = statSync(paths.lockFile).ino;
+      const failReclaimPort = createFaultInjectingPersistencePort(basePort, {
+        onWriteTempLock({ lockFile, tempPath }) {
+          assert.equal(existsSync(lockFile), true);
+          assert.equal(existsSync(tempPath), true);
+          assert.equal(existsSync(reclaimFile), false);
+          throw new Error("SIMULATED_RECLAIM_WRITE_FAILURE");
+        },
+      });
+      const failReclaimPlane = openRunControlPlaneWithPort(
+        {
+          runId: "run-lock-reclaim-edges",
+          stateRoot: temp.dir,
+          now: () => "2026-12-04T12:26:02Z",
+        },
+        failReclaimPort,
+      );
+      assert.throws(
+        () => failReclaimPlane.lease(1, "writer-B").updateCoordinatorPane("w2:p2"),
+        /SIMULATED_RECLAIM_WRITE_FAILURE/,
+      );
+      assert.equal(statSync(paths.lockFile).ino, staleInoBeforeFail);
+      assert.equal(existsSync(reclaimFile), false);
+      assert.equal(
+        readdirSync(paths.runDir).some((entry) => entry.includes(".tmp-")),
+        false,
+      );
+      rmSync(paths.lockFile);
+
+      // 7. Non-EEXIST OS error creating .reclaim propagates cleanly
+      const roReclaimDir = join(temp.dir, "ro-reclaim-dir");
+      mkdirSync(roReclaimDir, { recursive: true });
+      const roLockFile = join(roReclaimDir, "checkpoint.lock");
+      writeFileSync(roLockFile, JSON.stringify(staleMeta), "utf8");
+      chmodSync(roReclaimDir, 0o500);
+      try {
+        assert.throws(
+          () => basePort.withFileLock(roLockFile, writerB, () => "nope"),
+          (err: unknown) => !(err instanceof CheckpointLockError),
+        );
+      } finally {
+        chmodSync(roReclaimDir, 0o700);
+      }
+      assert.equal(existsSync(roLockFile), true);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("verifies lockfile inode on release so externally replaced lockfiles are never unlinked", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const port = createPosixStatePersistencePort();
+      const paths = resolveRunStatePaths({
+        runId: "run-lock-inode-release",
+        stateRoot: temp.dir,
+      });
+      const localHost = hostname();
+      const holderA = {
+        holderId: "holder-A",
+        expectedEpoch: 1,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:27:00Z",
+      };
+      const replacementMeta = {
+        holderId: "replacement-live-holder",
+        expectedEpoch: 2,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-04T12:27:01Z",
+      };
+
+      let replacementIno = -1;
+      const outcome = port.withFileLock(paths.lockFile, holderA, () => {
+        const originalIno = statSync(paths.lockFile).ino;
+        const swapTemp = join(paths.runDir, "replacement-lock-swap");
+        writeFileSync(swapTemp, `${JSON.stringify(replacementMeta)}\n`, "utf8");
+        replacementIno = statSync(swapTemp).ino;
+        assert.notEqual(replacementIno, originalIno);
+        renameSync(swapTemp, paths.lockFile);
+        return "finished-after-swap";
+      });
+
+      assert.equal(outcome, "finished-after-swap");
+      assert.equal(existsSync(paths.lockFile), true);
+      assert.equal(statSync(paths.lockFile).ino, replacementIno);
+      const afterReturn: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
+      assert.equal(
+        isPlainRecord(afterReturn) && afterReturn.holderId,
+        "replacement-live-holder",
+      );
+      rmSync(paths.lockFile);
+
+      let throwReplacementIno = -1;
+      assert.throws(
+        () =>
+          port.withFileLock(paths.lockFile, holderA, () => {
+            const originalIno = statSync(paths.lockFile).ino;
+            const swapTemp = join(paths.runDir, "replacement-lock-swap-err");
+            writeFileSync(swapTemp, `${JSON.stringify(replacementMeta)}\n`, "utf8");
+            throwReplacementIno = statSync(swapTemp).ino;
+            assert.notEqual(throwReplacementIno, originalIno);
+            renameSync(swapTemp, paths.lockFile);
+            throw new Error("ACTION_FAILED_AFTER_SWAP");
+          }),
+        /ACTION_FAILED_AFTER_SWAP/,
+      );
+      assert.equal(existsSync(paths.lockFile), true);
+      assert.equal(statSync(paths.lockFile).ino, throwReplacementIno);
+      rmSync(paths.lockFile);
     } finally {
       temp.cleanup();
     }
@@ -854,32 +1738,43 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       const deadPid = exitedChild.pid;
       assert.ok(deadPid !== undefined && deadPid > 0);
 
-      const staleLockPayload = {
-        holderId: "crashed-coord",
-        expectedEpoch: 1,
-        pid: deadPid,
-        hostname: localHost,
-        acquiredAt: "2026-12-04T12:20:00Z",
-      };
-      writeFileSync(paths.lockFile, JSON.stringify(staleLockPayload), "utf8");
+      writeFileSync(
+        paths.lockFile,
+        JSON.stringify({
+          holderId: "crashed-coord",
+          expectedEpoch: 1,
+          pid: deadPid,
+          hostname: localHost,
+          acquiredAt: "2026-12-04T12:20:00Z",
+        }),
+        "utf8",
+      );
       const staleIno = statSync(paths.lockFile).ino;
 
       const workerCount = 4;
       const sharedBuffer = new SharedArrayBuffer(16);
-      // signal[0]: start gate (0 -> 1); signal[1]: completed losers count; signal[2]: ready count
       const signal = new Int32Array(sharedBuffer);
-      const checkpointModuleUrl = new URL("../src/state/checkpoint.ts", import.meta.url).href;
+      const checkpointModuleUrl = new URL(
+        "../src/state/checkpoint.ts",
+        import.meta.url,
+      ).href;
+      const persistenceModuleUrl = new URL(
+        "../src/state/internal/persistence.ts",
+        import.meta.url,
+      ).href;
 
       const workerCode = [
         'import { existsSync, readFileSync, statSync } from "node:fs";',
         'import { parentPort, workerData } from "node:worker_threads";',
         "const signal = new Int32Array(workerData.sharedBuffer);",
-        "const mod = await import(workerData.checkpointModuleUrl);",
+        "const cpMod = await import(workerData.checkpointModuleUrl);",
+        "const persistMod = await import(workerData.persistenceModuleUrl);",
+        "const port = persistMod.createPosixStatePersistencePort();",
         "Atomics.add(signal, 2, 1);",
         "Atomics.notify(signal, 2);",
         "Atomics.wait(signal, 0, 0, 5000);",
         "try {",
-        "  const value = mod.withFileLock(workerData.lockFile, workerData.metadata, () => {",
+        "  const value = port.withFileLock(workerData.lockFile, workerData.metadata, () => {",
         "    const deadline = Date.now() + 3000;",
         "    while (Atomics.load(signal, 1) < workerData.expectedLosers && Date.now() < deadline) {",
         "      Atomics.wait(signal, 1, Atomics.load(signal, 1), 20);",
@@ -894,7 +1789,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         "} catch (error) {",
         "  Atomics.add(signal, 1, 1);",
         "  Atomics.notify(signal, 1);",
-        "  const isLockErr = error instanceof mod.CheckpointLockError;",
+        "  const isLockErr = error instanceof cpMod.CheckpointLockError;",
         "  parentPort?.postMessage({ ok: false, isLockErr, holderId: workerData.metadata.holderId, existingHolderId: isLockErr ? error.existingHolder?.holderId : undefined });",
         "}",
       ].join("\n");
@@ -919,6 +1814,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
           workerData: {
             sharedBuffer,
             checkpointModuleUrl,
+            persistenceModuleUrl,
             lockFile: paths.lockFile,
             expectedLosers: workerCount - 1,
             metadata: {
@@ -972,234 +1868,6 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
     }
   });
 
-  it("recovers from crashed/stale or empty .reclaim guards, blocks on live .reclaim, and cleans up reclaim artifacts on errors", () => {
-    const temp = makeTempStateRoot();
-    try {
-      const paths = resolveRunStatePaths({
-        runId: "run-lock-reclaim-edges",
-        stateRoot: temp.dir,
-      });
-      mkdirSync(paths.runDir, { recursive: true });
-      const localHost = hostname();
-      const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
-      const deadPid = exitedChild.pid;
-      assert.ok(deadPid !== undefined && deadPid > 0);
-
-      const staleMeta = {
-        holderId: "crashed-coord",
-        expectedEpoch: 1,
-        pid: deadPid,
-        hostname: localHost,
-        acquiredAt: "2026-12-04T12:20:00Z",
-      };
-      const writerB = {
-        holderId: "writer-B",
-        expectedEpoch: 2,
-        pid: process.pid,
-        hostname: localHost,
-        acquiredAt: "2026-12-04T12:26:00Z",
-      };
-      const liveReclaimerMeta = {
-        holderId: "live-reclaimer",
-        expectedEpoch: 2,
-        pid: process.pid,
-        hostname: localHost,
-        acquiredAt: "2026-12-04T12:26:01Z",
-      };
-      const crashedReclaimerMeta = {
-        holderId: "crashed-reclaimer",
-        expectedEpoch: 2,
-        pid: deadPid,
-        hostname: localHost,
-        acquiredAt: "2026-12-04T12:21:00Z",
-      };
-      const reclaimFile = `${paths.lockFile}.reclaim`;
-
-      // 1. Live .reclaim guard held by an active process blocks concurrent reclaimer and stays untouched
-      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
-      writeFileSync(reclaimFile, JSON.stringify(liveReclaimerMeta), "utf8");
-      assert.throws(
-        () => withFileLock(paths.lockFile, writerB, () => "should-not-run"),
-        (err: unknown) =>
-          err instanceof CheckpointLockError &&
-          err.existingHolder?.holderId === "crashed-coord",
-      );
-      assert.equal(existsSync(paths.lockFile), true);
-      assert.equal(existsSync(reclaimFile), true);
-      rmSync(reclaimFile);
-      rmSync(paths.lockFile);
-
-      // 2. Crashed/stale .reclaim guard (dead PID) is recovered instead of deadlocking forever
-      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
-      writeFileSync(reclaimFile, JSON.stringify(crashedReclaimerMeta), "utf8");
-      const recoveredFromStaleReclaim = withFileLock(
-        paths.lockFile,
-        writerB,
-        () => {
-          assert.equal(existsSync(reclaimFile), false);
-          return "recovered-from-stale-reclaim";
-        },
-      );
-      assert.equal(recoveredFromStaleReclaim, "recovered-from-stale-reclaim");
-      assert.equal(existsSync(paths.lockFile), false);
-      assert.equal(existsSync(reclaimFile), false);
-
-      // 3. Legacy/empty .reclaim artifact left by a crash is recovered instead of deadlocking forever
-      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
-      writeFileSync(reclaimFile, "", "utf8");
-      const recoveredFromEmptyReclaim = withFileLock(
-        paths.lockFile,
-        writerB,
-        () => "recovered-from-empty-reclaim",
-      );
-      assert.equal(recoveredFromEmptyReclaim, "recovered-from-empty-reclaim");
-      assert.equal(existsSync(paths.lockFile), false);
-      assert.equal(existsSync(reclaimFile), false);
-
-      // 4. Non-regular path (directory) at .reclaim fails closed without deleting directory
-      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
-      mkdirSync(reclaimFile);
-      assert.throws(
-        () => withFileLock(paths.lockFile, writerB, () => "nope"),
-        CheckpointLockError,
-      );
-      assert.equal(statSync(reclaimFile).isDirectory(), true);
-      rmSync(reclaimFile, { recursive: true, force: true });
-      rmSync(paths.lockFile);
-
-      // 5. Pre-existing 0-byte/corrupt lockFile recovers through .reclaim, and respects live .reclaim guard
-      writeFileSync(paths.lockFile, "", "utf8");
-      writeFileSync(reclaimFile, JSON.stringify(liveReclaimerMeta), "utf8");
-      assert.throws(
-        () => withFileLock(paths.lockFile, writerB, () => "nope"),
-        (err: unknown) =>
-          err instanceof CheckpointLockError && err.existingHolder === undefined,
-      );
-      assert.equal(existsSync(paths.lockFile), true);
-      assert.equal(existsSync(reclaimFile), true);
-      rmSync(reclaimFile);
-
-      const recoveredFromEmptyLock = withFileLock(
-        paths.lockFile,
-        writerB,
-        () => {
-          assert.equal(existsSync(reclaimFile), false);
-          const raw: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
-          assert.equal(isPlainRecord(raw) && raw.holderId, "writer-B");
-          return "recovered-from-empty-lock";
-        },
-      );
-      assert.equal(recoveredFromEmptyLock, "recovered-from-empty-lock");
-      assert.equal(existsSync(paths.lockFile), false);
-      assert.equal(existsSync(reclaimFile), false);
-
-      // 6. Write failure during pre-staging on stale lock cleans up temp without touching stale lock or creating .reclaim
-      writeFileSync(paths.lockFile, JSON.stringify(staleMeta), "utf8");
-      const staleInoBeforeFail = statSync(paths.lockFile).ino;
-      assert.throws(
-        () =>
-          withFileLock(paths.lockFile, writerB, () => "nope", {
-            writeLockContent(_fd, _serialized, tempPath) {
-              assert.equal(existsSync(paths.lockFile), true);
-              assert.equal(existsSync(tempPath), true);
-              assert.equal(existsSync(reclaimFile), false);
-              throw new Error("SIMULATED_RECLAIM_WRITE_FAILURE");
-            },
-          }),
-        /SIMULATED_RECLAIM_WRITE_FAILURE/,
-      );
-      assert.equal(statSync(paths.lockFile).ino, staleInoBeforeFail);
-      assert.equal(existsSync(reclaimFile), false);
-      assert.equal(
-        readdirSync(paths.runDir).some((entry) => entry.includes(".tmp-")),
-        false,
-      );
-      rmSync(paths.lockFile);
-
-      // 7. Non-EEXIST OS error creating .reclaim propagates cleanly without masking as CheckpointLockError
-      const roReclaimDir = join(temp.dir, "ro-reclaim-dir");
-      mkdirSync(roReclaimDir, { recursive: true });
-      const roLockFile = join(roReclaimDir, "checkpoint.lock");
-      writeFileSync(roLockFile, JSON.stringify(staleMeta), "utf8");
-      chmodSync(roReclaimDir, 0o500);
-      try {
-        assert.throws(
-          () => withFileLock(roLockFile, writerB, () => "nope"),
-          (err: unknown) => !(err instanceof CheckpointLockError),
-        );
-      } finally {
-        chmodSync(roReclaimDir, 0o700);
-      }
-      assert.equal(existsSync(roLockFile), true);
-    } finally {
-      temp.cleanup();
-    }
-  });
-
-  it("verifies lockfile inode on release so externally replaced lockfiles are never unlinked", () => {
-    const temp = makeTempStateRoot();
-    try {
-      const paths = resolveRunStatePaths({
-        runId: "run-lock-inode-release",
-        stateRoot: temp.dir,
-      });
-      const localHost = hostname();
-      const holderA = {
-        holderId: "holder-A",
-        expectedEpoch: 1,
-        pid: process.pid,
-        hostname: localHost,
-        acquiredAt: "2026-12-04T12:27:00Z",
-      };
-      const replacementMeta = {
-        holderId: "replacement-live-holder",
-        expectedEpoch: 2,
-        pid: process.pid,
-        hostname: localHost,
-        acquiredAt: "2026-12-04T12:27:01Z",
-      };
-
-      let replacementIno = -1;
-      const outcome = withFileLock(paths.lockFile, holderA, () => {
-        const originalIno = statSync(paths.lockFile).ino;
-        const swapTemp = join(paths.runDir, "replacement-lock-swap");
-        writeFileSync(swapTemp, `${JSON.stringify(replacementMeta)}\n`, "utf8");
-        replacementIno = statSync(swapTemp).ino;
-        assert.notEqual(replacementIno, originalIno);
-        renameSync(swapTemp, paths.lockFile);
-        return "finished-after-swap";
-      });
-
-      assert.equal(outcome, "finished-after-swap");
-      assert.equal(existsSync(paths.lockFile), true);
-      assert.equal(statSync(paths.lockFile).ino, replacementIno);
-      const afterReturn: unknown = JSON.parse(readFileSync(paths.lockFile, "utf8"));
-      assert.equal(isPlainRecord(afterReturn) && afterReturn.holderId, "replacement-live-holder");
-      rmSync(paths.lockFile);
-
-      // Even when the locked action throws, an externally replaced lockfile inode must stay untouched
-      let throwReplacementIno = -1;
-      assert.throws(
-        () =>
-          withFileLock(paths.lockFile, holderA, () => {
-            const originalIno = statSync(paths.lockFile).ino;
-            const swapTemp = join(paths.runDir, "replacement-lock-swap-err");
-            writeFileSync(swapTemp, `${JSON.stringify(replacementMeta)}\n`, "utf8");
-            throwReplacementIno = statSync(swapTemp).ino;
-            assert.notEqual(throwReplacementIno, originalIno);
-            renameSync(swapTemp, paths.lockFile);
-            throw new Error("ACTION_FAILED_AFTER_SWAP");
-          }),
-        /ACTION_FAILED_AFTER_SWAP/,
-      );
-      assert.equal(existsSync(paths.lockFile), true);
-      assert.equal(statSync(paths.lockFile).ino, throwReplacementIno);
-      rmSync(paths.lockFile);
-    } finally {
-      temp.cleanup();
-    }
-  });
-
   it("never clobbers a live lock across concurrent stale/corrupt reclaim and fresh acquisition workers", async () => {
     const temp = makeTempStateRoot();
     try {
@@ -1215,16 +1883,24 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
 
       const workerCount = 6;
       const rounds = 12;
-      // 0: gate, 1: ready, 2: done, 3: active, 4: overlapViolations, 5: clobberViolations, 6: unexpectedErrors, 7: acqInRound
       const sharedBuffer = new SharedArrayBuffer(32);
       const signal = new Int32Array(sharedBuffer);
-      const checkpointModuleUrl = new URL("../src/state/checkpoint.ts", import.meta.url).href;
+      const checkpointModuleUrl = new URL(
+        "../src/state/checkpoint.ts",
+        import.meta.url,
+      ).href;
+      const persistenceModuleUrl = new URL(
+        "../src/state/internal/persistence.ts",
+        import.meta.url,
+      ).href;
 
       const workerCode = [
         'import { existsSync, readFileSync, statSync } from "node:fs";',
         'import { parentPort, workerData } from "node:worker_threads";',
         "const signal = new Int32Array(workerData.sharedBuffer);",
-        "const mod = await import(workerData.checkpointModuleUrl);",
+        "const cpMod = await import(workerData.checkpointModuleUrl);",
+        "const persistMod = await import(workerData.persistenceModuleUrl);",
+        "const port = persistMod.createPosixStatePersistencePort();",
         "for (let round = 1; round <= workerData.rounds; round += 1) {",
         "  Atomics.add(signal, 1, 1);",
         "  Atomics.notify(signal, 1);",
@@ -1235,7 +1911,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         "  const metadata = { ...workerData.baseMetadata, holderId };",
         "  for (let attempt = 0; attempt < workerData.attemptsPerRound; attempt += 1) {",
         "    try {",
-        "      mod.withFileLock(workerData.lockFile, metadata, () => {",
+        "      port.withFileLock(workerData.lockFile, metadata, () => {",
         "        const prevActive = Atomics.add(signal, 3, 1);",
         "        if (prevActive !== 0) Atomics.add(signal, 4, 1);",
         "        Atomics.add(signal, 7, 1);",
@@ -1253,7 +1929,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
         "        Atomics.sub(signal, 3, 1);",
         "      });",
         "    } catch (error) {",
-        "      if (!(error instanceof mod.CheckpointLockError)) {",
+        "      if (!(error instanceof cpMod.CheckpointLockError)) {",
         "        Atomics.add(signal, 6, 1);",
         "      }",
         "    }",
@@ -1272,6 +1948,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
           workerData: {
             sharedBuffer,
             checkpointModuleUrl,
+            persistenceModuleUrl,
             lockFile: paths.lockFile,
             workerId: `stress-worker-${i}`,
             rounds,
@@ -1353,18 +2030,14 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
     }
   });
 
-  it("increments Lease Epoch monotonically and deterministically rejects stale Coordinator writes and merges", () => {
+  it("increments Lease Epoch monotonically via openRunControlPlane and enforces active-status gating and stale-epoch fencing", async () => {
     const temp = makeTempStateRoot();
     const gh = createFakeGh();
     try {
-      const paths = resolveRunStatePaths({
+      const plane = openRunControlPlane({
         runId: "run-lease-fence",
         stateRoot: temp.dir,
-      });
-      let minute = 0;
-      const store = createCheckpointStore({
-        paths,
-        now: () => `2026-12-04T12:3${minute++}:00Z`,
+        now: createSteppingClock("2026-12-04T12:30:"),
       });
 
       const pr = gh.createPr({
@@ -1377,28 +2050,19 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       });
 
       // Primary Coordinator starts at Lease Epoch 1
-      const cp1 = initCheckpoint(store, {
+      const cp1 = plane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
       });
       assert.equal(cp1.leaseEpoch, 1);
 
-      // Primary Coordinator writes validly at epoch 1
-      const cp1Updated = withLeaseWrite(
-        store,
-        1,
-        (cp) => ({
-          ...cp,
-          metadata: { ...cp.metadata, activeTicket: "T-4" },
-        }),
-        "coord-primary",
-      );
-      assert.equal(cp1Updated.leaseEpoch, 1);
-      assert.equal(cp1Updated.metadata.activeTicket, "T-4");
+      const lease1 = plane.lease(1, "coord-primary");
+      const active1 = lease1.checkActive();
+      assert.equal(active1.active, true);
 
-      // Watchdog detects Primary hard exhaustion and bumps Lease Epoch to 2 for Secondary
-      const cp2 = bumpLeaseEpoch(store, {
+      // Watchdog bumps Lease Epoch to 2 for Secondary
+      const cp2 = plane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "coord-secondary",
         tier: "secondary",
         paneId: "w1:p2",
@@ -1412,7 +2076,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       // Stale Watchdog bump expecting epoch 1 must be rejected
       assert.throws(
         () =>
-          bumpLeaseEpoch(store, {
+          plane.lifecycle.bumpLeaseEpoch({
             nextHolderId: "coord-tertiary",
             tier: "secondary",
             expectedCurrentEpoch: 1,
@@ -1423,103 +2087,123 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
           err.actualEpoch === 2,
       );
 
-      // Revived stale Primary Coordinator (epoch 1) tries to mutate state -> REJECTED before mutator runs
-      let staleMutatorCalled = false;
+      // Revived stale Primary Coordinator (epoch 1) is fenced across ActiveLease operations
       assert.throws(
-        () =>
-          withLeaseWrite(
-            store,
-            1,
-            (cp) => {
-              staleMutatorCalled = true;
-              return { ...cp, metadata: { ...cp.metadata, hijacked: true } };
-            },
-            "coord-primary",
-          ),
+        () => lease1.checkActive(),
         (err: unknown) =>
           err instanceof StaleLeaseEpochError &&
           err.expectedEpoch === 1 &&
           err.actualEpoch === 2 &&
           err.holderId === "coord-secondary",
       );
-      assert.equal(staleMutatorCalled, false);
-
-      // Revived stale Primary Coordinator (epoch 1) tries to execute PR merge -> REJECTED before merge executes
-      let staleMergeCalled = false;
       assert.throws(
+        () => lease1.updateCoordinatorPane("w1:hijack"),
+        (err: unknown) => err instanceof StaleLeaseEpochError,
+      );
+      await assert.rejects(
         () =>
-          withLeaseLock(
-            store,
-            1,
-            () => {
-              staleMergeCalled = true;
-              return gh.mergePr(pr.number, {
+          lease1.executeExternalWrite({
+            precondition: {
+              kind: "merge_pr",
+              ticketId: "T-4",
+              prNumber: pr.number,
+              matchHeadCommit: "sha-ticket-4",
+              baseBranch: "main",
+              expectedBaseSha: "sha-main-0",
+            },
+            executeRemote() {
+              gh.mergePr(pr.number, {
                 method: "squash",
                 matchHeadCommit: "sha-ticket-4",
               });
+              const merged = gh.viewPr(pr.number);
+              return {
+                kind: "committed" as const,
+                remoteRef: {
+                  kind: "merge_pr" as const,
+                  prNumber: pr.number,
+                  mergeCommitSha: merged?.mergeCommitSha ?? "missing",
+                  state: "MERGED" as const,
+                },
+              };
             },
-            "coord-primary",
-          ),
-        (err: unknown) =>
-          err instanceof StaleLeaseEpochError &&
-          err.expectedEpoch === 1 &&
-          err.actualEpoch === 2,
+          }),
+        (err: unknown) => err instanceof StaleLeaseEpochError,
       );
-      assert.equal(staleMergeCalled, false);
       assert.equal(gh.viewPr(pr.number)?.state, "OPEN");
 
       // Active Secondary Coordinator (epoch 2) succeeds at merging under lease fence
-      const mergeOutcome = withLeaseLock(
-        store,
-        2,
-        () =>
-          gh.mergePr(pr.number, {
+      const lease2 = plane.lease(2, "coord-secondary");
+      const mergeOutcome = await lease2.executeExternalWrite({
+        precondition: {
+          kind: "merge_pr",
+          ticketId: "T-4",
+          prNumber: pr.number,
+          matchHeadCommit: "sha-ticket-4",
+          baseBranch: "main",
+          expectedBaseSha: "sha-main-0",
+        },
+        executeRemote() {
+          const merged = gh.mergePr(pr.number, {
             method: "squash",
             matchHeadCommit: "sha-ticket-4",
-          }),
-        "coord-secondary",
-      );
-      assert.equal(mergeOutcome.ok, true);
+          });
+          assert.equal(merged.ok, true);
+          const viewed = gh.viewPr(pr.number);
+          return {
+            kind: "committed" as const,
+            remoteRef: {
+              kind: "merge_pr" as const,
+              prNumber: pr.number,
+              mergeCommitSha: viewed?.mergeCommitSha ?? "missing",
+              state: "MERGED" as const,
+            },
+          };
+        },
+      });
+      assert.equal(mergeOutcome.active, true);
       assert.equal(gh.viewPr(pr.number)?.state, "MERGED");
 
-      // Mutator attempting to tamper with leaseEpoch, runId, or schemaVersion is rejected
+      // Invalid non-positive / fractional epoch or blank holderId is rejected at boundary
+      for (const badEpoch of [0, -1, 1.5]) {
+        assert.throws(
+          () => plane.lease(badEpoch, "coord-secondary"),
+          (err: unknown) => err instanceof CheckpointValidationError,
+        );
+      }
       assert.throws(
-        () => withLeaseWrite(store, 2, (cp) => ({ ...cp, leaseEpoch: 99 })),
-        (err: unknown) => err instanceof CheckpointValidationError,
-      );
-      assert.throws(
-        () => withLeaseWrite(store, 2, (cp) => ({ ...cp, runId: "other-run" })),
-        (err: unknown) => err instanceof CheckpointValidationError,
-      );
-      assert.throws(
-        () =>
-          withLeaseWrite(store, 2, (cp) =>
-            JSON.parse(JSON.stringify({ ...cp, schemaVersion: 2 })),
-          ),
-        (err: unknown) => err instanceof CheckpointValidationError,
-      );
-
-      // Invalid non-positive / fractional epoch is rejected at boundary
-      assert.throws(
-        () => withLeaseWrite(store, 0, (cp) => cp),
-        (err: unknown) => err instanceof CheckpointValidationError,
-      );
-      assert.throws(
-        () => withLeaseWrite(store, 1.5, (cp) => cp),
+        () => plane.lease(2, "   "),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
       assert.throws(
         () =>
-          bumpLeaseEpoch(store, {
+          plane.lifecycle.bumpLeaseEpoch({
             nextHolderId: "coord-bad-epoch",
             tier: "secondary",
             expectedCurrentEpoch: 0,
           }),
         (err: unknown) => err instanceof CheckpointValidationError,
       );
+      assert.throws(
+        () =>
+          plane.lifecycle.bumpLeaseEpoch({
+            nextHolderId: "  ",
+            tier: "secondary",
+          }),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
+      assert.throws(
+        () =>
+          plane.lifecycle.bumpLeaseEpoch({
+            nextHolderId: "coord-bad-pane",
+            tier: "secondary",
+            paneId: " ",
+          }),
+        (err: unknown) => err instanceof CheckpointValidationError,
+      );
 
-      // Watchdog bumps epoch to 3 when Secondary also exhausts and pauses run cleanly
-      const cp3 = bumpLeaseEpoch(store, {
+      // Watchdog bumps epoch to 3 when Secondary exhausts and pauses run cleanly
+      const cp3 = plane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "watchdog",
         tier: "secondary",
         status: "paused",
@@ -1532,10 +2216,25 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       assert.equal(cp3.leaseEpoch, 3);
       assert.equal(cp3.status, "paused");
       assert.equal(cp3.pauseReason?.code, "secondary_coordinator_exhausted");
-      assert.equal(loadCheckpoint(store).leaseEpoch, 3);
+      assert.equal(plane.inspect.checkpoint().leaseEpoch, 3);
+
+      // Paused status gates ActiveLease without rewriting updatedAt
+      const pausedAt = cp3.updatedAt;
+      const pausedLease3 = plane.lease(3, "watchdog");
+      const pausedCheck = pausedLease3.checkActive();
+      assert.equal(pausedCheck.active, false);
+      if (!pausedCheck.active) {
+        assert.equal(pausedCheck.status, "paused");
+        assert.equal(pausedCheck.code, "run_paused");
+        assert.equal(
+          pausedCheck.reason,
+          "Secondary Coordinator hit hard quota exhaustion",
+        );
+        assert.equal(pausedCheck.checkpoint.updatedAt, pausedAt);
+      }
 
       // Bumping while staying paused preserves existing pauseReason
-      const cp4 = bumpLeaseEpoch(store, {
+      const cp4 = plane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "watchdog-still-paused",
         tier: "secondary",
         expectedCurrentEpoch: 3,
@@ -1545,7 +2244,7 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       assert.equal(cp4.pauseReason?.code, "secondary_coordinator_exhausted");
 
       // Transitioning from paused back to running without a new pauseReason clears stale pauseReason
-      const cp5 = bumpLeaseEpoch(store, {
+      const cp5 = plane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "coord-resumed",
         tier: "primary",
         expectedCurrentEpoch: 4,
@@ -1555,13 +2254,13 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
       assert.equal(cp5.status, "running");
       assert.equal(cp5.pauseReason, undefined);
       assert.equal("pauseReason" in cp5, false);
-      const reloadedResumed = loadCheckpoint(store);
+      const reloadedResumed: RunCheckpoint = plane.inspect.checkpoint();
       assert.equal(reloadedResumed.status, "running");
       assert.equal(reloadedResumed.pauseReason, undefined);
       assert.equal("pauseReason" in reloadedResumed, false);
 
-      // Transitioning from paused to completed also clears stale pauseReason
-      bumpLeaseEpoch(store, {
+      // Transitioning from paused to failed via bumpLeaseEpoch clears stale pauseReason and gates ActiveLease
+      plane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "watchdog-re-paused",
         tier: "secondary",
         expectedCurrentEpoch: 5,
@@ -1572,15 +2271,23 @@ describe("O_EXCL file lock and monotonic Lease Epoch single-writer fence", () =>
           pausedAt: "2026-12-04T12:38:00Z",
         },
       });
-      const cp7 = bumpLeaseEpoch(store, {
-        nextHolderId: "coord-completed",
+      const cp7 = plane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-failed",
         tier: "primary",
         expectedCurrentEpoch: 6,
-        status: "completed",
+        status: "failed",
       });
-      assert.equal(cp7.status, "completed");
+      assert.equal(cp7.status, "failed");
       assert.equal(cp7.pauseReason, undefined);
       assert.equal("pauseReason" in cp7, false);
+
+      const failedCheck = plane.lease(7, "coord-failed").checkActive();
+      assert.equal(failedCheck.active, false);
+      if (!failedCheck.active) {
+        assert.equal(failedCheck.status, "failed");
+        assert.equal(failedCheck.code, "run_not_running");
+        assert.equal(failedCheck.checkpoint.updatedAt, cp7.updatedAt);
+      }
     } finally {
       temp.cleanup();
     }

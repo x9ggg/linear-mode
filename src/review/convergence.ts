@@ -1,11 +1,13 @@
 import {
   isNonEmptyString,
-  isPositiveSafeInt,
+  isPositiveInteger,
   isValidGitSha,
-  type RequiredSeatSpec,
-  type ReviewDefect,
-  type ReviewRoundContract,
-  type RoundEvaluationResult,
+} from "../domain/guards.ts";
+import type {
+  RequiredSeatSpec,
+  ReviewDefect,
+  ReviewRoundContract,
+  RoundEvaluationResult,
 } from "../ledger/ledger.ts";
 
 export const DEFAULT_MAX_FIX_ROUNDS = 3;
@@ -430,7 +432,7 @@ export function createConvergenceState(options: {
       `initialHeadSha "${options.initialHeadSha}" must be a valid git SHA`,
     );
   }
-  if (!isPositiveSafeInt(maxFixRounds)) {
+  if (!isPositiveInteger(maxFixRounds)) {
     throw new ConvergenceValidationError(
       `maxFixRounds must be a positive safe integer, received ${String(maxFixRounds)}`,
     );

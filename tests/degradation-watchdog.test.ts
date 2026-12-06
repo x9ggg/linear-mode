@@ -37,15 +37,12 @@ import {
   recordCodeFixRound,
 } from "../src/state/budget.ts";
 import {
-  bumpLeaseEpoch,
-  createCheckpointStore,
-  initCheckpoint,
-  loadCheckpoint,
+  CheckpointValidationError,
+  openRunControlPlane,
+  type RunControlPlane,
   StaleLeaseEpochError,
-  withLeaseWrite,
 } from "../src/state/checkpoint.ts";
-import { executeIdempotentWrite } from "../src/state/intents.ts";
-import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
+import { ensureRunStateDirs } from "../src/state/paths.ts";
 import {
   createFakeHerdr,
   createFakePatmat,
@@ -892,34 +889,32 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       );
 
       // Prepare checkpoint + pending_intent journal (1 pending + 1 committed)
-      const paths = resolveRunStatePaths({
+      const controlPlane = openRunControlPlane({
         runId: "run-hard-1",
         stateRoot,
         worktreePaths: [repo.workDir, wtDir],
-      });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-04T12:10:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+      ensureRunStateDirs(controlPlane.inspect.paths);
+      controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
       // Committed intent (should NOT appear in inFlightIntents)
-      await executeIdempotentWrite({
-        store,
-        expectedEpoch: 1,
+      await controlPlane.lease(1, "coord-primary").executeExternalWrite({
         precondition: {
           kind: "create_issue",
           specId: "spec-1",
           ticketKey: "T1",
           title: "Committed ticket",
         },
-        executeRemote: () => ({ kind: "create_issue", issueNumber: 10 }),
+        executeRemote: () => ({
+          kind: "committed" as const,
+          remoteRef: { kind: "create_issue" as const, issueNumber: 10 },
+        }),
       });
 
       // Synthesize with zero pending intents first to verify defaults & omitted intent_journal pointer
       const emptyIntentHandoff = synthesizeHardTakeoverHandoff({
-        store,
+        controlPlane,
         runId: "run-hard-1",
         role: "Implementer",
         workspaceDir: wtDir,
@@ -953,7 +948,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.throws(
         () =>
           synthesizeHardTakeoverHandoff({
-            store,
+            controlPlane,
             runId: "run-hard-1",
             role: "Implementer",
             workspaceDir: wtDir,
@@ -970,9 +965,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       // Crash mid-flight leaving a pending_intent containing a sensitive token/path in title
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          controlPlane.lease(1, "coord-primary").executeExternalWrite({
             precondition: {
               kind: "create_issue",
               specId: "spec-1",
@@ -987,7 +980,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       );
 
       const handoff = synthesizeHardTakeoverHandoff({
-        store,
+        controlPlane,
         runId: "run-hard-1",
         role: "Implementer",
         ticketId: "ticket-8",
@@ -1065,16 +1058,14 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       repo.createWorktree(wtDir, "ticket/8-subagent", repo.defaultBranch);
       writeFileSync(join(wtDir, "wip.ts"), "export const wip = true;\n", "utf8");
 
-      const paths = resolveRunStatePaths({
+      const controlPlane = openRunControlPlane({
         runId: "run-fallback-1",
         stateRoot,
         worktreePaths: [repo.workDir, wtDir],
-      });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-04T12:20:00.000Z",
       });
+      const paths = controlPlane.inspect.paths;
+      ensureRunStateDirs(paths);
 
       let budget = createRunBudgetState({
         limits: {
@@ -1089,7 +1080,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       budget = recordCodeFixRound(budget, { ticketId: "ticket-8", nowMs: 2_000 });
       budget = recordCodeFixRound(budget, { ticketId: "ticket-8", nowMs: 3_000 });
 
-      initCheckpoint(store, {
+      controlPlane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         budget,
@@ -1098,7 +1089,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       // 1) Hard takeover must abort WITHOUT spawning if writer isolation fails
       let spawnCountWhenIsolationFails = 0;
       const failedIsolation = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
         ticketId: "ticket-8",
@@ -1139,7 +1130,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       let deliveredPrompt = "";
 
       const hardResult = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
         ticketId: "ticket-8",
@@ -1219,7 +1210,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       });
 
       const softResult = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
         ticketId: "ticket-8",
@@ -1254,7 +1245,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // 3b) Soft fallback without dismissPrevious & secondary dispatch failure path
       const dispatchFail = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
         ticketId: "ticket-8",
@@ -1280,7 +1271,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       const freshWtDir = join(repo.rootDir, "wt-subagent-fresh");
       repo.createWorktree(freshWtDir, "ticket/8-subagent-fresh", repo.defaultBranch);
       const isolatedResult = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
         ticketId: "ticket-8",
@@ -1316,7 +1307,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // Exhaust remaining ticket spawn budget (5th spawn succeeds, 6th hits cap!)
       await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
         ticketId: "ticket-8",
@@ -1334,7 +1325,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       });
 
       const budgetExceeded = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
         ticketId: "ticket-8",
@@ -1357,19 +1348,16 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(budgetExceeded.code, "ticket_spawn_limit_exceeded");
 
       // 3d) Checkpoint without budget succeeds with codeFixRoundsPreserved=0
-      const noBudgetPaths = resolveRunStatePaths({
+      const noBudgetPlane = openRunControlPlane({
         runId: "run-no-budget",
         stateRoot,
         worktreePaths: [repo.workDir, wtDir],
-      });
-      ensureRunStateDirs(noBudgetPaths);
-      const noBudgetStore = createCheckpointStore({
-        paths: noBudgetPaths,
         now: () => "2026-12-04T12:20:00.000Z",
       });
-      initCheckpoint(noBudgetStore, { holderId: "coord-primary", tier: "primary" });
+      ensureRunStateDirs(noBudgetPlane.inspect.paths);
+      noBudgetPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
       const noBudgetResult = await executeSubagentTierFallback({
-        store: noBudgetStore,
+        controlPlane: noBudgetPlane,
         expectedEpoch: 1,
         runId: "run-no-budget",
         ticketId: "ticket-8",
@@ -1394,7 +1382,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       // 3e) Secondary tier with inherit-parent afkArgs and reasoningBudget forwards parentAfkArgs & parentReasoningBudget
       let inheritedSpec: RoleSpawnSpec | undefined;
       const inheritedResult = await executeSubagentTierFallback({
-        store: noBudgetStore,
+        controlPlane: noBudgetPlane,
         expectedEpoch: 1,
         runId: "run-no-budget",
         ticketId: "ticket-8",
@@ -1432,7 +1420,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       let receivedEpoch = 0;
       let receivedCoordinatorPrompt = "";
       const coordSoft = await executeCoordinatorSoftHandoff({
-        store,
+        controlPlane,
         expectedCurrentEpoch: 1,
         nextHolderId: "coord-secondary",
         nextPaneId: "w1:p99",
@@ -1469,7 +1457,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // Coordinator soft handoff without nextPaneId omits paneId cleanly
       const coordSoftNoPane = await executeCoordinatorSoftHandoff({
-        store: noBudgetStore,
+        controlPlane: noBudgetPlane,
         expectedCurrentEpoch: 1,
         nextHolderId: "coord-sec-nopane",
         reason: "context 82%",
@@ -1487,11 +1475,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // Old epoch is now deterministically rejected
       assert.throws(
-        () =>
-          withLeaseWrite(store, 1, (cp) => ({
-            ...cp,
-            metadata: { ...cp.metadata, stale: true },
-          })),
+        () => controlPlane.lease(1).checkActive(),
         StaleLeaseEpochError,
       );
     } finally {
@@ -1528,22 +1512,19 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(freshState.hasUncommittedChanges, false);
       assert.notEqual(freshState.headSha, oldHeadSha);
 
-      const paths = resolveRunStatePaths({
+      const controlPlane = openRunControlPlane({
         runId: "run-hard-wt-1",
         stateRoot,
         worktreePaths: [repo.workDir, oldWtDir, freshWtDir],
-      });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-05T10:00:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+      ensureRunStateDirs(controlPlane.inspect.paths);
+      controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
       let spawnedSpec: RoleSpawnSpec | undefined;
       let deliveredPrompt = "";
       const result = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-hard-wt-1",
         ticketId: "ticket-8",
@@ -1632,7 +1613,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.throws(
         () =>
           synthesizeHardTakeoverHandoff({
-            store,
+            controlPlane,
             runId: "run-hard-wt-1",
             role: "Implementer",
             workspaceDir: oldWtDir,
@@ -1649,7 +1630,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       );
 
       const directIsolated = synthesizeHardTakeoverHandoff({
-        store,
+        controlPlane,
         runId: "run-hard-wt-1",
         role: "Implementer",
         workspaceDir: oldWtDir,
@@ -1698,16 +1679,13 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.deepEqual(malformedGit.unstagedFiles, ["valid.ts"]);
       assert.deepEqual(malformedGit.untrackedFiles, []);
 
-      const paths = resolveRunStatePaths({
+      const controlPlane = openRunControlPlane({
         runId: "run-fence-1",
         stateRoot,
         worktreePaths: [repo.workDir, wtDir],
-      });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
         now: () => "2026-12-05T10:10:00.000Z",
       });
+      ensureRunStateDirs(controlPlane.inspect.paths);
       const tightBudget = createRunBudgetState({
         limits: {
           maxRunWallClockMs: 600_000,
@@ -1717,7 +1695,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         },
         startedAtMs: 1_000,
       });
-      initCheckpoint(store, {
+      controlPlane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         budget: tightBudget,
@@ -1758,7 +1736,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         await assert.rejects(
           () =>
             executeCoordinatorSoftHandoff({
-              store,
+              controlPlane,
               expectedCurrentEpoch: 1,
               nextHolderId: badInput.nextHolderId,
               reason: badInput.reason,
@@ -1778,8 +1756,8 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           HandoffValidationError,
         );
       }
-      assert.equal(loadCheckpoint(store).leaseEpoch, 1);
-      assert.equal(loadCheckpoint(store).coordinator.tier, "primary");
+      assert.equal(controlPlane.inspect.checkpoint().leaseEpoch, 1);
+      assert.equal(controlPlane.inspect.checkpoint().coordinator.tier, "primary");
       assert.equal(coordSpawnCalls, 0);
 
       // 3) Stale Lease Epoch in executeSubagentTierFallback must throw BEFORE isolateWriter / dismissPrevious
@@ -1787,7 +1765,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       await assert.rejects(
         () =>
           executeSubagentTierFallback({
-            store,
+            controlPlane,
             expectedEpoch: 99,
             runId: "run-fence-1",
             ticketId: "ticket-8",
@@ -1828,7 +1806,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       // 4) Budget exceeded on pre-check must abort BEFORE isolateWriter / dismissPrevious / spawn
       // Consume the single allowed spawn first
       const firstSpawn = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fence-1",
         ticketId: "ticket-8",
@@ -1848,7 +1826,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       let budgetSideEffects = 0;
       const blockedByBudget = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fence-1",
         ticketId: "ticket-8",
@@ -1888,12 +1866,12 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       }
       assert.equal(blockedByBudget.code, "run_spawn_limit_exceeded");
       assert.equal(budgetSideEffects, 0);
-      assert.equal(loadCheckpoint(store).status, "paused");
+      assert.equal(controlPlane.inspect.checkpoint().status, "paused");
 
       // 5) Non-running checkpoint status ("paused", "completed") must abort BEFORE dismissPrevious / isolateWriter
       let pausedSideEffects = 0;
       const blockedWhenPaused = await executeSubagentTierFallback({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         runId: "run-fence-1",
         ticketId: "ticket-8",
@@ -1927,21 +1905,18 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(pausedSideEffects, 0);
 
       // 6) Concurrent pause DURING isolateWriter is still caught before spawning Secondary
-      const racePaths = resolveRunStatePaths({
+      const racePlane = openRunControlPlane({
         runId: "run-fence-race",
         stateRoot,
         worktreePaths: [repo.workDir, wtDir],
-      });
-      ensureRunStateDirs(racePaths);
-      const raceStore = createCheckpointStore({
-        paths: racePaths,
         now: () => "2026-12-05T10:15:00.000Z",
       });
-      initCheckpoint(raceStore, { holderId: "coord-primary", tier: "primary" });
+      ensureRunStateDirs(racePlane.inspect.paths);
+      racePlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
       let raceSpawnCalls = 0;
       const racedPause = await executeSubagentTierFallback({
-        store: raceStore,
+        controlPlane: racePlane,
         expectedEpoch: 1,
         runId: "run-fence-race",
         ticketId: "ticket-8",
@@ -1964,10 +1939,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           exhaustionReason: "quota hit",
           isolateWriter: () => {
             // Simulate concurrent run completion while isolating writer
-            withLeaseWrite(raceStore, 1, (cp) => ({
-              ...cp,
-              status: "completed",
-            }));
+            racePlane.lease(1, "coord-primary").finish({ status: "completed" });
             return {
               isolated: true,
               evidence: {
@@ -1987,17 +1959,14 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(raceSpawnCalls, 0);
 
       // 7) Concurrent budget exhaustion DURING isolateWriter is caught at commit before spawning Secondary
-      const budgetRacePaths = resolveRunStatePaths({
+      const budgetRacePlane = openRunControlPlane({
         runId: "run-budget-race",
         stateRoot,
         worktreePaths: [repo.workDir, wtDir],
-      });
-      ensureRunStateDirs(budgetRacePaths);
-      const budgetRaceStore = createCheckpointStore({
-        paths: budgetRacePaths,
         now: () => "2026-12-05T10:16:00.000Z",
       });
-      initCheckpoint(budgetRaceStore, {
+      ensureRunStateDirs(budgetRacePlane.inspect.paths);
+      budgetRacePlane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         budget: createRunBudgetState({
@@ -2013,7 +1982,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       let budgetRaceSpawnCalls = 0;
       const racedBudget = await executeSubagentTierFallback({
-        store: budgetRaceStore,
+        controlPlane: budgetRacePlane,
         expectedEpoch: 1,
         runId: "run-budget-race",
         ticketId: "ticket-8",
@@ -2036,12 +2005,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           exhaustionReason: "quota hit",
           isolateWriter: () => {
             // Another worker consumes the final spawn slot while isolateWriter runs
-            withLeaseWrite(budgetRaceStore, 1, (cp) => ({
-              ...cp,
-              ...(cp.budget !== undefined
-                ? { budget: { ...cp.budget, totalSubagentSpawns: 1 } }
-                : {}),
-            }));
+            budgetRacePlane
+              .lease(1, "other-worker")
+              .reserveSpawn("ticket-other", { nowMs: 4_000 });
             return {
               isolated: true,
               evidence: {
@@ -2075,17 +2041,15 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // 1) Concurrent pause during isolateWriter hits recordTierSwitchInCheckpoint and must NOT rewrite checkpoint/updatedAt
       let raceClock = "2026-12-05T12:00:00.000Z";
-      const racePaths = resolveRunStatePaths({
+      const racePlane = openRunControlPlane({
         runId: "run-no-rewrite-race",
         stateRoot,
         worktreePaths: [repo.workDir, wtDir],
-      });
-      ensureRunStateDirs(racePaths);
-      const raceStore = createCheckpointStore({
-        paths: racePaths,
         now: () => raceClock,
       });
-      initCheckpoint(raceStore, {
+      const racePaths = racePlane.inspect.paths;
+      ensureRunStateDirs(racePaths);
+      racePlane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         budget: createRunBudgetState({
@@ -2102,7 +2066,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       const pausedAt = "2026-12-05T12:01:00.000Z";
       let rawPausedBytes = "";
       const pausedRaceResult = await executeSubagentTierFallback({
-        store: raceStore,
+        controlPlane: racePlane,
         expectedEpoch: 1,
         runId: "run-no-rewrite-race",
         ticketId: "ticket-8",
@@ -2121,15 +2085,21 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           exhaustionReason: "quota hit",
           isolateWriter: () => {
             raceClock = pausedAt;
-            withLeaseWrite(raceStore, 1, (cp) => ({
-              ...cp,
-              status: "paused",
-              pauseReason: {
-                code: "human_pause",
-                message: "Human paused run",
-                pausedAt,
-              },
-            }));
+            const current = racePlane.inspect.checkpoint();
+            writeFileSync(
+              racePaths.checkpointFile,
+              JSON.stringify({
+                ...current,
+                status: "paused",
+                pauseReason: {
+                  code: "human_pause",
+                  message: "Human paused run",
+                  pausedAt,
+                },
+                updatedAt: pausedAt,
+              }),
+              "utf8",
+            );
             rawPausedBytes = readFileSync(racePaths.checkpointFile, "utf8");
             // Advance clock BEFORE recordTierSwitchInCheckpoint runs
             raceClock = "2026-12-05T12:09:00.000Z";
@@ -2150,13 +2120,13 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       }
       assert.equal(pausedRaceResult.runStatus, "paused");
       assert.equal(pausedRaceResult.checkpoint.updatedAt, pausedAt);
-      assert.equal(loadCheckpoint(raceStore).updatedAt, pausedAt);
+      assert.equal(racePlane.inspect.checkpoint().updatedAt, pausedAt);
       assert.equal(readFileSync(racePaths.checkpointFile, "utf8"), rawPausedBytes);
 
       // 2) Already-paused checkpoint caught at precheck also never rewrites checkpoint/updatedAt
       raceClock = "2026-12-05T12:15:00.000Z";
       const precheckPaused = await executeSubagentTierFallback({
-        store: raceStore,
+        controlPlane: racePlane,
         expectedEpoch: 1,
         runId: "run-no-rewrite-race",
         ticketId: "ticket-8",
@@ -2183,22 +2153,20 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         throw new Error("Expected run_not_running on already-paused run");
       }
       assert.equal(precheckPaused.checkpoint.updatedAt, pausedAt);
-      assert.equal(loadCheckpoint(raceStore).updatedAt, pausedAt);
+      assert.equal(racePlane.inspect.checkpoint().updatedAt, pausedAt);
       assert.equal(readFileSync(racePaths.checkpointFile, "utf8"), rawPausedBytes);
 
       // 3) Running checkpoint without budget commits no checkpoint mutation and leaves updatedAt untouched
       let noBudgetClock = "2026-12-05T12:20:00.000Z";
-      const noBudgetPaths = resolveRunStatePaths({
+      const noBudgetPlane = openRunControlPlane({
         runId: "run-no-rewrite-nobudget",
         stateRoot,
         worktreePaths: [repo.workDir, wtDir],
-      });
-      ensureRunStateDirs(noBudgetPaths);
-      const noBudgetStore = createCheckpointStore({
-        paths: noBudgetPaths,
         now: () => noBudgetClock,
       });
-      initCheckpoint(noBudgetStore, { holderId: "coord-primary", tier: "primary" });
+      const noBudgetPaths = noBudgetPlane.inspect.paths;
+      ensureRunStateDirs(noBudgetPaths);
+      noBudgetPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
       const rawNoBudgetBefore = readFileSync(noBudgetPaths.checkpointFile, "utf8");
       noBudgetClock = "2026-12-05T12:25:00.000Z";
       const softHandoff = createSoftHandoff({
@@ -2214,7 +2182,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         resumeTarget: { kind: "workspace", workspaceRef: wtDir },
       });
       const noBudgetRes = await executeSubagentTierFallback({
-        store: noBudgetStore,
+        controlPlane: noBudgetPlane,
         expectedEpoch: 1,
         runId: "run-no-rewrite-nobudget",
         ticketId: "ticket-8",
@@ -2231,7 +2199,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         mode: { track: "soft", handoff: softHandoff },
       });
       assert.equal(noBudgetRes.ok, true);
-      assert.equal(loadCheckpoint(noBudgetStore).updatedAt, "2026-12-05T12:20:00.000Z");
+      assert.equal(noBudgetPlane.inspect.checkpoint().updatedAt, "2026-12-05T12:20:00.000Z");
       assert.equal(readFileSync(noBudgetPaths.checkpointFile, "utf8"), rawNoBudgetBefore);
     } finally {
       repo.cleanup();
@@ -2438,13 +2406,13 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
     const patmat = createFakePatmat();
 
     try {
-      const paths = resolveRunStatePaths({ runId: "run-wd-1", stateRoot });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId: "run-wd-1",
+        stateRoot,
         now: () => "2026-12-04T13:00:00.000Z",
       });
-      initCheckpoint(store, {
+      ensureRunStateDirs(controlPlane.inspect.paths);
+      controlPlane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
@@ -2469,9 +2437,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       // Leave an in-flight pending_intent from Primary before hard crash
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          controlPlane.lease(1, "coord-primary").executeExternalWrite({
             precondition: {
               kind: "merge_pr",
               ticketId: "t8",
@@ -2492,7 +2458,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       const observedPaneIds: (string | undefined)[] = [];
 
       const outcome = await runCoordinatorWatchdog({
-        store,
+        controlPlane,
         maxPolls: 5,
         secondaryHolderId: "coord-secondary",
         secondaryPaneId: "w1:p2",
@@ -2510,12 +2476,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           }
           // Secondary takes over at epoch 2 and finishes the run cleanly
           assert.equal(leaseEpoch, 2);
-          withLeaseWrite(
-            store,
-            leaseEpoch,
-            (cp) => ({ ...cp, status: "completed" }),
-            "coord-secondary",
-          );
+          controlPlane.lease(leaseEpoch, "coord-secondary").finish({
+            status: "completed",
+          });
           return {
             cli: "agy",
             state: "done",
@@ -2573,20 +2536,12 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       // Resurrected old Primary (still holding stale epoch 1) attempting write or merge MUST be rejected!
       assert.throws(
-        () =>
-          withLeaseWrite(
-            store,
-            1,
-            (cp) => ({ ...cp, metadata: { ...cp.metadata, rogue: true } }),
-            "coord-primary",
-          ),
+        () => controlPlane.lease(1, "coord-primary").checkActive(),
         StaleLeaseEpochError,
       );
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          controlPlane.lease(1, "coord-primary").executeExternalWrite({
             precondition: {
               kind: "merge_pr",
               ticketId: "t9",
@@ -2596,10 +2551,13 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               expectedBaseSha: "2222222",
             },
             executeRemote: () => ({
-              kind: "merge_pr",
-              prNumber: 99,
-              mergeCommitSha: "3333333",
-              state: "MERGED" as const,
+              kind: "committed" as const,
+              remoteRef: {
+                kind: "merge_pr" as const,
+                prNumber: 99,
+                mergeCommitSha: "3333333",
+                state: "MERGED" as const,
+              },
             }),
           }),
         StaleLeaseEpochError,
@@ -2615,13 +2573,13 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
     try {
       // Case A: Primary exhausts -> Secondary spawns -> Secondary also exhausts
-      const pathsA = resolveRunStatePaths({ runId: "run-wd-both-a", stateRoot });
-      ensureRunStateDirs(pathsA);
-      const storeA = createCheckpointStore({
-        paths: pathsA,
+      const planeA = openRunControlPlane({
+        runId: "run-wd-both-a",
+        stateRoot,
         now: () => "2026-12-04T13:10:00.000Z",
       });
-      initCheckpoint(storeA, {
+      ensureRunStateDirs(planeA.inspect.paths);
+      planeA.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
@@ -2629,7 +2587,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       let secondarySpawnAttempts = 0;
       const outcomeA = await runCoordinatorWatchdog({
-        store: storeA,
+        controlPlane: planeA,
         maxPolls: 10,
         secondaryHolderId: "coord-secondary",
         secondaryPaneId: "w1:p2",
@@ -2670,15 +2628,16 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         false,
       );
 
-      const persistedA = loadCheckpoint(storeA);
+      const persistedA = planeA.inspect.checkpoint();
       assert.equal(persistedA.status, "paused");
       assert.equal(persistedA.pauseReason?.code, "secondary_coordinator_exhausted");
-      assert.equal(persistedA.metadata.watchdogNotificationSent, true);
+      assert.equal(persistedA.watchdog?.notificationSent, true);
+      assert.equal(persistedA.watchdog?.pauseReason, "secondary_coordinator_exhausted");
       assert.equal(persistedA.leaseEpoch, 3);
 
       // Re-running Watchdog on the already-paused run MUST exit immediately with 0 extra notifications & 0 respawns!
       const rerunOutcome = await runCoordinatorWatchdog({
-        store: storeA,
+        controlPlane: planeA,
         maxPolls: 5,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: () => {
@@ -2702,20 +2661,20 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       // Case B: Primary exhausts -> Secondary spawn throws (unavailable) -> pauses cleanly with exactly 1 notification
       const herdrB = createFakeHerdr();
-      const pathsB = resolveRunStatePaths({ runId: "run-wd-both-b", stateRoot });
-      ensureRunStateDirs(pathsB);
-      const storeB = createCheckpointStore({
-        paths: pathsB,
+      const planeB = openRunControlPlane({
+        runId: "run-wd-both-b",
+        stateRoot,
         now: () => "2026-12-04T13:20:00.000Z",
       });
-      initCheckpoint(storeB, {
+      ensureRunStateDirs(planeB.inspect.paths);
+      planeB.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
       });
 
       let observedUndefinedPane = false;
       const outcomeB = await runCoordinatorWatchdog({
-        store: storeB,
+        controlPlane: planeB,
         maxPolls: 5,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: ({ paneId }) => {
@@ -2757,16 +2716,16 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         herdrB.notifications.list()[0]?.body?.includes("/Users/bob"),
         false,
       );
-      assert.equal(loadCheckpoint(storeB).status, "paused");
+      assert.equal(planeB.inspect.checkpoint().status, "paused");
 
       // Case C: Primary soft warning hook + Secondary soft warning ignored + bounded poll_limit_reached
-      const pathsC = resolveRunStatePaths({ runId: "run-wd-soft-c", stateRoot });
-      ensureRunStateDirs(pathsC);
-      const storeC = createCheckpointStore({
-        paths: pathsC,
+      const planeC = openRunControlPlane({
+        runId: "run-wd-soft-c",
+        stateRoot,
         now: () => "2026-12-04T13:30:00.000Z",
       });
-      initCheckpoint(storeC, {
+      ensureRunStateDirs(planeC.inspect.paths);
+      planeC.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
@@ -2777,7 +2736,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       let softHookCalls = 0;
 
       const softPollOutcome = await runCoordinatorWatchdog({
-        store: storeC,
+        controlPlane: planeC,
         maxPolls: 3,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: ({ tier, pollNumber }) => {
@@ -2816,7 +2775,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
             return { handedOff: false };
           }
           await executeCoordinatorSoftHandoff({
-            store: storeC,
+            controlPlane: planeC,
             expectedCurrentEpoch: checkpoint.leaseEpoch,
             nextHolderId: "coord-secondary",
             nextPaneId: "w1:p2",
@@ -2855,15 +2814,15 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(softPollOutcome.notificationsSent, 0);
 
       // Pure healthy poll_limit_reached verifies takeoverOccurred stays false
-      const pathsD = resolveRunStatePaths({ runId: "run-wd-healthy-d", stateRoot });
-      ensureRunStateDirs(pathsD);
-      const storeD = createCheckpointStore({
-        paths: pathsD,
+      const planeD = openRunControlPlane({
+        runId: "run-wd-healthy-d",
+        stateRoot,
         now: () => "2026-12-04T13:35:00.000Z",
       });
-      initCheckpoint(storeD, { holderId: "coord-primary", tier: "primary" });
+      ensureRunStateDirs(planeD.inspect.paths);
+      planeD.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
       const healthyLimit = await runCoordinatorWatchdog({
-        store: storeD,
+        controlPlane: planeD,
         maxPolls: 1,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: () => ({
@@ -2884,7 +2843,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       await assert.rejects(
         () =>
           runCoordinatorWatchdog({
-            store: storeB,
+            controlPlane: planeB,
             maxPolls: 0,
             secondaryHolderId: "coord-secondary",
             observeCoordinator: () => ({
@@ -2902,7 +2861,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       await assert.rejects(
         () =>
           runCoordinatorWatchdog({
-            store: storeB,
+            controlPlane: planeB,
             maxPolls: 1,
             secondaryHolderId: "   ",
             observeCoordinator: () => ({
@@ -2926,13 +2885,13 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
     const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-race-"));
     try {
       // Scenario A: Primary completes soft handoff to Secondary DURING observeCoordinator while returning stale Primary hard_exhausted
-      const pathsA = resolveRunStatePaths({ runId: "run-wd-race-a", stateRoot });
-      ensureRunStateDirs(pathsA);
-      const storeA = createCheckpointStore({
-        paths: pathsA,
+      const planeA = openRunControlPlane({
+        runId: "run-wd-race-a",
+        stateRoot,
         now: () => "2026-12-05T11:00:00.000Z",
       });
-      initCheckpoint(storeA, {
+      ensureRunStateDirs(planeA.inspect.paths);
+      planeA.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
@@ -2943,7 +2902,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       const seenPollsA: { readonly tier: string; readonly epoch: number }[] = [];
 
       const outcomeA = await runCoordinatorWatchdog({
-        store: storeA,
+        controlPlane: planeA,
         maxPolls: 4,
         secondaryHolderId: "coord-secondary",
         secondaryPaneId: "w1:p2",
@@ -2952,7 +2911,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           if (pollNumber === 1) {
             // Primary finishes soft handoff to Secondary while being observed
             await executeCoordinatorSoftHandoff({
-              store: storeA,
+              controlPlane: planeA,
               expectedCurrentEpoch: 1,
               nextHolderId: "coord-secondary",
               nextPaneId: "w1:p2",
@@ -2980,7 +2939,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           // Poll 2 observes the healthy Secondary and completes cleanly
           assert.equal(tier, "secondary");
           assert.equal(leaseEpoch, 2);
-          withLeaseWrite(storeA, 2, (cp) => ({ ...cp, status: "completed" }));
+          planeA.lease(2, "coord-secondary").finish({ status: "completed" });
           return {
             cli: "agy",
             state: "done",
@@ -3013,22 +2972,22 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       ]);
 
       // Scenario B: Epoch bumped with same tier during observeCoordinator discards stale observation
-      const pathsB = resolveRunStatePaths({ runId: "run-wd-race-b", stateRoot });
-      ensureRunStateDirs(pathsB);
-      const storeB = createCheckpointStore({
-        paths: pathsB,
+      const planeB = openRunControlPlane({
+        runId: "run-wd-race-b",
+        stateRoot,
         now: () => "2026-12-05T11:05:00.000Z",
       });
-      initCheckpoint(storeB, { holderId: "coord-primary", tier: "primary" });
+      ensureRunStateDirs(planeB.inspect.paths);
+      planeB.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
       let spawnCallsB = 0;
       const outcomeB = await runCoordinatorWatchdog({
-        store: storeB,
+        controlPlane: planeB,
         maxPolls: 3,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: ({ pollNumber }) => {
           if (pollNumber === 1) {
-            bumpLeaseEpoch(storeB, {
+            planeB.lifecycle.bumpLeaseEpoch({
               nextHolderId: "coord-primary-restarted",
               tier: "primary",
               expectedCurrentEpoch: 1,
@@ -3042,7 +3001,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 30_000,
             };
           }
-          withLeaseWrite(storeB, 2, (cp) => ({ ...cp, status: "completed" }));
+          planeB.lease(2, "coord-primary-restarted").finish({ status: "completed" });
           return {
             cli: "codex",
             state: "done",
@@ -3061,25 +3020,30 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(spawnCallsB, 0);
 
       // Scenario C: Tier changed in-place during observeCoordinator discards stale observation
-      const pathsC = resolveRunStatePaths({ runId: "run-wd-race-c", stateRoot });
-      ensureRunStateDirs(pathsC);
-      const storeC = createCheckpointStore({
-        paths: pathsC,
+      const planeC = openRunControlPlane({
+        runId: "run-wd-race-c",
+        stateRoot,
         now: () => "2026-12-05T11:06:00.000Z",
       });
-      initCheckpoint(storeC, { holderId: "coord-primary", tier: "primary" });
+      ensureRunStateDirs(planeC.inspect.paths);
+      planeC.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
       let notifyCallsC = 0;
       const outcomeC = await runCoordinatorWatchdog({
-        store: storeC,
+        controlPlane: planeC,
         maxPolls: 3,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: ({ pollNumber }) => {
           if (pollNumber === 1) {
-            withLeaseWrite(storeC, 1, (cp) => ({
-              ...cp,
-              coordinator: { ...cp.coordinator, tier: "secondary" },
-            }));
+            const current = planeC.inspect.checkpoint();
+            writeFileSync(
+              planeC.inspect.paths.checkpointFile,
+              JSON.stringify({
+                ...current,
+                coordinator: { ...current.coordinator, tier: "secondary" },
+              }),
+              "utf8",
+            );
             return {
               cli: "codex",
               state: "blocked",
@@ -3089,7 +3053,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 30_000,
             };
           }
-          withLeaseWrite(storeC, 1, (cp) => ({ ...cp, status: "completed" }));
+          planeC.lease(1, "coord-primary").finish({ status: "completed" });
           return {
             cli: "agy",
             state: "done",
@@ -3110,22 +3074,22 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
     }
   });
 
-  it("persists watchdogNotificationSent ONLY after notify succeeds and skips duplicate notify when already sent", async () => {
+  it("persists watchdog.notificationSent ONLY after notify succeeds and skips duplicate notify when already sent (including legacy v1 metadata)", async () => {
     const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-notify-order-"));
     try {
-      // 1) During notify(), checkpoint is paused but watchdogNotificationSent is NOT yet true; after notify() succeeds it IS true
-      const pathsOk = resolveRunStatePaths({ runId: "run-wd-notify-ok", stateRoot });
-      ensureRunStateDirs(pathsOk);
-      const storeOk = createCheckpointStore({
-        paths: pathsOk,
+      // 1) During notify(), checkpoint is paused but watchdog.notificationSent is NOT yet true; after notify() succeeds it IS true
+      const planeOk = openRunControlPlane({
+        runId: "run-wd-notify-ok",
+        stateRoot,
         now: () => "2026-12-05T11:10:00.000Z",
       });
-      initCheckpoint(storeOk, { holderId: "coord-secondary", tier: "secondary" });
+      ensureRunStateDirs(planeOk.inspect.paths);
+      planeOk.lifecycle.init({ holderId: "coord-secondary", tier: "secondary" });
 
-      let sentFlagDuringNotify: unknown = "unset";
+      let sentFlagDuringNotify: boolean | undefined;
       let statusDuringNotify: string | undefined;
       const okOutcome = await runCoordinatorWatchdog({
-        store: storeOk,
+        controlPlane: planeOk,
         maxPolls: 3,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: () => ({
@@ -3137,33 +3101,34 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         }),
         spawnSecondaryCoordinator: () => ({ ok: true }),
         notify: () => {
-          const snap = loadCheckpoint(storeOk);
+          const snap = planeOk.inspect.checkpoint();
           statusDuringNotify = snap.status;
-          sentFlagDuringNotify = snap.metadata.watchdogNotificationSent;
+          sentFlagDuringNotify = snap.watchdog?.notificationSent;
         },
       });
       assert.equal(statusDuringNotify, "paused");
-      assert.notEqual(sentFlagDuringNotify, true);
+      assert.equal(sentFlagDuringNotify, false);
       assert.equal(okOutcome.status, "paused_both_tiers_exhausted");
       assert.equal(okOutcome.notificationsSent, 1);
-      assert.equal(loadCheckpoint(storeOk).metadata.watchdogNotificationSent, true);
+      assert.equal(planeOk.inspect.checkpoint().watchdog?.notificationSent, true);
+      assert.equal(
+        planeOk.inspect.checkpoint().watchdog?.pauseReason,
+        "secondary_coordinator_exhausted",
+      );
 
-      // 2) If notify() throws, checkpoint stays paused AND watchdogNotificationSent MUST NOT be persisted as true
-      const pathsFail = resolveRunStatePaths({
+      // 2) If notify() throws, checkpoint stays paused AND watchdog.notificationSent MUST NOT be persisted as true
+      const planeFail = openRunControlPlane({
         runId: "run-wd-notify-fail",
         stateRoot,
-      });
-      ensureRunStateDirs(pathsFail);
-      const storeFail = createCheckpointStore({
-        paths: pathsFail,
         now: () => "2026-12-05T11:15:00.000Z",
       });
-      initCheckpoint(storeFail, { holderId: "coord-secondary", tier: "secondary" });
+      ensureRunStateDirs(planeFail.inspect.paths);
+      planeFail.lifecycle.init({ holderId: "coord-secondary", tier: "secondary" });
 
       await assert.rejects(
         () =>
           runCoordinatorWatchdog({
-            store: storeFail,
+            controlPlane: planeFail,
             maxPolls: 3,
             secondaryHolderId: "coord-secondary",
             observeCoordinator: () => ({
@@ -3180,26 +3145,28 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
           }),
         /herdr notification bus down/,
       );
-      const afterFail = loadCheckpoint(storeFail);
+      const afterFail = planeFail.inspect.checkpoint();
       assert.equal(afterFail.status, "paused");
-      assert.notEqual(afterFail.metadata.watchdogNotificationSent, true);
+      assert.equal(afterFail.watchdog?.notificationSent, false);
 
-      // 3) If watchdogNotificationSent is already true in checkpoint metadata, skip duplicate notify()
-      const pathsDup = resolveRunStatePaths({ runId: "run-wd-notify-dup", stateRoot });
-      ensureRunStateDirs(pathsDup);
-      const storeDup = createCheckpointStore({
-        paths: pathsDup,
+      // 3) Legacy v1 metadata.watchdogNotificationSent: true normalizes to watchdog.notificationSent: true and skips duplicate notify()
+      const planeDup = openRunControlPlane({
+        runId: "run-wd-notify-dup",
+        stateRoot,
         now: () => "2026-12-05T11:20:00.000Z",
       });
-      initCheckpoint(storeDup, {
+      ensureRunStateDirs(planeDup.inspect.paths);
+      const dupInit = planeDup.lifecycle.init({
         holderId: "coord-secondary",
         tier: "secondary",
         metadata: { watchdogNotificationSent: true },
       });
+      assert.equal(dupInit.watchdog?.notificationSent, true);
+      assert.equal("watchdogNotificationSent" in dupInit.metadata, false);
 
       let dupNotifyCalls = 0;
       const dupOutcome = await runCoordinatorWatchdog({
-        store: storeDup,
+        controlPlane: planeDup,
         maxPolls: 3,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: () => ({
@@ -3217,8 +3184,10 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       assert.equal(dupNotifyCalls, 0);
       assert.equal(dupOutcome.status, "paused_both_tiers_exhausted");
       assert.equal(dupOutcome.notificationsSent, 0);
-      assert.equal(loadCheckpoint(storeDup).status, "paused");
-      assert.equal(loadCheckpoint(storeDup).metadata.watchdogNotificationSent, true);
+      const persistedDup = planeDup.inspect.checkpoint();
+      assert.equal(persistedDup.status, "paused");
+      assert.equal(persistedDup.watchdog?.notificationSent, true);
+      assert.equal("watchdogNotificationSent" in persistedDup.metadata, false);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
@@ -3228,13 +3197,13 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
     const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-spawn-pane-"));
     try {
       // 1) options.secondaryPaneId omitted, spawnSecondaryCoordinator returns paneId "w2:p99"
-      const pathsA = resolveRunStatePaths({ runId: "run-wd-pane-a", stateRoot });
-      ensureRunStateDirs(pathsA);
-      const storeA = createCheckpointStore({
-        paths: pathsA,
+      const planeA = openRunControlPlane({
+        runId: "run-wd-pane-a",
+        stateRoot,
         now: () => "2026-12-05T12:30:00.000Z",
       });
-      initCheckpoint(storeA, {
+      ensureRunStateDirs(planeA.inspect.paths);
+      planeA.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
@@ -3243,7 +3212,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       const observedA: { readonly tier: string; readonly paneId?: string }[] = [];
       let checkpointPaneOnPoll2: string | undefined;
       const outcomeA = await runCoordinatorWatchdog({
-        store: storeA,
+        controlPlane: planeA,
         maxPolls: 4,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: ({ tier, paneId, leaseEpoch }) => {
@@ -3258,8 +3227,8 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 30_000,
             };
           }
-          checkpointPaneOnPoll2 = loadCheckpoint(storeA).coordinator.paneId;
-          withLeaseWrite(storeA, leaseEpoch, (cp) => ({ ...cp, status: "completed" }));
+          checkpointPaneOnPoll2 = planeA.inspect.checkpoint().coordinator.paneId;
+          planeA.lease(leaseEpoch, "coord-secondary").finish({ status: "completed" });
           return {
             cli: "agy",
             state: "done",
@@ -3283,16 +3252,16 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
         { tier: "secondary", paneId: "w2:p99" },
       ]);
       assert.equal(checkpointPaneOnPoll2, "w2:p99");
-      assert.equal(loadCheckpoint(storeA).coordinator.paneId, "w2:p99");
+      assert.equal(planeA.inspect.checkpoint().coordinator.paneId, "w2:p99");
 
       // 2) options.secondaryPaneId provided as stale/provisional "w1:p2", spawn returns real "w2:p100"
-      const pathsB = resolveRunStatePaths({ runId: "run-wd-pane-b", stateRoot });
-      ensureRunStateDirs(pathsB);
-      const storeB = createCheckpointStore({
-        paths: pathsB,
+      const planeB = openRunControlPlane({
+        runId: "run-wd-pane-b",
+        stateRoot,
         now: () => "2026-12-05T12:35:00.000Z",
       });
-      initCheckpoint(storeB, {
+      ensureRunStateDirs(planeB.inspect.paths);
+      planeB.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
@@ -3300,7 +3269,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       const observedPanesB: (string | undefined)[] = [];
       const outcomeB = await runCoordinatorWatchdog({
-        store: storeB,
+        controlPlane: planeB,
         maxPolls: 4,
         secondaryHolderId: "coord-secondary",
         secondaryPaneId: "w1:p2",
@@ -3316,7 +3285,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 30_000,
             };
           }
-          withLeaseWrite(storeB, leaseEpoch, (cp) => ({ ...cp, status: "completed" }));
+          planeB.lease(leaseEpoch, "coord-secondary").finish({ status: "completed" });
           return {
             cli: "agy",
             state: "done",
@@ -3331,23 +3300,23 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       assert.equal(outcomeB.status, "run_finished");
       assert.deepEqual(observedPanesB, ["w1:p1", "w2:p100"]);
-      assert.equal(loadCheckpoint(storeB).coordinator.paneId, "w2:p100");
+      assert.equal(planeB.inspect.checkpoint().coordinator.paneId, "w2:p100");
 
       // 3) options.secondaryPaneId omitted and spawn omits paneId -> remains undefined cleanly
-      const pathsC = resolveRunStatePaths({ runId: "run-wd-pane-c", stateRoot });
-      ensureRunStateDirs(pathsC);
-      const storeC = createCheckpointStore({
-        paths: pathsC,
+      const planeC = openRunControlPlane({
+        runId: "run-wd-pane-c",
+        stateRoot,
         now: () => "2026-12-05T12:40:00.000Z",
       });
-      initCheckpoint(storeC, {
+      ensureRunStateDirs(planeC.inspect.paths);
+      planeC.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
       });
 
       const observedPanesC: (string | undefined)[] = [];
       const outcomeC = await runCoordinatorWatchdog({
-        store: storeC,
+        controlPlane: planeC,
         maxPolls: 4,
         secondaryHolderId: "coord-secondary",
         observeCoordinator: ({ tier, paneId, leaseEpoch }) => {
@@ -3362,7 +3331,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 30_000,
             };
           }
-          withLeaseWrite(storeC, leaseEpoch, (cp) => ({ ...cp, status: "completed" }));
+          planeC.lease(leaseEpoch, "coord-secondary").finish({ status: "completed" });
           return {
             cli: "agy",
             state: "done",
@@ -3377,7 +3346,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       assert.equal(outcomeC.status, "run_finished");
       assert.deepEqual(observedPanesC, [undefined, undefined]);
-      assert.equal(loadCheckpoint(storeC).coordinator.paneId, undefined);
+      assert.equal(planeC.inspect.checkpoint().coordinator.paneId, undefined);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
@@ -3386,23 +3355,22 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
   it("redacts secrets and local paths across all reclaimed subagent strategies and in-flight intent kinds in Coordinator takeover handoff", async () => {
     const stateRoot = mkdtempSync(join(tmpdir(), "lm-watchdog-redact-"));
     try {
-      const paths = resolveRunStatePaths({ runId: "run-wd-redact", stateRoot });
-      ensureRunStateDirs(paths);
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId: "run-wd-redact",
+        stateRoot,
         now: () => "2026-12-05T07:00:00.000Z",
       });
-      initCheckpoint(store, {
+      ensureRunStateDirs(controlPlane.inspect.paths);
+      controlPlane.lifecycle.init({
         holderId: "coord-primary",
         tier: "primary",
         paneId: "w1:p1",
       });
 
+      const lease = controlPlane.lease(1, "coord-primary");
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: {
               kind: "create_issue",
               specId: "spec-1",
@@ -3417,9 +3385,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       );
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: {
               kind: "create_pr",
               ticketId: "T-2",
@@ -3435,9 +3401,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
       );
       await assert.rejects(
         () =>
-          executeIdempotentWrite({
-            store,
-            expectedEpoch: 1,
+          lease.executeExternalWrite({
             precondition: {
               kind: "merge_pr",
               ticketId: "T-3",
@@ -3455,7 +3419,7 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
 
       let capturedHandoff: CoordinatorTakeoverHandoff | undefined;
       const outcome = await runCoordinatorWatchdog({
-        store,
+        controlPlane,
         maxPolls: 4,
         secondaryHolderId: "coord-secondary",
         secondaryPaneId: "w1:p2",
@@ -3470,7 +3434,9 @@ describe("Run-scoped Run Watchdog, Lease Epoch takeover & orphaned subagent recl
               turnTimeoutMs: 30_000,
             };
           }
-          withLeaseWrite(store, leaseEpoch, (cp) => ({ ...cp, status: "completed" }));
+          controlPlane.lease(leaseEpoch, "coord-secondary").finish({
+            status: "completed",
+          });
           return {
             cli: "agy",
             state: "done",

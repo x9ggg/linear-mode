@@ -14,8 +14,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { buildAuditDigest } from "../src/audit/digest.ts";
+import { isPlainRecord } from "../src/domain/guards.ts";
 import { openReviewRound, recordSeatVerdict } from "../src/ledger/ledger.ts";
-import { createCheckpointStore, initCheckpoint, isPlainRecord } from "../src/state/checkpoint.ts";
+import { openRunControlPlane } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 import {
   applyRatchetToRepo,
@@ -87,13 +88,14 @@ function seedRunWithLedgerAndDigest(options: {
   ensureRunStateDirs(paths);
 
   if (options.withLedger !== false) {
-    const store = createCheckpointStore({
-      paths,
+    const controlPlane = openRunControlPlane({
+      runId: options.runId,
+      stateRoot: options.stateRoot,
       now: () => options.generatedAt,
     });
-    initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
     openReviewRound({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       runId: options.runId,
       ticketId: "T-1",
@@ -106,7 +108,7 @@ function seedRunWithLedgerAndDigest(options: {
       policyVersion: "snap-1",
     });
     recordSeatVerdict({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       verdict: {
         runId: options.runId,
@@ -129,7 +131,7 @@ function seedRunWithLedgerAndDigest(options: {
       },
     });
     recordSeatVerdict({
-      store,
+      controlPlane,
       expectedEpoch: 1,
       verdict: {
         runId: options.runId,

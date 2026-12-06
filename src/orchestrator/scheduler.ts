@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import {
   type AuditDigest,
   type AuditRiskEntry,
@@ -17,12 +16,12 @@ import {
   type TicketVerdictSummary,
 } from "../audit/digest.ts";
 import type { DegradedAuditSection } from "../dispatch/native-fallback.ts";
-import type { CircuitBreakerScope, RoleName } from "../domain/types.ts";
 import {
   isNonEmptyString,
-  isPositiveSafeInt,
+  isPositiveInteger,
   isValidGitSha,
-} from "../ledger/ledger.ts";
+} from "../domain/guards.ts";
+import type { CircuitBreakerScope, RoleName } from "../domain/types.ts";
 import {
   classifyTicketType,
   hasNormalizedLabel,
@@ -31,12 +30,7 @@ import {
   type SpecAcceptanceCriterion,
   WONTFIX_LABEL,
 } from "../planner/splitter.ts";
-import {
-  type CheckpointStore,
-  type ModelTierLevel,
-  writeJsonAtomic,
-} from "../state/checkpoint.ts";
-import { isRunPaused } from "./pause-resume.ts";
+import type { ModelTierLevel, RunControlPlane } from "../state/checkpoint.ts";
 
 export interface RemoteIssueRecord {
   readonly number: number;
@@ -326,7 +320,8 @@ export interface RunMultiTicketSchedulerOptions {
   }) => void | Promise<void>;
   readonly notifier?: HerdrNotifier;
   readonly now?: () => string;
-  readonly checkpointStore?: CheckpointStore;
+  readonly controlPlane?: RunControlPlane;
+  readonly expectedEpoch?: number;
   readonly checkPaused?: () => boolean;
   readonly degradation?: DegradedAuditSection;
 }
@@ -392,7 +387,7 @@ export async function fetchAllPaginatedIssues(
     filter = "executable",
     label,
   } = options;
-  if (!isPositiveSafeInt(perPage)) {
+  if (!isPositiveInteger(perPage)) {
     throw new SchedulerValidationError(
       `perPage must be a positive safe integer, received ${String(perPage)}`,
     );
@@ -434,7 +429,7 @@ function isValidDeliveryProof(proof: TicketDeliveryProof): boolean {
   if (proof.kind === "merged_pr") {
     return (
       proof.remoteState === "MERGED" &&
-      isPositiveSafeInt(proof.prNumber) &&
+      isPositiveInteger(proof.prNumber) &&
       isValidGitSha(proof.landedSha)
     );
   }
@@ -1477,10 +1472,15 @@ function isSchedulerPaused(options: RunMultiTicketSchedulerOptions): boolean {
   if (options.checkPaused !== undefined && options.checkPaused()) {
     return true;
   }
-  return (
-    options.checkpointStore !== undefined &&
-    isRunPaused(options.checkpointStore)
-  );
+  if (
+    options.controlPlane === undefined ||
+    options.expectedEpoch === undefined
+  ) {
+    return false;
+  }
+  return !options.controlPlane
+    .lease(options.expectedEpoch, "scheduler")
+    .checkActive().active;
 }
 
 async function runFrontierLoop(
@@ -1581,22 +1581,17 @@ async function resolveSpecAcceptanceAndCloseout(
 }
 
 function persistRunAuditDigest(
-  checkpointStore: CheckpointStore | undefined,
+  controlPlane: RunControlPlane | undefined,
+  expectedEpoch: number | undefined,
   auditDigest: AuditDigest,
 ): string | undefined {
-  if (checkpointStore === undefined) {
+  if (controlPlane === undefined || expectedEpoch === undefined) {
     return undefined;
   }
-  const auditDigestPath = join(
-    checkpointStore.paths.runDir,
-    "audit-digest.json",
-  );
-  writeJsonAtomic(
-    auditDigestPath,
-    auditDigest,
-    checkpointStore.atomicWriteOptions,
-  );
-  return auditDigestPath;
+  const written = controlPlane
+    .lease(expectedEpoch, "scheduler")
+    .writeArtifact("audit_digest", auditDigest);
+  return written.active ? written.filePath : undefined;
 }
 
 async function buildAndDeliverRunDigest(
@@ -1647,7 +1642,8 @@ async function buildAndDeliverRunDigest(
   });
 
   const auditDigestPath = persistRunAuditDigest(
-    options.checkpointStore,
+    options.controlPlane,
+    options.expectedEpoch,
     auditDigest,
   );
 
@@ -1675,6 +1671,15 @@ async function buildAndDeliverRunDigest(
 export async function runMultiTicketScheduler(
   options: RunMultiTicketSchedulerOptions,
 ): Promise<SchedulerRunResult> {
+  if (
+    options.controlPlane !== undefined &&
+    !isPositiveInteger(options.expectedEpoch)
+  ) {
+    throw new SchedulerValidationError(
+      `expectedEpoch must be a positive safe integer when controlPlane is provided, received ${String(options.expectedEpoch)}`,
+    );
+  }
+
   const {
     roleRoutings = [],
     initialBreakerState = createInitialCircuitBreakerState(),

@@ -1,3 +1,4 @@
+import { isNonEmptyString } from "../domain/guards.ts";
 import { createGhMergeGateRemoteAdapter } from "../adapters/live-cli.ts";
 import {
   evaluateMergeGate,
@@ -10,12 +11,10 @@ import {
   reconcileRemoteMerge,
   type ReconcileRemoteMergeResult,
 } from "../gate/merge-gate.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
 import {
-  type CheckpointStore,
-  createCheckpointStore,
+  openRunControlPlane,
+  type RunControlPlane,
 } from "../state/checkpoint.ts";
-import { resolveRunStatePaths } from "../state/paths.ts";
 import {
   type CliIo,
   type CliResult,
@@ -155,7 +154,7 @@ function createMergeGateRemote(
 async function runMergeGateExecute(
   flags: ParsedFlags,
   io: CliIo,
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
   payload: MergeGateCliPayload,
 ): Promise<CliResult> {
   const trustedRes = resolveTrustedCheckSources(flags, payload);
@@ -178,7 +177,7 @@ async function runMergeGateExecute(
     trustedRes.trustedCheckSources,
   );
   const execution = await executeMergeGate({
-    store,
+    controlPlane,
     expectedEpoch: payload.expectedEpoch,
     prNumber: payload.pr.prNumber,
     candidate: payload.candidate,
@@ -200,7 +199,7 @@ async function runMergeGateExecute(
         maxPolls: pollFlags.first,
         pollIntervalMs: pollFlags.second,
         ...(io.sleep !== undefined ? { sleep: io.sleep } : {}),
-        intentFence: { store, expectedEpoch: payload.expectedEpoch },
+        intentFence: { controlPlane, expectedEpoch: payload.expectedEpoch },
       })
     : undefined;
   const outputPayload: MergeGateExecuteOutput = {
@@ -227,16 +226,15 @@ export async function handleMergeGate(
     return { exitCode: 1, command: "merge-gate" };
   }
   try {
-    const paths = resolveRunStatePaths({
+    const controlPlane = openRunControlPlane({
       runId: req.payload.candidate.runId,
       stateRoot: req.stateRoot,
     });
-    const store = createCheckpointStore({ paths });
     if (flags.booleans.has("--execute")) {
-      return await runMergeGateExecute(flags, io, store, req.payload);
+      return await runMergeGateExecute(flags, io, controlPlane, req.payload);
     }
     const decision = evaluateMergeGate({
-      store,
+      controlPlane,
       expectedEpoch: req.payload.expectedEpoch,
       candidate: req.payload.candidate,
       pr: req.payload.pr,

@@ -1,19 +1,21 @@
-import type { PanelRoleName } from "../domain/types.ts";
 import {
-  type CheckpointStore,
-  CheckpointValidationError,
   hasNonEmptyStrings,
   isEnumString,
   isNonEmptyString,
   isPlainRecord,
-  isPositiveInteger as isPositiveSafeInt,
-  readOptionalJsonFile,
-  withLeaseLock,
-  writeJsonAtomic,
+  isPositiveInteger,
+  isValidGitSha,
+} from "../domain/guards.ts";
+import type { PanelRoleName } from "../domain/types.ts";
+import {
+  type ArtifactCodec,
+  CheckpointValidationError,
+  type InactiveRunStatus,
+  type MutateArtifactOutcome,
+  type RunControlPlane,
 } from "../state/checkpoint.ts";
 import { redactSensitiveText, redactStringList } from "./redaction.ts";
 
-const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
 const VALID_SEAT_ROLES = new Set<string>(["Reviewer", "Verifier"]);
 const VALID_ROUND_STATUSES = new Set<string>(["open", "passed", "failed"]);
 
@@ -107,7 +109,8 @@ export type OpenRoundRejectionCode =
   | "invalid_contract"
   | "run_id_mismatch"
   | "contract_conflict"
-  | "previous_round_open";
+  | "previous_round_open"
+  | "run_not_running";
 
 export type OpenReviewRoundResult =
   | {
@@ -119,6 +122,7 @@ export type OpenReviewRoundResult =
       readonly opened: false;
       readonly code: OpenRoundRejectionCode;
       readonly reason: string;
+      readonly inactiveStatus?: InactiveRunStatus;
     };
 
 export type LedgerRejectionCode =
@@ -133,7 +137,8 @@ export type LedgerRejectionCode =
   | "contradictory_verdict"
   | "missing_verifier_evidence"
   | "dirty_checkout_rejected"
-  | "conflicting_duplicate_verdict";
+  | "conflicting_duplicate_verdict"
+  | "run_not_running";
 
 export type RecordSeatVerdictResult =
   | {
@@ -146,6 +151,7 @@ export type RecordSeatVerdictResult =
       readonly accepted: false;
       readonly code: LedgerRejectionCode;
       readonly reason: string;
+      readonly inactiveStatus?: InactiveRunStatus;
     };
 
 export type FinalizeReviewRoundResult =
@@ -155,12 +161,13 @@ export type FinalizeReviewRoundResult =
     }
   | {
       readonly finalized: false;
-      readonly code: "round_not_found";
+      readonly code: "round_not_found" | "run_not_running";
       readonly reason: string;
+      readonly inactiveStatus?: InactiveRunStatus;
     };
 
 export interface OpenReviewRoundOptions {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly holderId?: string;
   readonly runId: string;
@@ -172,14 +179,14 @@ export interface OpenReviewRoundOptions {
 }
 
 export interface RecordSeatVerdictOptions {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly holderId?: string;
   readonly verdict: unknown;
 }
 
 export interface FinalizeReviewRoundOptions {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly holderId?: string;
   readonly ticketId: string;
@@ -213,12 +220,6 @@ export class LedgerValidationError extends CheckpointValidationError {
   constructor(path: string, reason: string) {
     super(path, reason, "run ledger");
   }
-}
-
-export { isNonEmptyString, isPositiveSafeInt };
-
-export function isValidGitSha(value: unknown): value is string {
-  return typeof value === "string" && GIT_SHA_PATTERN.test(value);
 }
 
 function validateSeatEntry(seat: RequiredSeatSpec): RequiredSeatSpec | undefined {
@@ -295,16 +296,17 @@ function validateContractFields(
 ):
   | { readonly ok: true; readonly seats: readonly RequiredSeatSpec[] }
   | { readonly ok: false; readonly code: OpenRoundRejectionCode; readonly reason: string } {
-  if (options.runId !== options.store.paths.runId) {
+  const expectedRunId = options.controlPlane.inspect.paths.runId;
+  if (options.runId !== expectedRunId) {
     return {
       ok: false,
       code: "run_id_mismatch",
-      reason: `Contract runId "${options.runId}" does not match store runId "${options.store.paths.runId}"`,
+      reason: `Contract runId "${options.runId}" does not match control plane runId "${expectedRunId}"`,
     };
   }
   if (
     !isNonEmptyString(options.ticketId) ||
-    !isPositiveSafeInt(options.round) ||
+    !isPositiveInteger(options.round) ||
     !isValidGitSha(options.headSha) ||
     !isNonEmptyString(options.policyVersion)
   ) {
@@ -337,8 +339,8 @@ function isValidStoredContract(raw: unknown, expectedRunId: string): boolean {
     isPlainRecord(raw) &&
     raw.runId === expectedRunId &&
     hasNonEmptyStrings(raw, ["ticketId", "policyVersion", "openedAt"]) &&
-    isPositiveSafeInt(raw.round) &&
-    isPositiveSafeInt(raw.openedAtEpoch) &&
+    isPositiveInteger(raw.round) &&
+    isPositiveInteger(raw.openedAtEpoch) &&
     isValidGitSha(raw.headSha) &&
     Array.isArray(raw.requiredSeats) &&
     raw.requiredSeats.length > 0 &&
@@ -362,7 +364,7 @@ function isValidStoredVerdict(raw: unknown, seatKey: string): boolean {
     raw.seatId !== seatKey ||
     parseVerdictValue(raw.verdict) === undefined ||
     !isNonEmptyString(raw.recordedAt) ||
-    !isPositiveSafeInt(raw.recordedAtEpoch) ||
+    !isPositiveInteger(raw.recordedAtEpoch) ||
     parseDefectsList(raw.defects) === undefined
   ) {
     return false;
@@ -402,26 +404,34 @@ function isLedgerDocument(
   );
 }
 
-export function loadRunLedger(store: CheckpointStore): RunLedger {
-  const filePath = store.paths.ledgerFile;
-  const loaded = readOptionalJsonFile(
-    filePath,
-    () => new LedgerValidationError(filePath, "ledger file contains invalid JSON"),
-  );
-  if (!loaded.found) {
-    return { schemaVersion: 1, runId: store.paths.runId, rounds: [] };
-  }
-  if (!isLedgerDocument(loaded.value, store.paths.runId)) {
-    throw new LedgerValidationError(
-      filePath,
-      `ledger schemaVersion must be 1, runId must match "${store.paths.runId}", and rounds must be an array`,
-    );
-  }
-  return loaded.value;
+function createLedgerArtifactCodec(
+  expectedRunId: string,
+): ArtifactCodec<RunLedger> {
+  return {
+    parse: (raw, filePath) => {
+      if (!isLedgerDocument(raw, expectedRunId)) {
+        throw new LedgerValidationError(
+          filePath,
+          `ledger schemaVersion must be 1, runId must match "${expectedRunId}", and rounds must be an array`,
+        );
+      }
+      return raw;
+    },
+    onInvalidJson: (filePath) =>
+      new LedgerValidationError(filePath, "ledger file contains invalid JSON"),
+    onMissing: () => ({
+      schemaVersion: 1,
+      runId: expectedRunId,
+      rounds: [],
+    }),
+  };
 }
 
-function saveRunLedger(store: CheckpointStore, ledger: RunLedger): void {
-  writeJsonAtomic(store.paths.ledgerFile, ledger, store.atomicWriteOptions);
+export function loadRunLedger(controlPlane: RunControlPlane): RunLedger {
+  return controlPlane.inspect.artifact(
+    "run_ledger",
+    createLedgerArtifactCodec(controlPlane.inspect.paths.runId),
+  );
 }
 
 function findRoundEntry(
@@ -450,6 +460,80 @@ function replaceRoundAt(
   return copy;
 }
 
+function mutateOpenReviewRound(
+  ledger: RunLedger,
+  options: OpenReviewRoundOptions,
+  seats: readonly RequiredSeatSpec[],
+): MutateArtifactOutcome<RunLedger, OpenReviewRoundResult> {
+  const existingEntry = findRoundEntry(
+    ledger.rounds,
+    options.ticketId,
+    options.round,
+  );
+  const candidateContract = {
+    runId: options.runId,
+    ticketId: options.ticketId,
+    round: options.round,
+    headSha: options.headSha,
+    requiredSeats: seats,
+    policyVersion: options.policyVersion,
+  };
+
+  if (existingEntry !== undefined) {
+    const existing = existingEntry.round;
+    if (
+      contractSignature(existing.contract) ===
+      contractSignature(candidateContract)
+    ) {
+      return {
+        commit: false,
+        result: { opened: true, idempotent: true, round: existing },
+      };
+    }
+    return {
+      commit: false,
+      result: {
+        opened: false,
+        code: "contract_conflict",
+        reason: `Round ${options.round} for ticket "${options.ticketId}" is already locked with a different contract`,
+      },
+    };
+  }
+
+  const openOther = ledger.rounds.find(
+    (entry) =>
+      entry.contract.ticketId === options.ticketId && entry.status === "open",
+  );
+  if (openOther) {
+    return {
+      commit: false,
+      result: {
+        opened: false,
+        code: "previous_round_open",
+        reason: `Cannot open round ${options.round} while round ${openOther.contract.round} is still open`,
+      },
+    };
+  }
+
+  const created: ReviewRoundRecord = {
+    contract: {
+      ...candidateContract,
+      openedAt: options.controlPlane.inspect.now(),
+      openedAtEpoch: options.expectedEpoch,
+    },
+    status: "open",
+    verdicts: {},
+  };
+  return {
+    commit: true,
+    nextValue: {
+      ...ledger,
+      rounds: [...ledger.rounds, created],
+    },
+    result: { opened: true, idempotent: false, round: created },
+  };
+}
+
 export function openReviewRound(
   options: OpenReviewRoundOptions,
 ): OpenReviewRoundResult {
@@ -458,70 +542,22 @@ export function openReviewRound(
     return { opened: false, code: validated.code, reason: validated.reason };
   }
 
-  return withLeaseLock(
-    options.store,
-    options.expectedEpoch,
-    () => {
-      const ledger = loadRunLedger(options.store);
-      const existingEntry = findRoundEntry(
-        ledger.rounds,
-        options.ticketId,
-        options.round,
-      );
-      const candidateContract = {
-        runId: options.runId,
-        ticketId: options.ticketId,
-        round: options.round,
-        headSha: options.headSha,
-        requiredSeats: validated.seats,
-        policyVersion: options.policyVersion,
-      };
-
-      if (existingEntry !== undefined) {
-        const existing = existingEntry.round;
-        if (
-          contractSignature(existing.contract) ===
-          contractSignature(candidateContract)
-        ) {
-          return { opened: true, idempotent: true, round: existing };
-        }
-        return {
-          opened: false,
-          code: "contract_conflict",
-          reason: `Round ${options.round} for ticket "${options.ticketId}" is already locked with a different contract`,
-        };
-      }
-
-      const openOther = ledger.rounds.find(
-        (entry) =>
-          entry.contract.ticketId === options.ticketId &&
-          entry.status === "open",
-      );
-      if (openOther) {
-        return {
-          opened: false,
-          code: "previous_round_open",
-          reason: `Cannot open round ${options.round} while round ${openOther.contract.round} is still open`,
-        };
-      }
-
-      const created: ReviewRoundRecord = {
-        contract: {
-          ...candidateContract,
-          openedAt: options.store.now(),
-          openedAtEpoch: options.expectedEpoch,
-        },
-        status: "open",
-        verdicts: {},
-      };
-      saveRunLedger(options.store, {
-        ...ledger,
-        rounds: [...ledger.rounds, created],
-      });
-      return { opened: true, idempotent: false, round: created };
-    },
-    options.holderId,
-  );
+  const mutated = options.controlPlane
+    .lease(options.expectedEpoch, options.holderId)
+    .mutateArtifact(
+      "run_ledger",
+      createLedgerArtifactCodec(options.controlPlane.inspect.paths.runId),
+      (ledger) => mutateOpenReviewRound(ledger, options, validated.seats),
+    );
+  if (!mutated.active) {
+    return {
+      opened: false,
+      code: "run_not_running",
+      reason: mutated.reason,
+      inactiveStatus: mutated.status,
+    };
+  }
+  return mutated.result;
 }
 
 function isValidOptionalString(value: unknown): boolean {
@@ -529,7 +565,7 @@ function isValidOptionalString(value: unknown): boolean {
 }
 
 function isValidOptionalPositiveInt(value: unknown): boolean {
-  return value === undefined || isPositiveSafeInt(value);
+  return value === undefined || isPositiveInteger(value);
 }
 
 function hasValidOptionalDefectFields(raw: Record<string, unknown>): boolean {
@@ -787,7 +823,7 @@ function parseEnvelopeHeader(
   const role = parseSeatRole(raw.role);
   if (
     identity === undefined ||
-    !isPositiveSafeInt(round) ||
+    !isPositiveInteger(round) ||
     !isValidGitSha(headSha) ||
     role === undefined
   ) {
@@ -1018,143 +1054,222 @@ function computeUpdatedRound(
   };
 }
 
+function applyFinalizedRoundReplay(
+  envelope: ParsedVerdictEnvelope,
+  roundRecord: ReviewRoundRecord,
+): MutateArtifactOutcome<RunLedger, RecordSeatVerdictResult> {
+  const replayed = tryMatchFinalizedReplay(envelope, roundRecord);
+  if (replayed !== undefined) {
+    return {
+      commit: false,
+      result: {
+        accepted: true,
+        deduplicated: true,
+        round: roundRecord,
+        verdict: replayed,
+      },
+    };
+  }
+  return {
+    commit: false,
+    result: {
+      accepted: false,
+      code: "round_finalized",
+      reason: `Round ${roundRecord.contract.round} is finalized (${roundRecord.status}) and rejects late writes`,
+    },
+  };
+}
+
+function applyOpenRoundVerdict(
+  ledger: RunLedger,
+  roundIndex: number,
+  roundRecord: ReviewRoundRecord,
+  envelope: ParsedVerdictEnvelope,
+  options: RecordSeatVerdictOptions,
+): MutateArtifactOutcome<RunLedger, RecordSeatVerdictResult> {
+  const semanticCheck = validateVerdictSemantics(envelope, roundRecord);
+  if (!semanticCheck.ok) {
+    return {
+      commit: false,
+      result: {
+        accepted: false,
+        code: semanticCheck.code,
+        reason: semanticCheck.reason,
+      },
+    };
+  }
+
+  const now = options.controlPlane.inspect.now();
+  const candidate = buildRecordedVerdict(
+    envelope,
+    semanticCheck,
+    now,
+    options.expectedEpoch,
+  );
+  const existing = roundRecord.verdicts[candidate.seatId];
+  if (existing !== undefined) {
+    if (
+      verdictContentSignature(existing) === verdictContentSignature(candidate)
+    ) {
+      return {
+        commit: false,
+        result: {
+          accepted: true,
+          deduplicated: true,
+          round: roundRecord,
+          verdict: existing,
+        },
+      };
+    }
+    return {
+      commit: false,
+      result: {
+        accepted: false,
+        code: "conflicting_duplicate_verdict",
+        reason: `Seat "${candidate.seatId}" already recorded a conflicting verdict in round ${candidate.round}`,
+      },
+    };
+  }
+
+  const updatedRound = computeUpdatedRound(roundRecord, candidate, now);
+  return {
+    commit: true,
+    nextValue: {
+      ...ledger,
+      rounds: replaceRoundAt(ledger.rounds, roundIndex, updatedRound),
+    },
+    result: {
+      accepted: true,
+      deduplicated: false,
+      round: updatedRound,
+      verdict: candidate,
+    },
+  };
+}
+
+function mutateRecordSeatVerdict(
+  ledger: RunLedger,
+  envelope: ParsedVerdictEnvelope,
+  options: RecordSeatVerdictOptions,
+): MutateArtifactOutcome<RunLedger, RecordSeatVerdictResult> {
+  const foundRound = findRoundEntry(
+    ledger.rounds,
+    envelope.ticketId,
+    envelope.round,
+  );
+  if (foundRound === undefined) {
+    return {
+      commit: false,
+      result: {
+        accepted: false,
+        code: "round_not_found",
+        reason: `Round ${envelope.round} for ticket "${envelope.ticketId}" has not been opened`,
+      },
+    };
+  }
+
+  const { index: roundIndex, round: roundRecord } = foundRound;
+  if (roundRecord.status !== "open") {
+    return applyFinalizedRoundReplay(envelope, roundRecord);
+  }
+  return applyOpenRoundVerdict(
+    ledger,
+    roundIndex,
+    roundRecord,
+    envelope,
+    options,
+  );
+}
+
 export function recordSeatVerdict(
   options: RecordSeatVerdictOptions,
 ): RecordSeatVerdictResult {
-  const parsed = parseVerdictEnvelope(options.verdict, options.store.paths.runId);
+  const expectedRunId = options.controlPlane.inspect.paths.runId;
+  const parsed = parseVerdictEnvelope(options.verdict, expectedRunId);
   if (!parsed.ok) {
     return { accepted: false, code: parsed.code, reason: parsed.reason };
   }
 
-  return withLeaseLock(
-    options.store,
-    options.expectedEpoch,
-    () => {
-      const ledger = loadRunLedger(options.store);
-      const foundRound = findRoundEntry(
-        ledger.rounds,
-        parsed.envelope.ticketId,
-        parsed.envelope.round,
-      );
-      if (foundRound === undefined) {
-        return {
-          accepted: false,
-          code: "round_not_found",
-          reason: `Round ${parsed.envelope.round} for ticket "${parsed.envelope.ticketId}" has not been opened`,
-        };
-      }
+  const mutated = options.controlPlane
+    .lease(options.expectedEpoch, options.holderId)
+    .mutateArtifact(
+      "run_ledger",
+      createLedgerArtifactCodec(expectedRunId),
+      (ledger) => mutateRecordSeatVerdict(ledger, parsed.envelope, options),
+    );
+  if (!mutated.active) {
+    return {
+      accepted: false,
+      code: "run_not_running",
+      reason: mutated.reason,
+      inactiveStatus: mutated.status,
+    };
+  }
+  return mutated.result;
+}
 
-      const { index: roundIndex, round: roundRecord } = foundRound;
-      if (roundRecord.status !== "open") {
-        const replayed = tryMatchFinalizedReplay(parsed.envelope, roundRecord);
-        if (replayed !== undefined) {
-          return {
-            accepted: true,
-            deduplicated: true,
-            round: roundRecord,
-            verdict: replayed,
-          };
-        }
-        return {
-          accepted: false,
-          code: "round_finalized",
-          reason: `Round ${roundRecord.contract.round} is finalized (${roundRecord.status}) and rejects late writes`,
-        };
-      }
-
-      const semanticCheck = validateVerdictSemantics(parsed.envelope, roundRecord);
-      if (!semanticCheck.ok) {
-        return {
-          accepted: false,
-          code: semanticCheck.code,
-          reason: semanticCheck.reason,
-        };
-      }
-
-      const now = options.store.now();
-      const candidate = buildRecordedVerdict(
-        parsed.envelope,
-        semanticCheck,
-        now,
-        options.expectedEpoch,
-      );
-      const existing = roundRecord.verdicts[candidate.seatId];
-      if (existing !== undefined) {
-        if (
-          verdictContentSignature(existing) === verdictContentSignature(candidate)
-        ) {
-          return {
-            accepted: true,
-            deduplicated: true,
-            round: roundRecord,
-            verdict: existing,
-          };
-        }
-        return {
-          accepted: false,
-          code: "conflicting_duplicate_verdict",
-          reason: `Seat "${candidate.seatId}" already recorded a conflicting verdict in round ${candidate.round}`,
-        };
-      }
-
-      const updatedRound = computeUpdatedRound(roundRecord, candidate, now);
-      saveRunLedger(options.store, {
-        ...ledger,
-        rounds: replaceRoundAt(ledger.rounds, roundIndex, updatedRound),
-      });
-      return {
-        accepted: true,
-        deduplicated: false,
-        round: updatedRound,
-        verdict: candidate,
-      };
-    },
-    options.holderId,
+function mutateFinalizeReviewRound(
+  ledger: RunLedger,
+  options: FinalizeReviewRoundOptions,
+): MutateArtifactOutcome<RunLedger, FinalizeReviewRoundResult> {
+  const foundRound = findRoundEntry(
+    ledger.rounds,
+    options.ticketId,
+    options.round,
   );
+  if (foundRound === undefined) {
+    return {
+      commit: false,
+      result: {
+        finalized: false,
+        code: "round_not_found",
+        reason: `Round ${options.round} for ticket "${options.ticketId}" does not exist`,
+      },
+    };
+  }
+  const { index: roundIndex, round: existing } = foundRound;
+  if (existing.status !== "open") {
+    return { commit: false, result: { finalized: true, round: existing } };
+  }
+
+  const finalizationReason = isNonEmptyString(options.reason)
+    ? options.reason
+    : "finalized_with_missing_seats";
+  const finalizedRound: ReviewRoundRecord = {
+    ...existing,
+    status: "failed",
+    finalizedAt: options.controlPlane.inspect.now(),
+    finalizationReason,
+  };
+  return {
+    commit: true,
+    nextValue: {
+      ...ledger,
+      rounds: replaceRoundAt(ledger.rounds, roundIndex, finalizedRound),
+    },
+    result: { finalized: true, round: finalizedRound },
+  };
 }
 
 export function finalizeReviewRound(
   options: FinalizeReviewRoundOptions,
 ): FinalizeReviewRoundResult {
-  return withLeaseLock(
-    options.store,
-    options.expectedEpoch,
-    () => {
-      const ledger = loadRunLedger(options.store);
-      const foundRound = findRoundEntry(
-        ledger.rounds,
-        options.ticketId,
-        options.round,
-      );
-      if (foundRound === undefined) {
-        return {
-          finalized: false,
-          code: "round_not_found",
-          reason: `Round ${options.round} for ticket "${options.ticketId}" does not exist`,
-        };
-      }
-      const { index: roundIndex, round: existing } = foundRound;
-      if (existing.status !== "open") {
-        return { finalized: true, round: existing };
-      }
-
-      const finalizationReason = isNonEmptyString(options.reason)
-        ? options.reason
-        : "finalized_with_missing_seats";
-      const finalizedRound: ReviewRoundRecord = {
-        ...existing,
-        status: "failed",
-        finalizedAt: options.store.now(),
-        finalizationReason,
-      };
-      saveRunLedger(options.store, {
-        ...ledger,
-        rounds: replaceRoundAt(ledger.rounds, roundIndex, finalizedRound),
-      });
-      return { finalized: true, round: finalizedRound };
-    },
-    options.holderId,
-  );
+  const mutated = options.controlPlane
+    .lease(options.expectedEpoch, options.holderId)
+    .mutateArtifact(
+      "run_ledger",
+      createLedgerArtifactCodec(options.controlPlane.inspect.paths.runId),
+      (ledger) => mutateFinalizeReviewRound(ledger, options),
+    );
+  if (!mutated.active) {
+    return {
+      finalized: false,
+      code: "run_not_running",
+      reason: mutated.reason,
+      inactiveStatus: mutated.status,
+    };
+  }
+  return mutated.result;
 }
 
 function matchesSeatIdentity(

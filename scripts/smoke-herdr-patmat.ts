@@ -34,13 +34,14 @@ import {
   type RoleSpawnSpec,
   type SpawnedSubagentHandle,
 } from "../src/dispatch/herdr-patmat.ts";
+import { isNonEmptyString, isPlainRecord } from "../src/domain/guards.ts";
 import type { LinearModeConfig } from "../src/domain/types.ts";
 import {
   inspectGitWorktreeDirty,
   type PullRequestSnapshot,
 } from "../src/gate/merge-gate.ts";
 import type { ChangesetFile } from "../src/gate/redline.ts";
-import { isNonEmptyString, loadRunLedger } from "../src/ledger/ledger.ts";
+import { loadRunLedger } from "../src/ledger/ledger.ts";
 import {
   optionalRedactedField,
   optionalRedactedObject,
@@ -81,14 +82,11 @@ import {
 } from "../src/retro/retro.ts";
 import { createRunBudgetState } from "../src/state/budget.ts";
 import {
-  type CheckpointStore,
-  createCheckpointStore,
-  initCheckpoint,
-  isPlainRecord,
+  openRunControlPlane,
+  type RunControlPlane,
 } from "../src/state/checkpoint.ts";
 import {
   ensureRunStateDirs,
-  resolveRunStatePaths,
   type RunStatePaths,
 } from "../src/state/paths.ts";
 
@@ -227,7 +225,7 @@ interface SmokeVerifierOutcome {
 
 interface OrchestratedTicketOutput {
   readonly paths: RunStatePaths;
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly ticketBranch: string;
   readonly candidateHeadSha: string;
   readonly landedSha: string;
@@ -1489,7 +1487,7 @@ function verifyTrustBoundaries(
 
 function buildImplementationStageCheck(params: {
   readonly loopResult: Extract<SingleTicketLoopResult, { readonly status: "merged" }>;
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly baseSha: string;
   readonly ticketBranch: string;
   readonly spawnedSpecs: readonly RoleSpawnSpec[];
@@ -1497,7 +1495,8 @@ function buildImplementationStageCheck(params: {
   readonly coordinatorEnv: Readonly<Record<string, string>>;
 }): SmokeStageCheck {
   const trust = verifyTrustBoundaries(params.spawnedSpecs, params.coordinatorEnv);
-  const playbook = loadPersistedPlaybookRoutes(params.store).routes["T-1"]?.playbook;
+  const playbook =
+    loadPersistedPlaybookRoutes(params.controlPlane).routes["T-1"]?.playbook;
   const ok = [
     trust.ok,
     playbook === "feature",
@@ -1526,13 +1525,13 @@ function isVerifierOutcomeOk(
 }
 
 function buildReviewStageCheck(params: {
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly headSha: string;
   readonly verifierOutcome: SmokeVerifierOutcome | undefined;
   readonly allSiblingsIsolated: boolean;
   readonly prComments: readonly string[];
 }): SmokeStageCheck {
-  const ledgerRound = loadRunLedger(params.store).rounds[0];
+  const ledgerRound = loadRunLedger(params.controlPlane).rounds[0];
   const seatCount =
     ledgerRound !== undefined ? Object.keys(ledgerRound.verdicts).length : 0;
   const mirrorPosted = params.prComments.some((body) =>
@@ -1579,7 +1578,7 @@ function buildMergeStageCheck(params: {
 
 function buildOrchestratedChecks(params: {
   readonly loopResult: Extract<SingleTicketLoopResult, { readonly status: "merged" }>;
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly paths: RunStatePaths;
   readonly baseSha: string;
   readonly ticketBranch: string;
@@ -1598,7 +1597,7 @@ function buildOrchestratedChecks(params: {
   return {
     implementationCheck: buildImplementationStageCheck(params),
     reviewCheck: buildReviewStageCheck({
-      store: params.store,
+      controlPlane: params.controlPlane,
       headSha: params.loopResult.headSha,
       verifierOutcome: params.verifierOutcome,
       allSiblingsIsolated: params.allSiblingsIsolated,
@@ -1621,17 +1620,15 @@ async function runOrchestratedTicketStage(params: {
   readonly config: LinearModeConfig;
   readonly snapshot: FrozenRunSnapshot;
 }): Promise<OrchestratedTicketOutput> {
-  const paths = resolveRunStatePaths({
+  const controlPlane = openRunControlPlane({
     runId: params.runId,
     stateRoot: params.stateRoot,
     worktreePaths: [params.workDir, params.worktreeParentDir],
-  });
-  ensureRunStateDirs(paths);
-  const store = createCheckpointStore({
-    paths,
     now: () => "2026-12-04T15:05:00.000Z",
   });
-  initCheckpoint(store, {
+  const paths = controlPlane.inspect.paths;
+  ensureRunStateDirs(paths);
+  controlPlane.lifecycle.init({
     holderId: "smoke-coordinator",
     tier: "primary",
     budget: createRunBudgetState({
@@ -1692,7 +1689,7 @@ async function runOrchestratedTicketStage(params: {
     loopResult = await runSingleTicketLoop({
       snapshot: params.snapshot,
       config: params.config,
-      store,
+      controlPlane,
       expectedEpoch: 1,
       creatorPaneId: "w1:p-smoke-coord",
       baseEnv: smokeBaseEnv,
@@ -1729,7 +1726,7 @@ async function runOrchestratedTicketStage(params: {
 
   const checks = buildOrchestratedChecks({
     loopResult,
-    store,
+    controlPlane,
     paths,
     baseSha: params.baseSha,
     ticketBranch,
@@ -1744,7 +1741,7 @@ async function runOrchestratedTicketStage(params: {
 
   return {
     paths,
-    store,
+    controlPlane,
     ticketBranch,
     candidateHeadSha: loopResult.headSha,
     landedSha: loopResult.landedSha,

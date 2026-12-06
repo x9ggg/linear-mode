@@ -41,8 +41,10 @@ import {
   WONTFIX_LABEL,
 } from "../src/planner/splitter.ts";
 import { loadAuditDigestFile } from "../src/retro/retro.ts";
-import { createCheckpointStore, initCheckpoint } from "../src/state/checkpoint.ts";
-import { resolveRunStatePaths } from "../src/state/paths.ts";
+import {
+  openRunControlPlane,
+  StaleLeaseEpochError,
+} from "../src/state/checkpoint.ts";
 import { createFakeGh, createFakeHerdr } from "./helpers/fakes.ts";
 
 function makeTempStateRoot(): string {
@@ -714,15 +716,15 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
     );
   });
 
-  it("materializes a validated split plan idempotently via executeIdempotentWrite in topological order with resolved blockers", async () => {
+  it("materializes a validated split plan idempotently via executeExternalWrite in topological order with resolved blockers", async () => {
     const stateRoot = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({ runId: "run-split-1", stateRoot });
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId: "run-split-1",
+        stateRoot,
         now: () => "2026-12-04T15:00:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord-1" });
+      controlPlane.lifecycle.init({ holderId: "coord-1" });
 
       // Provide drafts in reverse dependency order to prove topological creation order
       const plan = makeBaseSplitPlan({
@@ -759,7 +761,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
 
       const first = await materializeSplitPlan({
         manifest: validated.manifest,
-        store,
+        controlPlane,
         expectedEpoch: 1,
         remote,
       });
@@ -779,7 +781,7 @@ describe("Reviewless auto-splitter, machine validator & Spec/Ticket type separat
       // Second invocation reuses committed intents without creating duplicate remote issues
       const second = await materializeSplitPlan({
         manifest: validated.manifest,
-        store,
+        controlPlane,
         expectedEpoch: 1,
         holderId: "coord-1",
         remote,
@@ -2677,19 +2679,19 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.deepEqual(missingCriterionEvidence.missingCriteriaIds, ["AC-2"]);
   });
 
-  it("halts frontier dispatch immediately when paused via checkpointStore or checkPaused without closing Spec", async () => {
+  it("halts frontier dispatch immediately when paused via controlPlane or checkPaused without closing Spec", async () => {
     const stateRoot = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({ runId: "run-sched-paused", stateRoot });
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId: "run-sched-paused",
+        stateRoot,
         now: () => "2026-12-04T18:10:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+      controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-      // 1. Pre-paused checkpointStore -> dispatches 0 tickets
+      // 1. Pre-paused controlPlane -> dispatches 0 tickets
       await requestHumanPause({
-        store,
+        controlPlane,
         expectedEpoch: 1,
         initiator: "human",
         message: "Pause before scheduling",
@@ -2709,7 +2711,8 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         acceptanceCriteria: [{ id: "AC-1", description: "One" }],
         baseBranch: "main",
         initialBaseSha: "1".repeat(40),
-        checkpointStore: store,
+        controlPlane,
+        expectedEpoch: 1,
         tickets: [
           {
             ticketId: "P1",
@@ -2731,13 +2734,13 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       assert.equal(prePaused.specClosed, false);
       assert.equal(prePaused.auditDigest.automatableFrontierExhausted, false);
 
-      // 2. Mid-run pause via checkpointStore after T1 lands -> halts before T2
-      const midPaths = resolveRunStatePaths({ runId: "run-sched-mid-pause", stateRoot });
-      const midStore = createCheckpointStore({
-        paths: midPaths,
+      // 2. Mid-run pause via controlPlane after T1 lands -> halts before T2
+      const midControlPlane = openRunControlPlane({
+        runId: "run-sched-mid-pause",
+        stateRoot,
         now: () => "2026-12-04T18:11:00.000Z",
       });
-      initCheckpoint(midStore, { holderId: "coord-primary", tier: "primary" });
+      midControlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
       const midPaused = await runMultiTicketScheduler({
         runId: "run-sched-mid-pause",
@@ -2749,7 +2752,8 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         ],
         baseBranch: "main",
         initialBaseSha: "1".repeat(40),
-        checkpointStore: midStore,
+        controlPlane: midControlPlane,
+        expectedEpoch: 1,
         tickets: [
           {
             ticketId: "M1",
@@ -2771,7 +2775,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         executeTicket: async (ticket) => {
           assert.equal(ticket.ticketId, "M1");
           await requestHumanPause({
-            store: midStore,
+            controlPlane: midControlPlane,
             expectedEpoch: 1,
             initiator: "human",
             message: "Pause after M1",
@@ -3174,15 +3178,15 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.match(dangling.reason, /EXT-MISSING-99/);
   });
 
-  it("atomically persists redacted audit-digest.json when checkpointStore is provided and preserves prNumber on cli_capability breakers", async () => {
+  it("atomically persists redacted audit-digest.json when controlPlane is provided and preserves prNumber on cli_capability breakers", async () => {
     const stateRoot = makeTempStateRoot();
     try {
-      const paths = resolveRunStatePaths({ runId: "run-persist-digest", stateRoot });
-      const store = createCheckpointStore({
-        paths,
+      const controlPlane = openRunControlPlane({
+        runId: "run-persist-digest",
+        stateRoot,
         now: () => "2026-12-04T19:00:00.000Z",
       });
-      initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+      controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
       const result = await runMultiTicketScheduler({
         runId: "run-persist-digest",
@@ -3191,7 +3195,8 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         acceptanceCriteria: [{ id: "AC-1", description: "Verify capability breaker PR & persistence" }],
         baseBranch: "main",
         initialBaseSha: "a".repeat(40),
-        checkpointStore: store,
+        controlPlane,
+        expectedEpoch: 1,
         roleRoutings: [{ role: "Verifier", primaryCli: "grok" }],
         now: () => "2026-12-04T19:05:00.000Z",
         tickets: [
@@ -3228,7 +3233,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       const capHq = result.auditDigest.humanQueue.find((h) => h.itemId === "CAP-PR");
       assert.equal(capHq?.category, "cli_capability_blocked");
 
-      const expectedDigestFile = join(paths.runDir, "audit-digest.json");
+      const expectedDigestFile = controlPlane.inspect.paths.auditDigestFile;
       assert.equal(result.auditDigestPath, expectedDigestFile);
       assert.equal(existsSync(expectedDigestFile), true);
 
@@ -3244,6 +3249,94 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         assert.equal(loaded.digest.humanQueue[0]?.itemId, "CAP-PR");
         assert.equal(loaded.digest.humanQueue[0]?.category, "cli_capability_blocked");
       }
+
+      // Paused run refuses to overwrite audit-digest.json under ActiveLease
+      const pausedPlane = openRunControlPlane({
+        runId: "run-paused-no-digest",
+        stateRoot,
+        now: () => "2026-12-04T19:10:00.000Z",
+      });
+      pausedPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+      pausedPlane.lifecycle.humanPause.begin({
+        expectedEpoch: 1,
+        message: "pause before digest",
+        baseline: {
+          specId: "spec-paused",
+          specSnapshotHash: "a".repeat(64),
+          baseBranch: "main",
+          baseSha: "a".repeat(40),
+          tickets: [],
+        },
+      });
+      const pausedRes = await runMultiTicketScheduler({
+        runId: "run-paused-no-digest",
+        specId: "spec-paused",
+        specTitle: "Paused Digest Guard",
+        acceptanceCriteria: [{ id: "AC-1", description: "guard" }],
+        baseBranch: "main",
+        initialBaseSha: "a".repeat(40),
+        controlPlane: pausedPlane,
+        expectedEpoch: 1,
+        tickets: [],
+        executeTicket: () => ({
+          status: "merged",
+          prNumber: 1,
+          headSha: "b".repeat(40),
+          landedSha: "b".repeat(40),
+          reviewSummary: "ok",
+          verificationSummary: "ok",
+        }),
+      });
+      assert.equal(pausedRes.auditDigestPath, undefined);
+      assert.equal(existsSync(pausedPlane.inspect.paths.auditDigestFile), false);
+
+      // Stale Lease Epoch throws StaleLeaseEpochError without clobbering audit-digest.json
+      const stalePlane = openRunControlPlane({
+        runId: "run-stale-no-digest",
+        stateRoot,
+        now: () => "2026-12-04T19:15:00.000Z",
+      });
+      stalePlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+      await assert.rejects(
+        () =>
+          runMultiTicketScheduler({
+            runId: "run-stale-no-digest",
+            specId: "spec-stale",
+            specTitle: "Stale Digest Guard",
+            acceptanceCriteria: [{ id: "AC-1", description: "guard" }],
+            baseBranch: "main",
+            initialBaseSha: "a".repeat(40),
+            controlPlane: stalePlane,
+            expectedEpoch: 1,
+            tickets: [
+              {
+                ticketId: "STALE-1",
+                title: "Bumps epoch mid-flight",
+                labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+                blockedBy: [],
+                acceptanceCriteriaIds: ["AC-1"],
+                status: "pending",
+              },
+            ],
+            executeTicket: () => {
+              stalePlane.lifecycle.bumpLeaseEpoch({
+                expectedCurrentEpoch: 1,
+                nextHolderId: "coord-secondary",
+                tier: "secondary",
+              });
+              return {
+                status: "merged",
+                prNumber: 9,
+                headSha: "c".repeat(40),
+                landedSha: "c".repeat(40),
+                reviewSummary: "ok",
+                verificationSummary: "ok",
+              };
+            },
+          }),
+        StaleLeaseEpochError,
+      );
+      assert.equal(existsSync(stalePlane.inspect.paths.auditDigestFile), false);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }

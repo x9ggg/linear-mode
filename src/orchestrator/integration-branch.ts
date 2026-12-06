@@ -1,4 +1,5 @@
 import { getAutoMergeLockoutReason } from "../dispatch/native-fallback.ts";
+import { isNonEmptyString } from "../domain/guards.ts";
 import type { RoleName } from "../domain/types.ts";
 import {
   type CiGateConfig,
@@ -10,7 +11,6 @@ import {
   type ReconcileRemoteMergeResult,
   reconcileRemoteMerge,
 } from "../gate/merge-gate.ts";
-import { isNonEmptyString } from "../ledger/ledger.ts";
 import type { SpecAcceptanceCriterion } from "../planner/splitter.ts";
 import type {
   ExternalWriteOperation,
@@ -18,8 +18,7 @@ import type {
   IntegrationBranchMode,
   StartupExecutionMode,
 } from "../preflight/gate.ts";
-import type { CheckpointStore, ModelTierLevel } from "../state/checkpoint.ts";
-import { isRunPaused } from "./pause-resume.ts";
+import type { ModelTierLevel, RunControlPlane } from "../state/checkpoint.ts";
 import {
   type CircuitBreakerEvent,
   type CircuitBreakerState,
@@ -119,7 +118,7 @@ export interface FinalMergeReconcileOptions {
 
 export interface ExecuteFinalIntegrationMergeInput {
   readonly runId: string;
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly plan: IntegrationBranchPlan;
   readonly snapshot?: FrozenRunSnapshot;
@@ -168,6 +167,15 @@ export type FinalIntegrationMergeResult =
       readonly breakerState: CircuitBreakerState;
     }
   | {
+      readonly status: "halted";
+      readonly mainBranchMerged: false;
+      readonly plan: IntegrationBranchPlan;
+      readonly integrationHeadSha: string;
+      readonly landedChildren: readonly IntegrationChildLandingReceipt[];
+      readonly tickets: readonly SchedulerTicketNode[];
+      readonly breakerState: CircuitBreakerState;
+    }
+  | {
       readonly status: "blocked_premature_main_merge";
       readonly mainBranchMerged: false;
       readonly plan: IntegrationBranchPlan;
@@ -207,7 +215,7 @@ export type FinalIntegrationMergeResult =
 
 export interface RunIntegrationBranchModeOptions {
   readonly runId: string;
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly snapshot: FrozenRunSnapshot;
   readonly landingStrategy?: IntegrationBranchMode;
@@ -261,15 +269,6 @@ export type RunIntegrationBranchModeResult =
       readonly plan: IntegrationBranchPlan;
       readonly offendingTicketId: string;
       readonly attemptedTargetBranch: string;
-      readonly integrationHeadSha: string;
-      readonly landedChildren: readonly IntegrationChildLandingReceipt[];
-      readonly tickets: readonly SchedulerTicketNode[];
-      readonly breakerState: CircuitBreakerState;
-    }
-  | {
-      readonly status: "halted";
-      readonly mainBranchMerged: false;
-      readonly plan: IntegrationBranchPlan;
       readonly integrationHeadSha: string;
       readonly landedChildren: readonly IntegrationChildLandingReceipt[];
       readonly tickets: readonly SchedulerTicketNode[];
@@ -461,7 +460,7 @@ async function submitAndReconcileFinalMerge(
 ): Promise<FinalIntegrationMergeResult> {
   const finalTicketId = `spec-integration:${input.plan.specId}`;
   const mergeResult = await executeMergeGate({
-    store: input.store,
+    controlPlane: input.controlPlane,
     expectedEpoch: input.expectedEpoch,
     prNumber: finalPr.prNumber,
     candidate: {
@@ -505,7 +504,10 @@ async function submitAndReconcileFinalMerge(
     expectedBaseBranch: input.plan.defaultBranch,
     expectedHeadSha: input.integrationHeadSha,
     remote: input.remote,
-    intentFence: { store: input.store, expectedEpoch: input.expectedEpoch },
+    intentFence: {
+      controlPlane: input.controlPlane,
+      expectedEpoch: input.expectedEpoch,
+    },
     ...input.reconcileOptions,
   });
 
@@ -562,9 +564,12 @@ export async function executeFinalIntegrationMerge(
   input: ExecuteFinalIntegrationMergeInput,
 ): Promise<FinalIntegrationMergeResult> {
   const { requiredHumanItems = [], landedChildren = [] } = input;
-  if (isRunPaused(input.store)) {
+  const activeCheck = input.controlPlane
+    .lease(input.expectedEpoch, "integration-branch")
+    .checkActive();
+  if (!activeCheck.active) {
     return {
-      status: "paused",
+      status: activeCheck.status === "paused" ? "paused" : "halted",
       mainBranchMerged: false,
       plan: input.plan,
       integrationHeadSha: input.integrationHeadSha,
@@ -750,8 +755,11 @@ async function runChildrenOntoIntegrationBranch(
   mergePolicy: IntegrationAutoMergeLockout,
 ): Promise<ChildLoopStop> {
   while (!state.breakerState.runHalted) {
-    if (isRunPaused(options.store)) {
-      return { stop: "paused" };
+    const activeCheck = options.controlPlane
+      .lease(options.expectedEpoch, "integration-branch")
+      .checkActive();
+    if (!activeCheck.active) {
+      return { stop: activeCheck.status === "paused" ? "paused" : "halted" };
     }
     const frontier = selectFrontierTickets(
       [...state.ticketMap.values()],
@@ -973,7 +981,7 @@ export async function runIntegrationBranchMode(
 
   return executeFinalIntegrationMerge({
     runId: options.runId,
-    store: options.store,
+    controlPlane: options.controlPlane,
     expectedEpoch: options.expectedEpoch,
     snapshot: options.snapshot,
     ...shared,

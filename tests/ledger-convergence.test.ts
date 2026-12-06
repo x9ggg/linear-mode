@@ -3,14 +3,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { isPlainRecord } from "../src/domain/guards.ts";
 import {
-  bumpLeaseEpoch,
-  createCheckpointStore,
-  initCheckpoint,
-  isPlainRecord,
+  openRunControlPlane,
   StaleLeaseEpochError,
 } from "../src/state/checkpoint.ts";
-import { resolveRunStatePaths } from "../src/state/paths.ts";
 import {
   optionalRedactedField,
   optionalRedactedObject,
@@ -60,23 +57,23 @@ const DEFAULT_SEATS: readonly RequiredSeatSpec[] = [
   { seatId: "verifier-1", role: "Verifier", cli: "codex", model: "gpt-5.4" },
 ];
 
-function createTestStore(runId = "run-ledger-1", worktreePaths: readonly string[] = []) {
+function createTestControlPlane(
+  runId = "run-ledger-1",
+  worktreePaths: readonly string[] = [],
+) {
   const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-ledger-state-"));
-  const paths = resolveRunStatePaths({
+  let tick = 0;
+  const controlPlane = openRunControlPlane({
     runId,
     stateRoot,
     worktreePaths,
-  });
-  let tick = 0;
-  const store = createCheckpointStore({
-    paths,
     now: () => `2026-12-04T00:00:${String(++tick).padStart(2, "0")}.000Z`,
   });
-  initCheckpoint(store, { holderId: "coord-primary", tier: "primary" });
+  controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
   return {
     stateRoot,
-    paths,
-    store,
+    paths: controlPlane.inspect.paths,
+    controlPlane,
     cleanup() {
       rmSync(stateRoot, { recursive: true, force: true });
     },
@@ -269,11 +266,11 @@ describe("Authoritative local Run Ledger", () => {
     const worktreePath = join(repo.rootDir, "wt-ticket-5");
     repo.createWorktree(worktreePath, "ticket/5");
     const candidateSha = repo.commitFile("src/feature.ts", "export const v = 1;\n", "feat: add v", worktreePath);
-    const env = createTestStore("run-outside-wt", [repo.workDir, worktreePath]);
+    const env = createTestControlPlane("run-outside-wt", [repo.workDir, worktreePath]);
 
     try {
       const opened = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-outside-wt",
         ticketId: "ticket-5",
@@ -292,7 +289,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Idempotent reopen with identical contract succeeds cleanly
       const reopened = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-outside-wt",
         ticketId: "ticket-5",
@@ -306,7 +303,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Conflicting contract for same round is rejected
       const conflict = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-outside-wt",
         ticketId: "ticket-5",
@@ -320,7 +317,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Opening round 2 while round 1 is still open is rejected
       const prematureRound2 = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-outside-wt",
         ticketId: "ticket-5",
@@ -334,7 +331,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Invalid contracts rejected
       const badRunId = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "other-run",
         ticketId: "ticket-5",
@@ -347,7 +344,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(badRunId.code, "run_id_mismatch");
 
       const missingVerifierSeat = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-outside-wt",
         ticketId: "ticket-9",
@@ -360,7 +357,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(missingVerifierSeat.code, "invalid_contract");
 
       // Stale Lease Epoch cannot write to ledger
-      bumpLeaseEpoch(env.store, {
+      env.controlPlane.lifecycle.bumpLeaseEpoch({
         nextHolderId: "coord-secondary",
         tier: "secondary",
         expectedCurrentEpoch: 1,
@@ -368,7 +365,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.throws(
         () =>
           openReviewRound({
-            store: env.store,
+            controlPlane: env.controlPlane,
             expectedEpoch: 1,
             runId: "run-outside-wt",
             ticketId: "ticket-10",
@@ -382,7 +379,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Deleting the worktree leaves local Run Ledger intact outside worktrees
       repo.removeWorktree(worktreePath);
-      const persisted = loadRunLedger(env.store);
+      const persisted = loadRunLedger(env.controlPlane);
       assert.equal(persisted.rounds.length, 1);
       assert.equal(persisted.rounds[0]?.contract.headSha, candidateSha);
     } finally {
@@ -392,10 +389,10 @@ describe("Authoritative local Run Ledger", () => {
   });
 
   it("rejects unknown seats, role mismatches, stale SHAs, wrong rounds, invalid enums, contradictory verdicts, and dirty Verifier checkouts", () => {
-    const env = createTestStore("run-validation-1");
+    const env = createTestControlPlane("run-validation-1");
     try {
       const opened = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-validation-1",
         ticketId: "ticket-5",
@@ -408,7 +405,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Malformed non-object / invalid schema
       const nonObj = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: "not-an-object",
       });
@@ -417,7 +414,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Invalid verdict enum (e.g. "APPROVE" instead of "PASS" | "FAIL")
       const badEnum = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -436,7 +433,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Wrong runId
       const wrongRun = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "other-run",
@@ -455,7 +452,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Wrong / unopened round
       const wrongRound = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -474,7 +471,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Stale / mismatched headSha
       const staleSha = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -493,7 +490,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Unknown / unlisted seat
       const unknownSeat = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -512,7 +509,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Role mismatch for listed seat
       const roleMismatch = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -532,7 +529,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Contradictory: PASS with blocking defect
       const passWithBlocking = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -551,7 +548,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Contradictory: FAIL with zero blocking defects
       const failWithoutBlocking = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -570,7 +567,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Verifier without evidence rejected
       const missingEvidence = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -589,7 +586,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Verifier on dirty checkout rejected
       const dirtyCheckout = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -615,7 +612,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Verifier checkoutSha mismatch rejected
       const staleCheckout = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -635,7 +632,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Verifier PASS with non-zero command exit code rejected as contradictory
       const passNonZeroExit = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-validation-1",
@@ -654,7 +651,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(passNonZeroExit.code, "contradictory_verdict");
 
       // Verify none of the rejected submissions polluted the ledger
-      const ledger = loadRunLedger(env.store);
+      const ledger = loadRunLedger(env.controlPlane);
       assert.deepEqual(Object.keys(ledger.rounds[0]?.verdicts ?? {}), []);
     } finally {
       env.cleanup();
@@ -662,10 +659,10 @@ describe("Authoritative local Run Ledger", () => {
   });
 
   it("never overwrites a recorded failure or finalized round, rejects conflicting duplicates, and requires every seat to PASS", () => {
-    const env = createTestStore("run-immutability-1");
+    const env = createTestControlPlane("run-immutability-1");
     try {
       openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-immutability-1",
         ticketId: "ticket-5",
@@ -688,7 +685,7 @@ describe("Authoritative local Run Ledger", () => {
       };
 
       const firstFail = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: failVerdictPayload,
       });
@@ -697,7 +694,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Identical retry while round is open is idempotent
       const duplicateSame = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: failVerdictPayload,
       });
@@ -706,7 +703,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Conflicting overwrite attempt (FAIL -> PASS) is rejected and FAIL stays intact
       const overwritePass = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           ...failVerdictPayload,
@@ -719,7 +716,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(overwritePass.code, "conflicting_duplicate_verdict");
 
       // While seats are missing, evaluateRoundLedger must FAIL
-      const partialEval = evaluateRoundLedger(loadRunLedger(env.store), {
+      const partialEval = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
         runId: "run-immutability-1",
         ticketId: "ticket-5",
         round: 1,
@@ -731,7 +728,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Remaining seats report PASS -> round auto-finalizes as "failed"
       const rev2 = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-immutability-1",
@@ -760,7 +757,7 @@ describe("Authoritative local Run Ledger", () => {
         evidence: makeCleanEvidence(SHA_1, 0),
       };
       const ver1 = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: ver1Payload,
       });
@@ -769,7 +766,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Exact idempotent replay of the final seat (and earlier seats) on an auto-finalized round succeeds
       const replayFinalSeat = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: ver1Payload,
       });
@@ -779,7 +776,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(replayFinalSeat.verdict.recordedAt, ver1.verdict.recordedAt);
 
       const replayEarlierFail = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: failVerdictPayload,
       });
@@ -789,7 +786,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Replaying with altered evidence, wrong headSha, wrong role, or contradictory defect on finalized round is still rejected
       const finalizedAlteredEvidence = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           ...ver1Payload,
@@ -804,7 +801,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(finalizedAlteredEvidence.code, "round_finalized");
 
       const finalizedWrongSha = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: { ...ver1Payload, headSha: SHA_2 },
       });
@@ -812,7 +809,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(finalizedWrongSha.code, "round_finalized");
 
       const finalizedContradictory = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: { ...ver1Payload, defects: [makeBlockingDefect()] },
       });
@@ -821,7 +818,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Late overwrite after round finalization is deterministically rejected
       const lateOverwrite = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           ...failVerdictPayload,
@@ -833,7 +830,7 @@ describe("Authoritative local Run Ledger", () => {
       assertNarrow(!lateOverwrite.accepted);
       assert.equal(lateOverwrite.code, "round_finalized");
 
-      const finalEval = evaluateRoundLedger(loadRunLedger(env.store), {
+      const finalEval = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
         runId: "run-immutability-1",
         ticketId: "ticket-5",
         round: 1,
@@ -846,7 +843,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Explicitly finalized incomplete round rejects late arriving missing seat
       openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-immutability-1",
         ticketId: "ticket-5",
@@ -856,7 +853,7 @@ describe("Authoritative local Run Ledger", () => {
         policyVersion: "policy-v1",
       });
       const finalized = finalizeReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticketId: "ticket-5",
         round: 2,
@@ -866,7 +863,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(finalized.round.status, "failed");
 
       const lateArrival = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-immutability-1",
@@ -889,7 +886,7 @@ describe("Authoritative local Run Ledger", () => {
   });
 
   it("evaluates PASS only when every required seat passes for exact (runId, ticketId, round, headSha) and decouples redacted PR comments from ledger authority", () => {
-    const env = createTestStore("run-pass-1");
+    const env = createTestControlPlane("run-pass-1");
     const gh = createFakeGh();
     try {
       const pr = gh.createPr({
@@ -902,7 +899,7 @@ describe("Authoritative local Run Ledger", () => {
       });
 
       openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-pass-1",
         ticketId: "ticket-5",
@@ -913,7 +910,7 @@ describe("Authoritative local Run Ledger", () => {
       });
 
       recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-pass-1",
@@ -928,7 +925,7 @@ describe("Authoritative local Run Ledger", () => {
         },
       });
       recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-pass-1",
@@ -965,7 +962,7 @@ describe("Authoritative local Run Ledger", () => {
         },
       };
       const last = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: lastPayload,
       });
@@ -975,7 +972,7 @@ describe("Authoritative local Run Ledger", () => {
 
       // Exact idempotent replay of the final passing seat after auto-finalization returns deduplicated acceptance
       const lastReplay = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: lastPayload,
       });
@@ -984,7 +981,7 @@ describe("Authoritative local Run Ledger", () => {
       assert.equal(lastReplay.round.status, "passed");
       assert.equal(lastReplay.verdict.recordedAt, last.verdict.recordedAt);
 
-      const ledger = loadRunLedger(env.store);
+      const ledger = loadRunLedger(env.controlPlane);
       const exactPass = evaluateRoundLedger(ledger, {
         runId: "run-pass-1",
         ticketId: "ticket-5",
@@ -1036,7 +1033,7 @@ describe("Authoritative local Run Ledger", () => {
       storedPr.comments.length = 0;
 
       // Authoritative local Run Ledger is completely unaffected!
-      const postTamperEval = evaluateRoundLedger(loadRunLedger(env.store), {
+      const postTamperEval = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
         runId: "run-pass-1",
         ticketId: "ticket-5",
         round: 1,
@@ -1049,10 +1046,10 @@ describe("Authoritative local Run Ledger", () => {
   });
 
   it("throws LedgerValidationError on corrupted ledger JSON or wrong schema", () => {
-    const env = createTestStore("run-corrupt-1");
+    const env = createTestControlPlane("run-corrupt-1");
     try {
       openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-corrupt-1",
         ticketId: "ticket-5",
@@ -1063,20 +1060,20 @@ describe("Authoritative local Run Ledger", () => {
       });
 
       writeFileSync(env.paths.ledgerFile, "{broken-json", "utf8");
-      assert.throws(() => loadRunLedger(env.store), LedgerValidationError);
+      assert.throws(() => loadRunLedger(env.controlPlane), LedgerValidationError);
 
       writeFileSync(
         env.paths.ledgerFile,
         JSON.stringify({ schemaVersion: 2, runId: "wrong", rounds: [] }),
         "utf8",
       );
-      assert.throws(() => loadRunLedger(env.store), LedgerValidationError);
+      assert.throws(() => loadRunLedger(env.controlPlane), LedgerValidationError);
 
       // OS I/O errors (EISDIR, EACCES) must NOT be masked as invalid JSON LedgerValidationError
       rmSync(env.paths.ledgerFile);
       mkdirSync(env.paths.ledgerFile, { recursive: true });
       assert.throws(
-        () => loadRunLedger(env.store),
+        () => loadRunLedger(env.controlPlane),
         (err: unknown) =>
           !(err instanceof LedgerValidationError) &&
           isPlainRecord(err) &&
@@ -1088,7 +1085,7 @@ describe("Authoritative local Run Ledger", () => {
       chmodSync(env.paths.ledgerFile, 0o000);
       try {
         assert.throws(
-          () => loadRunLedger(env.store),
+          () => loadRunLedger(env.controlPlane),
           (err: unknown) =>
             !(err instanceof LedgerValidationError) &&
             isPlainRecord(err) &&
@@ -1105,10 +1102,10 @@ describe("Authoritative local Run Ledger", () => {
 
 describe("Independent blind Review & clean-checkout Verification dispatch planning", () => {
   it("strips sibling reviewer verdicts and identities within a round while preserving prior-round regression checklists", () => {
-    const env = createTestStore("run-dispatch-1");
+    const env = createTestControlPlane("run-dispatch-1");
     try {
       const opened = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-dispatch-1",
         ticketId: "ticket-5",
@@ -1551,7 +1548,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
   });
 
   it("integrates Run Ledger, blind dispatch planning, and multi-round convergence end-to-end across a fail -> fix -> pass cycle", () => {
-    const env = createTestStore("run-e2e-1");
+    const env = createTestControlPlane("run-e2e-1");
     try {
       let convergence = createConvergenceState({
         runId: "run-e2e-1",
@@ -1561,7 +1558,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
 
       // Round 1 open & dispatch
       const open1 = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-e2e-1",
         ticketId: "ticket-5",
@@ -1579,7 +1576,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
 
       // Round 1: reviewer-codex finds a blocking defect; others PASS
       recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-e2e-1",
@@ -1594,7 +1591,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
         },
       });
       recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-e2e-1",
@@ -1616,7 +1613,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
         },
       });
       recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-e2e-1",
@@ -1632,7 +1629,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
         },
       });
 
-      const eval1 = evaluateRoundLedger(loadRunLedger(env.store), {
+      const eval1 = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
         runId: "run-e2e-1",
         ticketId: "ticket-5",
         round: 1,
@@ -1650,7 +1647,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
       convergence = fix1.state;
 
       const open2 = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-e2e-1",
         ticketId: "ticket-5",
@@ -1672,7 +1669,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
       // Round 2 all seats PASS
       for (const seat of DEFAULT_SEATS) {
         const res = recordSeatVerdict({
-          store: env.store,
+          controlPlane: env.controlPlane,
           expectedEpoch: 1,
           verdict: {
             runId: "run-e2e-1",
@@ -1692,7 +1689,7 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
         assert.equal(res.accepted, true);
       }
 
-      const eval2 = evaluateRoundLedger(loadRunLedger(env.store), {
+      const eval2 = evaluateRoundLedger(loadRunLedger(env.controlPlane), {
         runId: "run-e2e-1",
         ticketId: "ticket-5",
         round: 2,
@@ -1714,11 +1711,11 @@ describe("Multi-round convergence state machine & ub-mode Attack the Premise", (
 
 describe("Boundary validation, tamper defense-in-depth, and multi-premise edge cases", () => {
   it("validates round contract fields, seat uniqueness/roles, optional seat metadata, and ledger document schema", () => {
-    const env = createTestStore("run-contract-edge");
+    const env = createTestControlPlane("run-contract-edge");
     try {
       // Missing Reviewer (only Verifier) rejected
       const missingReviewer = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-contract-edge",
         ticketId: "ticket-5",
@@ -1732,7 +1729,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
 
       // Duplicate seatId rejected
       const duplicateSeat = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-contract-edge",
         ticketId: "ticket-5",
@@ -1749,7 +1746,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
 
       // Blank seatId and invalid role rejected
       const badSeatId = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-contract-edge",
         ticketId: "ticket-5",
@@ -1771,7 +1768,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         ]),
       );
       const badSeatRole = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-contract-edge",
         ticketId: "ticket-5",
@@ -1792,7 +1789,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       ];
       for (const bad of badContracts) {
         const res = openReviewRound({
-          store: env.store,
+          controlPlane: env.controlPlane,
           expectedEpoch: 1,
           runId: "run-contract-edge",
           requiredSeats: DEFAULT_SEATS,
@@ -1804,7 +1801,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
 
       // Preserves optional model/cli when present and omits when absent
       const opened = openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-contract-edge",
         ticketId: "ticket-5",
@@ -1824,7 +1821,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
 
       // Finalize non-existent round -> round_not_found
       const missingFin = finalizeReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticketId: "ticket-5",
         round: 99,
@@ -1834,7 +1831,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
 
       // Finalize round at index 0 with default reason, then idempotent re-finalize
       const finDefault = finalizeReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticketId: "ticket-5",
         round: 1,
@@ -1843,7 +1840,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       assert.equal(finDefault.round.finalizationReason, "finalized_with_missing_seats");
 
       const finIdempotent = finalizeReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         ticketId: "ticket-5",
         round: 1,
@@ -1853,7 +1850,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       assert.equal(finIdempotent.round.finalizationReason, "finalized_with_missing_seats");
 
       // Ledger file schema errors (each root and nested round field broken individually)
-      const validRound = loadRunLedger(env.store).rounds[0];
+      const validRound = loadRunLedger(env.controlPlane).rounds[0];
       assertNarrow(validRound !== undefined);
       const validReviewerVerdict = {
         runId: "run-contract-edge",
@@ -1894,7 +1891,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         JSON.stringify({ schemaVersion: 1, runId: "run-contract-edge", rounds: [populatedRound] }),
         "utf8",
       );
-      assert.equal(loadRunLedger(env.store).rounds.length, 1);
+      assert.equal(loadRunLedger(env.controlPlane).rounds.length, 1);
 
       // Structural load preserves single-seat contracts and empty artifactRefs so Merge Gate can classify semantic rejections
       writeFileSync(
@@ -1924,7 +1921,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         }),
         "utf8",
       );
-      assert.equal(loadRunLedger(env.store).rounds.length, 1);
+      assert.equal(loadRunLedger(env.controlPlane).rounds.length, 1);
 
       const corruptDocs: readonly unknown[] = [
         "not-an-object",
@@ -1965,7 +1962,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       ];
       for (const doc of corruptDocs) {
         writeFileSync(env.paths.ledgerFile, JSON.stringify(doc), "utf8");
-        assert.throws(() => loadRunLedger(env.store), LedgerValidationError);
+        assert.throws(() => loadRunLedger(env.controlPlane), LedgerValidationError);
       }
     } finally {
       env.cleanup();
@@ -1973,10 +1970,10 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
   });
 
   it("validates defect fields, envelope fields, Verifier command evidence, duplicate Verifier conflicts, and failing PR comment formatting", () => {
-    const env = createTestStore("run-verdict-edge");
+    const env = createTestControlPlane("run-verdict-edge");
     try {
       openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-verdict-edge",
         ticketId: "ticket-5",
@@ -2010,7 +2007,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         { ...baseValid, defects: "not-array" },
       ];
       for (const payload of badEnvelopes) {
-        const res = recordSeatVerdict({ store: env.store, expectedEpoch: 1, verdict: payload });
+        const res = recordSeatVerdict({ controlPlane: env.controlPlane, expectedEpoch: 1, verdict: payload });
         assertNarrow(!res.accepted);
         assert.equal(res.code, "invalid_schema");
       }
@@ -2034,7 +2031,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       ];
       for (const defect of badDefects) {
         const res = recordSeatVerdict({
-          store: env.store,
+          controlPlane: env.controlPlane,
           expectedEpoch: 1,
           verdict: { ...baseValid, verdict: "FAIL", defects: [defect] },
         });
@@ -2065,7 +2062,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
       ];
       for (const item of badEvidenceCases) {
         const res = recordSeatVerdict({
-          store: env.store,
+          controlPlane: env.controlPlane,
           expectedEpoch: 1,
           verdict: { ...verifierBase, evidence: item.evidence },
         });
@@ -2089,7 +2086,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         summary: "Minor style nit",
       });
       const revFail = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           ...baseValid,
@@ -2117,16 +2114,16 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         ...verifierBase,
         evidence: makeCleanEvidence(SHA_1, 0),
       };
-      const v1 = recordSeatVerdict({ store: env.store, expectedEpoch: 1, verdict: verPayload });
+      const v1 = recordSeatVerdict({ controlPlane: env.controlPlane, expectedEpoch: 1, verdict: verPayload });
       assertNarrow(v1.accepted);
       assert.equal(v1.deduplicated, false);
 
-      const vDupSame = recordSeatVerdict({ store: env.store, expectedEpoch: 1, verdict: verPayload });
+      const vDupSame = recordSeatVerdict({ controlPlane: env.controlPlane, expectedEpoch: 1, verdict: verPayload });
       assertNarrow(vDupSame.accepted);
       assert.equal(vDupSame.deduplicated, true);
 
       const vDupChangedEvidence = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           ...verPayload,
@@ -2144,7 +2141,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
 
       // Passing round PR comment has NO Blocking Defects section
       openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-verdict-edge",
         ticketId: "ticket-9",
@@ -2157,7 +2154,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         policyVersion: "policy-v1",
       });
       recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-verdict-edge",
@@ -2172,7 +2169,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         },
       });
       const vPass = recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-verdict-edge",
@@ -2197,10 +2194,10 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
   });
 
   it("rejects tampered ledger verdicts during evaluateRoundLedger (defense-in-depth)", () => {
-    const env = createTestStore("run-tamper-1");
+    const env = createTestControlPlane("run-tamper-1");
     try {
       openReviewRound({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         runId: "run-tamper-1",
         ticketId: "ticket-5",
@@ -2213,7 +2210,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         policyVersion: "policy-v1",
       });
       recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-tamper-1",
@@ -2228,7 +2225,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         },
       });
       recordSeatVerdict({
-        store: env.store,
+        controlPlane: env.controlPlane,
         expectedEpoch: 1,
         verdict: {
           runId: "run-tamper-1",
@@ -2244,7 +2241,7 @@ describe("Boundary validation, tamper defense-in-depth, and multi-premise edge c
         },
       });
 
-      const validLedger = loadRunLedger(env.store);
+      const validLedger = loadRunLedger(env.controlPlane);
       const query = { runId: "run-tamper-1", ticketId: "ticket-5", round: 1, headSha: SHA_1 };
 
       // Missing round fails evaluation

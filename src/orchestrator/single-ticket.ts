@@ -14,6 +14,11 @@ import {
   resolveCapabilityMatrixFromContext,
   type TransportCapabilityContext,
 } from "../dispatch/native-fallback.ts";
+import {
+  isNonEmptyString,
+  isPlainRecord,
+  isValidGitSha,
+} from "../domain/guards.ts";
 import type {
   LinearModeConfig,
   ModelTierConfig,
@@ -48,8 +53,6 @@ import {
   evaluateRoundLedger,
   finalizeReviewRound,
   formatRedactedPrComment,
-  isNonEmptyString,
-  isValidGitSha,
   loadRunLedger,
   openReviewRound,
   type RequiredSeatSpec,
@@ -90,25 +93,17 @@ import {
   type VerifierDispatchSpec,
   validateVerifierCheckout,
 } from "../review/convergence.ts";
-import {
-  dispatchSubagentWithBudget,
-  recordCodeFixRound,
-  recordTechRetry,
-} from "../state/budget.ts";
-import {
-  type CheckpointStore,
-  isPlainRecord,
-  loadCheckpoint,
-  type ModelTierLevel,
-  type RunCheckpoint,
-  type RunStatus,
-  withLeaseLock,
-  withLeaseWrite,
+import type {
+  InactiveRunResult,
+  InactiveRunStatus,
+  ModelTierLevel,
+  RunCheckpoint,
+  RunControlPlane,
+  RunStatus,
 } from "../state/checkpoint.ts";
-import {
-  executeIdempotentWrite,
-  type RemoteArtifactRef,
-  RunPausedError,
+import type {
+  ExecuteExternalWriteResult,
+  RemoteArtifactRef,
 } from "../state/intents.ts";
 
 const UB_MODE_QUALITY_TOOLS = ["crapper", "dryer", "mutator"] as const;
@@ -327,7 +322,7 @@ export interface SingleTicketNativeFallbackOptions {
 interface RunSingleTicketLoopBaseOptions {
   readonly snapshot: FrozenRunSnapshot;
   readonly config: LinearModeConfig;
-  readonly store: CheckpointStore;
+  readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly creatorPaneId: string;
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
@@ -564,7 +559,7 @@ function createLoopContext(options: RunSingleTicketLoopOptions): LoopContext {
   const nativeMatrix = resolveNativeCapabilityMatrix(options);
   return {
     options,
-    runId: options.store.paths.runId,
+    runId: options.controlPlane.inspect.paths.runId,
     policyVersion:
       options.policyVersion !== undefined
         ? options.policyVersion
@@ -582,7 +577,7 @@ function createLoopContext(options: RunSingleTicketLoopOptions): LoopContext {
     switchedTiers: new Map(),
     log(phase, actor, action, reason) {
       actionLog.push({
-        timestamp: options.store.now(),
+        timestamp: options.controlPlane.inspect.now(),
         phase,
         actor,
         action,
@@ -1093,6 +1088,20 @@ function parseImplementerSubmission(
   };
 }
 
+function buildHaltedFailureFromInactive(
+  status: InactiveRunStatus | undefined,
+  reason: string,
+): RunHaltFailure {
+  const effectiveStatus = status ?? "paused";
+  return {
+    ok: false,
+    halted: true,
+    runStatus: effectiveStatus,
+    code: effectiveStatus === "paused" ? "run_paused" : "run_not_running",
+    reason,
+  };
+}
+
 function describeNonRunningCheckpoint(
   current: RunCheckpoint,
   actionDescription: string,
@@ -1102,69 +1111,45 @@ function describeNonRunningCheckpoint(
       current.pauseReason !== undefined
         ? current.pauseReason.message
         : `Run "${current.runId}" is paused`;
-    return {
-      ok: false,
-      halted: true,
-      runStatus: "paused",
-      code: "run_paused",
-      reason: `Cannot ${actionDescription} while run is paused: ${detail}`,
-    };
+    return buildHaltedFailureFromInactive(
+      "paused",
+      `Cannot ${actionDescription} while run is paused: ${detail}`,
+    );
   }
   const terminalStatus = current.status === "completed" ? "completed" : "failed";
-  return {
-    ok: false,
-    halted: true,
-    runStatus: terminalStatus,
-    code: "run_not_running",
-    reason: `Cannot ${actionDescription} while run "${current.runId}" has status "${terminalStatus}"`,
-  };
+  return buildHaltedFailureFromInactive(
+    terminalStatus,
+    `Cannot ${actionDescription} while run "${current.runId}" has status "${terminalStatus}"`,
+  );
 }
 
 function checkActiveRunFence(
   ctx: LoopContext,
   actionDescription: string,
 ): { readonly ok: true; readonly hasBudget: boolean } | RunHaltFailure {
-  return withLeaseLock(
-    ctx.options.store,
-    ctx.options.expectedEpoch,
-    (current) => {
-      if (current.status !== "running") {
-        return describeNonRunningCheckpoint(current, actionDescription);
-      }
-      return { ok: true, hasBudget: current.budget !== undefined };
-    },
-    "single-ticket-orchestrator",
-  );
+  const check = ctx.options.controlPlane
+    .lease(ctx.options.expectedEpoch, "single-ticket-orchestrator")
+    .checkActive();
+  if (!check.active) {
+    return describeNonRunningCheckpoint(check.checkpoint, actionDescription);
+  }
+  return { ok: true, hasBudget: check.checkpoint.budget !== undefined };
 }
 
 function checkDispatchFenceAndBudget(
   ctx: LoopContext,
 ): { readonly ok: true } | StepFailure {
-  const fence = checkActiveRunFence(ctx, "dispatch subagent");
-  if (!fence.ok) {
-    return fence;
+  const check = ctx.options.controlPlane
+    .lease(ctx.options.expectedEpoch, "single-ticket-orchestrator")
+    .reserveSpawn(ctx.options.ticket.ticketId, {
+      mode: "reserve",
+      nowMs: ctx.nowMs(),
+    });
+  if (!check.active) {
+    return describeNonRunningCheckpoint(check.checkpoint, "dispatch subagent");
   }
-  if (!fence.hasBudget) {
-    return { ok: true };
-  }
-  const check = dispatchSubagentWithBudget({
-    store: ctx.options.store,
-    expectedEpoch: ctx.options.expectedEpoch,
-    ticketId: ctx.options.ticket.ticketId,
-    nowMs: ctx.nowMs(),
-    holderId: "single-ticket-orchestrator",
-  });
   if (check.allowed) {
     return { ok: true };
-  }
-  if (check.code === "run_paused") {
-    return {
-      ok: false,
-      halted: true,
-      runStatus: "paused",
-      code: "run_paused",
-      reason: check.message,
-    };
   }
   return {
     ok: false,
@@ -1175,29 +1160,15 @@ function checkDispatchFenceAndBudget(
 
 function recordBudgetCounterIfEnabled(
   ctx: LoopContext,
-  recorder: typeof recordCodeFixRound,
+  counter: "techRetries" | "codeFixRounds",
 ): void {
-  const checkpoint = loadCheckpoint(ctx.options.store);
-  if (checkpoint.budget === undefined) {
-    return;
-  }
-  withLeaseWrite(
-    ctx.options.store,
-    ctx.options.expectedEpoch,
-    (current) => {
-      if (current.budget === undefined) {
-        return current;
-      }
-      return {
-        ...current,
-        budget: recorder(current.budget, {
-          ticketId: ctx.options.ticket.ticketId,
-          nowMs: ctx.nowMs(),
-        }),
-      };
-    },
-    "single-ticket-orchestrator",
-  );
+  ctx.options.controlPlane
+    .lease(ctx.options.expectedEpoch, "single-ticket-orchestrator")
+    .recordTicketCounter({
+      ticketId: ctx.options.ticket.ticketId,
+      counter,
+      nowMs: ctx.nowMs(),
+    });
 }
 
 function resolveInheritedField(value: string, parentValue: string): string {
@@ -1377,7 +1348,7 @@ async function attemptSubagentTierFallback(
   }
   const mode = await handler.buildMode(trigger);
   const fallbackResult = await executeSubagentTierFallback({
-    store: ctx.options.store,
+    controlPlane: ctx.options.controlPlane,
     expectedEpoch: ctx.options.expectedEpoch,
     runId: ctx.runId,
     ticketId: ctx.options.ticket.ticketId,
@@ -1454,7 +1425,7 @@ async function dispatchManagedRoleNative(
     runner,
   });
   if (!nativeResult.ok) {
-    recordBudgetCounterIfEnabled(ctx, recordTechRetry);
+    recordBudgetCounterIfEnabled(ctx, "techRetries");
     return {
       ok: false,
       code: nativeResult.status,
@@ -1472,7 +1443,7 @@ async function handleHerdrDispatchFailure(
   result: Extract<DispatchSubagentResult, { readonly ok: false }>,
   transport: HerdrPatmatTransport,
 ): Promise<ManagedRoleDispatchResult> {
-  recordBudgetCounterIfEnabled(ctx, recordTechRetry);
+  recordBudgetCounterIfEnabled(ctx, "techRetries");
   const classification = await classifyFailedDispatchHealth(
     ctx,
     params,
@@ -2001,6 +1972,63 @@ async function runImplementerAttempt(
   return { ok: true, submission, changeset: effectiveChangeset };
 }
 
+const NON_COMMITTED_PR_OUTCOME_CODES: Readonly<
+  Record<"pending_unreconciled" | "rejected" | "queued", string>
+> = {
+  pending_unreconciled: "pending_intent_unreconciled",
+  rejected: "create_pr_rejected",
+  queued: "create_pr_queued",
+};
+
+function formatNonCommittedPrFailure(
+  ticketId: string,
+  writeResult: Extract<
+    ExecuteExternalWriteResult<"create_pr">,
+    { readonly outcome: "pending_unreconciled" | "rejected" | "queued" }
+  >,
+): StepFailure {
+  const reason =
+    writeResult.outcome === "queued"
+      ? `PR creation for ticket "${ticketId}" was queued`
+      : writeResult.reason;
+  return {
+    ok: false,
+    code: NON_COMMITTED_PR_OUTCOME_CODES[writeResult.outcome],
+    reason,
+  };
+}
+
+function mapActivePrWriteOutcome(
+  ctx: LoopContext,
+  submission: ImplementerSubmission,
+  writeResult: ExecuteExternalWriteResult<"create_pr">,
+): { readonly ok: true; readonly prNumber: number } | StepFailure {
+  if ("remoteRef" in writeResult) {
+    ctx.log(
+      "create_pr",
+      "Coordinator",
+      "open_candidate_pr",
+      `Opened PR #${writeResult.remoteRef.prNumber} for head ${submission.headSha}`,
+    );
+    return { ok: true, prNumber: writeResult.remoteRef.prNumber };
+  }
+  return formatNonCommittedPrFailure(ctx.options.ticket.ticketId, writeResult);
+}
+
+function mapCreatePrWriteOutcome(
+  ctx: LoopContext,
+  submission: ImplementerSubmission,
+  writeResult: ExecuteExternalWriteResult<"create_pr"> | InactiveRunResult,
+): { readonly ok: true; readonly prNumber: number } | StepFailure {
+  if (!writeResult.active) {
+    return describeNonRunningCheckpoint(
+      writeResult.checkpoint,
+      "create pull request",
+    );
+  }
+  return mapActivePrWriteOutcome(ctx, submission, writeResult);
+}
+
 async function createPrIdempotent(
   ctx: LoopContext,
   submission: ImplementerSubmission,
@@ -2021,12 +2049,9 @@ async function createPrIdempotent(
   if (!createFence.ok) {
     return createFence;
   }
-  let writeResult: Awaited<ReturnType<typeof executeIdempotentWrite<CreatePrRemoteRef>>>;
-  try {
-    writeResult = await executeIdempotentWrite<CreatePrRemoteRef>({
-      store: ctx.options.store,
-      expectedEpoch: ctx.options.expectedEpoch,
-      holderId: "single-ticket-orchestrator",
+  const writeResult = await ctx.options.controlPlane
+    .lease(ctx.options.expectedEpoch, "single-ticket-orchestrator")
+    .executeExternalWrite<"create_pr">({
       precondition: {
         kind: "create_pr",
         ticketId: ctx.options.ticket.ticketId,
@@ -2045,33 +2070,16 @@ async function createPrIdempotent(
           baseSha: ctx.targetBaseSha,
           idempotencyKey: pending.idempotencyKey,
         });
-        return {
+        const remoteRef: CreatePrRemoteRef = {
           kind: "create_pr",
           prNumber: pr.prNumber,
           headSha: pr.headSha,
           ...(pr.url !== undefined ? { url: pr.url } : {}),
         };
+        return { kind: "committed", remoteRef };
       },
     });
-  } catch (error) {
-    if (error instanceof RunPausedError) {
-      return {
-        ok: false,
-        halted: true,
-        runStatus: "paused",
-        code: "run_paused",
-        reason: error.message,
-      };
-    }
-    throw error;
-  }
-  ctx.log(
-    "create_pr",
-    "Coordinator",
-    "open_candidate_pr",
-    `Opened PR #${writeResult.remoteRef.prNumber} for head ${submission.headSha}`,
-  );
-  return { ok: true, prNumber: writeResult.remoteRef.prNumber };
+  return mapCreatePrWriteOutcome(ctx, submission, writeResult);
 }
 
 function buildRequiredSeats(ctx: LoopContext): readonly RequiredSeatSpec[] {
@@ -2223,35 +2231,56 @@ function recordAndFinalizeRound(
   ctx: LoopContext,
   openedRound: Extract<ReturnType<typeof openReviewRound>, { readonly opened: true }>["round"],
   rawVerdicts: readonly (unknown | undefined)[],
-): Extract<ReturnType<typeof openReviewRound>, { readonly opened: true }>["round"] {
+):
+  | {
+      readonly ok: true;
+      readonly round: Extract<
+        ReturnType<typeof openReviewRound>,
+        { readonly opened: true }
+      >["round"];
+    }
+  | RunHaltFailure {
   let latestRound = openedRound;
   for (const verdictPayload of rawVerdicts) {
     if (verdictPayload === undefined) {
       continue;
     }
     const recorded = recordSeatVerdict({
-      store: ctx.options.store,
+      controlPlane: ctx.options.controlPlane,
       expectedEpoch: ctx.options.expectedEpoch,
       holderId: "single-ticket-orchestrator",
       verdict: verdictPayload,
     });
     if (recorded.accepted) {
       latestRound = recorded.round;
+    } else if (recorded.code === "run_not_running") {
+      return buildHaltedFailureFromInactive(
+        recorded.inactiveStatus,
+        recorded.reason,
+      );
     }
   }
   if (latestRound.status !== "open") {
-    return latestRound;
+    return { ok: true, round: latestRound };
   }
   const finalized = finalizeReviewRound({
-    store: ctx.options.store,
+    controlPlane: ctx.options.controlPlane,
     expectedEpoch: ctx.options.expectedEpoch,
     holderId: "single-ticket-orchestrator",
     ticketId: openedRound.contract.ticketId,
     round: openedRound.contract.round,
     reason: "incomplete_seat_verdicts",
   });
-  assertInvariant(finalized.finalized, "Opened round must exist in Run Ledger");
-  return finalized.round;
+  if (!finalized.finalized) {
+    if (finalized.code === "run_not_running") {
+      return buildHaltedFailureFromInactive(
+        finalized.inactiveStatus,
+        finalized.reason,
+      );
+    }
+    assertInvariant(finalized.finalized, "Opened round must exist in Run Ledger");
+  }
+  return { ok: true, round: finalized.round };
 }
 
 async function postPrRoundCommentIfAuthorized(
@@ -2286,7 +2315,7 @@ async function executeReviewAndVerificationRound(
     return roundFence;
   }
   const opened = openReviewRound({
-    store: ctx.options.store,
+    controlPlane: ctx.options.controlPlane,
     expectedEpoch: ctx.options.expectedEpoch,
     holderId: "single-ticket-orchestrator",
     runId: ctx.runId,
@@ -2297,6 +2326,12 @@ async function executeReviewAndVerificationRound(
     policyVersion: ctx.policyVersion,
   });
   if (!opened.opened) {
+    if (opened.code === "run_not_running") {
+      return buildHaltedFailureFromInactive(
+        opened.inactiveStatus,
+        opened.reason,
+      );
+    }
     return { ok: false, code: opened.code, reason: opened.reason };
   }
 
@@ -2317,7 +2352,7 @@ async function executeReviewAndVerificationRound(
   const dispatchFailure = findSeatDispatchFailure(seatOutcomes);
   if (dispatchFailure !== undefined) {
     finalizeReviewRound({
-      store: ctx.options.store,
+      controlPlane: ctx.options.controlPlane,
       expectedEpoch: ctx.options.expectedEpoch,
       holderId: "single-ticket-orchestrator",
       ticketId: opened.round.contract.ticketId,
@@ -2330,19 +2365,26 @@ async function executeReviewAndVerificationRound(
   const rawVerdicts = seatOutcomes.map((outcome) =>
     outcome.kind === "verdict" ? outcome.payload : undefined,
   );
-  const latestRound = recordAndFinalizeRound(ctx, opened.round, rawVerdicts);
+  const roundResult = recordAndFinalizeRound(ctx, opened.round, rawVerdicts);
+  if (!roundResult.ok) {
+    return roundResult;
+  }
+  const latestRound = roundResult.round;
 
   const commentRes = await postPrRoundCommentIfAuthorized(ctx, prNumber, latestRound);
   if (!commentRes.ok) {
     return commentRes;
   }
 
-  const evaluation = evaluateRoundLedger(loadRunLedger(ctx.options.store), {
-    runId: ctx.runId,
-    ticketId: state.ticketId,
-    round: state.currentRound,
-    headSha: state.currentHeadSha,
-  });
+  const evaluation = evaluateRoundLedger(
+    loadRunLedger(ctx.options.controlPlane),
+    {
+      runId: ctx.runId,
+      ticketId: state.ticketId,
+      round: state.currentRound,
+      headSha: state.currentHeadSha,
+    },
+  );
   ctx.log(
     "review_verify",
     "Coordinator",
@@ -2404,7 +2446,7 @@ async function executeFixRoundStep(
     }
   | { readonly ok: false; readonly breaker: SingleTicketLoopResult }
 > {
-  recordBudgetCounterIfEnabled(ctx, recordCodeFixRound);
+  recordBudgetCounterIfEnabled(ctx, "codeFixRounds");
   const fixResult = await runImplementerAttempt(ctx, {
     attempt: convergence.nextFixRound + 1,
     cwd: params.worktreePath,
@@ -2561,7 +2603,7 @@ async function runConvergenceLoop(
 }
 
 function collectVerifierPathsFromRound(
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
   round: ReturnType<typeof loadRunLedger>["rounds"][number],
 ): readonly string[] {
   const paths: string[] = [];
@@ -2571,7 +2613,9 @@ function collectVerifierPathsFromRound(
     }
     for (const cmd of verdict.evidence.commands) {
       for (const ref of cmd.artifactRefs) {
-        paths.push(isAbsolute(ref) ? ref : join(store.paths.runDir, ref));
+        paths.push(
+          isAbsolute(ref) ? ref : join(controlPlane.inspect.paths.runDir, ref),
+        );
       }
     }
   }
@@ -2579,11 +2623,11 @@ function collectVerifierPathsFromRound(
 }
 
 function collectApprovedEvidencePaths(
-  store: CheckpointStore,
+  controlPlane: RunControlPlane,
   ticketId: string,
   approvedRound: number,
 ): readonly string[] {
-  const ledger = loadRunLedger(store);
+  const ledger = loadRunLedger(controlPlane);
   const round = ledger.rounds.find(
     (entry) =>
       entry.contract.ticketId === ticketId &&
@@ -2592,7 +2636,7 @@ function collectApprovedEvidencePaths(
   if (round === undefined) {
     return [];
   }
-  return collectVerifierPathsFromRound(store, round);
+  return collectVerifierPathsFromRound(controlPlane, round);
 }
 
 interface MergePhaseParams {
@@ -2640,7 +2684,7 @@ async function submitGateMerge(
   params: MergePhaseParams,
 ): Promise<ExecuteMergeGateResult> {
   return executeMergeGate({
-    store: ctx.options.store,
+    controlPlane: ctx.options.controlPlane,
     expectedEpoch: ctx.options.expectedEpoch,
     prNumber: params.prNumber,
     candidate: {
@@ -2727,7 +2771,7 @@ function buildReconcileMergeOptions(
       : {}),
     ...(ctx.options.sleep !== undefined ? { sleep: ctx.options.sleep } : {}),
     intentFence: {
-      store: ctx.options.store,
+      controlPlane: ctx.options.controlPlane,
       expectedEpoch: ctx.options.expectedEpoch,
     },
   };
@@ -2777,14 +2821,15 @@ async function runMergeReconcileCleanupPhase(
   }
 
   const evidenceArtifactPaths = collectApprovedEvidencePaths(
-    ctx.options.store,
+    ctx.options.controlPlane,
     ctx.options.ticket.ticketId,
     params.approvedRound,
   );
   const cleanup = await runSafePostMergeCleanup({
     runId: ctx.runId,
     reconciliation,
-    paths: ctx.options.store.paths,
+    controlPlane: ctx.options.controlPlane,
+    paths: ctx.options.controlPlane.inspect.paths,
     evidenceArtifactPaths,
     branchName: params.headBranch,
     worktreePath: params.worktreePath,
@@ -2825,7 +2870,7 @@ async function runMergeReconcileCleanupPhase(
 function routeTicketForLoop(ctx: LoopContext) {
   const { options } = ctx;
   return routeTicketPlaybook({
-    store: options.store,
+    controlPlane: options.controlPlane,
     expectedEpoch: options.expectedEpoch,
     holderId: "single-ticket-orchestrator",
     ticket: options.ticket,
@@ -2913,6 +2958,12 @@ export async function runSingleTicketLoop(
   }
   const routed = routeTicketForLoop(ctx);
   if (!routed.ok) {
+    if (routed.code === "run_not_running") {
+      return buildPrePrFailure(
+        ctx,
+        buildHaltedFailureFromInactive(routed.inactiveStatus, routed.reason),
+      );
+    }
     return buildPrePrBreaker(ctx, routed.code, routed.reason);
   }
 
