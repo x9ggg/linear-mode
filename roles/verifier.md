@@ -11,7 +11,7 @@ Independent runtime **Verification** **Role** in **Linear Mode**. For code-chang
   - **Never** run inside or read from the **Implementer**'s working tree or a dirty workspace.
   - Materialize a clean detached checkout pinned to the exact locked `headSha` (`cleanCheckout: true`, zero staged/unstaged/untracked modifications before verification starts).
   - If the checkout SHA does not match the round contract's `headSha` or the workspace is dirty, abort verification and report failure rather than trusting polluted results.
-- **Serialized verification compatibility**: When parallel frontier scheduling enables `serializeVerification: true` (`createSerializedVerificationLock` in `src/orchestrator/parallel.ts`), wait for exclusive verification lock acquisition so shared local databases, fixture stores, or test ports never collide.
+- **Serialized verification compatibility**: When parallel frontier scheduling enables `serializeVerification: true` (`createSerializedVerificationLock` in `src/orchestrator/scheduler.ts`), wait for exclusive verification lock acquisition so shared local databases, fixture stores, or test ports never collide.
 
 ## Verification Checklist
 

@@ -61,13 +61,13 @@ import {
 } from "../src/preflight/probe.ts";
 import {
   type AgentSession,
+  createHerdrPatmatTransport,
   createInMemoryTransport,
   type InMemoryAgentMessageContext,
   type NotificationPort,
   type RosterEntry,
   type SpawnAgentRequest,
 } from "../src/transport/index.ts";
-import { createHerdrTransportWithRunner } from "../src/transport/internal/herdr-driver.ts";
 import {
   parseHerdrTabCreateIds,
   parseRosterEntries,
@@ -892,10 +892,11 @@ async function runLivePatmatTransportExercise(params: {
   readonly runner: LiveCommandRunner;
   readonly env: Readonly<Record<string, string | undefined>>;
 }): Promise<PatmatLiveTransportExercise> {
-  const transport = createHerdrTransportWithRunner(
-    { env: params.env, defaultTimeoutMs: 30_000 },
-    params.runner,
-  );
+  const transport = createHerdrPatmatTransport({
+    env: params.env,
+    defaultTimeoutMs: 30_000,
+    runner: params.runner,
+  });
   const probeId = `smoke-live-${params.runId}`;
   const expectedToken = `PONG:${probeId}`;
   const model = isNonEmptyString(params.model) ? params.model.trim() : "auto";
@@ -1006,7 +1007,7 @@ async function runPreflightStage(
         },
       }),
     },
-    transport: createHerdrTransportWithRunner({}, smokeTransport.runner),
+    transport: createHerdrPatmatTransport({ runner: smokeTransport.runner }),
   });
   const ok =
     preflightReport.status === "ready" &&
@@ -1020,7 +1021,7 @@ async function runPreflightStage(
     ackVerified: ok,
     replyVerified: ok,
     dismissed: smokeTransport.stats.dismissed === smokeTransport.stats.spawned,
-    detail: `createHerdrTransportWithRunner verified spawn/who(tokens)/ask/ACK/reply/dismiss (count=${smokeTransport.stats.spawned}, zero LLM quota; pass --live-patmat-cli <cli> for live LLM agent spawn)`,
+    detail: `createHerdrPatmatTransport verified spawn/who(tokens)/ask/ACK/reply/dismiss (count=${smokeTransport.stats.spawned}, zero LLM quota; pass --live-patmat-cli <cli> for live LLM agent spawn)`,
   };
   return {
     config,
@@ -1864,7 +1865,7 @@ async function runAuditDigestNotifyStage(params: {
   const useLiveNotifier =
     params.liveNotify && params.herdrAvailable && params.herdrStatusOk;
   const notifier: NotificationPort = useLiveNotifier
-    ? createHerdrTransportWithRunner({}, params.runner)
+    ? createHerdrPatmatTransport({ runner: params.runner })
     : createInMemoryTransport().transport;
   const delivered = await deliverAuditDigestAndNotify({
     digest,

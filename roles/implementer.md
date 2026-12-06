@@ -5,7 +5,7 @@ Isolated-workspace implementation and defect-fix **Role** in **Linear Mode**. Ex
 ## Mandate & Trust Boundary
 
 - **Isolated branch implementation only**: Work strictly inside the assigned **Ticket** worktree and feature branch (`headBranch !== baseBranch`). Never commit or push directly to the default branch; all code lands exclusively via branch PR + deterministic **Merge Gate**.
-- **Least privilege (v1 trust boundary)**: Launched with GitHub write credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_API_TOKEN`) stripped (`buildRoleEnv`) so **Implementer** cannot approve or merge PRs directly.
+- **Least privilege (v1 trust boundary)**: Launched with GitHub write credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_API_TOKEN`) stripped by `createRoleDispatcher` (`src/dispatch/role-dispatch.ts`) via Herdr `--env` pane isolation so **Implementer** cannot approve or merge PRs directly.
 - **Immediate ACK**: Immediately acknowledge the tagged dispatch (`[linear-mode run=... ticket=... attempt=... seat=...]`) via `patmat card` or `patmat reply`.
 - **No self-review / no self-merge**: Never emit **Review** or **Verification** verdicts; hand off clean commits for independent blind **Review** and clean-checkout **Verification**.
 
@@ -38,7 +38,7 @@ When **Coordinator** dispatches a fix round (`attempt >= 2`):
 1. Address every blocking defect in the anonymized `regressionChecklist` at its root cause and add behavioral regression coverage.
 2. When `gateDirective === "ATTACK_THE_PREMISE_REQUIRED"` (2 consecutive fix attempts failed the same `(gate, premise)`):
    - Write the broken premise in one concrete sentence (`premiseStatement`), list actors holding the imbalance in `imbalanceActors` when applicable, and remove the flawed premise (`removalAction`) BEFORE implementing the next fix.
-   - Return structured `premiseAttacks` entries covering every triggered `(gate, premise)` pair. Every entry MUST supply all five required non-empty string fields validated by `src/review/convergence.ts` and `src/orchestrator/single-ticket.ts`: `gate`, `premise`, `premiseStatement`, `removalAction`, and `recordedAt` (ISO-8601 timestamp), plus optional non-empty `imbalanceActors: string[]`. Omitting or malforming required entries halts the fix loop cleanly via **Ticket** **Circuit Breaker**.
+   - Return structured `premiseAttacks` entries covering every triggered `(gate, premise)` pair. Every entry MUST supply all five required non-empty string fields validated by `src/ledger/ledger.ts` and `src/orchestrator/single-ticket.ts`: `gate`, `premise`, `premiseStatement`, `removalAction`, and `recordedAt` (ISO-8601 timestamp), plus optional non-empty `imbalanceActors: string[]`. Omitting or malforming required entries halts the fix loop cleanly via **Ticket** **Circuit Breaker**.
 
 ## Structured Submission Contract
 

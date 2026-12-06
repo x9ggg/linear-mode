@@ -28,9 +28,7 @@ Standardized **Linear Mode** **Playbook** for delivering a prefix-safe vertical-
    - Publish only a redacted read-only mirror to GitHub PR comments.
    - Converge on Round 1 if all required seats return `PASS`; otherwise drive up to 3 code-fix rounds with regression checklists and `ub-mode` **Attack the Premise** after 2 consecutive same-premise failures on the same gate. Exceeding 3 fix rounds triggers a **Ticket**-level **Circuit Breaker**.
 5. **SHA-Bound Merge Gate, Remote Reconciliation & Safe Cleanup (`Coordinator`)**
-   - Execute `executeMergeGate` (`--squash --match-head-commit <headSha>`) verifying local Run Ledger `PASS`, unchanged `baseRefOid`, required CI checks (or explicit `ci: none` + Verifier evidence), no active **Circuit Breaker**, and pre-merge **Red Line** clearance.
-   - Poll `reconcileRemoteMerge` until remote state is verified `MERGED` with a landed commit SHA (never treating Merge Queue `QUEUED` as landed).
-   - Run `runSafePostMergeCleanup` as a separate retryable step while verifying external Run Ledger and evidence artifacts remain intact.
+   - Execute `landVerifiedPullRequest` (`src/gate/merge-gate.ts`, `--squash --match-head-commit <headSha>`), which verifies `evaluateMergeGate` (local **Run Ledger** `PASS`, unchanged `baseRefOid`, required CI checks or explicit `ci: none` + Verifier evidence, no active **Circuit Breaker**, and pre-merge **Red Line** clearance), polls remote merge status under `pending_intent` until verified `MERGED` with a landed commit SHA (never treating Merge Queue `QUEUED` as landed), and runs retryable post-merge worktree cleanup while confirming external **Run Ledger** and evidence artifacts remain intact.
 
 ## Mandatory Checklist
 

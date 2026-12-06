@@ -40,5 +40,5 @@ If **any** trigger or guard is omitted, empty, or non-positive, `evaluateOptiona
 
 ## Safety Invariants
 
-- Optional mode budget caps NEVER override or expand outer Run/Ticket hard budgets (`src/state/budget.ts`).
+- Optional mode budget caps NEVER override or expand outer Run/Ticket hard budgets enforced by `openRunControlPlane` (`src/state/checkpoint.ts`).
 - Winning candidates NEVER bypass `ub-mode` cleanup, two-layer **Red Line** evaluation, blind **Review**, clean **Verification**, or the SHA-bound **Merge Gate**.
