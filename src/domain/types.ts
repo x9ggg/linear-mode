@@ -271,3 +271,65 @@ export interface CliCommandResult {
 export interface CliProbe {
   probe(cliName: string): Promise<CliCommandResult> | CliCommandResult;
 }
+
+export interface TransportCapabilityMatrix {
+  readonly crossVendorBlindReview: boolean;
+  readonly readOnlySandbox: boolean;
+  readonly paneHardExhaustionTakeover: boolean;
+  readonly independentProcessCancel: boolean;
+  readonly worktreeIsolation: boolean;
+}
+
+export type CapabilityOverrides = Readonly<Partial<TransportCapabilityMatrix>>;
+
+export interface TransportCapabilityContext {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly forcedMode?: TransportMode;
+  readonly explicitHost?: NativeHostKind;
+  readonly capabilityOverrides?: CapabilityOverrides;
+}
+
+interface CapabilityMatrixDeclarationBase {
+  readonly capabilities: TransportCapabilityMatrix;
+  readonly missingCapabilities: readonly CapabilityKey[];
+  readonly missingAutoMergePrerequisites: readonly AutoMergeRequiredCapability[];
+  readonly startupGateMarkdown: string;
+}
+
+export type CapabilityMatrixDeclaration =
+  | (CapabilityMatrixDeclarationBase & {
+      readonly transportMode: "herdr-patmat";
+      readonly host: "herdr";
+      readonly degraded: false;
+    })
+  | (CapabilityMatrixDeclarationBase & {
+      readonly transportMode: "host-native-subagent";
+      readonly host: NativeHostKind;
+      readonly degraded: true;
+    });
+
+export const GITHUB_WRITE_TOKEN_ENV_VARS = [
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_ENTERPRISE_TOKEN",
+  "GITHUB_API_TOKEN",
+] as const;
+
+export const EXTERNAL_WRITE_OPERATIONS = [
+  "create_issue",
+  "update_issue",
+  "push_branch",
+  "create_pr",
+  "comment_pr",
+  "merge_pr",
+  "create_release",
+] as const;
+
+export type ExternalWriteOperation =
+  (typeof EXTERNAL_WRITE_OPERATIONS)[number];
+
+export interface AutoMergePolicySnapshot {
+  readonly executionMode: RequestedLandingMode;
+  readonly authorizedWrites: readonly ExternalWriteOperation[];
+  readonly capabilityMatrix?: CapabilityMatrixDeclaration;
+}

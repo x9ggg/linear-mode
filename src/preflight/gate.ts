@@ -8,24 +8,26 @@ import {
   type WarningEvaluationContext,
 } from "../config/config.ts";
 import {
-  type CapabilityMatrixDeclaration,
-  getAutoMergeLockoutReason,
-  NativeFallbackValidationError,
-  type RequestedLandingMode,
+  DispatchValidationError,
   resolveCapabilityMatrixFromContext,
+} from "../dispatch/role-dispatch.ts";
+import { evaluateAutoMergeLockPolicy } from "../domain/landing-policy.ts";
+import {
+  type AfkArgs,
+  type CapabilityMatrixDeclaration,
+  type DetectedCli,
+  EXTERNAL_WRITE_OPERATIONS,
+  type ExternalWriteOperation,
+  type LinearModeConfig,
+  type ModelTierConfig,
+  type ParentSessionContext,
+  type RedLinePolicy,
+  type RedLineRelaxationViolation,
+  type RepoConfigOverride,
+  type RequestedLandingMode,
+  type RoleName,
+  type SetupWarning,
   type TransportCapabilityContext,
-} from "../dispatch/native-fallback.ts";
-import type {
-  AfkArgs,
-  DetectedCli,
-  LinearModeConfig,
-  ModelTierConfig,
-  ParentSessionContext,
-  RedLinePolicy,
-  RedLineRelaxationViolation,
-  RepoConfigOverride,
-  RoleName,
-  SetupWarning,
 } from "../domain/types.ts";
 import type {
   CliCapabilityProbeResult,
@@ -36,18 +38,7 @@ import type {
   VerifiedSkillSnapshot,
 } from "./probe.ts";
 
-const EXTERNAL_WRITE_OPERATIONS = [
-  "create_issue",
-  "update_issue",
-  "push_branch",
-  "create_pr",
-  "comment_pr",
-  "merge_pr",
-  "create_release",
-] as const;
-
-export type ExternalWriteOperation =
-  (typeof EXTERNAL_WRITE_OPERATIONS)[number];
+export type { ExternalWriteOperation };
 
 const ALLOWED_WRITE_OPS = new Set<string>(EXTERNAL_WRITE_OPERATIONS);
 
@@ -396,7 +387,12 @@ function collectGateReasons(
   const blockingReasons = preflight.findings
     .filter((f) => f.severity === "blocking" && !f.degradableToCandidatePrOnly)
     .map((f) => f.summary);
-  const capabilityLockout = getAutoMergeLockoutReason(capabilityMatrix, mode);
+  const policy = evaluateAutoMergeLockPolicy({
+    requestedMode: mode,
+    ...(capabilityMatrix !== undefined ? { capabilityMatrix } : {}),
+  });
+  const capabilityLockout =
+    policy.missingAutoMergePrerequisites.length > 0 ? policy.reason : undefined;
   const degradedReasons = [
     ...preflight.findings
       .filter((f) => f.severity === "degraded" || f.degradableToCandidatePrOnly)
@@ -658,12 +654,19 @@ function validateCapabilityMatrixGate(
   matrix: CapabilityMatrixDeclaration | undefined,
   mode: StartupExecutionMode,
 ): FreezeRunSnapshotResult | undefined {
-  const capabilityLockout = getAutoMergeLockoutReason(matrix, mode);
-  if (mode === "full_auto" && capabilityLockout !== undefined) {
+  const policy = evaluateAutoMergeLockPolicy({
+    requestedMode: mode,
+    ...(matrix !== undefined ? { capabilityMatrix: matrix } : {}),
+  });
+  if (
+    mode === "full_auto" &&
+    !policy.allowAutoMerge &&
+    policy.missingAutoMergePrerequisites.length > 0
+  ) {
     return {
       ok: false,
       reason: "capability_matrix_blocks_full_auto",
-      message: capabilityLockout,
+      message: policy.reason,
     };
   }
   return undefined;
@@ -722,7 +725,7 @@ function resolveCapabilityMatrixForFreeze(
       ...(matrix !== undefined ? { matrix } : {}),
     };
   } catch (error) {
-    if (error instanceof NativeFallbackValidationError) {
+    if (error instanceof DispatchValidationError) {
       return {
         ok: false,
         rejection: {

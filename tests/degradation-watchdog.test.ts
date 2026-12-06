@@ -25,10 +25,10 @@ import {
   type CoordinatorHardTakeoverHandoffPackage,
   createSoftHandoff,
   executeCoordinatorSoftHandoff,
-  executeSubagentTierFallback,
   formatHandoffPrompt,
   HandoffValidationError,
   inspectWorkspaceGitState,
+  prepareSubagentTierFallback,
   synthesizeCoordinatorTakeoverHandoff,
   synthesizeHardTakeoverHandoff,
 } from "../src/resilience/handoff.ts";
@@ -1164,7 +1164,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         timedOut: false,
         message: "pane close failed",
       });
-      const failedIsolation = await executeSubagentTierFallback({
+      const failedIsolation = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1172,7 +1172,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         baseRef: repo.defaultBranch,
         creatorPaneId: "w1:p1",
@@ -1180,9 +1179,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           fullName: "run-fallback-1:ticket-8:impl-1:a1",
           paneId: "w1:p90",
         },
-        baseEnv: { PATH: "/usr/bin", GH_TOKEN: "ghp_ShouldBeStripped12345" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: failIsoTransport.transport,
+        reclaimPort: failIsoTransport.transport,
         nowMs: 4_000,
         mode: {
           track: "hard_takeover",
@@ -1206,7 +1203,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       );
 
       // Omitting isolateAndAllocateWorktree when transport reclaim fails also returns writer_isolation_failed before Secondary spawn
-      const failedWithoutFallback = await executeSubagentTierFallback({
+      const failedWithoutFallback = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1214,7 +1211,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         baseRef: repo.defaultBranch,
         creatorPaneId: "w1:p1",
@@ -1222,9 +1218,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           fullName: "run-fallback-1:ticket-8:impl-1:a1",
           paneId: "w1:p90",
         },
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: failIsoTransport.transport,
+        reclaimPort: failIsoTransport.transport,
         nowMs: 4_100,
         mode: {
           track: "hard_takeover",
@@ -1238,21 +1232,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(failedWithoutFallback.status, "writer_isolation_failed");
       assert.equal(spawnCountWhenIsolationFails, 0);
 
-      // 2) Step 1 (patmat_dismiss): matching creator pane dismisses orphaned writer BEFORE spawning Secondary Tier
-      const events: string[] = [];
-      let spawnedReq: SpawnAgentRequest | undefined;
-      let deliveredPrompt = "";
+      // 2) Step 1 (patmat_dismiss): matching creator pane dismisses orphaned writer BEFORE handoff preparation completes
       const dismissTransport = createControlledTestTransport({
         callerPaneId: "w1:p1",
-        onSpawn: (req) => {
-          if (req.cli === "agy") {
-            events.push("spawn_secondary");
-            spawnedReq = req;
-          }
-        },
-        onPrompt: (prompt) => {
-          deliveredPrompt = prompt;
-        },
       });
       const orphanRes = await dismissTransport.transport.spawn({
         cli: "codex",
@@ -1270,7 +1252,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       const orphanHandle = orphanRes.session.handle;
       dismissTransport.control.setAgentState(orphanHandle.paneId, "blocked");
 
-      const hardResult = await executeSubagentTierFallback({
+      const hardResult = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1278,7 +1260,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         baseRef: repo.defaultBranch,
         creatorPaneId: "w1:p1",
@@ -1286,9 +1267,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           fullName: orphanHandle.fullName,
           paneId: orphanHandle.paneId,
         },
-        baseEnv: { PATH: "/usr/bin", GH_TOKEN: "ghp_ShouldBeStripped12345" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: dismissTransport.transport,
+        reclaimPort: dismissTransport.transport,
         nowMs: 5_000,
         mode: {
           track: "hard_takeover",
@@ -1304,7 +1283,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       if (!hardResult.ok) {
         throw new Error("Expected hardResult ok");
       }
-      assert.deepEqual(events, ["spawn_secondary"]);
       assert.equal(hardResult.handoff.mode, "hard_takeover");
       if (
         hardResult.handoff.mode !== "hard_takeover" ||
@@ -1320,16 +1298,10 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         hardResult.checkpoint.budget?.tickets["ticket-8"]?.activeTiers.Implementer,
         "secondary",
       );
-      assert.equal(spawnedReq?.cwd, wtDir);
-      assert.deepEqual(spawnedReq?.args, [
-        "--non-interactive",
-        "--reasoning-budget",
-        "medium",
-      ]);
-      assert.equal(spawnedReq?.env?.unset?.includes("GH_TOKEN"), true);
-      assert.ok(deliveredPrompt.includes("wip.ts"));
-      assert.equal(deliveredPrompt.includes("sk-HardLeak12345678"), false);
-      assert.equal(deliveredPrompt.includes("/Users/dev"), false);
+      assert.equal(hardResult.workspaceDir, wtDir);
+      assert.ok(hardResult.handoffPrompt.includes("wip.ts"));
+      assert.equal(hardResult.handoffPrompt.includes("sk-HardLeak12345678"), false);
+      assert.equal(hardResult.handoffPrompt.includes("/Users/dev"), false);
 
       // 2b) Step 2 (pane_close_fallback): creator-pane mismatch triggers herdr pane close without calling worktree fallback
       const paneCloseTransport = createControlledTestTransport({
@@ -1349,7 +1321,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         throw new Error("Expected mismatchedOrphanRes ok");
       }
       const mismatchedOrphan = mismatchedOrphanRes.session.handle;
-      const paneCloseFallbackRes = await executeSubagentTierFallback({
+      const paneCloseFallbackRes = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1357,7 +1329,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-mismatch",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         baseRef: repo.defaultBranch,
         creatorPaneId: "w1:p1",
@@ -1365,9 +1336,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           fullName: mismatchedOrphan.fullName,
           paneId: mismatchedOrphan.paneId,
         },
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: paneCloseTransport.transport,
+        reclaimPort: paneCloseTransport.transport,
         nowMs: 5_200,
         mode: {
           track: "hard_takeover",
@@ -1407,7 +1376,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       priorReclaimTransport.control.setPaneCloseBehavior(() => {
         throw new Error("pane close must not be re-invoked when priorReclaim is supplied");
       });
-      const priorReclaimOkRes = await executeSubagentTierFallback({
+      const priorReclaimOkRes = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1415,7 +1384,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-prior",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         baseRef: repo.defaultBranch,
         creatorPaneId: "w1:p1",
@@ -1424,9 +1392,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           paneId: "w1:p55",
           priorReclaim: { ok: true, method: "patmat_dismiss" },
         },
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: priorReclaimTransport.transport,
+        reclaimPort: priorReclaimTransport.transport,
         nowMs: 5_400,
         mode: {
           track: "hard_takeover",
@@ -1458,7 +1424,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         timedOut: false,
         message: "agent not found",
       });
-      const omittedOrphanRes = await executeSubagentTierFallback({
+      const omittedOrphanRes = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1466,13 +1432,10 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-omitted",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         baseRef: repo.defaultBranch,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: omittedOrphanTransport.transport,
+        reclaimPort: omittedOrphanTransport.transport,
         nowMs: 5_500,
         mode: {
           track: "hard_takeover",
@@ -1500,7 +1463,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         resumeTarget: { kind: "workspace", workspaceRef: wtDir, branch: "ticket/8-subagent" },
       });
 
-      const softResult = await executeSubagentTierFallback({
+      const softResult = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1508,16 +1471,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 3,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({
-          onSpawn: () => {
-            softEvents.push("spawn_secondary");
-          },
-        }),
+        reclaimPort: createTestTransport({}),
         nowMs: 6_000,
         mode: {
           track: "soft",
@@ -1531,11 +1487,11 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       if (!softResult.ok) {
         throw new Error("Expected softResult ok");
       }
-      assert.deepEqual(softEvents, ["dismiss_primary", "spawn_secondary"]);
+      assert.deepEqual(softEvents, ["dismiss_primary"]);
       assert.equal(softResult.codeFixRoundsPreserved, 2);
 
-      // 3b) Soft fallback without dismissPrevious & secondary dispatch failure path
-      const dispatchFail = await executeSubagentTierFallback({
+      // 3b) Soft fallback without dismissPrevious succeeds cleanly
+      const softNoDismiss = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1543,20 +1499,13 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 4,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({ failDispatch: true }),
+        reclaimPort: createTestTransport({}),
         nowMs: 7_000,
         mode: { track: "soft", handoff: softHandoff },
       });
-      assert.equal(dispatchFail.ok, false);
-      if (dispatchFail.ok) {
-        throw new Error("Expected secondary_dispatch_failed");
-      }
-      assert.equal(dispatchFail.status, "secondary_dispatch_failed");
+      assert.equal(softNoDismiss.ok, true);
 
       // 3c) Step 3 (worktree_isolation_fallback): runs ONLY when transport reclaim fails (e.g. failed priorReclaim or dismiss+paneClose failure)
       const freshWtDir = join(repo.rootDir, "wt-subagent-fresh");
@@ -1574,7 +1523,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         timedOut: false,
         message: "pane close failed",
       });
-      const isolatedResult = await executeSubagentTierFallback({
+      const isolatedResult = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1582,16 +1531,13 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 5,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
         orphanedWriter: {
           fullName: "run-fallback-1:ticket-8:impl-1:a4",
           paneId: "w1:p25",
         },
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: worktreeFallbackTransport.transport,
+        reclaimPort: worktreeFallbackTransport.transport,
         nowMs: 8_000,
         mode: {
           track: "hard_takeover",
@@ -1609,7 +1555,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       assert.equal(isolatedResult.workspaceDir, freshWtDir);
 
       // Exhaust remaining ticket spawn budget (7th spawn succeeds, 8th hits cap!)
-      await executeSubagentTierFallback({
+      await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1617,17 +1563,14 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 6,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({}),
+        reclaimPort: createTestTransport({}),
         nowMs: 8_500,
         mode: { track: "soft", handoff: softHandoff },
       });
 
-      const budgetExceeded = await executeSubagentTierFallback({
+      const budgetExceeded = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fallback-1",
@@ -1635,12 +1578,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 7,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({}),
+        reclaimPort: createTestTransport({}),
         nowMs: 9_000,
         mode: { track: "soft", handoff: softHandoff },
       });
@@ -1659,7 +1599,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       });
       ensureRunStateDirs(noBudgetPlane.inspect.paths);
       noBudgetPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
-      const noBudgetResult = await executeSubagentTierFallback({
+      const noBudgetResult = await prepareSubagentTierFallback({
         controlPlane: noBudgetPlane,
         expectedEpoch: 1,
         runId: "run-no-budget",
@@ -1667,12 +1607,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({}),
+        reclaimPort: createTestTransport({}),
         nowMs: 9_000,
         mode: { track: "soft", handoff: softHandoff },
       });
@@ -1681,43 +1618,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         throw new Error("Expected noBudgetResult ok");
       }
       assert.equal(noBudgetResult.codeFixRoundsPreserved, 0);
-
-      // 3e) Secondary tier with inherit-parent afkArgs and reasoningBudget forwards parentAfkArgs & parentReasoningBudget
-      let inheritedSpec: SpawnAgentRequest | undefined;
-      const inheritedResult = await executeSubagentTierFallback({
-        controlPlane: noBudgetPlane,
-        expectedEpoch: 1,
-        runId: "run-no-budget",
-        ticketId: "ticket-8",
-        role: "Implementer",
-        seat: "impl-1",
-        attempt: 3,
-        secondaryTier: {
-          cli: "claude",
-          model: "claude-opus-4-6",
-          reasoningBudget: "inherit-parent",
-          afkArgs: "inherit-parent",
-        },
-        parentAfkArgs: ["--dangerously-skip-permissions"],
-        parentReasoningBudget: "xhigh",
-        workspaceDir: wtDir,
-        creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({
-          onSpawn: (req) => {
-            inheritedSpec = req;
-          },
-        }),
-        nowMs: 9_500,
-        mode: { track: "soft", handoff: softHandoff },
-      });
-      assert.equal(inheritedResult.ok, true);
-      assert.deepEqual(inheritedSpec?.args, [
-        "--dangerously-skip-permissions",
-        "--effort",
-        "xhigh",
-      ]);
 
       // 4) Coordinator soft handoff bumps leaseEpoch and hands off checkpoint pointer
       let receivedEpoch = 0;
@@ -1846,7 +1746,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         message: "pane close failed",
       });
 
-      const result = await executeSubagentTierFallback({
+      const result = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-hard-wt-1",
@@ -1854,7 +1754,6 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: oldWtDir,
         baseRef: repo.defaultBranch,
         creatorPaneId: "w1:p1",
@@ -1862,9 +1761,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           fullName: "run-hard-wt-1:ticket-8:impl-1:a1",
           paneId: "w1:p25",
         },
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: dirtyTakeoverTransport.transport,
+        reclaimPort: dirtyTakeoverTransport.transport,
         nowMs: 1_000,
         mode: {
           track: "hard_takeover",
@@ -1880,7 +1777,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         throw new Error(`Expected ok fallback result, got ${result.status}`);
       }
       assert.equal(result.workspaceDir, freshWtDir);
-      assert.equal(spawnedSpec?.cwd, freshWtDir);
+      deliveredPrompt = result.handoffPrompt;
       assert.equal(result.handoff.mode, "hard_takeover");
       if (
         result.handoff.mode !== "hard_takeover" ||
@@ -2098,7 +1995,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       });
       await assert.rejects(
         () =>
-          executeSubagentTierFallback({
+          prepareSubagentTierFallback({
             controlPlane,
             expectedEpoch: 99,
             runId: "run-fence-1",
@@ -2106,12 +2003,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
             role: "Implementer",
             seat: "impl-1",
             attempt: 2,
-            secondaryTier: createSecondaryTierConfig(),
             workspaceDir: wtDir,
             creatorPaneId: "w1:p1",
-            baseEnv: { PATH: "/usr/bin" },
-            timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-            transport: staleEpochTransport.transport,
+            reclaimPort: staleEpochTransport.transport,
             nowMs: 2_000,
             mode: {
               track: "hard_takeover",
@@ -2128,7 +2022,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // 4) Budget exceeded on pre-check must abort BEFORE isolation / dismissPrevious / spawn
       // Consume the single allowed spawn first
-      const firstSpawn = await executeSubagentTierFallback({
+      const firstSpawn = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fence-1",
@@ -2136,12 +2030,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({}),
+        reclaimPort: createTestTransport({}),
         nowMs: 2_000,
         mode: { track: "soft", handoff: softHandoff },
       });
@@ -2158,7 +2049,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         budgetSideEffects += 1;
         return { ok: false, timedOut: false, message: "should not run" };
       });
-      const blockedByBudget = await executeSubagentTierFallback({
+      const blockedByBudget = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fence-1",
@@ -2166,12 +2057,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 3,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: budgetPrecheckTransport.transport,
+        reclaimPort: budgetPrecheckTransport.transport,
         nowMs: 3_000,
         mode: {
           track: "hard_takeover",
@@ -2192,7 +2080,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // 5) Non-running checkpoint status ("paused", "completed") must abort BEFORE dismissPrevious / isolation
       let pausedSideEffects = 0;
-      const blockedWhenPaused = await executeSubagentTierFallback({
+      const blockedWhenPaused = await prepareSubagentTierFallback({
         controlPlane,
         expectedEpoch: 1,
         runId: "run-fence-1",
@@ -2200,12 +2088,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 4,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({
+        reclaimPort: createTestTransport({
           onSpawn: () => {
             pausedSideEffects += 1;
           },
@@ -2253,7 +2138,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         timedOut: false,
         message: "pane close failed",
       });
-      const racedPause = await executeSubagentTierFallback({
+      const racedPause = await prepareSubagentTierFallback({
         controlPlane: racePlane,
         expectedEpoch: 1,
         runId: "run-fence-race",
@@ -2261,13 +2146,10 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
         orphanedWriter: { fullName: "run-fence-race:ticket-8:impl-1:a1", paneId: "w1:p9" },
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: racePauseTransport.transport,
+        reclaimPort: racePauseTransport.transport,
         nowMs: 5_000,
         mode: {
           track: "hard_takeover",
@@ -2325,7 +2207,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         timedOut: false,
         message: "pane close failed",
       });
-      const racedBudget = await executeSubagentTierFallback({
+      const racedBudget = await prepareSubagentTierFallback({
         controlPlane: budgetRacePlane,
         expectedEpoch: 1,
         runId: "run-budget-race",
@@ -2333,13 +2215,10 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
         orphanedWriter: { fullName: "run-budget-race:ticket-8:impl-1:a1", paneId: "w1:p9" },
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: budgetRaceTransport.transport,
+        reclaimPort: budgetRaceTransport.transport,
         nowMs: 5_000,
         mode: {
           track: "hard_takeover",
@@ -2412,7 +2291,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         timedOut: false,
         message: "pane close failed",
       });
-      const pausedRaceResult = await executeSubagentTierFallback({
+      const pausedRaceResult = await prepareSubagentTierFallback({
         controlPlane: racePlane,
         expectedEpoch: 1,
         runId: "run-no-rewrite-race",
@@ -2420,13 +2299,10 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
         orphanedWriter: { fullName: "run-no-rewrite-race:ticket-8:impl-1:a1", paneId: "w1:p9" },
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: noRewriteTransport.transport,
+        reclaimPort: noRewriteTransport.transport,
         nowMs: 2_000,
         mode: {
           track: "hard_takeover",
@@ -2466,7 +2342,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
 
       // 2) Already-paused checkpoint caught at precheck also never rewrites checkpoint/updatedAt
       raceClock = "2026-12-05T12:15:00.000Z";
-      const precheckPaused = await executeSubagentTierFallback({
+      const precheckPaused = await prepareSubagentTierFallback({
         controlPlane: racePlane,
         expectedEpoch: 1,
         runId: "run-no-rewrite-race",
@@ -2474,12 +2350,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 3,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: noRewriteTransport.transport,
+        reclaimPort: noRewriteTransport.transport,
         nowMs: 3_000,
         mode: {
           track: "hard_takeover",
@@ -2522,7 +2395,7 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         artifactPointers: [],
         resumeTarget: { kind: "workspace", workspaceRef: wtDir },
       });
-      const noBudgetRes = await executeSubagentTierFallback({
+      const noBudgetRes = await prepareSubagentTierFallback({
         controlPlane: noBudgetPlane,
         expectedEpoch: 1,
         runId: "run-no-rewrite-nobudget",
@@ -2530,12 +2403,9 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
         role: "Implementer",
         seat: "impl-1",
         attempt: 2,
-        secondaryTier: createSecondaryTierConfig(),
         workspaceDir: wtDir,
         creatorPaneId: "w1:p1",
-        baseEnv: { PATH: "/usr/bin" },
-        timeouts: { ackTimeoutMs: 500, completionTimeoutMs: 500 },
-        transport: createTestTransport({}),
+        reclaimPort: createTestTransport({}),
         nowMs: 4_000,
         mode: { track: "soft", handoff: softHandoff },
       });

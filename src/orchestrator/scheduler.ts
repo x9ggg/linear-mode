@@ -5,17 +5,18 @@ import {
   buildAuditDigest,
   type CircuitBreakerSummary,
   type ClosedInvestigationSummary,
+  type DegradedAuditSection,
   deliverAuditDigestAndNotify,
   type EvidenceInventoryEntry,
   formatAuditDigestMarkdown,
   type HumanQueueCategory,
   type HumanQueueItem,
   type MergedPrSummary,
+  saveAuditDigestWithLease,
   type SpecLifecycleStatus,
   type TicketVerdictSummary,
 } from "../audit/digest.ts";
 import type { NotificationPort } from "../transport/types.ts";
-import type { DegradedAuditSection } from "../dispatch/native-fallback.ts";
 import {
   isNonEmptyString,
   isPositiveInteger,
@@ -1588,10 +1589,12 @@ function persistRunAuditDigest(
   if (controlPlane === undefined || expectedEpoch === undefined) {
     return undefined;
   }
-  const written = controlPlane
-    .lease(expectedEpoch, "scheduler")
-    .writeArtifact("audit_digest", auditDigest);
-  return written.active ? written.filePath : undefined;
+  return saveAuditDigestWithLease(
+    controlPlane,
+    expectedEpoch,
+    "scheduler",
+    auditDigest,
+  );
 }
 
 async function buildAndDeliverRunDigest(

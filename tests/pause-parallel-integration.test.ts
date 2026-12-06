@@ -3,10 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
-import {
-  buildCapabilityMatrix,
-  detectTransportMode,
-} from "../src/dispatch/native-fallback.ts";
+import { resolveCapabilityMatrixFromContext } from "../src/dispatch/role-dispatch.ts";
 import { isPlainRecord } from "../src/domain/guards.ts";
 import { evaluateMergeGate } from "../src/gate/merge-gate.ts";
 import {
@@ -3453,7 +3450,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       assert.fail(`Expected child_landing candidate_pr_only, got ${childCandidateStop.status}`);
     }
 
-    // 2. Child landing attempt without merge_pr authorization returns merge_not_authorized
+    // 2. Child landing attempt without merge_pr authorization returns candidate_pr_only
     const childNoMergeStop = await runIntegrationBranchMode({
       runId: "run-int-branch-lockout",
       controlPlane,
@@ -3487,7 +3484,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         getMergeStatus: () => undefined,
       },
     });
-    assert.equal(childNoMergeStop.status, "merge_not_authorized");
+    assert.equal(childNoMergeStop.status, "candidate_pr_only");
     assert.equal(childNoMergeStop.mainBranchMerged, false);
 
     // 3. runIntegrationBranchMode reaching final merge under candidate_pr_only stops at verified candidate PR #960 without calling mergePullRequest
@@ -3613,9 +3610,9 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       }),
       remote: forbiddenRemote,
     });
-    assert.equal(directNoMerge.status, "merge_not_authorized");
+    assert.equal(directNoMerge.status, "candidate_pr_only");
     assert.equal(directNoMerge.mainBranchMerged, false);
-    if (directNoMerge.status === "merge_not_authorized") {
+    if (directNoMerge.status === "candidate_pr_only") {
       assert.equal(directNoMerge.finalPrNumber, 961);
       assert.equal(directNoMerge.routeToHumanQueue, true);
     }
@@ -3639,16 +3636,16 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
       remote: forbiddenRemote,
     });
-    assert.equal(directNoCreateOrMerge.status, "merge_not_authorized");
+    assert.equal(directNoCreateOrMerge.status, "candidate_pr_only");
     assert.equal(directNoCreateOrMerge.mainBranchMerged, false);
     assert.equal(prepareCalledWithoutCreatePr, false);
-    if (directNoCreateOrMerge.status === "merge_not_authorized") {
+    if (directNoCreateOrMerge.status === "candidate_pr_only") {
       assert.equal(directNoCreateOrMerge.finalPrNumber, undefined);
     }
 
     // Degraded capabilityMatrix on snapshot locks out auto-merge even if executionMode was full_auto
-    const nativeMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CLAUDECODE: "1" } }),
+    const nativeMatrix = resolveCapabilityMatrixFromContext({
+      env: { CLAUDECODE: "1" },
     });
     const degradedSnapshot: FrozenRunSnapshot = {
       ...makeFrozenSnapshot("spec_integration_branch", "spec-degraded-int"),
@@ -3687,7 +3684,32 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       assert.equal(directDegraded.finalPrNumber, 962);
     }
 
-    // Raw manually constructed plan without authorizedWrites fails closed (merge_not_authorized)
+    // Passing authorizedWrites without snapshot must NEVER bypass plan.allowAutoMerge === false
+    const degradedWithExplicitWrites = await executeFinalIntegrationMerge({
+      runId: "run-int-branch-lockout",
+      controlPlane,
+      expectedEpoch: 1,
+      plan: degradedPlan.plan,
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      executionMode: "full_auto",
+      tickets: completedTickets,
+      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
+      integrationHeadSha: SHA_LANDED_1,
+      breakerState: emptyBreaker,
+      acceptanceReport: passingReport,
+      prepareFinalIntegrationPr: () => ({
+        prNumber: 963,
+        round: 1,
+        expectedDefaultBranchSha: SHA_BASE_1,
+        ci: { mode: "required_checks", requiredChecks: ["ci"] },
+        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+      }),
+      remote: forbiddenRemote,
+    });
+    assert.equal(degradedWithExplicitWrites.status, "candidate_pr_only");
+    assert.equal(degradedWithExplicitWrites.mainBranchMerged, false);
+
+    // Raw manually constructed plan without authorizedWrites fails closed (candidate_pr_only)
     const rawUnauthResult = await executeFinalIntegrationMerge({
       runId: "run-int-branch-lockout",
       controlPlane,
@@ -3710,7 +3732,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       },
       remote: forbiddenRemote,
     });
-    assert.equal(rawUnauthResult.status, "merge_not_authorized");
+    assert.equal(rawUnauthResult.status, "candidate_pr_only");
     assert.equal(rawUnauthResult.mainBranchMerged, false);
   });
 

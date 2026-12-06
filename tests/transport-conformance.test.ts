@@ -8,8 +8,10 @@ import type {
   LiveCommandResult,
   LiveCommandRunner,
 } from "../src/adapters/live/runner.ts";
-import { GITHUB_WRITE_TOKEN_ENV_VARS } from "../src/dispatch/herdr-patmat.ts";
-import type { AgentLifecycleState } from "../src/domain/types.ts";
+import {
+  type AgentLifecycleState,
+  GITHUB_WRITE_TOKEN_ENV_VARS,
+} from "../src/domain/types.ts";
 import {
   type AgentHandle,
   type AgentReclaimPort,

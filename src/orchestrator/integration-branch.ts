@@ -1,5 +1,5 @@
-import { getAutoMergeLockoutReason } from "../dispatch/native-fallback.ts";
 import { isNonEmptyString } from "../domain/guards.ts";
+import { evaluateAutoMergeLockPolicy } from "../domain/landing-policy.ts";
 import type { RoleName } from "../domain/types.ts";
 import {
   type CiGateConfig,
@@ -33,7 +33,7 @@ import {
   type SpecCloseoutResult,
 } from "./scheduler.ts";
 
-export type AutoMergeLockoutCode = "candidate_pr_only" | "merge_not_authorized";
+export type AutoMergeLockoutCode = "candidate_pr_only";
 
 export interface IntegrationBranchPlan {
   readonly landingStrategy: "spec_integration_branch";
@@ -309,11 +309,8 @@ export type RunIntegrationBranchModeResult =
       readonly breakerState: CircuitBreakerState;
     };
 
-type IntegrationAutoMergeLockout =
-  | {
-      readonly allowed: true;
-      readonly canCreatePr: boolean;
-    }
+type IntegrationAutoMergePolicy =
+  | { readonly allowed: true; readonly canCreatePr: boolean }
   | {
       readonly allowed: false;
       readonly code: AutoMergeLockoutCode;
@@ -321,70 +318,65 @@ type IntegrationAutoMergeLockout =
       readonly canCreatePr: boolean;
     };
 
-function evaluateAutoMergePolicy(
-  executionMode: StartupExecutionMode | undefined,
-  authorizedWrites: readonly ExternalWriteOperation[] | undefined,
-  snapshot: FrozenRunSnapshot | undefined,
-  planAllowAutoMerge: boolean | undefined,
-): IntegrationAutoMergeLockout {
-  const canCreatePr = authorizedWrites?.includes("create_pr") === true;
-  if (executionMode === "candidate_pr_only") {
+function evaluateSnapshotAutoMergePolicy(
+  snapshot: FrozenRunSnapshot,
+): IntegrationAutoMergePolicy {
+  const decision = evaluateAutoMergeLockPolicy({ snapshot });
+  const canCreatePr = snapshot.authorizedWrites.includes("create_pr");
+  if (!decision.allowAutoMerge) {
     return {
       allowed: false,
       code: "candidate_pr_only",
-      reason:
-        'Auto-merge is locked out because executionMode is "candidate_pr_only"; verified candidate PR routed to Human Queue',
-      canCreatePr,
-    };
-  }
-  const matrixLockout = getAutoMergeLockoutReason(
-    snapshot?.capabilityMatrix,
-    "full_auto",
-  );
-  if (matrixLockout !== undefined) {
-    return {
-      allowed: false,
-      code: "candidate_pr_only",
-      reason: matrixLockout,
-      canCreatePr,
-    };
-  }
-  if (
-    authorizedWrites?.includes("merge_pr") !== true ||
-    planAllowAutoMerge === false
-  ) {
-    return {
-      allowed: false,
-      code: "merge_not_authorized",
-      reason:
-        'Auto-merge is locked out because "merge_pr" is not authorized; verified candidate PR routed to Human Queue',
+      reason: decision.reason,
       canCreatePr,
     };
   }
   return { allowed: true, canCreatePr };
 }
 
+function resolveFinalMergeAuthorizedWrites(
+  input: ExecuteFinalIntegrationMergeInput,
+): readonly ExternalWriteOperation[] {
+  return (
+    input.authorizedWrites ??
+    input.snapshot?.authorizedWrites ??
+    input.plan.authorizedWrites ??
+    []
+  );
+}
+
 function resolveFinalMergeLockout(
   input: ExecuteFinalIntegrationMergeInput,
-): IntegrationAutoMergeLockout {
+): IntegrationAutoMergePolicy {
   const executionMode =
     input.executionMode ??
     input.snapshot?.executionMode ??
     input.plan.executionMode;
-  const authorizedWrites =
-    input.authorizedWrites ??
-    input.snapshot?.authorizedWrites ??
-    input.plan.authorizedWrites;
-  const planAllowAutoMerge =
-    input.authorizedWrites === undefined && input.snapshot === undefined
-      ? input.plan.allowAutoMerge
-      : undefined;
-  return evaluateAutoMergePolicy(
-    executionMode,
+  const authorizedWrites = resolveFinalMergeAuthorizedWrites(input);
+  const canCreatePr = authorizedWrites.includes("create_pr");
+  const decision = evaluateAutoMergeLockPolicy({
+    ...(input.snapshot !== undefined ? { snapshot: input.snapshot } : {}),
+    ...(executionMode !== undefined ? { requestedMode: executionMode } : {}),
     authorizedWrites,
-    input.snapshot,
-    planAllowAutoMerge,
-  );
+  });
+  if (!decision.allowAutoMerge) {
+    return {
+      allowed: false,
+      code: "candidate_pr_only",
+      reason: decision.reason,
+      canCreatePr,
+    };
+  }
+  if (input.plan.allowAutoMerge === false) {
+    return {
+      allowed: false,
+      code: "candidate_pr_only",
+      reason:
+        "Auto-merge is locked out because plan.allowAutoMerge is false; verified candidate PR routed to Human Queue",
+      canCreatePr,
+    };
+  }
+  return { allowed: true, canCreatePr };
 }
 
 function sanitizeBranchSegment(specId: string): string {
@@ -428,12 +420,7 @@ export function createIntegrationBranchPlan(
     };
   }
 
-  const mergePolicy = evaluateAutoMergePolicy(
-    snapshot.executionMode,
-    snapshot.authorizedWrites,
-    snapshot,
-    undefined,
-  );
+  const mergePolicy = evaluateSnapshotAutoMergePolicy(snapshot);
 
   return {
     ok: true,
@@ -505,7 +492,7 @@ async function submitAndReconcileFinalMerge(
 
 async function stopFinalMergeAtCandidatePr(
   input: ExecuteFinalIntegrationMergeInput,
-  lockout: Extract<IntegrationAutoMergeLockout, { readonly allowed: false }>,
+  lockout: Extract<IntegrationAutoMergePolicy, { readonly allowed: false }>,
   closeout: SpecCloseoutResult,
   landedChildren: readonly IntegrationChildLandingReceipt[],
 ): Promise<FinalIntegrationMergeResult> {
@@ -673,7 +660,7 @@ function applyIntegrationChildOutcome(
   outcome: IntegrationChildOutcome,
   integrationBranch: string,
   roleRoutings: readonly RoleCapabilityRouting[],
-  mergePolicy: IntegrationAutoMergeLockout,
+  mergePolicy: IntegrationAutoMergePolicy,
 ): ChildLoopStop | undefined {
   if (outcome.status !== "merged_to_integration") {
     applyNonMergeChildOutcome(state, ticket, outcome, roleRoutings);
@@ -726,7 +713,7 @@ async function runChildrenOntoIntegrationBranch(
   state: IntegrationChildLoopState,
   options: RunIntegrationBranchModeOptions,
   roleRoutings: readonly RoleCapabilityRouting[],
-  mergePolicy: IntegrationAutoMergeLockout,
+  mergePolicy: IntegrationAutoMergePolicy,
 ): Promise<ChildLoopStop> {
   while (!state.breakerState.runHalted) {
     const activeCheck = options.controlPlane
@@ -919,12 +906,7 @@ export async function runIntegrationBranchMode(
     integrationHeadSha: branchInfo.headSha,
   };
 
-  const mergePolicy = evaluateAutoMergePolicy(
-    options.snapshot.executionMode,
-    options.snapshot.authorizedWrites,
-    options.snapshot,
-    undefined,
-  );
+  const mergePolicy = evaluateSnapshotAutoMergePolicy(options.snapshot);
 
   const loopResult = await runChildrenOntoIntegrationBranch(
     plan,

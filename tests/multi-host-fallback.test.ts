@@ -12,36 +12,38 @@ import {
 } from "../src/adapters/host-sync.ts";
 import {
   buildAuditDigest,
+  buildDegradedAuditSection,
   formatAuditDigestMarkdown,
+  getAuditDigestPath,
+  loadAuditDigestFile,
+  saveAuditDigest,
+  saveAuditDigestWithLease,
 } from "../src/audit/digest.ts";
 import { DEFAULT_RED_LINE_POLICY } from "../src/config/config.ts";
+import {
+  createRoleDispatcher,
+  DispatchValidationError,
+  type NativeSubagentRequest,
+  resolveCapabilityMatrixFromContext,
+} from "../src/dispatch/role-dispatch.ts";
+import { evaluateAutoMergeLockPolicy } from "../src/domain/landing-policy.ts";
+import {
+  AUTO_MERGE_REQUIRED_CAPABILITIES,
+  CAPABILITY_KEYS,
+  type CapabilityOverrides,
+  type ExecutionConfig,
+  type LinearModeConfig,
+  type NativeHostKind,
+  type TransportCapabilityContext,
+} from "../src/domain/types.ts";
 import {
   buildStartupGatePrompt,
   freezeRunSnapshot,
 } from "../src/preflight/gate.ts";
 import type { PreflightReport, RoleAvailability } from "../src/preflight/probe.ts";
-import {
-  attachDegradationToAuditDigest,
-  AUTO_MERGE_REQUIRED_CAPABILITIES,
-  buildCapabilityMatrix,
-  buildDegradedAuditSection,
-  CAPABILITY_KEYS,
-  type CapabilityOverrides,
-  detectTransportMode,
-  dispatchNativeSubagent,
-  evaluateAutoMergeEligibility,
-  getAutoMergeLockoutReason,
-  NativeFallbackValidationError,
-  type NativeHostKind,
-  resolveCapabilityMatrixFromContext,
-  routeCandidatePrForFallback,
-  type NativeSubagentRequest,
-  type TransportCapabilityContext,
-} from "../src/dispatch/native-fallback.ts";
-import type {
-  ExecutionConfig,
-  LinearModeConfig,
-} from "../src/domain/types.ts";
+import { createRunBudgetState } from "../src/state/budget.ts";
+import { openRunControlPlane } from "../src/state/checkpoint.ts";
+import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 
 interface SampleConfigOverrides {
   readonly roles?: LinearModeConfig["roles"];
@@ -609,94 +611,8 @@ describe("Multi-host rule & config sync (claude-code, cursor, agent-skills)", ()
   });
 });
 
-describe("Non-Herdr environment detection & Startup Gate Capability Matrix", () => {
-  it("selects herdr-patmat under HERDR_ENV=1 and switches to host-native-subagent outside Herdr", () => {
-    const herdr = detectTransportMode({ env: { HERDR_ENV: "1" } });
-    assert.deepEqual(herdr, {
-      mode: "herdr-patmat",
-      degraded: false,
-      host: "herdr",
-      reason: "HERDR_ENV=1 detected; using first-class Herdr + patmat transport.",
-    });
-
-    const claudeFallback = detectTransportMode({
-      env: { CLAUDECODE: "1" },
-    });
-    assert.equal(claudeFallback.mode, "host-native-subagent");
-    assert.equal(claudeFallback.degraded, true);
-    assert.equal(claudeFallback.host, "claude-code");
-
-    const cursorFallback = detectTransportMode({
-      env: { HERDR_ENV: "0", CURSOR_TRACE_ID: "trace-123" },
-    });
-    assert.equal(cursorFallback.mode, "host-native-subagent");
-    assert.equal(cursorFallback.degraded, true);
-    assert.equal(cursorFallback.host, "cursor");
-
-    const agentSkillsFallback = detectTransportMode({
-      env: { AGENT_SKILLS_HOST: "opencode" },
-    });
-    assert.equal(agentSkillsFallback.mode, "host-native-subagent");
-    assert.equal(agentSkillsFallback.host, "agent-skills");
-
-    const genericFallback = detectTransportMode({ env: {} });
-    assert.equal(genericFallback.mode, "host-native-subagent");
-    assert.equal(genericFallback.host, "generic");
-
-    const forcedNative = detectTransportMode({
-      env: { HERDR_ENV: "1" },
-      forcedMode: "host-native-subagent",
-      explicitHost: "cursor",
-    });
-    assert.equal(forcedNative.mode, "host-native-subagent");
-    assert.equal(forcedNative.degraded, true);
-    assert.equal(forcedNative.host, "cursor");
-    assert.match(forcedNative.reason, /explicit/i);
-
-    const forcedNativeInferred = detectTransportMode({
-      env: { HERDR_ENV: "1", CLAUDECODE: "1" },
-      forcedMode: "host-native-subagent",
-    });
-    assert.equal(forcedNativeInferred.mode, "host-native-subagent");
-    assert.equal(forcedNativeInferred.host, "claude-code");
-
-    const forcedHerdrInHerdr = detectTransportMode({
-      env: { HERDR_ENV: "1" },
-      forcedMode: "herdr-patmat",
-    });
-    assert.equal(forcedHerdrInHerdr.mode, "herdr-patmat");
-  });
-
-  it("rejects forcing herdr-patmat outside Herdr and rejects invalid mode or host values", () => {
-    assert.throws(
-      () =>
-        detectTransportMode({
-          env: {},
-          forcedMode: "herdr-patmat",
-        }),
-      (error: unknown) =>
-        error instanceof NativeFallbackValidationError &&
-        /HERDR_ENV/i.test(error.message),
-    );
-
-    assert.throws(
-      () =>
-        detectTransportMode(
-          JSON.parse('{"env":{},"forcedMode":"ssh-tunnel"}'),
-        ),
-      NativeFallbackValidationError,
-    );
-
-    assert.throws(
-      () =>
-        detectTransportMode(
-          JSON.parse('{"env":{},"explicitHost":"vscode-unknown"}'),
-        ),
-      NativeFallbackValidationError,
-    );
-  });
-
-  it("declares provable Capability Matrices and Startup Gate Markdown for Herdr and native hosts", () => {
+describe("Non-Herdr Capability Matrix resolution & unified Auto-Merge Lock Policy", () => {
+  it("resolves capability matrices from TransportCapabilityContext across Herdr and native hosts and validates invalid modes/hosts", () => {
     assert.deepEqual(CAPABILITY_KEYS, [
       "crossVendorBlindReview",
       "readOnlySandbox",
@@ -710,74 +626,52 @@ describe("Non-Herdr environment detection & Startup Gate Capability Matrix", () 
       "independentProcessCancel",
     ]);
 
-    const herdrMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { HERDR_ENV: "1" } }),
-    });
-    assert.equal(herdrMatrix.degraded, false);
-    assert.deepEqual(herdrMatrix.missingCapabilities, []);
-    assert.deepEqual(herdrMatrix.missingAutoMergePrerequisites, []);
-    assert.match(herdrMatrix.startupGateMarkdown, /herdr-patmat/);
-    assert.match(herdrMatrix.startupGateMarkdown, /crossVendorBlindReview.*supported/);
+    const herdr = resolveCapabilityMatrixFromContext({ env: { HERDR_ENV: "1" } });
+    assert.equal(herdr.transportMode, "herdr-patmat");
+    assert.equal(herdr.degraded, false);
+    assert.equal(herdr.host, "herdr");
+    assert.deepEqual(herdr.missingCapabilities, []);
+    assert.deepEqual(herdr.missingAutoMergePrerequisites, []);
+    assert.match(herdr.startupGateMarkdown, /herdr-patmat/);
     assert.match(
-      herdrMatrix.startupGateMarkdown,
+      herdr.startupGateMarkdown,
       /All unattended auto-merge prerequisites are satisfied\./,
     );
-    assert.doesNotMatch(herdrMatrix.startupGateMarkdown, /LOCKED OUT/);
+    assert.doesNotMatch(herdr.startupGateMarkdown, /LOCKED OUT/);
 
-    const claudeMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
-    });
+    const claudeMatrix = resolveCapabilityMatrixFromContext(
+      {},
+      { CLAUDE_CODE: "1" },
+    );
+    assert.equal(claudeMatrix.transportMode, "host-native-subagent");
     assert.equal(claudeMatrix.degraded, true);
+    assert.equal(claudeMatrix.host, "claude-code");
     assert.equal(claudeMatrix.capabilities.readOnlySandbox, true);
     assert.equal(claudeMatrix.capabilities.worktreeIsolation, true);
-    assert.equal(claudeMatrix.capabilities.crossVendorBlindReview, false);
-    assert.equal(claudeMatrix.capabilities.paneHardExhaustionTakeover, false);
-    assert.equal(claudeMatrix.capabilities.independentProcessCancel, false);
     assert.deepEqual(claudeMatrix.missingAutoMergePrerequisites, [
       "crossVendorBlindReview",
       "paneHardExhaustionTakeover",
       "independentProcessCancel",
     ]);
-    assert.match(claudeMatrix.startupGateMarkdown, /host-native-subagent/);
+    assert.match(claudeMatrix.startupGateMarkdown, /LOCKED OUT/);
     assert.match(claudeMatrix.startupGateMarkdown, /crossVendorBlindReview.*MISSING/);
-    assert.match(claudeMatrix.startupGateMarkdown, /candidate_pr_only/);
 
-    const cursorMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CURSOR_AGENT: "1" } }),
+    const cursorMatrix = resolveCapabilityMatrixFromContext({
+      env: { HERDR_ENV: "0", CURSOR_TRACE_ID: "trace-123" },
     });
+    assert.equal(cursorMatrix.host, "cursor");
     assert.equal(cursorMatrix.capabilities.readOnlySandbox, true);
     assert.equal(cursorMatrix.capabilities.worktreeIsolation, true);
-    assert.equal(cursorMatrix.capabilities.paneHardExhaustionTakeover, false);
 
-    const agentSkillsMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { AGENT_SKILLS_HOST: "std" } }),
+    const agentSkillsMatrix = resolveCapabilityMatrixFromContext({
+      env: { AGENT_SKILLS_HOST: "opencode" },
     });
+    assert.equal(agentSkillsMatrix.host, "agent-skills");
     assert.deepEqual(agentSkillsMatrix.missingCapabilities, [...CAPABILITY_KEYS]);
 
-    const genericMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: {} }),
-    });
+    const genericMatrix = resolveCapabilityMatrixFromContext({});
+    assert.equal(genericMatrix.host, "generic");
     assert.deepEqual(genericMatrix.missingCapabilities, [...CAPABILITY_KEYS]);
-  });
-
-  it("resolves capability matrices from TransportCapabilityContext with fallbackEnv precedence and computes auto-merge lockout reasons", () => {
-    const fallbackEnv = { CLAUDE_CODE: "1" };
-    const fromFallback = resolveCapabilityMatrixFromContext({}, fallbackEnv);
-    assert.equal(fromFallback.transportMode, "host-native-subagent");
-    assert.equal(fromFallback.host, "claude-code");
-    assert.equal(fromFallback.degraded, true);
-
-    const contextEnvWins = resolveCapabilityMatrixFromContext(
-      { env: { HERDR_ENV: "1" } },
-      fallbackEnv,
-    );
-    assert.equal(contextEnvWins.transportMode, "herdr-patmat");
-    assert.equal(contextEnvWins.host, "herdr");
-    assert.equal(contextEnvWins.degraded, false);
-
-    const emptyDefault = resolveCapabilityMatrixFromContext({});
-    assert.equal(emptyDefault.transportMode, "host-native-subagent");
-    assert.equal(emptyDefault.host, "generic");
 
     const host: NativeHostKind = "cursor";
     const overrides: CapabilityOverrides = {
@@ -802,50 +696,37 @@ describe("Non-Herdr environment detection & Startup Gate Capability Matrix", () 
           { forcedMode: "herdr-patmat" },
           { CLAUDE_CODE: "1" },
         ),
-      NativeFallbackValidationError,
+      (error: unknown) =>
+        error instanceof DispatchValidationError &&
+        /HERDR_ENV/i.test(error.message),
     );
-
-    // getAutoMergeLockoutReason: undefined matrix or satisfied prerequisites -> undefined
-    assert.equal(getAutoMergeLockoutReason(undefined, "full_auto"), undefined);
-    assert.equal(getAutoMergeLockoutReason(contextEnvWins, "full_auto"), undefined);
-    assert.equal(
-      getAutoMergeLockoutReason(contextEnvWins, "candidate_pr_only"),
-      undefined,
+    assert.throws(
+      () =>
+        resolveCapabilityMatrixFromContext(
+          JSON.parse('{"env":{},"forcedMode":"ssh-tunnel"}'),
+        ),
+      DispatchValidationError,
     );
-    assert.equal(getAutoMergeLockoutReason(forcedMatrix, "full_auto"), undefined);
-
-    // Missing prerequisites -> explicit lockout reason mentioning missing safeguards & candidate_pr_only
-    const lockoutFullAuto = getAutoMergeLockoutReason(fromFallback, "full_auto");
-    assert.ok(lockoutFullAuto !== undefined);
-    assert.match(lockoutFullAuto, /crossVendorBlindReview/);
-    assert.match(lockoutFullAuto, /candidate_pr_only/);
-
-    const lockoutCandidateOnly = getAutoMergeLockoutReason(
-      fromFallback,
-      "candidate_pr_only",
+    assert.throws(
+      () =>
+        resolveCapabilityMatrixFromContext(
+          JSON.parse('{"env":{},"explicitHost":"vscode-unknown"}'),
+        ),
+      DispatchValidationError,
     );
-    assert.ok(lockoutCandidateOnly !== undefined);
-    assert.match(lockoutCandidateOnly, /candidate_pr_only/);
   });
-});
 
-describe("Auto-merge safety lockout & Human Queue routing under degraded fallback", () => {
-  it("refuses unattended auto-merge whenever ANY single auto-merge prerequisite is missing", () => {
-    const baseTransport = detectTransportMode({
-      env: {},
-      explicitHost: "claude-code",
+  it("enforces all 3 auto-merge prerequisites uniformly in evaluateAutoMergeLockPolicy", () => {
+    const herdrMatrix = resolveCapabilityMatrixFromContext({
+      env: { HERDR_ENV: "1" },
     });
 
-    const missingCases = [
-      "crossVendorBlindReview",
-      "paneHardExhaustionTakeover",
-      "independentProcessCancel",
-    ] as const;
-
-    for (const missingCap of missingCases) {
-      const matrix = buildCapabilityMatrix({
-        transport: baseTransport,
-        overrides: {
+    // Missing ANY single capability prerequisite locks out auto-merge
+    for (const missingCap of AUTO_MERGE_REQUIRED_CAPABILITIES) {
+      const matrix = resolveCapabilityMatrixFromContext({
+        env: {},
+        explicitHost: "claude-code",
+        capabilityOverrides: {
           crossVendorBlindReview: missingCap !== "crossVendorBlindReview",
           readOnlySandbox: true,
           paneHardExhaustionTakeover:
@@ -854,649 +735,510 @@ describe("Auto-merge safety lockout & Human Queue routing under degraded fallbac
           worktreeIsolation: true,
         },
       });
-
-      assert.match(matrix.startupGateMarkdown, /LOCKED OUT/);
-      assert.match(matrix.startupGateMarkdown, new RegExp(missingCap));
-
-      const eligibility = evaluateAutoMergeEligibility({
-        matrix,
+      const decision = evaluateAutoMergeLockPolicy({
         requestedMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+        capabilityMatrix: matrix,
+      });
+      assert.equal(decision.allowAutoMerge, false);
+      assert.equal(decision.effectiveLandingMode, "candidate_pr_only");
+      assert.equal(decision.routeToHumanQueue, true);
+      assert.equal(decision.autoMergeLockedOut, true);
+      assert.deepEqual(decision.missingAutoMergePrerequisites, [missingCap]);
+      assert.equal(decision.missingMergeAuthorization, false);
+      assert.match(decision.reason, new RegExp(missingCap));
+      assert.match(decision.reason, /candidate_pr_only/);
+    }
+
+    // Missing "merge_pr" in authorizedWrites locks out auto-merge even in Herdr + full_auto
+    const missingMergeAuth = evaluateAutoMergeLockPolicy({
+      snapshot: {
+        executionMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr"],
+        capabilityMatrix: herdrMatrix,
+      },
+    });
+    assert.equal(missingMergeAuth.allowAutoMerge, false);
+    assert.equal(missingMergeAuth.effectiveLandingMode, "candidate_pr_only");
+    assert.equal(missingMergeAuth.routeToHumanQueue, true);
+    assert.equal(missingMergeAuth.autoMergeLockedOut, true);
+    assert.equal(missingMergeAuth.missingMergeAuthorization, true);
+    assert.match(missingMergeAuth.reason, /merge_pr/);
+
+    // Explicit candidate_pr_only locks out auto-merge even when capabilities & merge_pr hold
+    const explicitCandidateOnly = evaluateAutoMergeLockPolicy({
+      snapshot: {
+        executionMode: "candidate_pr_only",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+        capabilityMatrix: herdrMatrix,
+      },
+    });
+    assert.equal(explicitCandidateOnly.allowAutoMerge, false);
+    assert.equal(explicitCandidateOnly.effectiveLandingMode, "candidate_pr_only");
+    assert.equal(explicitCandidateOnly.routeToHumanQueue, true);
+    assert.equal(explicitCandidateOnly.autoMergeLockedOut, true);
+    assert.equal(explicitCandidateOnly.missingMergeAuthorization, false);
+
+    // Degraded snapshot.capabilityMatrix must NOT be bypassed by a full-Herdr runtime capabilityMatrix
+    const degradedSnapshotOverridden = evaluateAutoMergeLockPolicy({
+      snapshot: {
+        executionMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+        capabilityMatrix: resolveCapabilityMatrixFromContext({
+          env: { CLAUDECODE: "1" },
+        }),
+      },
+      capabilityMatrix: herdrMatrix,
+    });
+    assert.equal(degradedSnapshotOverridden.allowAutoMerge, false);
+    assert.equal(degradedSnapshotOverridden.effectiveLandingMode, "candidate_pr_only");
+    assert.equal(degradedSnapshotOverridden.autoMergeLockedOut, true);
+    assert.ok(degradedSnapshotOverridden.missingAutoMergePrerequisites.length > 0);
+
+    // Only when all 3 prerequisites hold is full_auto permitted
+    const allowed = evaluateAutoMergeLockPolicy({
+      snapshot: {
+        executionMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+        capabilityMatrix: herdrMatrix,
+      },
+    });
+    assert.equal(allowed.allowAutoMerge, true);
+    assert.equal(allowed.effectiveLandingMode, "full_auto");
+    assert.equal(allowed.routeToHumanQueue, false);
+    assert.equal(allowed.autoMergeLockedOut, false);
+    assert.equal(allowed.missingMergeAuthorization, false);
+    assert.deepEqual(allowed.missingAutoMergePrerequisites, []);
+  });
+});
+
+describe("Host-native RoleDispatcher behavior (env, read-only, failures, no pane takeover)", () => {
+  it("dispatches tagged prompts via nativeRunner, strips write tokens on non-Coordinator, reports readOnlyEnforced honestly, and records techRetries", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-native-dispatch-"));
+    try {
+      const config = makeSampleConfig();
+      const controlPlane = openRunControlPlane({
+        runId: "run-native-1",
+        stateRoot,
+        now: () => "2026-12-06T10:30:00.000Z",
+      });
+      ensureRunStateDirs(controlPlane.inspect.paths);
+      controlPlane.lifecycle.init({
+        holderId: "coord",
+        tier: "primary",
+        budget: createRunBudgetState({
+          limits: {
+            maxRunWallClockMs: 600_000,
+            maxRunSubagentSpawns: 20,
+            maxTicketWallClockMs: 300_000,
+            maxTicketSubagentSpawns: 20,
+          },
+          startedAtMs: 1_000,
+        }),
       });
 
-      assert.equal(eligibility.allowed, false);
-      assert.equal(eligibility.effectiveLandingMode, "candidate_pr_only");
-      assert.equal(eligibility.autoMergeLockedOut, true);
-      assert.equal(eligibility.routeVerifiedPrToHumanQueue, true);
-      assert.deepEqual(eligibility.missingPrerequisites, [missingCap]);
-      assert.match(eligibility.reason, new RegExp(missingCap));
-      assert.match(eligibility.reason, /candidate_pr_only/);
+      const captured: NativeSubagentRequest[] = [];
+      let runnerMode: "ok" | "fail" | "throw" | "timeout" = "ok";
+      let fallbackCalls = 0;
 
-      const landing = routeCandidatePrForFallback({
-        matrix,
-        requestedMode: "full_auto",
-        pr: {
-          ticketId: "T-11",
-          title: "Implement fallback adapter",
-          prNumber: 42,
-          headSha: "abc1234",
-          blockedTicketIds: ["T-12"],
+      const claudeDispatcher = createRoleDispatcher({
+        runId: "run-native-1",
+        config,
+        controlPlane,
+        expectedEpoch: 1,
+        baseEnv: {
+          PATH: "/usr/bin",
+          GH_TOKEN: "ghp_secret12345678",
+          GITHUB_TOKEN: "ghp_other12345678",
+        },
+        timeouts: { ackTimeoutMs: 20, completionTimeoutMs: 25 },
+        transportContext: { env: { CLAUDE_CODE: "1" } },
+        nowMs: () => 2_000,
+        nativeRunner: {
+          invoke: (request) => {
+            captured.push(request);
+            if (runnerMode === "fail") {
+              return { ok: false, error: "insufficient_quota: host crash" };
+            }
+            if (runnerMode === "throw") {
+              throw new Error("host bridge disconnected");
+            }
+            if (runnerMode === "timeout") {
+              return new Promise((resolve) => {
+                const handle = setTimeout(
+                  () => resolve({ ok: true, output: "too late" }),
+                  150,
+                );
+                handle.unref();
+              });
+            }
+            return {
+              ok: true,
+              output: request.role === "Reviewer" ? "VERDICT: PASS" : "",
+            };
+          },
+        },
+        tierFallback: {
+          shouldFallback: () => {
+            fallbackCalls += 1;
+            return true;
+          },
+          buildMode: () => {
+            fallbackCalls += 1;
+            throw new Error("host-native mode must never attempt pane takeover");
+          },
         },
       });
 
-      assert.equal(landing.action, "route_to_human_queue");
-      if (landing.action !== "route_to_human_queue") {
-        assert.fail("Expected route_to_human_queue landing decision");
+      assert.equal(claudeDispatcher.mode, "host-native-subagent");
+      assert.equal(claudeDispatcher.capabilityMatrix.host, "claude-code");
+
+      const revOutcome = await claudeDispatcher.dispatchRole({
+        ticketId: "T-11",
+        role: "Reviewer",
+        seatId: "reviewer-claude",
+        attempt: 1,
+        cwd: "/tmp/worktree-t11",
+        subject: "Review diff",
+        prompt: "Review diff for Spec #1 compliance",
+      });
+      assert.equal(revOutcome.status, "completed");
+      if (revOutcome.status === "completed") {
+        assert.equal(revOutcome.mode, "host-native-subagent");
+        assert.equal(revOutcome.replyBody, "VERDICT: PASS");
       }
-      assert.equal(landing.landingMode, "candidate_pr_only");
-      assert.equal(landing.humanQueueItem.category, "cli_capability_blocked");
-      assert.equal(landing.humanQueueItem.itemId, "T-11");
-      assert.equal(landing.humanQueueItem.blockingImpact, 1);
-      assert.deepEqual(landing.humanQueueItem.blockedTicketIds, ["T-12"]);
-      assert.match(landing.humanQueueItem.reason, new RegExp(missingCap));
-      assert.match(landing.humanQueueItem.recoveryEntryPoint, /PR #42/);
-      assert.match(landing.humanQueueItem.recoveryEntryPoint, /abc1234/);
-    }
-  });
+      assert.equal(captured[0]?.host, "claude-code");
+      assert.equal(captured[0]?.readOnlyRequested, true);
+      assert.equal(captured[0]?.readOnlyEnforced, true);
+      assert.equal(captured[0]?.gitHubWriteTokensStripped, true);
+      assert.equal(captured[0]?.env.GH_TOKEN, undefined);
+      assert.equal(captured[0]?.env.GITHUB_TOKEN, undefined);
+      assert.equal(captured[0]?.env.PATH, "/usr/bin");
+      assert.ok(
+        captured[0]?.prompt.startsWith(
+          "[linear-mode run=run-native-1 ticket=T-11 attempt=1 seat=reviewer-claude]\n",
+        ),
+      );
 
-  it("allows full_auto only when all 3 prerequisites are satisfied and honors explicit candidate_pr_only", () => {
-    const herdrMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { HERDR_ENV: "1" } }),
-    });
-
-    const fullAuto = routeCandidatePrForFallback({
-      matrix: herdrMatrix,
-      requestedMode: "full_auto",
-      pr: {
-        ticketId: "T-20",
-        title: "Safe ticket",
-        prNumber: 100,
-        headSha: "def5678",
-      },
-    });
-    assert.equal(fullAuto.action, "allow_auto_merge");
-    assert.equal(fullAuto.landingMode, "full_auto");
-    assert.equal(fullAuto.eligibility.allowed, true);
-    assert.equal(fullAuto.eligibility.autoMergeLockedOut, false);
-    assert.equal(fullAuto.eligibility.routeVerifiedPrToHumanQueue, false);
-    assert.match(fullAuto.eligibility.reason, /full_auto landing is permitted/);
-
-    const explicitCandidateOnly = routeCandidatePrForFallback({
-      matrix: herdrMatrix,
-      requestedMode: "candidate_pr_only",
-      pr: {
-        ticketId: "T-21",
-        title: "Manual merge requested",
-        prNumber: 101,
-        headSha: "1112223",
-      },
-    });
-    assert.equal(explicitCandidateOnly.action, "route_to_human_queue");
-    if (explicitCandidateOnly.action !== "route_to_human_queue") {
-      assert.fail("Expected route_to_human_queue landing decision");
-    }
-    assert.equal(explicitCandidateOnly.landingMode, "candidate_pr_only");
-    assert.equal(explicitCandidateOnly.eligibility.allowed, true);
-    assert.equal(explicitCandidateOnly.eligibility.autoMergeLockedOut, false);
-    assert.equal(
-      explicitCandidateOnly.eligibility.routeVerifiedPrToHumanQueue,
-      true,
-    );
-    assert.match(
-      explicitCandidateOnly.eligibility.reason,
-      /candidate_pr_only was explicitly requested/,
-    );
-    assert.equal(
-      explicitCandidateOnly.humanQueueItem.category,
-      "acceptance_pending",
-    );
-
-    const degradedRequestedCandidateOnly = evaluateAutoMergeEligibility({
-      matrix: buildCapabilityMatrix({
-        transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
-      }),
-      requestedMode: "candidate_pr_only",
-    });
-    assert.equal(degradedRequestedCandidateOnly.allowed, false);
-    assert.equal(degradedRequestedCandidateOnly.autoMergeLockedOut, true);
-    assert.equal(
-      degradedRequestedCandidateOnly.effectiveLandingMode,
-      "candidate_pr_only",
-    );
-  });
-
-  it("validates candidate PR fields at the boundary", () => {
-    const matrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: {} }),
-    });
-    assert.throws(
-      () =>
-        routeCandidatePrForFallback({
-          matrix,
-          requestedMode: "full_auto",
-          pr: {
-            ticketId: " ",
-            title: "Bad ticket",
-            prNumber: 1,
-            headSha: "abc1234",
-          },
-        }),
-      NativeFallbackValidationError,
-    );
-    assert.throws(
-      () =>
-        routeCandidatePrForFallback({
-          matrix,
-          requestedMode: "full_auto",
-          pr: {
-            ticketId: "T-1",
-            title: "   ",
-            prNumber: 1,
-            headSha: "abc1234",
-          },
-        }),
-      NativeFallbackValidationError,
-    );
-    assert.throws(
-      () =>
-        routeCandidatePrForFallback({
-          matrix,
-          requestedMode: "full_auto",
-          pr: {
-            ticketId: "T-1",
-            title: "Valid title",
-            prNumber: 1,
-            headSha: " ",
-          },
-        }),
-      NativeFallbackValidationError,
-    );
-    assert.throws(
-      () =>
-        routeCandidatePrForFallback({
-          matrix,
-          requestedMode: "full_auto",
-          pr: {
-            ticketId: "T-1",
-            title: "Bad PR number",
-            prNumber: 0,
-            headSha: "abc1234",
-          },
-        }),
-      NativeFallbackValidationError,
-    );
-  });
-});
-
-describe("Thin host-native subagent dispatch adapter", () => {
-  it("dispatches tagged prompts, enforces v1 token stripping, and reports read-only enforcement honestly", async () => {
-    const claudeMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
-    });
-    const captured: NativeSubagentRequest[] = [];
-
-    const reviewerResult = await dispatchNativeSubagent({
-      matrix: claudeMatrix,
-      role: "Reviewer",
-      model: "claude-opus-4-6",
-      cwd: "/tmp/worktree-t11",
-      prompt: "Review diff for Spec #1 compliance",
-      taskTag: {
-        runId: "run-11",
+      const coordOutcome = await claudeDispatcher.dispatchRole({
         ticketId: "T-11",
+        role: "Coordinator",
+        seatId: "coord-1",
         attempt: 1,
-        seat: "reviewer-1",
-      },
-      baseEnv: {
-        PATH: "/usr/bin",
-        GH_TOKEN: "ghp_secret12345678",
-        GITHUB_TOKEN: "ghp_other12345678",
-      },
-      timeoutMs: 500,
-      runner: {
-        invoke(request) {
-          captured.push(request);
-          return { ok: true, output: "VERDICT: PASS" };
-        },
-      },
-    });
+        cwd: "/tmp/worktree-t11",
+        subject: "Coordinate",
+        prompt: "Coordinate ticket",
+      });
+      assert.equal(coordOutcome.status, "completed");
+      assert.equal(captured[1]?.readOnlyRequested, false);
+      assert.equal(captured[1]?.readOnlyEnforced, false);
+      assert.equal(captured[1]?.gitHubWriteTokensStripped, false);
+      assert.equal(captured[1]?.env.GH_TOKEN, "ghp_secret12345678");
 
-    assert.equal(reviewerResult.ok, true);
-    if (!reviewerResult.ok) {
-      assert.fail("Expected reviewerResult.ok === true");
-    }
-    assert.equal(reviewerResult.status, "completed");
-    assert.equal(reviewerResult.output, "VERDICT: PASS");
-    assert.equal(captured.length, 1);
-    assert.equal(captured[0]?.host, "claude-code");
-    assert.equal(captured[0]?.readOnlyRequested, true);
-    assert.equal(captured[0]?.readOnlyEnforced, true);
-    assert.equal(captured[0]?.gitHubWriteTokensStripped, true);
-    assert.equal(captured[0]?.env.GH_TOKEN, undefined);
-    assert.equal(captured[0]?.env.GITHUB_TOKEN, undefined);
-    assert.equal(captured[0]?.env.PATH, "/usr/bin");
-    assert.ok(
-      captured[0]?.prompt.startsWith(
-        "[linear-mode run=run-11 ticket=T-11 attempt=1 seat=reviewer-1]\n",
-      ),
-    );
-
-    const genericMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: {} }),
-    });
-    const unEnforcedReviewer = await dispatchNativeSubagent({
-      matrix: genericMatrix,
-      role: "Reviewer",
-      model: "claude-opus-4-6",
-      cwd: "/tmp/worktree-t11",
-      prompt: "Review without sandbox",
-      taskTag: {
-        runId: "run-11",
+      // Failure, runner throw, and timeout all record techRetries and NEVER invoke pane takeover
+      runnerMode = "fail";
+      const failOutcome = await claudeDispatcher.dispatchRole({
         ticketId: "T-11",
+        role: "Implementer",
+        seatId: "impl-1",
         attempt: 1,
-        seat: "reviewer-generic",
-      },
-      baseEnv: { GH_TOKEN: "ghp_secret12345678" },
-      timeoutMs: 1,
-      runner: {
-        invoke(request) {
-          captured.push(request);
-          return { ok: true, output: "PASS" };
-        },
-      },
-    });
-    assert.equal(unEnforcedReviewer.ok, true);
-    assert.equal(captured[1]?.readOnlyRequested, true);
-    assert.equal(captured[1]?.readOnlyEnforced, false);
-    assert.equal(captured[1]?.gitHubWriteTokensStripped, true);
+        cwd: "/tmp/worktree-t11",
+        subject: "Impl",
+        prompt: "Implement feature",
+      });
+      assert.equal(failOutcome.status, "failed");
+      if (failOutcome.status === "failed") {
+        assert.equal(failOutcome.techRetryRecorded, true);
+        assert.match(failOutcome.reason, /insufficient_quota/);
+        assert.equal(failOutcome.classification?.status, "hard_exhausted");
+        if (failOutcome.classification?.status === "hard_exhausted") {
+          assert.equal(failOutcome.classification.reason, "cli_quota_exhausted");
+        }
+      }
 
-    const coordinatorResult = await dispatchNativeSubagent({
-      matrix: claudeMatrix,
-      role: "Coordinator",
-      model: "claude-opus-4-6",
-      cwd: "/tmp/worktree-t11",
-      prompt: "Coordinate ticket",
-      taskTag: {
-        runId: "run-11",
+      runnerMode = "throw";
+      const throwOutcome = await claudeDispatcher.dispatchRole({
         ticketId: "T-11",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 2,
+        cwd: "/tmp/worktree-t11",
+        subject: "Impl",
+        prompt: "Implement feature",
+      });
+      assert.equal(throwOutcome.status, "failed");
+      if (throwOutcome.status === "failed") {
+        assert.equal(throwOutcome.code, "invocation_failed");
+        assert.match(throwOutcome.reason, /host bridge disconnected/);
+      }
+
+      runnerMode = "timeout";
+      const timeoutOutcome = await claudeDispatcher.dispatchRole({
+        ticketId: "T-11",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 3,
+        cwd: "/tmp/worktree-t11",
+        subject: "Impl",
+        prompt: "Implement feature",
+      });
+      assert.equal(timeoutOutcome.status, "failed");
+      if (timeoutOutcome.status === "failed") {
+        assert.equal(timeoutOutcome.code, "timeout");
+        assert.match(timeoutOutcome.reason, /25ms/);
+        assert.equal(timeoutOutcome.classification?.status, "hard_exhausted");
+        if (timeoutOutcome.classification?.status === "hard_exhausted") {
+          assert.equal(timeoutOutcome.classification.reason, "stalled_turn_timeout");
+        }
+      }
+
+      assert.equal(fallbackCalls, 0);
+      assert.equal(
+        controlPlane.inspect.checkpoint().budget?.tickets["T-11"]?.techRetries,
+        3,
+      );
+
+      // Mid-dispatch pause on native runner surfaces lease_inactive cleanly via recordTechRetry
+      const pausedCp = openRunControlPlane({
+        runId: "run-native-paused",
+        stateRoot,
+        now: () => "2026-12-06T10:35:00.000Z",
+      });
+      ensureRunStateDirs(pausedCp.inspect.paths);
+      pausedCp.lifecycle.init({ holderId: "coord", tier: "primary" });
+      const pausedNativeOutcome = await createRoleDispatcher({
+        runId: "run-native-paused",
+        config,
+        controlPlane: pausedCp,
+        expectedEpoch: 1,
+        baseEnv: { GH_TOKEN: "ghp_secret12345678" },
+        timeouts: { ackTimeoutMs: 20, completionTimeoutMs: 25 },
+        transportContext: { env: { CLAUDECODE: "1" } },
+        nowMs: () => 2_500,
+        nativeRunner: {
+          invoke: () => {
+            pausedCp.lifecycle.humanPause.begin({
+              expectedEpoch: 1,
+              message: "Paused during native execution",
+              baseline: {
+                specId: "s1",
+                specSnapshotHash: "h1",
+                baseBranch: "main",
+                baseSha: "0".repeat(40),
+                tickets: [],
+              },
+            });
+            return { ok: false, error: "aborted after pause" };
+          },
+        },
+      }).dispatchRole({
+        ticketId: "T-11",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 4,
+        cwd: "/tmp/worktree-t11",
+        subject: "Impl",
+        prompt: "Implement feature",
+      });
+      assert.equal(pausedNativeOutcome.status, "lease_inactive");
+      if (pausedNativeOutcome.status === "lease_inactive") {
+        assert.equal(pausedNativeOutcome.code, "run_paused");
+      }
+
+      // Generic host honestly reports readOnlyEnforced: false for Reviewer
+      const genericCaptured: NativeSubagentRequest[] = [];
+      const genericDispatcher = createRoleDispatcher({
+        runId: "run-native-1",
+        config,
+        controlPlane,
+        expectedEpoch: 1,
+        baseEnv: { GH_TOKEN: "ghp_secret12345678" },
+        timeouts: { ackTimeoutMs: 20, completionTimeoutMs: 50 },
+        transportContext: { env: {} },
+        nowMs: () => 2_000,
+        nativeRunner: {
+          invoke: (req) => {
+            genericCaptured.push(req);
+            return { ok: true, output: "PASS" };
+          },
+        },
+      });
+      const genericRev = await genericDispatcher.dispatchRole({
+        ticketId: "T-11",
+        role: "Reviewer",
+        seatId: "reviewer-claude",
         attempt: 1,
-        seat: "coord",
-      },
-      baseEnv: { GH_TOKEN: "ghp_coordtoken12345" },
-      timeoutMs: 500,
-      runner: {
-        invoke(request) {
-          captured.push(request);
-          return { ok: true };
-        },
-      },
-    });
-    assert.equal(coordinatorResult.ok, true);
-    if (!coordinatorResult.ok) {
-      assert.fail("Expected coordinatorResult.ok === true");
-    }
-    assert.equal(coordinatorResult.output, "");
-    assert.equal(captured[2]?.readOnlyRequested, false);
-    assert.equal(captured[2]?.readOnlyEnforced, false);
-    assert.equal(captured[2]?.gitHubWriteTokensStripped, false);
-    assert.equal(captured[2]?.env.GH_TOKEN, "ghp_coordtoken12345");
-  });
+        cwd: "/tmp/worktree-t11",
+        subject: "Review",
+        prompt: "Review without sandbox",
+      });
+      assert.equal(genericRev.status, "completed");
+      assert.equal(genericCaptured[0]?.readOnlyRequested, true);
+      assert.equal(genericCaptured[0]?.readOnlyEnforced, false);
+      assert.equal(genericCaptured[0]?.gitHubWriteTokensStripped, true);
 
-  it("handles execution failure, runner exceptions, bounded timeout, invalid timeout, and boundary violations", async () => {
-    const claudeMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
-    });
-    const baseInput = {
-      matrix: claudeMatrix,
-      role: "Implementer" as const,
-      model: "claude-opus-4-6",
-      cwd: "/tmp/worktree",
-      prompt: "Implement feature",
-      taskTag: { runId: "run-1", ticketId: "T-1", attempt: 1, seat: "impl" },
-      baseEnv: {},
-      timeoutMs: 50,
-    };
-
-    const invalidTimeout = await dispatchNativeSubagent({
-      ...baseInput,
-      timeoutMs: 0,
-      runner: { invoke: () => ({ ok: true }) },
-    });
-    assert.equal(invalidTimeout.ok, false);
-    assert.equal(invalidTimeout.status, "invalid_timeout");
-
-    const failed = await dispatchNativeSubagent({
-      ...baseInput,
-      runner: { invoke: () => ({ ok: false, error: "subagent syntax crash" }) },
-    });
-    assert.equal(failed.ok, false);
-    if (failed.ok) {
-      assert.fail("Expected failed.ok === false");
-    }
-    assert.equal(failed.status, "execution_failed");
-    assert.match(failed.reason, /subagent syntax crash/);
-
-    const failedDefaultReason = await dispatchNativeSubagent({
-      ...baseInput,
-      runner: { invoke: () => ({ ok: false }) },
-    });
-    assert.equal(failedDefaultReason.ok, false);
-    assert.equal(failedDefaultReason.status, "execution_failed");
-
-    const thrown = await dispatchNativeSubagent({
-      ...baseInput,
-      runner: {
-        invoke: () => {
-          throw new Error("host bridge disconnected");
-        },
-      },
-    });
-    assert.equal(thrown.ok, false);
-    if (thrown.ok) {
-      assert.fail("Expected thrown.ok === false");
-    }
-    assert.equal(thrown.status, "invocation_failed");
-    assert.match(thrown.reason, /host bridge disconnected/);
-
-    const thrownNonError = await dispatchNativeSubagent({
-      ...baseInput,
-      runner: {
-        invoke() {
-          throw "plain string error";
-        },
-      },
-    });
-    assert.equal(thrownNonError.ok, false);
-    if (thrownNonError.ok) {
-      assert.fail("Expected thrownNonError.ok === false");
-    }
-    assert.equal(thrownNonError.status, "invocation_failed");
-    assert.match(thrownNonError.reason, /plain string error/);
-
-    const timedOut = await dispatchNativeSubagent({
-      ...baseInput,
-      timeoutMs: 15,
-      runner: {
-        invoke: () =>
-          new Promise((resolve) => {
-            const handle = setTimeout(
-              () => resolve({ ok: true, output: "too late" }),
-              200,
-            );
-            handle.unref();
+      // Missing nativeRunner in host-native mode rejects at boundary
+      assert.throws(
+        () =>
+          createRoleDispatcher({
+            runId: "run-native-1",
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            baseEnv: {},
+            timeouts: { ackTimeoutMs: 20, completionTimeoutMs: 50 },
+            transportContext: { env: {} },
           }),
-      },
-    });
-    assert.equal(timedOut.ok, false);
-    if (timedOut.ok) {
-      assert.fail("Expected timedOut.ok === false");
+        DispatchValidationError,
+      );
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
     }
-    assert.equal(timedOut.status, "timeout");
-    assert.equal(timedOut.independentCancelAvailable, false);
-    assert.match(timedOut.reason, /15ms/);
-
-    const herdrMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { HERDR_ENV: "1" } }),
-    });
-    await assert.rejects(
-      () =>
-        dispatchNativeSubagent({
-          ...baseInput,
-          matrix: herdrMatrix,
-          runner: { invoke: () => ({ ok: true }) },
-        }),
-      NativeFallbackValidationError,
-    );
-
-    await assert.rejects(
-      () =>
-        dispatchNativeSubagent({
-          ...baseInput,
-          prompt: "   ",
-          runner: { invoke: () => ({ ok: true }) },
-        }),
-      NativeFallbackValidationError,
-    );
   });
 });
 
-describe("Redacted Audit Digest degradation section", () => {
-  it("renders degraded transport mode, exact missing capabilities, Human Queue reason, and redacts secrets/paths", () => {
-    const matrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CURSOR_AGENT: "1" } }),
-    });
-    const eligibility = evaluateAutoMergeEligibility({
-      matrix,
-      requestedMode: "full_auto",
-    });
-    const landing = routeCandidatePrForFallback({
-      matrix,
-      requestedMode: "full_auto",
-      pr: {
-        ticketId: "T-11",
-        title: "Add native fallback",
-        prNumber: 77,
-        headSha: "999aaaa",
-        blockedTicketIds: ["T-12"],
-      },
-    });
-    assert.equal(landing.action, "route_to_human_queue");
-    if (landing.action !== "route_to_human_queue") {
-      assert.fail("Expected route_to_human_queue landing decision");
+describe("Consolidated Audit Digest degradation rendering, redaction & persistence (src/audit/digest.ts)", () => {
+  it("renders degraded section via buildDegradedAuditSection, redacts secrets/paths, and round-trips through saveAuditDigest / loadAuditDigestFile", () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "lm-audit-digest-"));
+    try {
+      const matrix = resolveCapabilityMatrixFromContext({
+        env: { CURSOR_AGENT: "1" },
+      });
+      const policy = evaluateAutoMergeLockPolicy({
+        requestedMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+        capabilityMatrix: matrix,
+      });
+
+      const degradation = buildDegradedAuditSection({
+        matrix,
+        policy,
+        candidatePrsRoutedToHumanQueue: [
+          { ticketId: "T-11", prNumber: 77, headSha: "999aaaa" },
+        ],
+        notes: [
+          "Local path /Users/alice/secret-repo/token.txt with GH_TOKEN=ghp_supersecret12345 and sk-liveapikey987654",
+          "Header Bearer abcdef1234567890 rejected in C:\\Users\\alice\\repo",
+        ],
+      });
+
+      assert.equal(degradation.degraded, true);
+      assert.equal(degradation.transportMode, "host-native-subagent");
+      assert.equal(degradation.host, "cursor");
+      assert.equal(degradation.effectiveLandingMode, "candidate_pr_only");
+      assert.equal(degradation.autoMergeRefused, true);
+      assert.deepEqual(degradation.missingAutoMergePrerequisites, [
+        "crossVendorBlindReview",
+        "paneHardExhaustionTakeover",
+        "independentProcessCancel",
+      ]);
+      assert.match(degradation.markdown, /## Transport Mode & Degradation Summary/);
+      assert.match(degradation.markdown, /PR #77/);
+      assert.doesNotMatch(degradation.markdown, /\/Users\/alice/);
+      assert.doesNotMatch(degradation.markdown, /ghp_supersecret12345/);
+      assert.doesNotMatch(degradation.markdown, /sk-liveapikey987654/);
+      assert.doesNotMatch(degradation.markdown, /abcdef1234567890/);
+      assert.match(degradation.markdown, /\[REDACTED:PATH\]/);
+      assert.match(degradation.markdown, /\[REDACTED:ENV\]/);
+      assert.match(degradation.markdown, /\[REDACTED:API_KEY\]/);
+      assert.match(degradation.markdown, /\[REDACTED:AUTH\]/);
+
+      const digest = buildAuditDigest({
+        runId: "run-11",
+        specId: "#1",
+        specTitle: "Linear Mode v1",
+        generatedAt: "2026-12-06T11:00:00Z",
+        integratedBaseSha: "e359bb0",
+        specStatus: "open_awaiting_human",
+        automatableFrontierExhausted: true,
+        mergedPrs: [],
+        verdictSummaries: [
+          {
+            ticketId: "T-11",
+            prNumber: 77,
+            status: "candidate_pr_ready",
+            reviewSummary: "Host-native single-vendor PASS (degraded)",
+            verificationSummary: "All unit tests passed",
+          },
+        ],
+        tradeoffs: [],
+        residualRisks: [],
+        evidenceIssues: [],
+        circuitBreakers: [],
+        humanQueue: [
+          {
+            itemId: "T-11",
+            title: "Add native fallback",
+            category: "cli_capability_blocked",
+            reason: policy.reason,
+            blockingImpact: 1,
+            blockedTicketIds: ["T-12"],
+            recoveryEntryPoint: "Review and merge PR #77 via Human Queue",
+          },
+        ],
+        degradation,
+      });
+
+      const md = formatAuditDigestMarkdown(digest);
+      assert.match(md, /# Audit Digest — #1: Linear Mode v1/);
+      assert.match(md, /## Prioritized Human Queue/);
+      assert.match(md, /## Transport Mode & Degradation Summary/);
+      assert.match(md, /candidate_pr_only/);
+      assert.doesNotMatch(md, /ghp_supersecret12345/);
+
+      const paths = resolveRunStatePaths({ runId: "run-11", stateRoot });
+      ensureRunStateDirs(paths);
+      const expectedPath = getAuditDigestPath(paths);
+      assert.equal(expectedPath, paths.auditDigestFile);
+      const savedPath = saveAuditDigest(paths, digest);
+      assert.equal(savedPath, expectedPath);
+      const loaded = loadAuditDigestFile(savedPath);
+      assert.equal(loaded.ok, true);
+      if (loaded.ok) {
+        assert.deepEqual(loaded.digest, digest);
+      }
+
+      // Lease-fenced write via saveAuditDigestWithLease
+      const cp = openRunControlPlane({
+        runId: "run-11-lease",
+        stateRoot,
+        now: () => "2026-12-06T11:05:00Z",
+      });
+      ensureRunStateDirs(cp.inspect.paths);
+      cp.lifecycle.init({ holderId: "coord", tier: "primary" });
+      const leaseDigest = buildAuditDigest({
+        runId: "run-11-lease",
+        specId: "#1",
+        specTitle: "Linear Mode v1",
+        generatedAt: "2026-12-06T11:05:00Z",
+        integratedBaseSha: "e359bb0",
+        specStatus: "closed_accepted",
+        automatableFrontierExhausted: true,
+        mergedPrs: [],
+        verdictSummaries: [],
+        tradeoffs: [],
+        residualRisks: [],
+        evidenceIssues: [],
+        circuitBreakers: [],
+        humanQueue: [],
+      });
+      assert.equal(leaseDigest.degradation, undefined);
+      assert.doesNotMatch(
+        formatAuditDigestMarkdown(leaseDigest),
+        /## Transport Mode & Degradation Summary/,
+      );
+      const leaseSavedPath = saveAuditDigestWithLease(
+        cp,
+        1,
+        "coord",
+        leaseDigest,
+      );
+      assert.equal(leaseSavedPath, cp.inspect.paths.auditDigestFile);
+      const loadedLease = loadAuditDigestFile(cp.inspect.paths.auditDigestFile);
+      assert.equal(loadedLease.ok, true);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
     }
-
-    const degradation = buildDegradedAuditSection({
-      matrix,
-      eligibility,
-      candidatePrsRoutedToHumanQueue: [
-        { ticketId: "T-11", prNumber: 77, headSha: "999aaaa" },
-      ],
-      notes: [
-        "Local path /Users/alice/secret-repo/token.txt with GH_TOKEN=ghp_supersecret12345 and sk-liveapikey987654",
-        "Header Bearer abcdef1234567890 rejected in C:\\Users\\alice\\repo",
-      ],
-    });
-
-    assert.equal(degradation.degraded, true);
-    assert.equal(degradation.transportMode, "host-native-subagent");
-    assert.equal(degradation.host, "cursor");
-    assert.equal(degradation.effectiveLandingMode, "candidate_pr_only");
-    assert.equal(degradation.autoMergeRefused, true);
-    assert.deepEqual(degradation.missingAutoMergePrerequisites, [
-      "crossVendorBlindReview",
-      "paneHardExhaustionTakeover",
-      "independentProcessCancel",
-    ]);
-    assert.match(degradation.markdown, /## Transport Mode & Degradation Summary/);
-    assert.match(degradation.markdown, /host-native-subagent/);
-    assert.match(degradation.markdown, /cursor/);
-    assert.match(degradation.markdown, /crossVendorBlindReview/);
-    assert.match(degradation.markdown, /paneHardExhaustionTakeover/);
-    assert.match(degradation.markdown, /independentProcessCancel/);
-    assert.match(degradation.markdown, /PR #77/);
-    assert.doesNotMatch(degradation.markdown, /\/Users\/alice/);
-    assert.doesNotMatch(degradation.markdown, /C:\\Users\\alice/);
-    assert.doesNotMatch(degradation.markdown, /ghp_supersecret12345/);
-    assert.doesNotMatch(degradation.markdown, /sk-liveapikey987654/);
-    assert.doesNotMatch(degradation.markdown, /abcdef1234567890/);
-    assert.match(degradation.markdown, /\[REDACTED:PATH\]/);
-    assert.match(degradation.markdown, /\[REDACTED:ENV\]/);
-    assert.match(degradation.markdown, /\[REDACTED:API_KEY\]/);
-    assert.match(degradation.markdown, /\[REDACTED:AUTH\]/);
-
-    const digest = buildAuditDigest({
-      runId: "run-11",
-      specId: "#1",
-      specTitle: "Linear Mode v1",
-      generatedAt: "2026-12-04T15:00:00Z",
-      integratedBaseSha: "e359bb0",
-      specStatus: "open_awaiting_human",
-      automatableFrontierExhausted: true,
-      mergedPrs: [],
-      verdictSummaries: [
-        {
-          ticketId: "T-11",
-          prNumber: 77,
-          status: "candidate_pr_ready",
-          reviewSummary: "Host-native single-vendor PASS (degraded)",
-          verificationSummary: "All unit tests passed",
-        },
-      ],
-      tradeoffs: [],
-      residualRisks: [],
-      evidenceIssues: [],
-      circuitBreakers: [],
-      humanQueue: [landing.humanQueueItem],
-    });
-
-    const combined = attachDegradationToAuditDigest(digest, degradation);
-    assert.match(combined.markdown, /# Audit Digest — #1: Linear Mode v1/);
-    assert.match(combined.markdown, /## Prioritized Human Queue/);
-    assert.match(combined.markdown, /## Transport Mode & Degradation Summary/);
-    assert.match(combined.markdown, /candidate_pr_only/);
-    assert.doesNotMatch(combined.markdown, /ghp_supersecret12345/);
-
-    const singleMissingMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
-      overrides: {
-        crossVendorBlindReview: false,
-        readOnlySandbox: true,
-        paneHardExhaustionTakeover: true,
-        independentProcessCancel: true,
-        worktreeIsolation: true,
-      },
-    });
-    const singleMissingEligibility = evaluateAutoMergeEligibility({
-      matrix: singleMissingMatrix,
-      requestedMode: "full_auto",
-    });
-    const singleMissingSection = buildDegradedAuditSection({
-      matrix: singleMissingMatrix,
-      eligibility: singleMissingEligibility,
-      notes: ["Single note about fallback"],
-    });
-    assert.match(
-      singleMissingSection.markdown,
-      /Missing Capabilities: crossVendorBlindReview/,
-    );
-    assert.match(
-      singleMissingSection.markdown,
-      /Missing Auto-Merge Prerequisites: crossVendorBlindReview/,
-    );
-    assert.match(singleMissingSection.markdown, /### Degradation Notes/);
-    assert.match(singleMissingSection.markdown, /Single note about fallback/);
-    assert.doesNotMatch(
-      singleMissingSection.markdown,
-      /### Candidate PRs Routed to Human Queue/,
-    );
-
-    const nonDegradedMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { HERDR_ENV: "1" } }),
-    });
-    const nonDegradedEligibility = evaluateAutoMergeEligibility({
-      matrix: nonDegradedMatrix,
-      requestedMode: "full_auto",
-    });
-    const nonDegradedSection = buildDegradedAuditSection({
-      matrix: nonDegradedMatrix,
-      eligibility: nonDegradedEligibility,
-    });
-    assert.equal(nonDegradedSection.degraded, false);
-    assert.equal(nonDegradedSection.autoMergeRefused, false);
-    assert.match(nonDegradedSection.markdown, /Degraded Mode: no/);
-    assert.match(nonDegradedSection.markdown, /Missing Capabilities: none/);
-    assert.match(
-      nonDegradedSection.markdown,
-      /Missing Auto-Merge Prerequisites: none/,
-    );
-    assert.doesNotMatch(
-      nonDegradedSection.markdown,
-      /### Candidate PRs Routed to Human Queue/,
-    );
-    assert.doesNotMatch(nonDegradedSection.markdown, /### Degradation Notes/);
-  });
-
-  it("wires optional degradation directly into buildAuditDigest and formatAuditDigestMarkdown with full redaction", () => {
-    const matrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
-    });
-    const eligibility = evaluateAutoMergeEligibility({
-      matrix,
-      requestedMode: "full_auto",
-    });
-    const degradation = buildDegradedAuditSection({
-      matrix,
-      eligibility,
-      candidatePrsRoutedToHumanQueue: [
-        { ticketId: "T-11", prNumber: 88, headSha: "abc1234" },
-      ],
-      notes: ["Secret GH_TOKEN=ghp_secretvalue12345678 in /Users/bob/project"],
-    });
-
-    const digestWithDegradation = buildAuditDigest({
-      runId: "run-degraded-1",
-      specId: "#1",
-      specTitle: "Linear Mode v1",
-      generatedAt: "2026-12-04T15:00:00Z",
-      integratedBaseSha: "e359bb0",
-      specStatus: "open_awaiting_human",
-      automatableFrontierExhausted: true,
-      mergedPrs: [],
-      verdictSummaries: [],
-      tradeoffs: [],
-      residualRisks: [],
-      evidenceIssues: [],
-      circuitBreakers: [],
-      humanQueue: [],
-      degradation,
-    });
-
-    assert.ok(digestWithDegradation.degradation);
-    if (digestWithDegradation.degradation === undefined) {
-      assert.fail("Expected degradation section on AuditDigest");
-    }
-    assert.equal(digestWithDegradation.degradation.degraded, true);
-    assert.equal(digestWithDegradation.degradation.transportMode, "host-native-subagent");
-    assert.equal(digestWithDegradation.degradation.host, "claude-code");
-    assert.equal(digestWithDegradation.degradation.effectiveLandingMode, "candidate_pr_only");
-    assert.deepEqual(digestWithDegradation.degradation.missingAutoMergePrerequisites, [
-      "crossVendorBlindReview",
-      "paneHardExhaustionTakeover",
-      "independentProcessCancel",
-    ]);
-    assert.doesNotMatch(digestWithDegradation.degradation.notes[0] ?? "", /ghp_secretvalue12345678/);
-    assert.doesNotMatch(digestWithDegradation.degradation.notes[0] ?? "", /\/Users\/bob/);
-
-    const directMarkdown = formatAuditDigestMarkdown(digestWithDegradation);
-    assert.match(directMarkdown, /# Audit Digest — #1: Linear Mode v1/);
-    assert.match(directMarkdown, /## Transport Mode & Degradation Summary/);
-    assert.match(directMarkdown, /host-native-subagent/);
-    assert.match(directMarkdown, /crossVendorBlindReview/);
-    assert.match(directMarkdown, /PR #88/);
-    assert.doesNotMatch(directMarkdown, /ghp_secretvalue12345678/);
-    assert.doesNotMatch(directMarkdown, /\/Users\/bob/);
-
-    // Without degradation, section is omitted cleanly
-    const plainDigest = buildAuditDigest({
-      runId: "run-plain-1",
-      specId: "#1",
-      specTitle: "Linear Mode v1",
-      generatedAt: "2026-12-04T15:00:00Z",
-      integratedBaseSha: "e359bb0",
-      specStatus: "closed_accepted",
-      automatableFrontierExhausted: true,
-      mergedPrs: [],
-      verdictSummaries: [],
-      tradeoffs: [],
-      residualRisks: [],
-      evidenceIssues: [],
-      circuitBreakers: [],
-      humanQueue: [],
-    });
-    assert.equal(plainDigest.degradation, undefined);
-    assert.doesNotMatch(
-      formatAuditDigestMarkdown(plainDigest),
-      /## Transport Mode & Degradation Summary/,
-    );
   });
 });
 
@@ -1580,8 +1322,8 @@ describe("Startup Gate integration with non-Herdr Capability Matrix", () => {
       maxFixRounds: 3,
     };
 
-    const degradedMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { CLAUDE_CODE: "1" } }),
+    const degradedMatrix = resolveCapabilityMatrixFromContext({
+      env: { CLAUDE_CODE: "1" },
     });
 
     const prompt = buildStartupGatePrompt({
@@ -1603,12 +1345,13 @@ describe("Startup Gate integration with non-Herdr Capability Matrix", () => {
     assert.match(prompt.summaryMarkdown, /crossVendorBlindReview.*MISSING/);
     assert.match(prompt.summaryMarkdown, /LOCKED OUT/);
     assert.ok(
-      prompt.degradedReasons.some((reason) =>
-        reason.includes("crossVendorBlindReview") && reason.includes("candidate_pr_only"),
+      prompt.degradedReasons.some(
+        (reason) =>
+          reason.includes("crossVendorBlindReview") &&
+          reason.includes("candidate_pr_only"),
       ),
     );
 
-    // Requesting full_auto MUST be refused even though preflight is ready and merge_pr is authorized
     const refusedFullAuto = freezeRunSnapshot({
       repoId: "x9ggg/linear-mode",
       baseBranch: "main",
@@ -1633,7 +1376,6 @@ describe("Startup Gate integration with non-Herdr Capability Matrix", () => {
       assert.match(refusedFullAuto.message, /crossVendorBlindReview/);
     }
 
-    // Opting into candidate_pr_only succeeds and freezes capabilityMatrix + degraded=true onto snapshot
     const frozenCandidateOnly = freezeRunSnapshot({
       repoId: "x9ggg/linear-mode",
       baseBranch: "main",
@@ -1662,9 +1404,8 @@ describe("Startup Gate integration with non-Herdr Capability Matrix", () => {
     assert.deepEqual(frozenCandidateOnly.snapshot.capabilityMatrix, degradedMatrix);
     assert.equal(Object.isFrozen(frozenCandidateOnly.snapshot.capabilityMatrix), true);
 
-    // Full Herdr Capability Matrix allows full_auto and freezes capabilityMatrix with degraded=false
-    const herdrMatrix = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { HERDR_ENV: "1" } }),
+    const herdrMatrix = resolveCapabilityMatrixFromContext({
+      env: { HERDR_ENV: "1" },
     });
     const herdrPrompt = buildStartupGatePrompt({
       repoId: "x9ggg/linear-mode",

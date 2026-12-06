@@ -13,7 +13,11 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { buildAuditDigest } from "../src/audit/digest.ts";
+import {
+  buildAuditDigest,
+  loadAuditDigestFile,
+  saveAuditDigest,
+} from "../src/audit/digest.ts";
 import { isPlainRecord } from "../src/domain/guards.ts";
 import {
   recordRoundVerdictsAndFinalize,
@@ -29,9 +33,7 @@ import {
   filterApplicableRatchetsForRun,
   formatRetroContextMarkdown,
   isRatchetApplicableToRun,
-  loadAuditDigestFile,
   loadRetroContext,
-  saveAuditDigest,
 } from "../src/retro/retro.ts";
 import { runCli, type CliIo } from "../src/cli.ts";
 import { createFakeCliProbe, createTempGitRepo } from "./helpers/fakes.ts";
