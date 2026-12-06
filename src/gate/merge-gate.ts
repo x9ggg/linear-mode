@@ -25,10 +25,8 @@ import {
 } from "../domain/guards.ts";
 import type { CircuitBreakerScope, RedLinePolicy } from "../domain/types.ts";
 import {
-  evaluateRoundLedger,
-  loadRunLedger,
-  type ReviewRoundRecord,
   type RoundEvaluationResult,
+  verifyMergeGateRelease,
 } from "../ledger/ledger.ts";
 import {
   type RunControlPlane,
@@ -266,28 +264,6 @@ function checkCircuitBreakers(
   return undefined;
 }
 
-function hasContradictoryPassVerdict(roundRecord: ReviewRoundRecord): boolean {
-  return Object.values(roundRecord.verdicts).some(
-    (verdict) =>
-      verdict.verdict === "PASS" &&
-      verdict.defects.some((defect) => defect.severity === "blocking"),
-  );
-}
-
-function hasVerifiedVerifierPass(roundRecord: ReviewRoundRecord): boolean {
-  return roundRecord.contract.requiredSeats.some((seat) => {
-    if (seat.role !== "Verifier") {
-      return false;
-    }
-    const verdict = roundRecord.verdicts[seat.seatId];
-    return (
-      verdict !== undefined &&
-      verdict.role === "Verifier" &&
-      verdict.evidence.commands.every((cmd) => cmd.artifactRefs.length > 0)
-    );
-  });
-}
-
 function checkLedgerRound(
   controlPlane: RunControlPlane,
   candidate: MergeGateCandidate,
@@ -295,7 +271,7 @@ function checkLedgerRound(
 ):
   | {
       readonly ok: true;
-      readonly roundRecord: ReviewRoundRecord;
+      readonly hasCompleteVerifierEvidence: boolean;
       readonly evaluation: RoundEvaluationResult;
     }
   | { readonly ok: false; readonly rejection: MergeGateRejection } {
@@ -309,68 +285,30 @@ function checkLedgerRound(
     };
   }
 
-  const ledger = loadRunLedger(controlPlane);
-  const roundRecord = ledger.rounds.find(
-    (entry) =>
-      entry.contract.ticketId === candidate.ticketId &&
-      entry.contract.round === candidate.round,
-  );
-  if (roundRecord === undefined) {
-    return {
-      ok: false,
-      rejection: rejectGate(
-        "ledger_round_not_found",
-        `Round ${candidate.round} for ticket "${candidate.ticketId}" was not found in local Run Ledger`,
-      ),
-    };
-  }
-  if (roundRecord.contract.headSha !== prHeadSha) {
-    return {
-      ok: false,
-      rejection: rejectGate(
-        "ledger_head_sha_mismatch",
-        `Ledger round headSha "${roundRecord.contract.headSha}" does not match PR HEAD "${prHeadSha}"`,
-      ),
-    };
-  }
-  if (hasContradictoryPassVerdict(roundRecord)) {
-    return {
-      ok: false,
-      rejection: rejectGate(
-        "ledger_contradictory_verdict",
-        `Ledger round ${candidate.round} contains a contradictory PASS verdict with blocking defects`,
-      ),
-    };
-  }
-
-  const evaluation = evaluateRoundLedger(ledger, {
+  const verified = verifyMergeGateRelease(controlPlane, {
     runId: candidate.runId,
     ticketId: candidate.ticketId,
     round: candidate.round,
     headSha: prHeadSha,
   });
-  if (evaluation.missingSeatIds.length > 0) {
+  if (!verified.ok) {
     return {
       ok: false,
       rejection: rejectGate(
-        "ledger_missing_seat",
-        `Missing required seat verdict(s): ${evaluation.missingSeatIds.join(", ")}`,
-        { ledgerEvaluation: evaluation },
-      ),
-    };
-  }
-  if (evaluation.verdict !== "PASS" || roundRecord.status !== "passed") {
-    return {
-      ok: false,
-      rejection: rejectGate(
-        "ledger_seat_failed",
-        evaluation.reason,
-        { ledgerEvaluation: evaluation },
+        verified.code,
+        verified.reason,
+        verified.evaluation !== undefined
+          ? { ledgerEvaluation: verified.evaluation }
+          : undefined,
       ),
     };
   }
 
-  return { ok: true, roundRecord, evaluation };
+  return {
+    ok: true,
+    hasCompleteVerifierEvidence: verified.hasCompleteVerifierEvidence,
+    evaluation: verified.evaluation,
+  };
 }
 
 function checkBaseAndMergeability(
@@ -456,7 +394,7 @@ function checkRequiredCiNames(
 function checkCiGate(
   ci: CiGateConfig,
   checks: readonly CiCheckRun[],
-  roundRecord: ReviewRoundRecord,
+  hasCompleteVerifierEvidence: boolean,
 ): MergeGateRejection | undefined {
   if (ci.mode === "none") {
     if (ci.noCiAccepted !== true) {
@@ -465,7 +403,7 @@ function checkCiGate(
         'ciMode "none" requires explicit noCiAccepted: true configuration',
       );
     }
-    if (!hasVerifiedVerifierPass(roundRecord)) {
+    if (!hasCompleteVerifierEvidence) {
       return rejectGate(
         "no_ci_verifier_evidence_missing",
         'ciMode "none" requires verified Verifier PASS evidence in local Run Ledger',
@@ -566,7 +504,7 @@ export function evaluateMergeGate(
   const ciError = checkCiGate(
     input.ci,
     input.pr.checks,
-    ledgerCheck.roundRecord,
+    ledgerCheck.hasCompleteVerifierEvidence,
   );
   if (ciError !== undefined) {
     return ciError;

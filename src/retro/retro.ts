@@ -19,9 +19,9 @@ import {
   isValidGitSha,
 } from "../domain/guards.ts";
 import {
-  loadRunLedger,
-  type RecordedSeatVerdict,
-  type ReviewRoundRecord,
+  queryRedactedRetroLedgerSummaries,
+  type RedactedLedgerRoundSummary,
+  type RedactedSeatVerdictSummary,
 } from "../ledger/ledger.ts";
 import { redactSensitiveText } from "../ledger/redaction.ts";
 import {
@@ -92,20 +92,9 @@ export interface RetroRemoteEvidenceEntry {
   readonly summary: string;
 }
 
-export interface RetroSeatVerdictSummary {
-  readonly seatId: string;
-  readonly role: "Reviewer" | "Verifier";
-  readonly verdict: "PASS" | "FAIL";
-  readonly summary: string;
-  readonly blockingDefectCount: number;
-  readonly verifiedCommands?: readonly string[];
-}
+export type RetroSeatVerdictSummary = RedactedSeatVerdictSummary;
 
-export interface RetroLedgerRoundEvidence {
-  readonly ticketId: string;
-  readonly round: number;
-  readonly headSha: string;
-  readonly status: "open" | "passed" | "failed";
+export interface RetroLedgerRoundEvidence extends RedactedLedgerRoundSummary {
   readonly seatVerdicts: readonly RetroSeatVerdictSummary[];
 }
 
@@ -492,48 +481,18 @@ function resolveDigestCandidateBySpecId(
   };
 }
 
-function summarizeSeatVerdict(
-  verdict: RecordedSeatVerdict,
-): RetroSeatVerdictSummary {
-  const blockingDefectCount = verdict.defects.filter(
-    (defect) => defect.severity === "blocking",
-  ).length;
-  return {
-    seatId: redactSensitiveText(verdict.seatId),
-    role: verdict.role,
-    verdict: verdict.verdict,
-    summary: redactSensitiveText(verdict.summary),
-    blockingDefectCount,
-    ...(verdict.role === "Verifier"
-      ? {
-          verifiedCommands: verdict.evidence.commands.map(
-            (cmd) =>
-              `${redactSensitiveText(cmd.command)} (exit=${cmd.exitCode})`,
-          ),
-        }
-      : {}),
-  };
-}
-
 function loadRedactedLedgerEvidence(
   paths: RunStatePaths,
 ): readonly RetroLedgerRoundEvidence[] {
   if (!existsSync(paths.ledgerFile)) {
     return [];
   }
-  const ledger = loadRunLedger(
+  return queryRedactedRetroLedgerSummaries(
     openRunControlPlane({
       runId: paths.runId,
       stateRoot: paths.stateRoot,
     }),
   );
-  return ledger.rounds.map((roundRecord: ReviewRoundRecord) => ({
-    ticketId: redactSensitiveText(roundRecord.contract.ticketId),
-    round: roundRecord.contract.round,
-    headSha: redactSensitiveText(roundRecord.contract.headSha),
-    status: roundRecord.status,
-    seatVerdicts: Object.values(roundRecord.verdicts).map(summarizeSeatVerdict),
-  }));
 }
 
 function redactRemoteEvidenceEntry(

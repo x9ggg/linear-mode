@@ -49,7 +49,10 @@ import {
   executeMergeGate,
   reconcileRemoteMerge,
 } from "../src/gate/merge-gate.ts";
-import { openReviewRound, recordSeatVerdict } from "../src/ledger/ledger.ts";
+import {
+  recordRoundVerdictsAndFinalize,
+  startOrResumeReviewRound,
+} from "../src/ledger/ledger.ts";
 import {
   DEFAULT_REQUIRED_SKILLS,
   runPreflight,
@@ -296,12 +299,11 @@ function seedPassingRunLedger(params: {
   const paths = controlPlane.inspect.paths;
   ensureRunStateDirs(paths);
   controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
-  openReviewRound({
+  const opened = startOrResumeReviewRound({
     controlPlane,
     expectedEpoch: 1,
     runId: params.runId,
     ticketId: "T-1",
-    round: 1,
     headSha: params.headSha,
     requiredSeats: [
       { seatId: "reviewer-1", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
@@ -314,49 +316,54 @@ function seedPassingRunLedger(params: {
     ],
     policyVersion: "snap-live-1",
   });
-  recordSeatVerdict({
-    controlPlane,
-    expectedEpoch: 1,
-    verdict: {
-      runId: params.runId,
-      ticketId: "T-1",
-      round: 1,
-      headSha: params.headSha,
-      seatId: "reviewer-1",
-      role: "Reviewer",
-      verdict: "PASS",
-      summary: "Diff looks clean.",
-      defects: [],
-    },
-  });
+  assert.equal(opened.ok, true);
   const evidenceFile = join(paths.evidenceDir, "t1-verify.log");
   writeFileSync(evidenceFile, "all green\n", "utf8");
-  recordSeatVerdict({
+  const recorded = recordRoundVerdictsAndFinalize({
     controlPlane,
     expectedEpoch: 1,
-    verdict: {
-      runId: params.runId,
-      ticketId: "T-1",
-      round: 1,
-      headSha: params.headSha,
-      seatId: "verifier-1",
-      role: "Verifier",
-      verdict: "PASS",
-      summary: "Verified clean checkout.",
-      defects: [],
-      evidence: {
-        checkoutSha: params.headSha,
-        cleanCheckout: true,
-        commands: [
-          {
-            command: "npm test",
-            exitCode: 0,
-            artifactRefs: [evidenceFile],
-          },
-        ],
+    ticketId: "T-1",
+    round: 1,
+    verdicts: [
+      {
+        runId: params.runId,
+        ticketId: "T-1",
+        round: 1,
+        headSha: params.headSha,
+        seatId: "reviewer-1",
+        role: "Reviewer",
+        verdict: "PASS",
+        summary: "Diff looks clean.",
+        defects: [],
       },
-    },
+      {
+        runId: params.runId,
+        ticketId: "T-1",
+        round: 1,
+        headSha: params.headSha,
+        seatId: "verifier-1",
+        role: "Verifier",
+        verdict: "PASS",
+        summary: "Verified clean checkout.",
+        defects: [],
+        evidence: {
+          checkoutSha: params.headSha,
+          cleanCheckout: true,
+          commands: [
+            {
+              command: "npm test",
+              exitCode: 0,
+              artifactRefs: [evidenceFile],
+            },
+          ],
+        },
+      },
+    ],
   });
+  assert.equal(recorded.ok, true);
+  if (recorded.ok) {
+    assert.equal(recorded.roundStatus, "passed");
+  }
   return { paths, controlPlane };
 }
 

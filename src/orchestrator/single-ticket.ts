@@ -1,4 +1,3 @@
-import { isAbsolute, join } from "node:path";
 import type {
   MergeGateRemotePort,
   PullRequestLifecyclePort,
@@ -58,14 +57,19 @@ import {
   type SpecRedLineAuthorization,
 } from "../gate/redline.ts";
 import {
-  evaluateRoundLedger,
-  finalizeReviewRound,
-  formatRedactedPrComment,
-  loadRunLedger,
-  openReviewRound,
+  type AnonymizedRegressionItem,
+  type PremiseAttackInput,
+  queryApprovedRoundEvidencePaths,
+  recordRoundVerdictsAndFinalize,
   type RequiredSeatSpec,
-  recordSeatVerdict,
-  type ReviewRoundContract,
+  type ReviewerDispatchSpec,
+  type RoundDispatchPlan,
+  startOrResumeReviewRound,
+  submitPremiseReflections,
+  type TriggeredPremiseFailure,
+  validateVerifierCheckout,
+  type VerifierCheckoutState,
+  type VerifierDispatchSpec,
 } from "../ledger/ledger.ts";
 import {
   type InvestigationArtifactEvidence,
@@ -86,21 +90,6 @@ import {
   classifyAgentHealth,
 } from "../resilience/health.ts";
 import type { SerializedVerificationLock } from "./parallel.ts";
-import {
-  type ConvergenceAwaitingRoundState,
-  type ConvergenceNeedsFixState,
-  type ConvergenceNeedsPremiseAttackState,
-  createConvergenceState,
-  planRoundDispatches,
-  type PremiseAttackInput,
-  type ReviewerDispatchSpec,
-  recordPremiseAttack,
-  recordRoundEvaluation,
-  startFixAttempt,
-  type VerifierCheckoutState,
-  type VerifierDispatchSpec,
-  validateVerifierCheckout,
-} from "../review/convergence.ts";
 import type {
   InactiveRunResult,
   InactiveRunStatus,
@@ -1827,6 +1816,12 @@ function recordImplementerActionEntries(
   }
 }
 
+interface FixPromptContext {
+  readonly nextFixRound: number;
+  readonly regressionChecklist: readonly AnonymizedRegressionItem[];
+  readonly triggeredPremises?: readonly TriggeredPremiseFailure[];
+}
+
 interface ImplementerAttemptParams {
   readonly attempt: number;
   readonly cwd: string;
@@ -1835,16 +1830,16 @@ interface ImplementerAttemptParams {
   readonly discipline: UbModeDisciplineContext;
   readonly report: ResearcherReport;
   readonly previousChangeset: RedLineChangeset;
-  readonly convergence?:
-    | ConvergenceNeedsFixState
-    | ConvergenceNeedsPremiseAttackState;
+  readonly convergence?: FixPromptContext;
 }
 
 function buildImplementerPromptPayload(
   ctx: LoopContext,
   params: ImplementerAttemptParams,
 ) {
-  const needsAttack = params.convergence?.status === "needs_premise_attack";
+  const triggeredPremises = params.convergence?.triggeredPremises;
+  const needsAttack =
+    triggeredPremises !== undefined && triggeredPremises.length > 0;
   return {
     ticketId: ctx.options.ticket.ticketId,
     title: ctx.options.ticket.title,
@@ -1866,7 +1861,7 @@ function buildImplementerPromptPayload(
     ...(needsAttack
       ? {
           gateDirective: "ATTACK_THE_PREMISE_REQUIRED",
-          triggeredPremises: params.convergence.triggeredPremises,
+          triggeredPremises,
         }
       : {}),
   };
@@ -2096,7 +2091,6 @@ type SeatExecutionOutcome =
 async function executeReviewerSeat(
   ctx: LoopContext,
   spec: ReviewerDispatchSpec,
-  contract: ReviewRoundContract,
 ): Promise<SeatExecutionOutcome> {
   const pair = findPanelPair(ctx.options.config, "Reviewer", spec.seatId);
   if (pair === undefined) {
@@ -2106,9 +2100,9 @@ async function executeReviewerSeat(
     role: "Reviewer",
     pair,
     seat: spec.seatId,
-    attempt: contract.round,
+    attempt: spec.round,
     cwd: ctx.options.workspace.repoDir,
-    subject: `Review ${contract.ticketId} round ${contract.round}`,
+    subject: `Review ${spec.ticketId} round ${spec.round}`,
     prompt: JSON.stringify(spec),
   });
   if (!dispatched.ok) {
@@ -2123,17 +2117,16 @@ async function executeReviewerSeat(
 async function executeVerifierSeat(
   ctx: LoopContext,
   spec: VerifierDispatchSpec,
-  contract: ReviewRoundContract,
 ): Promise<SeatExecutionOutcome> {
   return runWithVerificationLock(ctx, async () => {
     const checkout = await ctx.options.workspace.prepareVerifierCheckout({
-      runId: contract.runId,
-      ticketId: contract.ticketId,
-      round: contract.round,
+      runId: spec.runId,
+      ticketId: spec.ticketId,
+      round: spec.round,
       seatId: spec.seatId,
-      headSha: contract.headSha,
+      headSha: spec.headSha,
     });
-    const check = validateVerifierCheckout(checkout.checkoutState, contract.headSha);
+    const check = validateVerifierCheckout(checkout.checkoutState, spec.headSha);
     if (!check.valid) {
       ctx.log("verify", spec.seatId, "checkout_rejected", check.reason);
       return { kind: "checkout_rejected" };
@@ -2146,9 +2139,9 @@ async function executeVerifierSeat(
       role: "Verifier",
       pair,
       seat: spec.seatId,
-      attempt: contract.round,
+      attempt: spec.round,
       cwd: checkout.cwd,
-      subject: `Verify ${contract.ticketId} round ${contract.round}`,
+      subject: `Verify ${spec.ticketId} round ${spec.round}`,
       prompt: JSON.stringify(spec),
     });
     if (!dispatched.ok) {
@@ -2180,66 +2173,10 @@ function findSeatDispatchFailure(
   return haltFailure !== undefined ? haltFailure : failures[0];
 }
 
-function recordAndFinalizeRound(
-  ctx: LoopContext,
-  openedRound: Extract<ReturnType<typeof openReviewRound>, { readonly opened: true }>["round"],
-  rawVerdicts: readonly (unknown | undefined)[],
-):
-  | {
-      readonly ok: true;
-      readonly round: Extract<
-        ReturnType<typeof openReviewRound>,
-        { readonly opened: true }
-      >["round"];
-    }
-  | RunHaltFailure {
-  let latestRound = openedRound;
-  for (const verdictPayload of rawVerdicts) {
-    if (verdictPayload === undefined) {
-      continue;
-    }
-    const recorded = recordSeatVerdict({
-      controlPlane: ctx.options.controlPlane,
-      expectedEpoch: ctx.options.expectedEpoch,
-      holderId: "single-ticket-orchestrator",
-      verdict: verdictPayload,
-    });
-    if (recorded.accepted) {
-      latestRound = recorded.round;
-    } else if (recorded.code === "run_not_running") {
-      return buildHaltedFailureFromInactive(
-        recorded.inactiveStatus,
-        recorded.reason,
-      );
-    }
-  }
-  if (latestRound.status !== "open") {
-    return { ok: true, round: latestRound };
-  }
-  const finalized = finalizeReviewRound({
-    controlPlane: ctx.options.controlPlane,
-    expectedEpoch: ctx.options.expectedEpoch,
-    holderId: "single-ticket-orchestrator",
-    ticketId: openedRound.contract.ticketId,
-    round: openedRound.contract.round,
-    reason: "incomplete_seat_verdicts",
-  });
-  if (!finalized.finalized) {
-    if (finalized.code === "run_not_running") {
-      return buildHaltedFailureFromInactive(
-        finalized.inactiveStatus,
-        finalized.reason,
-      );
-    }
-    assertInvariant(finalized.finalized, "Opened round must exist in Run Ledger");
-  }
-  return { ok: true, round: finalized.round };
-}
-
 async function postPrRoundCommentIfAuthorized(
   ctx: LoopContext,
   prNumber: number,
-  latestRound: Extract<ReturnType<typeof openReviewRound>, { readonly opened: true }>["round"],
+  redactedComment: string,
 ): Promise<{ readonly ok: true } | RunHaltFailure> {
   if (!ctx.options.snapshot.authorizedWrites.includes("comment_pr")) {
     return { ok: true };
@@ -2248,131 +2185,81 @@ async function postPrRoundCommentIfAuthorized(
   if (!commentFence.ok) {
     return commentFence;
   }
-  await ctx.options.remote.commentPullRequest(
-    prNumber,
-    formatRedactedPrComment(latestRound),
-  );
+  await ctx.options.remote.commentPullRequest(prNumber, redactedComment);
   return { ok: true };
 }
 
+type RecordedRoundResult = Extract<
+  ReturnType<typeof recordRoundVerdictsAndFinalize>,
+  { readonly ok: true }
+>;
+
 async function executeReviewAndVerificationRound(
   ctx: LoopContext,
-  state: ConvergenceAwaitingRoundState,
+  dispatchPlan: RoundDispatchPlan,
   prNumber: number,
-): Promise<
-  | { readonly ok: true; readonly evaluation: ReturnType<typeof evaluateRoundLedger> }
-  | StepFailure
-> {
-  const roundFence = checkActiveRunFence(ctx, "open review round");
-  if (!roundFence.ok) {
-    return roundFence;
-  }
-  const opened = openReviewRound({
-    controlPlane: ctx.options.controlPlane,
-    expectedEpoch: ctx.options.expectedEpoch,
-    holderId: "single-ticket-orchestrator",
-    runId: ctx.runId,
-    ticketId: state.ticketId,
-    round: state.currentRound,
-    headSha: state.currentHeadSha,
-    requiredSeats: buildRequiredSeats(ctx),
-    policyVersion: ctx.policyVersion,
-  });
-  if (!opened.opened) {
-    if (opened.code === "run_not_running") {
-      return buildHaltedFailureFromInactive(
-        opened.inactiveStatus,
-        opened.reason,
-      );
-    }
-    return { ok: false, code: opened.code, reason: opened.reason };
-  }
-
-  const plan = planRoundDispatches({
-    contract: opened.round.contract,
-    priorBlockingDefects: state.regressionChecklist,
-  });
-
+): Promise<{ readonly ok: true; readonly recorded: RecordedRoundResult } | StepFailure> {
   const seatOutcomes = await Promise.all([
-    ...plan.reviewers.map((revSpec) =>
-      executeReviewerSeat(ctx, revSpec, opened.round.contract),
+    ...dispatchPlan.reviewers.map((revSpec) =>
+      executeReviewerSeat(ctx, revSpec),
     ),
-    ...plan.verifiers.map((verSpec) =>
-      executeVerifierSeat(ctx, verSpec, opened.round.contract),
+    ...dispatchPlan.verifiers.map((verSpec) =>
+      executeVerifierSeat(ctx, verSpec),
     ),
   ]);
 
   const dispatchFailure = findSeatDispatchFailure(seatOutcomes);
+  const verdicts = seatOutcomes
+    .filter(
+      (
+        outcome,
+      ): outcome is Extract<SeatExecutionOutcome, { readonly kind: "verdict" }> =>
+        outcome.kind === "verdict" && outcome.payload !== undefined,
+    )
+    .map((outcome) => outcome.payload);
+
+  const recorded = recordRoundVerdictsAndFinalize({
+    controlPlane: ctx.options.controlPlane,
+    expectedEpoch: ctx.options.expectedEpoch,
+    holderId: "single-ticket-orchestrator",
+    ticketId: dispatchPlan.ticketId,
+    round: dispatchPlan.round,
+    verdicts,
+    ...(dispatchFailure !== undefined
+      ? { failedDispatchReason: dispatchFailure.code }
+      : {}),
+    maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
+  });
+
   if (dispatchFailure !== undefined) {
-    finalizeReviewRound({
-      controlPlane: ctx.options.controlPlane,
-      expectedEpoch: ctx.options.expectedEpoch,
-      holderId: "single-ticket-orchestrator",
-      ticketId: opened.round.contract.ticketId,
-      round: opened.round.contract.round,
-      reason: dispatchFailure.code,
-    });
     return dispatchFailure;
   }
-
-  const rawVerdicts = seatOutcomes.map((outcome) =>
-    outcome.kind === "verdict" ? outcome.payload : undefined,
-  );
-  const roundResult = recordAndFinalizeRound(ctx, opened.round, rawVerdicts);
-  if (!roundResult.ok) {
-    return roundResult;
+  if (!recorded.ok) {
+    if (recorded.code === "run_not_running") {
+      return buildHaltedFailureFromInactive(
+        recorded.inactiveStatus,
+        recorded.reason,
+      );
+    }
+    return { ok: false, code: recorded.code, reason: recorded.reason };
   }
-  const latestRound = roundResult.round;
 
-  const commentRes = await postPrRoundCommentIfAuthorized(ctx, prNumber, latestRound);
+  const commentRes = await postPrRoundCommentIfAuthorized(
+    ctx,
+    prNumber,
+    recorded.redactedPrComment,
+  );
   if (!commentRes.ok) {
     return commentRes;
   }
 
-  const evaluation = evaluateRoundLedger(
-    loadRunLedger(ctx.options.controlPlane),
-    {
-      runId: ctx.runId,
-      ticketId: state.ticketId,
-      round: state.currentRound,
-      headSha: state.currentHeadSha,
-    },
-  );
   ctx.log(
     "review_verify",
     "Coordinator",
-    `round_${state.currentRound}_${evaluation.verdict.toLowerCase()}`,
-    evaluation.reason,
+    `round_${dispatchPlan.round}_${recorded.evaluation.verdict.toLowerCase()}`,
+    recorded.evaluation.reason,
   );
-  return { ok: true, evaluation };
-}
-
-function applyPremiseAttacks(
-  state: ConvergenceNeedsFixState | ConvergenceNeedsPremiseAttackState,
-  attacks: readonly PremiseAttackInput[],
-):
-  | { readonly ok: true; readonly state: ConvergenceNeedsFixState }
-  | { readonly ok: false; readonly code: string; readonly reason: string } {
-  if (state.status === "needs_fix") {
-    return { ok: true, state };
-  }
-  let current: ConvergenceNeedsFixState | ConvergenceNeedsPremiseAttackState = state;
-  for (const attack of attacks) {
-    const attacked = recordPremiseAttack(current, attack);
-    if (!attacked.ok) {
-      return { ok: false, code: attacked.code, reason: attacked.reason };
-    }
-    current = attacked.state;
-  }
-  if (current.status !== "needs_fix") {
-    return {
-      ok: false,
-      code: "premise_attack_required",
-      reason:
-        "Implementer failed to submit written premise statement and removal for triggered Attack the Premise gate",
-    };
-  }
-  return { ok: true, state: current };
+  return { ok: true, recorded };
 }
 
 interface ConvergenceLoopParams {
@@ -2386,51 +2273,84 @@ interface ConvergenceLoopParams {
   readonly prNumber: number;
 }
 
+interface PendingFixStep {
+  readonly lastFailedRound: number;
+  readonly nextFixRound: number;
+  readonly fixRoundsUsed: number;
+  readonly roundsExecuted: number;
+  readonly regressionChecklist: readonly AnonymizedRegressionItem[];
+  readonly triggeredPremises?: readonly TriggeredPremiseFailure[];
+}
+
+function mapLedgerErrorToPostPrBreaker(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  err: {
+    readonly code: string;
+    readonly reason: string;
+    readonly inactiveStatus?: InactiveRunStatus;
+  },
+  counts: { readonly roundsExecuted: number; readonly fixRoundsUsed: number },
+): SingleTicketLoopResult {
+  if (err.code === "run_not_running") {
+    return buildPostPrFailure(
+      ctx,
+      params,
+      buildHaltedFailureFromInactive(err.inactiveStatus, err.reason),
+      counts,
+    );
+  }
+  return buildPostPrBreaker(ctx, params, err.code, err.reason, counts);
+}
+
 async function executeFixRoundStep(
   ctx: LoopContext,
   params: ConvergenceLoopParams,
-  convergence: ConvergenceNeedsFixState | ConvergenceNeedsPremiseAttackState,
+  pendingFix: PendingFixStep,
   previousChangeset: RedLineChangeset,
 ): Promise<
   | {
       readonly ok: true;
-      readonly nextState: ConvergenceAwaitingRoundState;
+      readonly nextDispatchPlan: RoundDispatchPlan;
+      readonly counts: { readonly roundsExecuted: number; readonly fixRoundsUsed: number };
       readonly changeset: RedLineChangeset;
     }
   | { readonly ok: false; readonly breaker: SingleTicketLoopResult }
 > {
+  const counts = {
+    roundsExecuted: pendingFix.roundsExecuted,
+    fixRoundsUsed: pendingFix.fixRoundsUsed,
+  };
   recordBudgetCounterIfEnabled(ctx, "codeFixRounds");
   const fixResult = await runImplementerAttempt(ctx, {
-    attempt: convergence.nextFixRound + 1,
+    attempt: pendingFix.nextFixRound + 1,
     cwd: params.worktreePath,
     branchName: params.branchName,
     decision: params.decision,
     discipline: params.discipline,
     report: params.report,
     previousChangeset,
-    convergence,
+    convergence: pendingFix,
   });
   if (!fixResult.ok) {
     return {
       ok: false,
-      breaker: buildPostPrFailure(ctx, params, fixResult, {
-        roundsExecuted: convergence.rounds.length,
-        fixRoundsUsed: convergence.fixRoundsUsed,
-      }),
+      breaker: buildPostPrFailure(ctx, params, fixResult, counts),
     };
   }
 
-  const attacked = applyPremiseAttacks(
-    convergence,
-    fixResult.submission.premiseAttacks,
-  );
-  if (!attacked.ok) {
+  const reflected = submitPremiseReflections({
+    controlPlane: ctx.options.controlPlane,
+    expectedEpoch: ctx.options.expectedEpoch,
+    holderId: "single-ticket-orchestrator",
+    ticketId: ctx.options.ticket.ticketId,
+    attacks: fixResult.submission.premiseAttacks,
+    maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
+  });
+  if (!reflected.ok) {
     return {
       ok: false,
-      breaker: buildPostPrBreaker(ctx, params, attacked.code, attacked.reason, {
-        roundsExecuted: convergence.rounds.length,
-        fixRoundsUsed: convergence.fixRoundsUsed,
-      }),
+      breaker: mapLedgerErrorToPostPrBreaker(ctx, params, reflected, counts),
     };
   }
 
@@ -2438,10 +2358,7 @@ async function executeFixRoundStep(
   if (!updateFence.ok) {
     return {
       ok: false,
-      breaker: buildPostPrFailure(ctx, params, updateFence, {
-        roundsExecuted: convergence.rounds.length,
-        fixRoundsUsed: convergence.fixRoundsUsed,
-      }),
+      breaker: buildPostPrFailure(ctx, params, updateFence, counts),
     };
   }
 
@@ -2451,24 +2368,40 @@ async function executeFixRoundStep(
     headSha: fixResult.submission.headSha,
   });
 
-  const started = startFixAttempt(attacked.state, {
-    nextHeadSha: fixResult.submission.headSha,
+  const openedNext = startOrResumeReviewRound({
+    controlPlane: ctx.options.controlPlane,
+    expectedEpoch: ctx.options.expectedEpoch,
+    holderId: "single-ticket-orchestrator",
+    runId: ctx.runId,
+    ticketId: ctx.options.ticket.ticketId,
+    headSha: fixResult.submission.headSha,
+    requiredSeats: buildRequiredSeats(ctx),
+    policyVersion: ctx.policyVersion,
+    maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
+    mode: "open_fix_round",
   });
+  if (!openedNext.ok) {
+    return {
+      ok: false,
+      breaker: mapLedgerErrorToPostPrBreaker(ctx, params, openedNext, counts),
+    };
+  }
   assertInvariant(
-    started.ok,
-    "Fix attempt transition must succeed on valid candidate SHA",
+    openedNext.action === "dispatch_round",
+    "open_fix_round must return dispatch_round on success",
   );
   return {
     ok: true,
-    nextState: started.state,
+    nextDispatchPlan: openedNext.dispatchPlan,
+    counts: {
+      roundsExecuted: openedNext.roundsExecuted,
+      fixRoundsUsed: openedNext.fixRoundsUsed,
+    },
     changeset: fixResult.changeset,
   };
 }
 
-async function runConvergenceLoop(
-  ctx: LoopContext,
-  params: ConvergenceLoopParams,
-): Promise<
+type ConvergenceLoopOutcome =
   | {
       readonly converged: true;
       readonly approvedRound: number;
@@ -2477,119 +2410,208 @@ async function runConvergenceLoop(
       readonly roundsExecuted: number;
       readonly latestChangeset: RedLineChangeset;
     }
-  | { readonly converged: false; readonly breaker: SingleTicketLoopResult }
-> {
-  let awaiting: ConvergenceAwaitingRoundState = createConvergenceState({
+  | { readonly converged: false; readonly breaker: SingleTicketLoopResult };
+
+function buildCircuitBreakerConvergence(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  info: {
+    readonly breakerReason: string;
+    readonly maxFixRounds: number;
+    readonly roundsExecuted: number;
+    readonly fixRoundsUsed: number;
+  },
+): ConvergenceLoopOutcome {
+  return {
+    converged: false,
+    breaker: buildPostPrBreaker(
+      ctx,
+      params,
+      info.breakerReason,
+      `Exceeded max code-fix rounds (${info.maxFixRounds}) with remaining blocking defects`,
+      {
+        roundsExecuted: info.roundsExecuted,
+        fixRoundsUsed: info.fixRoundsUsed,
+      },
+    ),
+  };
+}
+
+interface ConvergenceLoopCursor {
+  readonly pendingDispatch: RoundDispatchPlan | undefined;
+  readonly pendingCounts: {
+    readonly roundsExecuted: number;
+    readonly fixRoundsUsed: number;
+  };
+  readonly pendingFix: PendingFixStep | undefined;
+}
+
+function initializeConvergenceLoop(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  latestChangeset: RedLineChangeset,
+):
+  | { readonly kind: "done"; readonly outcome: ConvergenceLoopOutcome }
+  | { readonly kind: "active"; readonly cursor: ConvergenceLoopCursor } {
+  const started = startOrResumeReviewRound({
+    controlPlane: ctx.options.controlPlane,
+    expectedEpoch: ctx.options.expectedEpoch,
+    holderId: "single-ticket-orchestrator",
     runId: ctx.runId,
     ticketId: ctx.options.ticket.ticketId,
-    initialHeadSha: params.initialSubmission.headSha,
+    headSha: params.initialSubmission.headSha,
+    requiredSeats: buildRequiredSeats(ctx),
+    policyVersion: ctx.policyVersion,
     maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
+    mode: "start_or_resume",
   });
+  if (!started.ok) {
+    return {
+      kind: "done",
+      outcome: {
+        converged: false,
+        breaker: mapLedgerErrorToPostPrBreaker(ctx, params, started, {
+          roundsExecuted: 0,
+          fixRoundsUsed: 0,
+        }),
+      },
+    };
+  }
+  if (started.action === "approved") {
+    return {
+      kind: "done",
+      outcome: {
+        converged: true,
+        approvedRound: started.approvedRound,
+        approvedHeadSha: started.approvedHeadSha,
+        fixRoundsUsed: started.fixRoundsUsed,
+        roundsExecuted: started.roundsExecuted,
+        latestChangeset,
+      },
+    };
+  }
+  if (started.action === "circuit_breaker") {
+    return {
+      kind: "done",
+      outcome: buildCircuitBreakerConvergence(ctx, params, started),
+    };
+  }
+  if (started.action === "dispatch_round") {
+    return {
+      kind: "active",
+      cursor: {
+        pendingDispatch: started.dispatchPlan,
+        pendingCounts: {
+          roundsExecuted: started.roundsExecuted,
+          fixRoundsUsed: started.fixRoundsUsed,
+        },
+        pendingFix: undefined,
+      },
+    };
+  }
+  return {
+    kind: "active",
+    cursor: {
+      pendingDispatch: undefined,
+      pendingCounts: {
+        roundsExecuted: started.roundsExecuted,
+        fixRoundsUsed: started.fixRoundsUsed,
+      },
+      pendingFix: started,
+    },
+  };
+}
+
+function advanceRoundOutcome(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  outcome: RecordedRoundResult["outcome"],
+  latestChangeset: RedLineChangeset,
+):
+  | { readonly kind: "done"; readonly result: ConvergenceLoopOutcome }
+  | { readonly kind: "needs_fix"; readonly pendingFix: PendingFixStep } {
+  if (outcome.status === "approved") {
+    return {
+      kind: "done",
+      result: {
+        converged: true,
+        approvedRound: outcome.approvedRound,
+        approvedHeadSha: outcome.approvedHeadSha,
+        fixRoundsUsed: outcome.fixRoundsUsed,
+        roundsExecuted: outcome.roundsExecuted,
+        latestChangeset,
+      },
+    };
+  }
+  if (outcome.status === "circuit_breaker") {
+    return {
+      kind: "done",
+      result: buildCircuitBreakerConvergence(ctx, params, outcome),
+    };
+  }
+  assertInvariant(
+    outcome.status === "needs_fix" || outcome.status === "needs_premise_attack",
+    `Expected fixable failure outcome after finalized round, received "${outcome.status}"`,
+  );
+  return { kind: "needs_fix", pendingFix: outcome };
+}
+
+async function runConvergenceLoop(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+): Promise<ConvergenceLoopOutcome> {
   let latestChangeset: RedLineChangeset = params.initialChangeset;
+  const init = initializeConvergenceLoop(ctx, params, latestChangeset);
+  if (init.kind === "done") {
+    return init.outcome;
+  }
+
+  let { pendingDispatch, pendingCounts, pendingFix } = init.cursor;
 
   while (true) {
-    const roundRes = await executeReviewAndVerificationRound(
-      ctx,
-      awaiting,
-      params.prNumber,
-    );
-    if (!roundRes.ok) {
-      return {
-        converged: false,
-        breaker: buildPostPrFailure(ctx, params, roundRes, {
-          roundsExecuted: awaiting.rounds.length,
-          fixRoundsUsed: awaiting.fixRoundsUsed,
-        }),
-      };
-    }
-
-    const transitioned = recordRoundEvaluation(awaiting, roundRes.evaluation);
-    assertInvariant(
-      transitioned.ok,
-      "Round evaluation transition must match awaiting round",
-    );
-    const nextState = transitioned.state;
-
-    if (nextState.status === "approved") {
-      return {
-        converged: true,
-        approvedRound: nextState.approvedRound,
-        approvedHeadSha: nextState.approvedHeadSha,
-        fixRoundsUsed: nextState.fixRoundsUsed,
-        roundsExecuted: nextState.rounds.length,
+    if (pendingDispatch !== undefined) {
+      const roundRes = await executeReviewAndVerificationRound(
+        ctx,
+        pendingDispatch,
+        params.prNumber,
+      );
+      if (!roundRes.ok) {
+        return {
+          converged: false,
+          breaker: buildPostPrFailure(ctx, params, roundRes, pendingCounts),
+        };
+      }
+      const next = advanceRoundOutcome(
+        ctx,
+        params,
+        roundRes.recorded.outcome,
         latestChangeset,
-      };
-    }
-
-    if (nextState.status === "circuit_breaker") {
-      return {
-        converged: false,
-        breaker: buildPostPrBreaker(
-          ctx,
-          params,
-          nextState.breakerReason,
-          `Exceeded max code-fix rounds (${nextState.maxFixRounds}) with remaining blocking defects`,
-          {
-            roundsExecuted: nextState.rounds.length,
-            fixRoundsUsed: nextState.fixRoundsUsed,
-          },
-        ),
-      };
+      );
+      if (next.kind === "done") {
+        return next.result;
+      }
+      pendingFix = next.pendingFix;
+      pendingDispatch = undefined;
     }
 
     assertInvariant(
-      nextState.status !== "awaiting_round",
-      "Failed evaluation must transition to fix or premise-attack state",
+      pendingFix !== undefined,
+      "Convergence loop requires either a dispatch plan or a pending fix step",
     );
     const fixed = await executeFixRoundStep(
       ctx,
       params,
-      nextState,
+      pendingFix,
       latestChangeset,
     );
     if (!fixed.ok) {
       return { converged: false, breaker: fixed.breaker };
     }
     latestChangeset = fixed.changeset;
-    awaiting = fixed.nextState;
+    pendingDispatch = fixed.nextDispatchPlan;
+    pendingCounts = fixed.counts;
+    pendingFix = undefined;
   }
-}
-
-function collectVerifierPathsFromRound(
-  controlPlane: RunControlPlane,
-  round: ReturnType<typeof loadRunLedger>["rounds"][number],
-): readonly string[] {
-  const paths: string[] = [];
-  for (const verdict of Object.values(round.verdicts)) {
-    if (verdict.role !== "Verifier") {
-      continue;
-    }
-    for (const cmd of verdict.evidence.commands) {
-      for (const ref of cmd.artifactRefs) {
-        paths.push(
-          isAbsolute(ref) ? ref : join(controlPlane.inspect.paths.runDir, ref),
-        );
-      }
-    }
-  }
-  return paths;
-}
-
-function collectApprovedEvidencePaths(
-  controlPlane: RunControlPlane,
-  ticketId: string,
-  approvedRound: number,
-): readonly string[] {
-  const ledger = loadRunLedger(controlPlane);
-  const round = ledger.rounds.find(
-    (entry) =>
-      entry.contract.ticketId === ticketId &&
-      entry.contract.round === approvedRound,
-  );
-  if (round === undefined) {
-    return [];
-  }
-  return collectVerifierPathsFromRound(controlPlane, round);
 }
 
 interface MergePhaseParams {
@@ -2773,10 +2795,12 @@ async function runMergeReconcileCleanupPhase(
     );
   }
 
-  const evidenceArtifactPaths = collectApprovedEvidencePaths(
+  const evidenceArtifactPaths = queryApprovedRoundEvidencePaths(
     ctx.options.controlPlane,
-    ctx.options.ticket.ticketId,
-    params.approvedRound,
+    {
+      ticketId: ctx.options.ticket.ticketId,
+      round: params.approvedRound,
+    },
   );
   const cleanup = await runSafePostMergeCleanup({
     runId: ctx.runId,
