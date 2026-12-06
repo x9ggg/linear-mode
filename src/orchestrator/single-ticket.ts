@@ -19,6 +19,11 @@ import {
   type TransportCapabilityContext,
 } from "../dispatch/native-fallback.ts";
 import {
+  listRolePairs,
+  resolveModelTier,
+  type RolePairDescriptor,
+} from "../config/config.ts";
+import {
   isNonEmptyString,
   isPlainRecord,
   isValidGitSha,
@@ -28,7 +33,6 @@ import type {
   ModelTierConfig,
   ParentSessionContext,
   PlaybookKind,
-  ReasoningBudget,
   RedLineCategory,
   RoleName,
   RoleTierPair,
@@ -1151,38 +1155,6 @@ function recordBudgetCounterIfEnabled(
     });
 }
 
-function resolveInheritedField(value: string, parentValue: string): string {
-  return value === "inherit-parent" ? parentValue : value;
-}
-
-function resolveTierWithParent(
-  tier: ModelTierConfig,
-  parentSession: ParentSessionContext | undefined,
-): ModelTierConfig {
-  if (parentSession === undefined) {
-    return tier;
-  }
-  return {
-    ...tier,
-    cli: resolveInheritedField(tier.cli, parentSession.cli),
-    model: resolveInheritedField(tier.model, parentSession.model),
-  };
-}
-
-function buildParentCliArgOverrides(
-  parent: ParentSessionContext | undefined,
-): {
-  readonly parentAfkArgs?: readonly string[];
-  readonly parentReasoningBudget?: ReasoningBudget;
-} {
-  return {
-    ...(parent?.afkArgs !== undefined ? { parentAfkArgs: parent.afkArgs } : {}),
-    ...(parent?.reasoningBudget !== undefined
-      ? { parentReasoningBudget: parent.reasoningBudget }
-      : {}),
-  };
-}
-
 function buildTierKey(role: RoleName, seatId: string): string {
   return `${role}:${seatId}`;
 }
@@ -1306,18 +1278,21 @@ async function attemptSubagentTierFallback(
   if (handler === undefined) {
     return { attempted: false };
   }
-  const resolvedSecondary = resolveTierWithParent(
+  const tierOptions = { parentSession: ctx.options.parentSession };
+  const resolvedSecondary = resolveModelTier(
     params.pair.secondary,
-    ctx.options.parentSession,
+    ctx.options.config,
+    tierOptions,
   );
   const trigger: SubagentTierFallbackTrigger = {
     role: params.role,
     seat: params.seat,
     attempt: params.attempt,
     cwd: params.cwd,
-    primaryTier: resolveTierWithParent(
+    primaryTier: resolveModelTier(
       params.pair.primary,
-      ctx.options.parentSession,
+      ctx.options.config,
+      tierOptions,
     ),
     secondaryTier: resolvedSecondary,
     failure: primaryFailure,
@@ -1336,7 +1311,6 @@ async function attemptSubagentTierFallback(
     seat: params.seat,
     attempt: params.attempt,
     secondaryTier: resolvedSecondary,
-    ...buildParentCliArgOverrides(ctx.options.parentSession),
     workspaceDir: params.cwd,
     baseRef: ctx.targetBaseBranch,
     creatorPaneId: ctx.options.creatorPaneId,
@@ -1472,10 +1446,9 @@ async function dispatchManagedRole(
     return fenceCheck;
   }
   const tierLevel = resolveRoleTierLevel(ctx, params.role, params.seat);
-  const tier = resolveTierWithParent(
-    params.pair[tierLevel],
-    ctx.options.parentSession,
-  );
+  const tier = resolveModelTier(params.pair[tierLevel], ctx.options.config, {
+    parentSession: ctx.options.parentSession,
+  });
   if (
     shouldDispatchViaNative(ctx) &&
     ctx.options.nativeFallback !== undefined &&
@@ -1500,7 +1473,6 @@ async function dispatchManagedRole(
     model: tier.model,
     afkArgs: tier.afkArgs,
     reasoningBudget: tier.reasoningBudget,
-    ...buildParentCliArgOverrides(ctx.options.parentSession),
     cwd: params.cwd,
     creatorPaneId: ctx.options.creatorPaneId,
     taskTag: {
@@ -2064,32 +2036,33 @@ async function createPrIdempotent(
 
 function buildRequiredSeats(ctx: LoopContext): readonly RequiredSeatSpec[] {
   const { config, parentSession } = ctx.options;
-  return [
-    ...config.roles.Reviewer.map((seat) => {
-      const active = resolveTierWithParent(
-        seat[resolveRoleTierLevel(ctx, "Reviewer", seat.seatId)],
-        parentSession,
-      );
-      return {
-        seatId: seat.seatId,
-        role: "Reviewer" as const,
-        model: active.model,
-        cli: active.cli,
-      };
-    }),
-    ...config.roles.Verifier.map((seat) => {
-      const active = resolveTierWithParent(
-        seat[resolveRoleTierLevel(ctx, "Verifier", seat.seatId)],
-        parentSession,
-      );
-      return {
-        seatId: seat.seatId,
-        role: "Verifier" as const,
-        model: active.model,
-        cli: active.cli,
-      };
-    }),
-  ];
+  const descriptors: readonly RolePairDescriptor[] = listRolePairs(
+    config.roles,
+  );
+  const seats: RequiredSeatSpec[] = [];
+  for (const descriptor of descriptors) {
+    if (
+      (descriptor.role !== "Reviewer" && descriptor.role !== "Verifier") ||
+      descriptor.seatId === undefined
+    ) {
+      continue;
+    }
+    const tierLevel = resolveRoleTierLevel(
+      ctx,
+      descriptor.role,
+      descriptor.seatId,
+    );
+    const active = resolveModelTier(descriptor.pair[tierLevel], config, {
+      parentSession,
+    });
+    seats.push({
+      seatId: descriptor.seatId,
+      role: descriptor.role,
+      model: active.model,
+      cli: active.cli,
+    });
+  }
+  return seats;
 }
 
 function findPanelPair(

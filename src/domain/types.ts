@@ -173,6 +173,8 @@ export type MergeConfigResult =
       readonly requiresStartupGateConfirmation: true;
       readonly message: string;
       readonly violations: readonly RedLineRelaxationViolation[];
+      readonly config: LinearModeConfig;
+      readonly warnings: readonly SetupWarning[];
     };
 
 export interface IdempotentWriteResult {
@@ -259,3 +261,13 @@ export const REQUESTED_LANDING_MODES = [
   "candidate_pr_only",
 ] as const;
 export type RequestedLandingMode = (typeof REQUESTED_LANDING_MODES)[number];
+
+export interface CliCommandResult {
+  readonly found: boolean;
+  readonly path?: string;
+  readonly version?: string;
+}
+
+export interface CliProbe {
+  probe(cliName: string): Promise<CliCommandResult> | CliCommandResult;
+}

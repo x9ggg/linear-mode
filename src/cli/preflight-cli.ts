@@ -1,28 +1,12 @@
-import { homedir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
 import { createGhRemoteAdapter } from "../adapters/live/gh-remote.ts";
-import type { LiveCommandRunner } from "../adapters/live/runner.ts";
-import { loadConfigFile } from "../config/setup.ts";
-import { isNonEmptyString, isPlainRecord } from "../domain/guards.ts";
+import { loadConfigFile } from "../config/config.ts";
+import { isNonEmptyString } from "../domain/guards.ts";
 import type { LinearModeConfig } from "../domain/types.ts";
-import {
-  createEnvCredentialProbe,
-  createFsSkillProbe,
-  createFsWorktreeParentProbe,
-  createGitPreflightRepoProbe,
-  type PreflightBranchProtectionProbe,
-  type PreflightCredentialProbe,
-  type PreflightRepoProbe,
-  type PreflightSkillProbe,
-  type PreflightWorktreeParentProbe,
-  runPreflight,
-} from "../preflight/probe.ts";
+import { runPreflight } from "../preflight/probe.ts";
 import { createHerdrPatmatTransport } from "../transport/herdr-adapter.ts";
 import { createHerdrTransportWithRunner } from "../transport/internal/herdr-driver.ts";
-import type { HerdrPatmatTransport } from "../transport/types.ts";
 import {
   type CliIo,
-  type CliPreflightDeps,
   type CliResult,
   parseCsvList,
   type ParsedFlags,
@@ -35,35 +19,12 @@ interface PreflightParsedArgs {
   readonly repoId: string;
   readonly config: LinearModeConfig;
   readonly worktreeParentDir: string;
-  readonly worktreeParentProbe: PreflightWorktreeParentProbe;
+  readonly trustedWorktreeParents: readonly string[];
+  readonly extraSkillDirs: readonly string[];
   readonly repoDir: string;
   readonly baseBranch: string;
   readonly ackTimeoutMs: number;
   readonly replyTimeoutMs: number;
-  readonly deps: CliPreflightDeps;
-  readonly transport: HerdrPatmatTransport;
-}
-
-function resolveWorktreeParentProbe(
-  flags: ParsedFlags,
-  deps: CliPreflightDeps,
-):
-  | { readonly ok: true; readonly probe: PreflightWorktreeParentProbe }
-  | { readonly ok: false; readonly error: string } {
-  if (deps.worktreeParentProbe !== undefined) {
-    return { ok: true, probe: deps.worktreeParentProbe };
-  }
-  const trustedRaw = flags.values.get("--trusted-parent");
-  const trustedParents =
-    trustedRaw !== undefined ? parseCsvList(trustedRaw) : [];
-  if (trustedParents.length === 0) {
-    return {
-      ok: false,
-      error:
-        "Missing required flag --trusted-parent <dir> for live CLI probe transport preflight (or inject preflightDeps.worktreeParentProbe)",
-    };
-  }
-  return { ok: true, probe: createFsWorktreeParentProbe(trustedParents) };
 }
 
 function requirePreflightStrings(
@@ -93,16 +54,13 @@ function requirePreflightStrings(
   return { ok: true, repoId, configPath, worktreeParentDir };
 }
 
-function validatePreflightFlags(
-  flags: ParsedFlags,
-  deps: CliPreflightDeps,
-):
+function validatePreflightFlags(flags: ParsedFlags):
   | {
       readonly ok: true;
       readonly repoId: string;
       readonly configPath: string;
       readonly worktreeParentDir: string;
-      readonly worktreeParentProbe: PreflightWorktreeParentProbe;
+      readonly trustedWorktreeParents: readonly string[];
       readonly ackTimeoutMs: number;
       readonly replyTimeoutMs: number;
     }
@@ -111,9 +69,15 @@ function validatePreflightFlags(
   if (!req.ok) {
     return req;
   }
-  const worktreeProbe = resolveWorktreeParentProbe(flags, deps);
-  if (!worktreeProbe.ok) {
-    return worktreeProbe;
+  const trustedWorktreeParents = (
+    flags.multiValues.get("--trusted-parent") ?? []
+  ).flatMap(parseCsvList);
+  if (trustedWorktreeParents.length === 0) {
+    return {
+      ok: false,
+      error:
+        "Missing required flag --trusted-parent <dir> for live CLI probe transport preflight",
+    };
   }
   const timeouts = parseIntegerFlagPair(
     flags,
@@ -128,7 +92,7 @@ function validatePreflightFlags(
     repoId: req.repoId,
     configPath: req.configPath,
     worktreeParentDir: req.worktreeParentDir,
-    worktreeParentProbe: worktreeProbe.probe,
+    trustedWorktreeParents,
     ackTimeoutMs: timeouts.first,
     replyTimeoutMs: timeouts.second,
   };
@@ -140,9 +104,7 @@ function parsePreflightArgs(
 ):
   | { readonly ok: true; readonly args: PreflightParsedArgs }
   | { readonly ok: false; readonly error: string } {
-  const deps: CliPreflightDeps =
-    io.preflightDeps !== undefined ? io.preflightDeps : {};
-  const validated = validatePreflightFlags(flags, deps);
+  const validated = validatePreflightFlags(flags);
   if (!validated.ok) {
     return validated;
   }
@@ -153,159 +115,24 @@ function parsePreflightArgs(
       error: `Invalid config file "${validated.configPath}": ${JSON.stringify(parsedConfig.errors)}`,
     };
   }
-  const env = resolveEnv(io);
-  const transport =
-    deps.transport !== undefined
-      ? deps.transport
-      : io.liveCommandRunner !== undefined
-        ? createHerdrTransportWithRunner(
-            { env, defaultTimeoutMs: validated.ackTimeoutMs },
-            io.liveCommandRunner,
-          )
-        : createHerdrPatmatTransport({
-            env,
-            defaultTimeoutMs: validated.ackTimeoutMs,
-          });
   const repoDirFlag = flags.values.get("--repo-dir");
   const baseBranchFlag = flags.values.get("--base-branch");
+  const extraSkillDirs = (flags.multiValues.get("--skills-dir") ?? []).flatMap(
+    parseCsvList,
+  );
   return {
     ok: true,
     args: {
       repoId: validated.repoId,
       config: parsedConfig.value,
       worktreeParentDir: validated.worktreeParentDir,
-      worktreeParentProbe: validated.worktreeParentProbe,
+      trustedWorktreeParents: validated.trustedWorktreeParents,
+      extraSkillDirs,
       repoDir: repoDirFlag !== undefined ? repoDirFlag : resolveCwd(io),
       baseBranch: baseBranchFlag !== undefined ? baseBranchFlag : "main",
       ackTimeoutMs: validated.ackTimeoutMs,
       replyTimeoutMs: validated.replyTimeoutMs,
-      deps,
-      transport,
     },
-  };
-}
-
-function buildRemoteProbes(
-  repoId: string,
-  repoDir: string,
-  env: Readonly<Record<string, string | undefined>>,
-  deps: CliPreflightDeps,
-  runner: LiveCommandRunner | undefined,
-): {
-  readonly repoProbe: PreflightRepoProbe;
-  readonly branchProtectionProbe: PreflightBranchProtectionProbe;
-} {
-  return {
-    repoProbe:
-      deps.repoProbe !== undefined
-        ? deps.repoProbe
-        : createGitPreflightRepoProbe(repoDir),
-    branchProtectionProbe:
-      deps.branchProtectionProbe !== undefined
-        ? deps.branchProtectionProbe
-        : createGhRemoteAdapter({ repoId, cwd: repoDir, env }, runner),
-  };
-}
-
-function resolveHomeDir(
-  env: Readonly<Record<string, string | undefined>>,
-): string | undefined {
-  if (isNonEmptyString(env.HOME)) {
-    return env.HOME.trim();
-  }
-  if (isNonEmptyString(env.USERPROFILE)) {
-    return env.USERPROFILE.trim();
-  }
-  const fallback = homedir();
-  return isNonEmptyString(fallback) ? fallback : undefined;
-}
-
-function resolvePreflightSkillSearchDirs(
-  flags: ParsedFlags,
-  cwd: string,
-  repoDir: string,
-  env: Readonly<Record<string, string | undefined>>,
-): readonly string[] {
-  const explicitFromFlags = (
-    flags.multiValues.get("--skills-dir") ?? []
-  ).flatMap(parseCsvList);
-  const envSkillsRaw = env.LINEAR_MODE_SKILLS_DIRS;
-  const explicitFromEnv = isNonEmptyString(envSkillsRaw)
-    ? envSkillsRaw.split(delimiter).flatMap(parseCsvList)
-    : [];
-  const home = resolveHomeDir(env);
-  const homeSkillDirs =
-    home !== undefined
-      ? [
-          join(home, ".agents", "skills"),
-          join(home, ".gemini", "config", "skills"),
-          join(home, ".claude", "skills"),
-        ]
-      : [];
-  const candidates = [
-    ...explicitFromFlags.map((dir) => resolve(cwd, dir)),
-    ...explicitFromEnv.map((dir) => resolve(cwd, dir)),
-    resolve(cwd, "skills"),
-    resolve(repoDir, "skills"),
-    ...homeSkillDirs.map((dir) => resolve(dir)),
-  ];
-  return [...new Set(candidates)];
-}
-
-function isReadPermissionError(error: unknown): boolean {
-  return (
-    isPlainRecord(error) &&
-    (error.code === "EACCES" || error.code === "EPERM")
-  );
-}
-
-function createResilientFsSkillProbe(
-  searchDirs: readonly string[],
-): PreflightSkillProbe {
-  const probes = searchDirs.map((dir) => createFsSkillProbe([dir]));
-  return {
-    async check(skillName: string) {
-      for (const probe of probes) {
-        try {
-          const result = await probe.check(skillName);
-          if (result.found) {
-            return result;
-          }
-        } catch (error) {
-          if (!isReadPermissionError(error)) {
-            throw error;
-          }
-        }
-      }
-      return { found: false };
-    },
-  };
-}
-
-function buildLocalProbes(
-  cwd: string,
-  repoDir: string,
-  env: Readonly<Record<string, string | undefined>>,
-  flags: ParsedFlags,
-  deps: CliPreflightDeps,
-  worktreeParentProbe: PreflightWorktreeParentProbe,
-): {
-  readonly credentialProbe: PreflightCredentialProbe;
-  readonly skillProbe: PreflightSkillProbe;
-  readonly worktreeParentProbe: PreflightWorktreeParentProbe;
-} {
-  return {
-    credentialProbe:
-      deps.credentialProbe !== undefined
-        ? deps.credentialProbe
-        : createEnvCredentialProbe(env),
-    skillProbe:
-      deps.skillProbe !== undefined
-        ? deps.skillProbe
-        : createResilientFsSkillProbe(
-            resolvePreflightSkillSearchDirs(flags, cwd, repoDir, env),
-          ),
-    worktreeParentProbe,
   };
 }
 
@@ -320,33 +147,38 @@ export async function handlePreflight(
   }
   const cwd = resolveCwd(io);
   const env = resolveEnv(io);
-  const remoteProbes = buildRemoteProbes(
-    parsed.args.repoId,
-    parsed.args.repoDir,
-    env,
-    parsed.args.deps,
+  const transport =
+    io.liveCommandRunner !== undefined
+      ? createHerdrTransportWithRunner(
+          { env, defaultTimeoutMs: parsed.args.ackTimeoutMs },
+          io.liveCommandRunner,
+        )
+      : createHerdrPatmatTransport({
+          env,
+          defaultTimeoutMs: parsed.args.ackTimeoutMs,
+        });
+  const branchProtectionProbe = createGhRemoteAdapter(
+    { repoId: parsed.args.repoId, cwd: parsed.args.repoDir, env },
     io.liveCommandRunner,
-  );
-  const localProbes = buildLocalProbes(
-    cwd,
-    parsed.args.repoDir,
-    env,
-    flags,
-    parsed.args.deps,
-    parsed.args.worktreeParentProbe,
   );
   const report = await runPreflight({
     repoId: parsed.args.repoId,
+    repoDir: parsed.args.repoDir,
     baseBranch: parsed.args.baseBranch,
     config: parsed.args.config,
     worktreeParentDir: parsed.args.worktreeParentDir,
+    trustedWorktreeParents: parsed.args.trustedWorktreeParents,
+    env,
+    cwd,
+    ...(parsed.args.extraSkillDirs.length > 0
+      ? { extraSkillDirs: parsed.args.extraSkillDirs }
+      : {}),
     timeouts: {
       ackTimeoutMs: parsed.args.ackTimeoutMs,
       replyTimeoutMs: parsed.args.replyTimeoutMs,
     },
-    ...remoteProbes,
-    ...localProbes,
-    transport: parsed.args.transport,
+    branchProtectionProbe,
+    transport,
   });
   const output = flags.booleans.has("--json")
     ? JSON.stringify(report, null, 2)

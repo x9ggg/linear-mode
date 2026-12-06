@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { serializeCanonicalJson } from "../config/schema.ts";
 import {
-  evaluateConfigWarnings,
+  listRolePairs,
   mergeConfigs,
-  mergeExecutionConfig,
   resolveExecutionConfig,
+  resolveModelTier,
+  serializeCanonicalJson,
   type WarningEvaluationContext,
-} from "../config/setup.ts";
+} from "../config/config.ts";
 import {
   type CapabilityMatrixDeclaration,
   getAutoMergeLockoutReason,
@@ -22,21 +22,18 @@ import type {
   ModelTierConfig,
   ParentSessionContext,
   RedLinePolicy,
-  RedLinePolicyOverride,
   RedLineRelaxationViolation,
   RepoConfigOverride,
   RoleName,
   SetupWarning,
 } from "../domain/types.ts";
-import {
-  type CliCapabilityProbeResult,
-  type CliCapabilityProbeStatus,
-  listRolePairs,
-  type PreflightFinding,
-  type PreflightReport,
-  type PreflightStatus,
-  resolveCapabilityFields,
-  type VerifiedSkillSnapshot,
+import type {
+  CliCapabilityProbeResult,
+  CliCapabilityProbeStatus,
+  PreflightFinding,
+  PreflightReport,
+  PreflightStatus,
+  VerifiedSkillSnapshot,
 } from "./probe.ts";
 
 const EXTERNAL_WRITE_OPERATIONS = [
@@ -228,31 +225,6 @@ function buildWarningContext(
   };
 }
 
-function composeRedLineWithRelaxations(
-  baseline: RedLinePolicy,
-  override: RedLinePolicyOverride,
-): RedLinePolicy {
-  const initialPaths =
-    override.absoluteProtectedPaths !== undefined
-      ? override.absoluteProtectedPaths
-      : baseline.absoluteProtectedPaths;
-  const paths = new Set<string>(initialPaths);
-  if (override.additionalProtectedPaths !== undefined) {
-    for (const extra of override.additionalProtectedPaths) {
-      paths.add(extra);
-    }
-  }
-  return {
-    categoryRules: { ...baseline.categoryRules, ...override.categoryRules },
-    absoluteProtectedPaths: [...paths].sort(),
-    customRules: { ...baseline.customRules, ...override.customRules },
-    blockWorkflowChanges:
-      override.blockWorkflowChanges !== undefined
-        ? override.blockWorkflowChanges
-        : baseline.blockWorkflowChanges,
-  };
-}
-
 interface ResolvedConfigForGate {
   readonly proposedConfig: LinearModeConfig;
   readonly relaxations: readonly RedLineRelaxationViolation[];
@@ -262,46 +234,15 @@ interface ResolvedConfigForGate {
 function resolveConfigForGate(
   request: StartupGatePromptRequest,
 ): ResolvedConfigForGate {
-  const warningContext = buildWarningContext(request);
-  const override =
-    request.repoOverride !== undefined ? request.repoOverride : {};
-  const merged = mergeConfigs(request.globalConfig, override, warningContext);
-  if (merged.ok) {
-    return {
-      proposedConfig: merged.config,
-      relaxations: [],
-      warnings: merged.warnings,
-    };
-  }
-  const proposedRedLine =
-    override.redLine !== undefined
-      ? composeRedLineWithRelaxations(
-          request.globalConfig.redLine,
-          override.redLine,
-        )
-      : request.globalConfig.redLine;
-  const execution = mergeExecutionConfig(
-    request.globalConfig.execution,
-    override.execution,
+  const merged = mergeConfigs(
+    request.globalConfig,
+    request.repoOverride ?? {},
+    buildWarningContext(request),
   );
-  const proposedConfig: LinearModeConfig = {
-    schemaVersion: request.globalConfig.schemaVersion,
-    roles: { ...request.globalConfig.roles, ...override.roles },
-    redLine: proposedRedLine,
-    modelAliases: {
-      ...request.globalConfig.modelAliases,
-      ...override.modelAliases,
-    },
-    cliDefaultModels: {
-      ...request.globalConfig.cliDefaultModels,
-      ...override.cliDefaultModels,
-    },
-    ...(execution !== undefined ? { execution } : {}),
-  };
   return {
-    proposedConfig,
-    relaxations: merged.violations,
-    warnings: evaluateConfigWarnings(proposedConfig, warningContext),
+    proposedConfig: merged.config,
+    relaxations: merged.ok ? [] : merged.violations,
+    warnings: merged.warnings,
   };
 }
 
@@ -330,18 +271,23 @@ function findMissingWritesForMode(
 
 function buildTierSnapshot(
   tier: ModelTierConfig,
-  parent: ParentSessionContext | undefined,
+  config: LinearModeConfig,
+  parentSession: ParentSessionContext | undefined,
+  detectedClis: readonly DetectedCli[] | undefined,
   probesByKey: ReadonlyMap<string, CliCapabilityProbeResult>,
   cliVersions: ReadonlyMap<string, string>,
 ): FrozenRoleModelTierSnapshot {
-  const resolved = resolveCapabilityFields(tier, parent);
+  const resolved = resolveModelTier(tier, config, {
+    parentSession,
+    detectedClis,
+  });
   const probe = probesByKey.get(resolved.capabilityKey);
   const cliVersion = cliVersions.get(resolved.cli.toLowerCase());
   return {
     cli: resolved.cli,
     model: resolved.model,
-    reasoningBudget: tier.reasoningBudget,
-    afkArgs: tier.afkArgs,
+    reasoningBudget: resolved.reasoningBudget,
+    afkArgs: resolved.afkArgs,
     ...(cliVersion !== undefined ? { cliVersion } : {}),
     probeStatus: probe !== undefined ? probe.status : "not_probed",
   };
@@ -369,13 +315,17 @@ function buildModelSnapshot(
     ...(descriptor.seatId !== undefined ? { seatId: descriptor.seatId } : {}),
     primary: buildTierSnapshot(
       descriptor.pair.primary,
+      config,
       parent,
+      detectedClis,
       probesByKey,
       cliVersions,
     ),
     secondary: buildTierSnapshot(
       descriptor.pair.secondary,
+      config,
       parent,
+      detectedClis,
       probesByKey,
       cliVersions,
     ),
@@ -547,11 +497,8 @@ function areBudgetsValid(budgets: RunBudgetCaps): boolean {
 }
 
 function isValidExecutionSettings(request: FreezeRunSnapshotRequest): boolean {
-  const merged = mergeExecutionConfig(
-    request.globalConfig.execution,
-    request.repoOverride?.execution,
-  );
-  const resolved = resolveExecutionConfig(merged);
+  const merged = mergeConfigs(request.globalConfig, request.repoOverride ?? {});
+  const resolved = resolveExecutionConfig(merged.config.execution);
   return (
     typeof resolved.maxParallelTickets === "number" &&
     Number.isSafeInteger(resolved.maxParallelTickets) &&

@@ -4,36 +4,39 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  createLocalCliProbe,
-  detectInstalledClis,
-  inferVendorForCliOrModel,
-} from "../src/adapters/cli-probe.ts";
+import { createLocalCliProbe } from "../src/adapters/cli-probe.ts";
 import {
   renderHostAdapterFiles,
   SUPPORTED_HOSTS as HOST_SYNC_SUPPORTED_HOSTS,
+  syncHostAdapters,
 } from "../src/adapters/host-sync.ts";
-import { canonicalizeJsonValue } from "../src/config/schema.ts";
 import {
   buildDefaultConfigFromClis,
   DEFAULT_EXECUTION_CONFIG,
   DEFAULT_RED_LINE_POLICY,
+  detectInstalledClis,
   evaluateConfigWarnings,
+  inferVendorForCliOrModel,
+  listRolePairs,
   loadConfigFile,
   mergeConfigs,
   parseConfig,
   parseRepoOverride,
   resolveExecutionConfig,
-  runSetupLinearMode,
+  resolveModelTier,
   saveConfigIdempotent,
   serializeCanonicalJson,
-} from "../src/config/setup.ts";
+  writeFileIdempotentAtomic,
+} from "../src/config/config.ts";
+import { runSetupLinearMode } from "../src/config/setup.ts";
 import {
   type LinearModeConfig,
   type ModelTierConfig,
@@ -293,9 +296,9 @@ describe("Real CLI probe, setup defaults, host-sync decoupling, and router I/O s
 
   it("enforces full config validation and canonical JSON determinism through host-sync for all supported hosts", () => {
     assert.deepEqual(HOST_SYNC_SUPPORTED_HOSTS, SUPPORTED_HOSTS);
-    assert.deepEqual(
-      canonicalizeJsonValue({ b: 2, a: [{ z: 1, y: undefined, x: 3 }] }),
-      { a: [{ x: 3, z: 1 }], b: 2 },
+    assert.equal(
+      serializeCanonicalJson({ b: 2, a: [{ z: 1, y: undefined, x: 3 }] }),
+      '{\n  "a": [\n    {\n      "x": 3,\n      "z": 1\n    }\n  ],\n  "b": 2\n}\n',
     );
     assert.equal(
       serializeCanonicalJson({ b: 2, a: 1 }),
@@ -825,22 +828,43 @@ describe("Global + per-repo config merge and Red Line guard", () => {
     }
   });
 
-  it("rejects per-repo attempts to relax global Red Line rules and requires explicit Startup Gate confirmation", () => {
+  it("rejects per-repo attempts to relax global Red Line rules while returning candidate config + warnings for Startup Gate confirmation", () => {
     const globalConfig = makeValidConfig();
 
-    const result = mergeConfigs(globalConfig, {
-      redLine: {
-        categoryRules: {
-          auth_permissions_secrets: "allow",
-          production_deploy_pipeline: "require_spec",
+    const result = mergeConfigs(
+      globalConfig,
+      {
+        roles: {
+          Reviewer: [
+            {
+              seatId: "r-dup-1",
+              primary: makeTier("claude", "claude-opus-4-6"),
+              secondary: makeTier("codex", "gpt-5.4"),
+            },
+            {
+              seatId: "r-dup-2",
+              primary: makeTier("cursor", "claude-opus-4-6"),
+              secondary: makeTier("grok", "grok-4"),
+            },
+          ],
         },
-        absoluteProtectedPaths: [".github/workflows/**"], // dropped infra/prod/**
-        customRules: {
-          billing_ledger: "require_spec",
+        redLine: {
+          categoryRules: {
+            auth_permissions_secrets: "allow",
+            production_deploy_pipeline: "require_spec",
+          },
+          absoluteProtectedPaths: [".github/workflows/**"], // dropped infra/prod/**
+          additionalProtectedPaths: ["deploy/**"],
+          customRules: {
+            billing_ledger: "require_spec",
+          },
+          blockWorkflowChanges: false,
         },
-        blockWorkflowChanges: false,
       },
-    });
+      {
+        detectedClis: [{ cli: "codex", path: "/bin/codex" }],
+      },
+    );
 
     assert.equal(result.ok, false);
     if (result.ok) return;
@@ -854,6 +878,34 @@ describe("Global + per-repo config merge and Red Line guard", () => {
     assert.ok(violatedRules.includes("absoluteProtectedPaths"));
     assert.ok(violatedRules.includes("customRules.billing_ledger"));
     assert.ok(violatedRules.includes("blockWorkflowChanges"));
+
+    // Candidate config + warnings are returned on ok: false for Startup Gate reuse
+    assert.equal(result.config.redLine.categoryRules.auth_permissions_secrets, "allow");
+    assert.equal(result.config.redLine.blockWorkflowChanges, false);
+    assert.deepEqual(result.config.redLine.absoluteProtectedPaths, [
+      ".github/workflows/**",
+      "deploy/**",
+    ]);
+    assert.ok(
+      result.warnings.some((w) => w.code === "reviewer_fake_heterogeneity"),
+    );
+    assert.ok(result.warnings.some((w) => w.code === "cli_not_installed"));
+
+    // Baseline absoluteProtectedPaths + additionalProtectedPaths are preserved when relaxing other rules
+    const preserveBaseline = mergeConfigs(globalConfig, {
+      redLine: {
+        customRules: { billing_ledger: "require_spec" },
+        additionalProtectedPaths: ["secrets/**"],
+      },
+    });
+    assert.equal(preserveBaseline.ok, false);
+    if (!preserveBaseline.ok) {
+      assert.deepEqual(preserveBaseline.config.redLine.absoluteProtectedPaths, [
+        ".github/workflows/**",
+        "infra/prod/**",
+        "secrets/**",
+      ]);
+    }
   });
 });
 
@@ -1605,6 +1657,174 @@ describe("End-to-end /setup-linear-mode flow & idempotent persistence", () => {
       }
       assert.ok(ioFailure.errorCode !== undefined && ioFailure.errorCode.length > 0);
       assert.match(ioFailure.message, /I\/O error/i);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Unified 5-Role enumeration, Model Tier resolution, and atomic idempotent writes", () => {
+  it("enumerates all 5 Roles in canonical order with listRolePairs", () => {
+    const cfg = makeValidConfig();
+    const pairs = listRolePairs(cfg.roles);
+    assert.deepEqual(
+      pairs.map((p) => ({ role: p.role, seatId: p.seatId })),
+      [
+        { role: "Coordinator", seatId: undefined },
+        { role: "Researcher", seatId: undefined },
+        { role: "Implementer", seatId: undefined },
+        { role: "Reviewer", seatId: "spec-reviewer" },
+        { role: "Reviewer", seatId: "security-reviewer" },
+        { role: "Verifier", seatId: "runtime-verifier" },
+      ],
+    );
+    assert.equal(pairs[0]?.pair, cfg.roles.Coordinator);
+    assert.equal(pairs[3]?.pair, cfg.roles.Reviewer[0]);
+  });
+
+  it("resolves ModelTier fields (inherit-parent, auto precedence, aliases + cycles, vendor, quotaPool, afkArgs, reasoningBudget, cliArgs) in one pass", () => {
+    const baseCfg = {
+      cliDefaultModels: { Codex: "Custom-GPT-5" },
+      modelAliases: {
+        "Custom-GPT-5": "Custom-Aliased-Model",
+        "loop-a": "loop-b",
+        "loop-b": "loop-a",
+      },
+    };
+
+    // 1. auto precedence: cliDefaultModels > detectedClis > known CLI metadata > ${cli}:auto
+    const fromCliDefaults = resolveModelTier(makeTier("codex", "auto"), baseCfg, {
+      detectedClis: [
+        { cli: "codex", path: "/bin/codex", defaultModel: "detected-codex" },
+      ],
+    });
+    assert.equal(fromCliDefaults.model, "Custom-Aliased-Model");
+    assert.equal(fromCliDefaults.effectiveModel, "custom-aliased-model");
+    assert.equal(fromCliDefaults.vendor, "openai");
+    assert.deepEqual(fromCliDefaults.cliArgs, ["--full-auto", "--reasoning-effort", "high"]);
+    assert.equal(
+      fromCliDefaults.capabilityKey,
+      `codex::Custom-Aliased-Model::${fromCliDefaults.cliArgs.join("\0")}`,
+    );
+
+    const fromDetected = resolveModelTier(
+      makeTier("custom-cli", "auto"),
+      { cliDefaultModels: {}, modelAliases: {} },
+      {
+        detectedClis: [
+          { cli: "CUSTOM-CLI", path: "/bin/custom", defaultModel: "custom-v3" },
+        ],
+      },
+    );
+    assert.equal(fromDetected.model, "custom-v3");
+
+    const fromMetadata = resolveModelTier(
+      makeTier("claude", "auto"),
+      { cliDefaultModels: {}, modelAliases: {} },
+    );
+    assert.equal(fromMetadata.model, "claude-opus-4-6");
+    assert.equal(fromMetadata.vendor, "anthropic");
+
+    const fromFallback = resolveModelTier(
+      makeTier("Mystery", "auto"),
+      { cliDefaultModels: {}, modelAliases: {} },
+    );
+    assert.equal(fromFallback.model, "auto");
+    assert.equal(fromFallback.effectiveModel, "mystery:auto");
+    assert.equal(fromFallback.vendor, undefined);
+
+    const fromFallbackAliased = resolveModelTier(
+      makeTier("Mystery", "auto"),
+      { cliDefaultModels: {}, modelAliases: { "mystery:auto": "Mystery-V2" } },
+    );
+    assert.equal(fromFallbackAliased.model, "Mystery-V2");
+    assert.equal(fromFallbackAliased.effectiveModel, "mystery-v2");
+
+    // 2. inherit-parent full vs partial
+    const inherited = resolveModelTier(
+      {
+        cli: "inherit-parent",
+        model: "inherit-parent",
+        reasoningBudget: "inherit-parent",
+        afkArgs: "inherit-parent",
+      },
+      baseCfg,
+      {
+        parentSession: {
+          cli: "codex",
+          model: "gpt-5.4",
+          vendor: "OpenAI-Proxy",
+          quotaPool: "Pool-A",
+          afkArgs: ["--full-auto", "--parent-flag"],
+          reasoningBudget: "xhigh",
+        },
+      },
+    );
+    assert.equal(inherited.cli, "codex");
+    assert.equal(inherited.model, "gpt-5.4");
+    assert.equal(inherited.vendor, "openai-proxy");
+    assert.equal(inherited.quotaPool, "pool-a");
+    assert.deepEqual(inherited.afkArgs, ["--full-auto", "--parent-flag"]);
+    assert.equal(inherited.reasoningBudget, "xhigh");
+    assert.deepEqual(inherited.cliArgs, [
+      "--full-auto",
+      "--parent-flag",
+      "--reasoning-effort",
+      "xhigh",
+    ]);
+
+    // 3. Cycle guard terminates cleanly
+    const cyclic = resolveModelTier(makeTier("claude", "loop-a"), baseCfg);
+    assert.equal(cyclic.model, "loop-b");
+    assert.equal(cyclic.effectiveModel, "loop-b");
+  });
+
+  it("writes config and host files via atomic rename with zero leftover .tmp-* files", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-atomic-"));
+    try {
+      const nestedDir = join(tempDir, "nested");
+      const targetPath = join(nestedDir, "sample.txt");
+
+      const first = writeFileIdempotentAtomic(targetPath, "hello\n", 0o600);
+      assert.equal(first.changed, true);
+      assert.equal(readFileSync(targetPath, "utf8"), "hello\n");
+      assert.equal(statSync(targetPath).mode & 0o777, 0o600);
+      assert.deepEqual(
+        readdirSync(nestedDir).filter((name) => name.includes(".tmp-")),
+        [],
+      );
+
+      const repeat = writeFileIdempotentAtomic(targetPath, "hello\n", 0o600);
+      assert.equal(repeat.changed, false);
+
+      const cfgDir = join(tempDir, "cfg");
+      const cfgPath = join(cfgDir, "config.json");
+      const saved = saveConfigIdempotent(cfgPath, makeValidConfig());
+      assert.equal(saved.changed, true);
+      assert.equal(statSync(cfgPath).mode & 0o777, 0o600);
+      assert.deepEqual(
+        readdirSync(cfgDir).filter((name) => name.includes(".tmp-")),
+        [],
+      );
+
+      const hostRepo = join(tempDir, "host-repo");
+      const hostRes = syncHostAdapters({
+        repoRoot: hostRepo,
+        config: makeValidConfig(),
+        hosts: ["claude-code", "cursor", "agent-skills"],
+      });
+      assert.equal(hostRes.changed, true);
+      for (const dir of [
+        join(hostRepo, ".claude"),
+        join(hostRepo, ".cursor"),
+        join(hostRepo, ".cursor", "rules"),
+        join(hostRepo, ".agents", "skills"),
+      ]) {
+        assert.deepEqual(
+          readdirSync(dir).filter((name) => name.includes(".tmp-")),
+          [],
+        );
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

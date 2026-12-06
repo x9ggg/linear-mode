@@ -36,27 +36,70 @@ import {
   buildDefaultConfigFromClis,
   DEFAULT_RED_LINE_POLICY,
   saveConfigIdempotent,
-} from "../src/config/setup.ts";
-import { createFsWorktreeParentProbe } from "../src/preflight/probe.ts";
+} from "../src/config/config.ts";
+import { DEFAULT_REQUIRED_SKILLS } from "../src/preflight/probe.ts";
 import { runSmokeVerification } from "../scripts/smoke-herdr-patmat.ts";
-import type { LiveCommandRunner } from "../src/adapters/live/runner.ts";
-import { createInMemoryTransport } from "../src/transport/index.ts";
+import {
+  createSpawnLiveRunner,
+  type LiveCommandRunner,
+} from "../src/adapters/live/runner.ts";
 
-function makeRetroPreflightTransport(mode: "ready" | "fail_spawn") {
-  const { transport, control } = createInMemoryTransport({
-    agentHandler: (ctx) => {
-      const match = /PONG:[^\s.]+/.exec(ctx.body);
-      ctx.setState("working");
-      if (match !== null) {
-        ctx.setReply(match[0]);
-      }
-      ctx.setState("done");
-    },
+function makeLocalPreflightCliRunner(mode: "ready" | "fail"): LiveCommandRunner {
+  const realGitRunner = createSpawnLiveRunner();
+  let pingToken = "";
+  const ok = (stdout: string) => ({
+    ok: true as const,
+    exitCode: 0,
+    stdout,
+    stderr: "",
+    timedOut: false,
   });
-  if (mode === "fail_spawn") {
-    control.setSpawnBehavior({ mode: "fail_step1", message: "spawn blocked" });
-  }
-  return transport;
+  return (cmd, args, opts) => {
+    if (cmd === "git") {
+      return realGitRunner(cmd, args, opts);
+    }
+    if (mode === "fail") {
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: `${cmd} disabled in local test`,
+        timedOut: false,
+      };
+    }
+    if (cmd === "gh" && args[0] === "api") {
+      return args[1] === "repos/owner/smoke"
+        ? ok(JSON.stringify({ allow_squash_merge: true }))
+        : { ok: false, exitCode: 1, stdout: "", stderr: "Branch not protected (HTTP 404)", timedOut: false };
+    }
+    if (cmd === "herdr" && args[0] === "status") {
+      return ok("running");
+    }
+    if (cmd === "patmat" && args[0] === "who") {
+      return ok("[]");
+    }
+    if (cmd === "patmat" && args[0] === "spawn") {
+      const idx = args.indexOf("--full-name");
+      const fullName = idx >= 0 && args[idx + 1] !== undefined ? args[idx + 1] : "probe";
+      return ok(JSON.stringify({ full_name: fullName, pane_id: "w1:p1" }));
+    }
+    if (cmd === "patmat" && args[0] === "ask") {
+      const match = /PONG:[^\s]+/.exec(opts?.input ?? "");
+      pingToken = match !== null ? match[0] : "";
+      return ok("ask-1");
+    }
+    if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+      const isAck = args.includes("working");
+      return ok(JSON.stringify({ result: { agent: { agent_status: isAck ? "working" : "done" } } }));
+    }
+    if (cmd === "herdr" && args[0] === "pane" && args[1] === "read") {
+      return ok(`${pingToken}\n`);
+    }
+    if (cmd === "patmat" && args[0] === "dismiss") {
+      return ok("dismissed");
+    }
+    return ok("");
+  };
 }
 
 const SHA_1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
@@ -1649,7 +1692,23 @@ describe("CLI dispatcher (src/cli.ts)", () => {
     const gitRepo = createTempGitRepo({ defaultBranch: "main" });
     try {
       const worktreeParent = join(tempDir, "worktrees");
+      const skillsDir = join(tempDir, "skills");
       mkdirSync(worktreeParent, { recursive: true });
+      for (const skill of DEFAULT_REQUIRED_SKILLS) {
+        const dir = join(skillsDir, skill);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(
+          join(dir, "SKILL.md"),
+          `---\nname: ${skill}\nversion: 1.0.0-${skill}\n---\n`,
+          "utf8",
+        );
+      }
+      execFileSync("git", ["checkout", "-b", "develop"], {
+        cwd: gitRepo.workDir,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      gitRepo.push("develop");
+
       const configPath = join(tempDir, "config.json");
       const config = buildDefaultConfigFromClis([
         { cli: "codex", path: "/usr/bin/codex", vendor: "openai", defaultModel: "gpt-5.4" },
@@ -1658,34 +1717,8 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       saveConfigIdempotent(configPath, config);
 
       const preflightCap = createCapturedIo({
-        env: { GH_TOKEN: "ghp_validtoken1234567890" },
-        preflightDeps: {
-          repoProbe: {
-            inspectRemote: (_repoId, branch) => ({
-              ok: true,
-              isEmpty: false,
-              branches: [branch],
-              baseBranchSha: SHA_1,
-            }),
-          },
-          credentialProbe: {
-            check: () => ({ present: true }),
-          },
-          worktreeParentProbe: createFsWorktreeParentProbe([worktreeParent]),
-          skillProbe: {
-            check: (name) => ({ found: true, version: `1.0.0-${name}` }),
-          },
-          branchProtectionProbe: {
-            getBranchProtection: () => ({
-              status: "unprotected",
-              policy: {
-                requiredApprovals: 0,
-                allowSquashMerge: true,
-              },
-            }),
-          },
-          transport: makeRetroPreflightTransport("ready"),
-        },
+        env: { GH_TOKEN: "ghp_validtoken1234567890", HOME: tempDir },
+        liveCommandRunner: makeLocalPreflightCliRunner("ready"),
       });
       const preflightRes = await runCli(
         [
@@ -1700,6 +1733,10 @@ describe("CLI dispatcher (src/cli.ts)", () => {
           configPath,
           "--worktree-parent",
           worktreeParent,
+          "--trusted-parent",
+          worktreeParent,
+          "--skills-dir",
+          skillsDir,
         ],
         preflightCap.io,
       );
@@ -2023,11 +2060,9 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       assert.equal(missingCkptRes.exitCode, 1);
       assert.ok(missingCkptCap.getStderr().includes("Merge Gate evaluation failed"));
 
-      // Live preflight WITHOUT --trusted-parent and WITHOUT injected worktreeParentProbe MUST fail with clear usage error
+      // Live preflight WITHOUT --trusted-parent MUST fail with clear usage error
       const noTrustedCap = createCapturedIo({
-        preflightDeps: {
-          transport: makeRetroPreflightTransport("fail_spawn"),
-        },
+        liveCommandRunner: makeLocalPreflightCliRunner("fail"),
       });
       const noTrustedRes = await runCli(
         [
@@ -3577,9 +3612,7 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
 
       // Preflight blocked with default probes + omitted io.cwd/io.env + explicit --repo-dir -> exit 1 (100% local, no network)
       const blockedCap = createCapturedIo({
-        preflightDeps: {
-          transport: makeRetroPreflightTransport("fail_spawn"),
-        },
+        liveCommandRunner: makeLocalPreflightCliRunner("fail"),
       });
       const blockedRes = await runCli(
         [
@@ -3618,10 +3651,8 @@ describe("Boundary & failure-path enforcement across retro, ADR supersede, and C
       // Preflight using io.cwd fallback when --repo-dir is omitted (still 100% local)
       const cwdFallbackCap = createCapturedIo({
         cwd: gitRepo.workDir,
-        env: {},
-        preflightDeps: {
-          transport: makeRetroPreflightTransport("fail_spawn"),
-        },
+        env: { HOME: tempDir },
+        liveCommandRunner: makeLocalPreflightCliRunner("fail"),
       });
       const cwdFallbackRes = await runCli(
         [

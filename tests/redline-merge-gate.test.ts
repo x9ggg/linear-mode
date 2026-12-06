@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { DEFAULT_RED_LINE_POLICY } from "../src/config/setup.ts";
+import { DEFAULT_RED_LINE_POLICY } from "../src/config/config.ts";
 import type { RedLinePolicy } from "../src/domain/types.ts";
 import {
   type EvaluateMergeGateInput,

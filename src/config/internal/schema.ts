@@ -17,8 +17,8 @@ import type {
   RoleTierPair,
   SingleRoleName,
   ValidationIssue,
-} from "../domain/types.ts";
-import { isPlainRecord } from "../domain/guards.ts";
+} from "../../domain/types.ts";
+import { isPlainRecord } from "../../domain/guards.ts";
 
 const SINGLE_ROLES: readonly SingleRoleName[] = [
   "Coordinator",
@@ -72,7 +72,7 @@ export const DEFAULT_EXECUTION_CONFIG: ResolvedExecutionConfig = {
   serializeVerification: false,
 };
 
-export function canonicalizeJsonValue(value: unknown): unknown {
+function canonicalizeJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => canonicalizeJsonValue(item));
   }

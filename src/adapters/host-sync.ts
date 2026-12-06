@@ -1,12 +1,10 @@
+import { join } from "node:path";
 import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
-import { parseConfig, serializeCanonicalJson } from "../config/schema.ts";
+  listRolePairs,
+  parseConfig,
+  serializeCanonicalJson,
+  writeFileIdempotentAtomic,
+} from "../config/config.ts";
 import { isNonEmptyString } from "../domain/guards.ts";
 import {
   type AfkArgs,
@@ -89,10 +87,13 @@ const HOST_ARTIFACT_SPECS: Readonly<Record<SupportedHost, HostArtifactSpec>> = {
   },
 };
 
-function normalizeTargetHosts(hosts: readonly string[]): readonly SupportedHost[] {
+export function normalizeTargetHosts(
+  hosts: readonly string[],
+  fieldLabel = "hosts",
+): readonly SupportedHost[] {
   if (hosts.length === 0) {
     throw new HostSyncValidationError(
-      `hosts must specify at least one supported host (${SUPPORTED_HOSTS.join(", ")})`,
+      `${fieldLabel} must specify at least one supported host (${SUPPORTED_HOSTS.join(", ")})`,
     );
   }
   const selected = new Set<SupportedHost>();
@@ -136,15 +137,11 @@ function renderRoleTableLines(config: LinearModeConfig): readonly string[] {
   const rows: string[] = [
     "| Role | Primary Model Tier | Secondary Model Tier |",
     "| --- | --- | --- |",
-    formatRoleTableRow("Coordinator", config.roles.Coordinator),
-    formatRoleTableRow("Researcher", config.roles.Researcher),
-    formatRoleTableRow("Implementer", config.roles.Implementer),
   ];
-  for (const seat of config.roles.Reviewer) {
-    rows.push(formatRoleTableRow(`Reviewer[${seat.seatId}]`, seat));
-  }
-  for (const seat of config.roles.Verifier) {
-    rows.push(formatRoleTableRow(`Verifier[${seat.seatId}]`, seat));
+  for (const entry of listRolePairs(config.roles)) {
+    const label =
+      entry.seatId !== undefined ? `${entry.role}[${entry.seatId}]` : entry.role;
+    rows.push(formatRoleTableRow(label, entry.pair));
   }
   return rows;
 }
@@ -253,22 +250,17 @@ function syncSingleHostFile(
   repoRoot: string,
   file: HostAdapterFile,
 ): SyncedHostFile {
-  const fullPath = join(repoRoot, file.relativePath);
-  const unchanged =
-    existsSync(fullPath) && readFileSync(fullPath, "utf8") === file.content;
-  if (!unchanged) {
-    mkdirSync(dirname(fullPath), { recursive: true });
-    const tempPath = `${fullPath}.tmp.${process.pid}`;
-    writeFileSync(tempPath, file.content, "utf8");
-    renameSync(tempPath, fullPath);
-  }
+  const written = writeFileIdempotentAtomic(
+    join(repoRoot, file.relativePath),
+    file.content,
+  );
   return {
     host: file.host,
     relativePath: file.relativePath,
     format: file.format,
-    path: fullPath,
-    changed: !unchanged,
-    content: file.content,
+    path: written.path,
+    changed: written.changed,
+    content: written.content,
   };
 }
 
