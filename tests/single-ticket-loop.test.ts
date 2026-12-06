@@ -1177,113 +1177,9 @@ function makeFrozenSnapshot(
   };
 }
 
-function makeRemoteAdapter(
-  gh: ReturnType<typeof createFakeGh>,
-  baseSha: string,
-  options?: {
-    readonly ciChecks?: readonly {
-      readonly name: string;
-      readonly conclusion: "success" | "failure" | "skipped" | "pending";
-      readonly trustedSource?: boolean;
-    }[];
-  },
-): {
-  readonly remote: SingleTicketRemoteAdapter;
-  readonly closedIssues: { readonly ticketId: string; readonly artifactIds: readonly string[] }[];
-  readonly mergeCommands: { readonly prNumber: number; readonly matchHeadCommit: string }[];
-  readonly createdPrNumbers: number[];
-} {
-  const closedIssues: { readonly ticketId: string; readonly artifactIds: readonly string[] }[] = [];
-  const mergeCommands: { readonly prNumber: number; readonly matchHeadCommit: string }[] = [];
-  const createdPrNumbers: number[] = [];
-  const ciChecks = options?.ciChecks ?? [
-    { name: "unit-tests", conclusion: "success" as const, trustedSource: true },
-  ];
-
-  const remote: SingleTicketRemoteAdapter = {
-    createPullRequest(input) {
-      const pr = gh.createPr({
-        title: input.title,
-        body: input.body,
-        headBranch: input.headBranch,
-        headSha: input.headSha,
-        baseBranch: input.baseBranch,
-        baseSha: input.baseSha,
-      });
-      gh.setCheckRuns(pr.number, ciChecks);
-      createdPrNumbers.push(pr.number);
-      return {
-        prNumber: pr.number,
-        headSha: pr.headSha,
-        url: `https://github.com/x9ggg/linear-mode/pull/${pr.number}`,
-      };
-    },
-    updatePullRequestHead(input) {
-      gh.updatePrHead(input.prNumber, input.headSha);
-    },
-    commentPullRequest(prNumber, body) {
-      gh.commentPr(prNumber, body);
-    },
-    closeTicketIssue(input) {
-      closedIssues.push({ ticketId: input.ticketId, artifactIds: input.artifactIds });
-    },
-    getPullRequest(prNumber) {
-      const pr = gh.viewPr(prNumber);
-      if (!pr) return undefined;
-      return {
-        prNumber: pr.number,
-        headBranch: pr.headBranch,
-        headSha: pr.headSha,
-        baseBranch: pr.baseBranch,
-        baseRefOid: gh.getBaseSha(pr.baseBranch) ?? baseSha,
-        state: pr.state,
-        mergeable: pr.mergeable,
-        checks: pr.checks.map((c) => ({
-          name: c.name,
-          conclusion: c.conclusion,
-          trustedSource: c.trustedSource !== false,
-        })),
-      };
-    },
-    mergePullRequest(command) {
-      mergeCommands.push({
-        prNumber: command.prNumber,
-        matchHeadCommit: command.matchHeadCommit,
-      });
-      const res = gh.mergePr(command.prNumber, {
-        method: command.method,
-        matchHeadCommit: command.matchHeadCommit,
-      });
-      if (!res.ok) {
-        return { ok: false, error: res.error ?? "merge failed" };
-      }
-      if (res.state === "QUEUED") {
-        return { ok: true, state: "QUEUED" };
-      }
-      const pr = requireDefined(gh.viewPr(command.prNumber), "merged PR");
-      return {
-        ok: true,
-        state: "MERGED",
-        mergeCommitSha: requireDefined(pr.mergeCommitSha, "mergeCommitSha"),
-      };
-    },
-    getMergeStatus(prNumber) {
-      const pr = gh.viewPr(prNumber);
-      if (!pr) return undefined;
-      return {
-        prNumber: pr.number,
-        state: pr.state,
-        baseBranch: pr.baseBranch,
-        headSha: pr.headSha,
-        ...(pr.mergeCommitSha !== undefined
-          ? { mergeCommitSha: pr.mergeCommitSha }
-          : {}),
-      };
-    },
-  };
-
-  return { remote, closedIssues, mergeCommands, createdPrNumbers };
-}
+const DEFAULT_UNIT_CHECKS = [
+  { name: "unit-tests", conclusion: "success", trustedSource: true },
+] as const;
 
 describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => {
   it("enforces repo standards precedence and degrades gracefully when crapper/dryer/mutator are absent without false Circuit Breaker", () => {
@@ -1349,8 +1245,8 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         }),
       });
 
-      const gh = createFakeGh();
-      const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+      const remote = gh.remote;
       const herdr = createFakeHerdr();
       const patmat = createFakePatmat();
 
@@ -1684,9 +1580,9 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       assert.deepEqual(deletedBranches, [ticketBranchName]);
 
       // Merge Gate executed with exact Round-2 headSha (never Round-1 SHA)
-      assert.equal(mergeCommands.length, 1);
+      assert.equal(gh.recordedMergeCommands.length, 1);
       assert.equal(
-        requireDefined(mergeCommands[0], "first merge command").matchHeadCommit,
+        requireDefined(gh.recordedMergeCommands[0], "first merge command").matchHeadCommit,
         round2Sha,
       );
       assert.notEqual(round1Sha, round2Sha);
@@ -1777,9 +1673,8 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
       ensureRunStateDirs(paths);
       controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-      const gh = createFakeGh();
-      const { remote, closedIssues, createdPrNumbers, mergeCommands } =
-        makeRemoteAdapter(gh, baseSha);
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+      const remote = gh.remote;
       const spawnedRoles: string[] = [];
       const reportPath = join(paths.evidenceDir, "investigation-report.md");
 
@@ -1882,10 +1777,13 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         assert.equal(result.unlockDownstream, true);
       }
       assert.deepEqual(spawnedRoles, ["Researcher", "Verifier"]);
-      assert.equal(createdPrNumbers.length, 0);
-      assert.equal(mergeCommands.length, 0);
-      assert.equal(closedIssues.length, 1);
-      assert.equal(requireDefined(closedIssues[0], "closed issue").ticketId, ticketId);
+      assert.equal(gh.recordedCreatedPrNumbers.length, 0);
+      assert.equal(gh.recordedMergeCommands.length, 0);
+      assert.equal(gh.recordedClosedTicketIssues.length, 1);
+      assert.equal(
+        requireDefined(gh.recordedClosedTicketIssues[0], "closed issue").ticketId,
+        ticketId,
+      );
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
@@ -1907,8 +1805,8 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         });
         ensureRunStateDirs(controlPlane.inspect.paths);
         controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
-        const gh = createFakeGh();
-        const { remote, createdPrNumbers } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
 
         const transport: HerdrPatmatTransport = {
           spawn: (spec) => ({
@@ -2007,7 +1905,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           assert.equal(res.fixRoundsUsed, 0);
           assert.ok(res.ubModeDiscipline !== undefined);
         }
-        assert.equal(createdPrNumbers.length, 0);
+        assert.equal(gh.recordedCreatedPrNumbers.length, 0);
       }
 
       // 2. Attack the Premise + max fix rounds (3) exceeded -> Ticket Circuit Breaker, ZERO merges
@@ -2020,8 +1918,8 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         });
         ensureRunStateDirs(controlPlane.inspect.paths);
         controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
-        const gh = createFakeGh();
-        const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
 
         const shas = ["a".repeat(40), "b".repeat(40), "c".repeat(40), "d".repeat(40)];
         let currentSha = requireDefined(shas[0], "initial sha");
@@ -2189,7 +2087,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           assert.equal(res.roundsExecuted, 4);
           assert.equal(res.fixRoundsUsed, 3);
         }
-        assert.equal(mergeCommands.length, 0);
+        assert.equal(gh.recordedMergeCommands.length, 0);
       }
 
       // 3. candidate_pr_only mode stops cleanly after Round-1 PASS without merging
@@ -2202,8 +2100,8 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         });
         ensureRunStateDirs(controlPlane.inspect.paths);
         controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
-        const gh = createFakeGh();
-        const { remote, mergeCommands } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         const candidateSha = "e".repeat(40);
 
         const transport: HerdrPatmatTransport = {
@@ -2338,7 +2236,7 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           assert.equal(res.routeToHumanQueue, true);
           assert.equal(res.unlockDownstream, false);
         }
-      assert.equal(mergeCommands.length, 0);
+      assert.equal(gh.recordedMergeCommands.length, 0);
       }
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
@@ -2779,7 +2677,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           });
         }
 
-        const gh = createFakeGh();
+        const gh = createFakeGh({
+          defaultChecks: overrides.ciChecks ?? DEFAULT_UNIT_CHECKS,
+          defaultBaseSha: baseSha,
+        });
         if (overrides.requireMergeQueue) {
           gh.setBranchProtection("main", {
             requiredApprovals: 0,
@@ -2788,8 +2689,13 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             requiredChecks: ["unit-tests"],
           });
         }
-        const { remote } = makeRemoteAdapter(gh, baseSha, {
-          ...(overrides.ciChecks !== undefined ? { ciChecks: overrides.ciChecks } : {}),
+        const effectiveRemote: SingleTicketRemoteAdapter = gh.asRemote({
+          ...(overrides.omitCloseTicketIssue === true
+            ? { omitCloseTicketIssue: true }
+            : {}),
+          ...(overrides.forceMergeFailure === true
+            ? { forceMergeError: "remote HTTP 500" }
+            : {}),
         });
         const goodSha = "9".repeat(40);
         let verifierCheckedCount = 0;
@@ -2921,23 +2827,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             };
           },
         };
-
-        const baseRemote: SingleTicketRemoteAdapter = overrides.omitCloseTicketIssue
-          ? {
-              createPullRequest: remote.createPullRequest,
-              updatePullRequestHead: remote.updatePullRequestHead,
-              commentPullRequest: remote.commentPullRequest,
-              getPullRequest: remote.getPullRequest,
-              mergePullRequest: remote.mergePullRequest,
-              getMergeStatus: remote.getMergeStatus,
-            }
-          : remote;
-        const effectiveRemote: SingleTicketRemoteAdapter = overrides.forceMergeFailure
-          ? {
-              ...baseRemote,
-              mergePullRequest: () => ({ ok: false, error: "remote HTTP 500" }),
-            }
-          : baseRemote;
 
         return runSingleTicketLoop({
           snapshot: makeFrozenSnapshot(config, baseSha, overrides.snapshot),
@@ -3434,8 +3323,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           }),
         });
 
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         let implementerCalls = 0;
 
         const transport: HerdrPatmatTransport = {
@@ -3647,8 +3536,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           }),
         });
 
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         const spawned: RoleSpawnSpec[] = [];
         const evidenceFile = join(paths.evidenceDir, "ver-tier.log");
         writeFileSync(evidenceFile, "PASS\n", "utf8");
@@ -3975,8 +3864,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         const paths = controlPlane.inspect.paths;
         ensureRunStateDirs(paths);
         controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         const evidenceFile = join(paths.evidenceDir, "parse-ver.log");
         writeFileSync(evidenceFile, "PASS\n", "utf8");
 
@@ -4234,8 +4123,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       });
       ensureRunStateDirs(customRulePlane.inspect.paths);
       customRulePlane.lifecycle.init({ holderId: "coord", tier: "primary" });
-      const customRuleGh = createFakeGh();
-      const { remote: customRuleRemote } = makeRemoteAdapter(customRuleGh, baseSha);
+      const customRuleGh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+      const customRuleRemote = customRuleGh.remote;
       const customRuleRes = await runSingleTicketLoop({
         snapshot: makeFrozenSnapshot(config, baseSha, {
           effectiveRedLine: {
@@ -4324,8 +4213,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       const emptyActorsPaths = emptyActorsPlane.inspect.paths;
       ensureRunStateDirs(emptyActorsPaths);
       emptyActorsPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
-      const emptyActorsGh = createFakeGh();
-      const { remote: emptyActorsRemote } = makeRemoteAdapter(emptyActorsGh, baseSha);
+      const emptyActorsGh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+      const emptyActorsRemote = emptyActorsGh.remote;
       const emptyActorsEvidence = join(emptyActorsPaths.evidenceDir, "ea.log");
       writeFileSync(emptyActorsEvidence, "PASS\n", "utf8");
       const emptyActorsRes = await runSingleTicketLoop({
@@ -4522,8 +4411,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       ensureRunStateDirs(paths);
       controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
 
-      const gh = createFakeGh();
-      const { remote } = makeRemoteAdapter(gh, baseSha);
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+      const remote = gh.remote;
       const evidencePath = join(paths.evidenceDir, "inherit-ver.log");
       writeFileSync(evidencePath, "PASS\n", "utf8");
 
@@ -4802,8 +4691,8 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             startedAtMs: 1_000,
           }),
         });
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         const evidencePath = join(paths.evidenceDir, "native-ver.log");
         writeFileSync(evidencePath, "PASS\n", "utf8");
         const requests: NativeSubagentRequest[] = [];
@@ -5098,8 +4987,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       {
         const runId = "run-fence-pause-nobudget";
         const { controlPlane } = setupNoBudgetRun(runId);
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         const spawnedRoles: string[] = [];
 
         const transport: HerdrPatmatTransport = {
@@ -5168,8 +5057,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         const runId = `run-fence-${terminalStatus}`;
         const { controlPlane } = setupNoBudgetRun(runId);
         markRunStatus(controlPlane, terminalStatus);
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         let spawns = 0;
 
         const transport: HerdrPatmatTransport = {
@@ -5221,8 +5110,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       {
         const runId = "run-fence-epoch-nobudget";
         const { controlPlane } = setupNoBudgetRun(runId);
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         const spawnedRoles: string[] = [];
 
         const transport: HerdrPatmatTransport = {
@@ -5289,8 +5178,9 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       for (const mode of ["pause", "stale_epoch"] as const) {
         const runId = `run-fence-close-${mode}`;
         const { controlPlane } = setupNoBudgetRun(runId);
-        const gh = createFakeGh();
-        const { remote, closedIssues } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
+        const closedIssues = gh.recordedClosedTicketIssues;
 
         const transport: HerdrPatmatTransport = {
           spawn: (spec) => ({
@@ -5379,8 +5269,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       for (const mode of ["pause", "stale_epoch"] as const) {
         const runId = `run-fence-update-pr-${mode}`;
         const { controlPlane, evidenceFile } = setupNoBudgetRun(runId);
-        const gh = createFakeGh();
-        const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const baseRemote = gh.remote;
         let updateHeadCalls = 0;
         const guardedRemote: SingleTicketRemoteAdapter = {
           ...baseRemote,
@@ -5532,11 +5422,10 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       for (const stage of ["before_create_pr", "before_comment_pr", "before_merge"] as const) {
         const runId = `run-fence-${stage}`;
         const { controlPlane, evidenceFile } = setupNoBudgetRun(runId);
-        const gh = createFakeGh();
-        const { remote: baseRemote, createdPrNumbers, mergeCommands } = makeRemoteAdapter(
-          gh,
-          baseSha,
-        );
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const baseRemote = gh.remote;
+        const createdPrNumbers = gh.recordedCreatedPrNumbers;
+        const mergeCommands = gh.recordedMergeCommands;
         let commentCalls = 0;
         const guardedRemote: SingleTicketRemoteAdapter = {
           ...baseRemote,
@@ -5691,9 +5580,9 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       const evidenceFile = join(paths.evidenceDir, "dyn-ver.log");
       writeFileSync(evidenceFile, "PASS\n", "utf8");
 
-      const gh = createFakeGh();
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: startupBaseSha });
       gh.advanceBase("integration/spec-42", liveBaseSha);
-      const { remote: baseRemote } = makeRemoteAdapter(gh, startupBaseSha);
+      const baseRemote = gh.remote;
 
       const capturedPrBases: { readonly baseBranch: string; readonly baseSha: string }[] = [];
       let worktreeBaseBranch = "";
@@ -5864,8 +5753,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "ver.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
 
         const transport: HerdrPatmatTransport = {
           spawn: (spec) => ({
@@ -6042,8 +5931,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "ver-h.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
-        const gh = createFakeGh();
-        const { remote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const remote = gh.remote;
         const observedTriggers: {
           readonly role: string;
           readonly healthStatus?: string;
@@ -6402,8 +6291,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "tc-ver.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
-        const gh = createFakeGh();
-        const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const baseRemote = gh.remote;
         let mergeCalled = false;
         const remote: SingleTicketRemoteAdapter = {
           ...baseRemote,
@@ -6604,8 +6493,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
         const evidenceFile = join(paths.evidenceDir, "cs-ver.log");
         writeFileSync(evidenceFile, "OK\n", "utf8");
-        const gh = createFakeGh();
-        const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
+        const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+        const baseRemote = gh.remote;
         let updateHeadCalls = 0;
         const remote: SingleTicketRemoteAdapter = {
           ...baseRemote,
@@ -6892,8 +6781,9 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       });
       ensureRunStateDirs(controlPlane.inspect.paths);
       controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
-      const gh = createFakeGh();
-      const { remote, closedIssues } = makeRemoteAdapter(gh, baseSha);
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+      const remote = gh.remote;
+      const closedIssues = gh.recordedClosedTicketIssues;
 
       const transport: HerdrPatmatTransport = {
         spawn: (spec) => ({
@@ -7022,8 +6912,8 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         /simulated crash on stale head SHA/,
       );
 
-      const gh = createFakeGh();
-      const { remote: baseRemote } = makeRemoteAdapter(gh, baseSha);
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+      const baseRemote = gh.remote;
       let statusPolls = 0;
       const remote: SingleTicketRemoteAdapter = {
         ...baseRemote,

@@ -1,4 +1,8 @@
 import { isAbsolute, join } from "node:path";
+import type {
+  MergeGateRemotePort,
+  PullRequestLifecyclePort,
+} from "../adapters/github.ts";
 import {
   buildRoleSpawnSpec,
   type DispatchSubagentResult,
@@ -189,33 +193,9 @@ export interface ImplementerSubmission {
   readonly premiseAttacks: readonly PremiseAttackInput[];
 }
 
-export interface SingleTicketRemoteAdapter extends MergeGateRemoteAdapter {
-  createPullRequest(input: {
-    readonly ticketId: string;
-    readonly title: string;
-    readonly body: string;
-    readonly headBranch: string;
-    readonly headSha: string;
-    readonly baseBranch: string;
-    readonly baseSha: string;
-    readonly idempotencyKey: string;
-  }):
-    | Promise<{
-        readonly prNumber: number;
-        readonly headSha: string;
-        readonly url?: string;
-      }>
-    | {
-        readonly prNumber: number;
-        readonly headSha: string;
-        readonly url?: string;
-      };
-  updatePullRequestHead(input: {
-    readonly prNumber: number;
-    readonly headBranch: string;
-    readonly headSha: string;
-  }): Promise<void> | void;
-  commentPullRequest(prNumber: number, body: string): Promise<void> | void;
+export interface SingleTicketRemoteAdapter
+  extends MergeGateRemotePort,
+    PullRequestLifecyclePort {
   closeTicketIssue?(input: {
     readonly ticketId: string;
     readonly reason: string;

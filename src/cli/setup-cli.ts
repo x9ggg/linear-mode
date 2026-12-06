@@ -126,7 +126,10 @@ function buildSetupOptions(
   const globalConfigPath = flags.values.get("--global-config");
   const repoConfigPath = flags.values.get("--repo-config");
   return {
-    cliProbe: io.cliProbe !== undefined ? io.cliProbe : createLocalCliProbe(),
+    cliProbe:
+      io.cliProbe !== undefined
+        ? io.cliProbe
+        : createLocalCliProbe(io.liveCommandRunner),
     ...(overrideData !== undefined ? { repoOverrideInput: overrideData } : {}),
     ...(globalConfigPath !== undefined ? { globalConfigPath } : {}),
     ...(repoConfigPath !== undefined ? { repoConfigPath } : {}),

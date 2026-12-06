@@ -1,5 +1,5 @@
+import { createGhRemoteAdapter } from "../adapters/live/gh-remote.ts";
 import { isNonEmptyString } from "../domain/guards.ts";
-import { createGhMergeGateRemoteAdapter } from "../adapters/live-cli.ts";
 import {
   evaluateMergeGate,
   type EvaluateMergeGateResult,
@@ -144,11 +144,15 @@ function createMergeGateRemote(
   }
   const repoDir = flags.values.get("--repo-dir") ?? resolveCwd(io);
   const repoId = flags.values.get("--repo-id");
-  return createGhMergeGateRemoteAdapter(repoDir, io.liveCommandRunner, {
-    env: resolveEnv(io),
-    ...(repoId !== undefined ? { repoId } : {}),
-    ...(trustedCheckSources !== undefined ? { trustedCheckSources } : {}),
-  });
+  return createGhRemoteAdapter(
+    {
+      repoDir,
+      env: resolveEnv(io),
+      ...(repoId !== undefined ? { repoId } : {}),
+      ...(trustedCheckSources !== undefined ? { trustedCheckSources } : {}),
+    },
+    io.liveCommandRunner,
+  );
 }
 
 async function runMergeGateExecute(

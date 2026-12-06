@@ -862,20 +862,38 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       const unbornState = inspectWorkspaceGitState({
         workspaceDir: wtDir,
         baseRef: "main",
-        runGit: (_cwd, args) => {
+        runner: (_cmd, args) => {
           if (args[0] === "rev-parse" && args[1] === "HEAD") {
-            throw new Error("unborn");
+            return {
+              ok: false,
+              exitCode: 128,
+              stdout: "",
+              stderr: "unborn",
+              timedOut: false,
+            };
           }
           if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
-            return "";
+            return { ok: true, exitCode: 0, stdout: "", stderr: "", timedOut: false };
           }
           if (args[0] === "rev-parse" && args[1] === "main") {
-            return `${advancedMainSha}\n`;
+            return {
+              ok: true,
+              exitCode: 0,
+              stdout: `${advancedMainSha}\n`,
+              stderr: "",
+              timedOut: false,
+            };
           }
           if (args[0] === "status" && args.includes("-uall")) {
-            return "C  copied.ts\0src.ts\0";
+            return {
+              ok: true,
+              exitCode: 0,
+              stdout: "C  copied.ts\0src.ts\0",
+              stderr: "",
+              timedOut: false,
+            };
           }
-          return "";
+          return { ok: true, exitCode: 0, stdout: "", stderr: "", timedOut: false };
         },
       });
       assert.equal(unbornState.headSha, null);
@@ -924,12 +942,13 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
           targetRef: "w1:p11",
           isolatedAt: "2026-12-04T12:10:00.000Z",
         },
-        runGit: (_cwd, args) => {
-          if (args[0] === "rev-parse") {
-            return "";
-          }
-          return "";
-        },
+        runner: () => ({
+          ok: true,
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+          timedOut: false,
+        }),
       });
       assert.equal(emptyIntentHandoff.schemaVersion, 1);
       assert.equal(emptyIntentHandoff.pointerOnly, true);
@@ -1668,11 +1687,17 @@ describe("Dual-track Handoff synthesizer & subagent/Coordinator tier fallback", 
       // 1) Malformed/truncated porcelain status lines do not crash without ! assertions
       const malformedGit = inspectWorkspaceGitState({
         workspaceDir: wtDir,
-        runGit: (_cwd, args) => {
+        runner: (_cmd, args) => {
           if (args[0] === "status" && args.includes("-uall")) {
-            return "x\0xy\0ABno-space\0 M valid.ts\0";
+            return {
+              ok: true,
+              exitCode: 0,
+              stdout: "x\0xy\0ABno-space\0 M valid.ts\0",
+              stderr: "",
+              timedOut: false,
+            };
           }
-          return "";
+          return { ok: true, exitCode: 0, stdout: "", stderr: "", timedOut: false };
         },
       });
       assert.deepEqual(malformedGit.stagedFiles, []);

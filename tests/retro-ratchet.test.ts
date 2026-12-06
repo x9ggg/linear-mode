@@ -38,7 +38,8 @@ import {
   saveConfigIdempotent,
 } from "../src/config/setup.ts";
 import { createFsWorktreeParentProbe } from "../src/preflight/probe.ts";
-import { runSmokeVerification, type SmokeCommandRunner } from "../scripts/smoke-herdr-patmat.ts";
+import { runSmokeVerification } from "../scripts/smoke-herdr-patmat.ts";
+import type { LiveCommandRunner } from "../src/adapters/live/runner.ts";
 
 const SHA_1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 const SHA_2 = "f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d";
@@ -1658,8 +1659,11 @@ describe("CLI dispatcher (src/cli.ts)", () => {
           },
           branchProtectionProbe: {
             getBranchProtection: () => ({
-              requiredApprovals: 0,
-              allowSquashMerge: true,
+              status: "unprotected",
+              policy: {
+                requiredApprovals: 0,
+                allowSquashMerge: true,
+              },
             }),
           },
           cliTransport: {
@@ -2444,16 +2448,16 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
   it("runs Startup Gate -> Preflight -> Implementation -> Review/Verification -> Merge Gate -> Audit Digest -> /linear-retro and writes verifiable redacted evidence", async () => {
     const outputDir = createTempDir("linear-smoke-out-");
     const cliInvocations: { readonly command: string; readonly args: readonly string[] }[] = [];
-    const fakeRunner: SmokeCommandRunner = (command, args) => {
+    const fakeRunner: LiveCommandRunner = (command, args) => {
       cliInvocations.push({ command, args: [...args] });
       if (command === "herdr" && args[0] === "--version") {
-        return { ok: true, exitCode: 0, stdout: "herdr 0.9.0\n", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "herdr 0.9.0\n", stderr: "", timedOut: false };
       }
       if (command === "herdr" && args[0] === "status") {
-        return { ok: true, exitCode: 0, stdout: "server: running (pane w1:p1)\n", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "server: running (pane w1:p1)\n", stderr: "", timedOut: false };
       }
       if (command === "herdr" && args[0] === "notification") {
-        return { ok: true, exitCode: 0, stdout: "notified\n", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "notified\n", stderr: "", timedOut: false };
       }
       if (command === "patmat" && args[0] === "who") {
         return {
@@ -2461,9 +2465,10 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
           exitCode: 0,
           stdout: JSON.stringify([{ name: "coord", role: "Coordinator", doing: "smoke" }]),
           stderr: "",
+          timedOut: false,
         };
       }
-      return { ok: false, exitCode: 1, stdout: "", stderr: `unsupported ${command}` };
+      return { ok: false, exitCode: 1, stdout: "", stderr: `unsupported ${command}`, timedOut: false };
     };
 
     try {
@@ -2560,9 +2565,9 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       env: { HERDR_ENV: "1" },
       runner: (command, args) => {
         if (command === "patmat" && args[0] === "who") {
-          return { ok: true, exitCode: 0, stdout: "[]", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
         }
-        return { ok: false, exitCode: 127, stdout: "", stderr: "herdr not found" };
+        return { ok: false, exitCode: 127, stdout: "", stderr: "herdr not found", timedOut: false };
       },
     });
     assert.equal(failingHerdrReport.ok, false);
@@ -2579,9 +2584,9 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       liveNotify: false,
       runner: (command, args) => {
         if (command === "herdr" && (args[0] === "--version" || args[0] === "status")) {
-          return { ok: true, exitCode: 0, stdout: "herdr 0.9.0\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.0\n", stderr: "", timedOut: false };
         }
-        return { ok: false, exitCode: 127, stdout: "", stderr: "patmat not found" };
+        return { ok: false, exitCode: 127, stdout: "", stderr: "patmat not found", timedOut: false };
       },
     });
     assert.equal(failingPatmatReport.ok, false);
@@ -2597,21 +2602,21 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
     let computedSha = "";
     let tabClosedState = false;
     let currentCardDoing = "prior-task";
-    const liveMockRunner: SmokeCommandRunner = (command, args) => {
+    const liveMockRunner: LiveCommandRunner = (command, args) => {
       calls.push({ command, args: [...args] });
       if (command === "herdr" && args[0] === "--version") {
-        return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "", timedOut: false };
       }
       if (command === "herdr" && args[0] === "status") {
-        return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "", timedOut: false };
       }
       if (command === "patmat" && args[0] === "doctor") {
-        return { ok: true, exitCode: 0, stdout: "All set.\n", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "All set.\n", stderr: "", timedOut: false };
       }
       if (command === "patmat" && args[0] === "card") {
         const doingIdx = args.indexOf("--doing");
         currentCardDoing = doingIdx >= 0 ? (args[doingIdx + 1] ?? "") : "";
-        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "", timedOut: false };
       }
       if (command === "patmat" && args[0] === "who") {
         return {
@@ -2626,6 +2631,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             },
           ]),
           stderr: "",
+          timedOut: false,
         };
       }
       if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
@@ -2644,6 +2650,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             },
           }),
           stderr: "",
+          timedOut: false,
         };
       }
       if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
@@ -2651,17 +2658,17 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
           cwd: capturedCwd,
           encoding: "utf8",
         }).trim();
-        return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "", timedOut: false };
       }
       if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
-        return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+        return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "", timedOut: false };
       }
       if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
-        return { ok: true, exitCode: 0, stdout: `git rev-parse HEAD\n${computedSha}\n`, stderr: "" };
+        return { ok: true, exitCode: 0, stdout: `git rev-parse HEAD\n${computedSha}\n`, stderr: "", timedOut: false };
       }
       if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
         tabClosedState = true;
-        return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+        return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "", timedOut: false };
       }
       if (command === "herdr" && args[0] === "tab" && args[1] === "list") {
         const tabs = tabClosedState
@@ -2670,12 +2677,12 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
               { tab_id: "w9:t1", root_pane: { pane_id: "w9:p1" } },
               { tab_id: "w9:t42", root_pane: { pane_id: "w9:p42" } },
             ];
-        return { ok: true, exitCode: 0, stdout: JSON.stringify({ tabs }), stderr: "" };
+        return { ok: true, exitCode: 0, stdout: JSON.stringify({ tabs }), stderr: "", timedOut: false };
       }
       if (command === "herdr" && args[0] === "notification") {
-        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "", timedOut: false };
       }
-      return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command} ${args.join(" ")}` };
+      return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command} ${args.join(" ")}`, timedOut: false };
     };
 
     try {
@@ -2735,13 +2742,13 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       liveNotify: false,
       runner: (command, args) => {
         if (command === "herdr" && args[0] === "--version") {
-          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "status") {
-          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "", timedOut: false };
         }
         if (command === "patmat" && args[0] === "who") {
-          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
           return {
@@ -2749,13 +2756,14 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             exitCode: 0,
             stdout: JSON.stringify({ result: { tab: { tab_id: "w9:t77" }, root_pane: { pane_id: "w9:p77" } } }),
             stderr: "",
+            timedOut: false,
           };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
           closedAfterFailure = args[2] === "w9:t77";
-          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "", timedOut: false };
         }
-        return { ok: false, exitCode: 1, stdout: "", stderr: "pane run failed" };
+        return { ok: false, exitCode: 1, stdout: "", stderr: "pane run failed", timedOut: false };
       },
     });
     assert.equal(closedAfterFailure, true);
@@ -2770,18 +2778,18 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       liveNotify: true,
       runner: (command, args) => {
         if (command === "herdr" && args[0] === "--version") {
-          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "status") {
-          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "", timedOut: false };
         }
         if (command === "patmat" && args[0] === "who") {
-          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "notification") {
-          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "", timedOut: false };
         }
-        return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command}` };
+        return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command}`, timedOut: false };
       },
     });
     assert.equal(outsideHerdrReport.ok, false);
@@ -2799,13 +2807,13 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       liveNotify: false,
       runner: (command, args) => {
         if (command === "herdr" && args[0] === "--version") {
-          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "status") {
-          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "running\n", stderr: "", timedOut: false };
         }
         if (command === "patmat" && args[0] === "who") {
-          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "[]\n", stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
           const cwdIdx = args.indexOf("--cwd");
@@ -2815,6 +2823,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             exitCode: 0,
             stdout: JSON.stringify({ result: { tab: { tab_id: "w9:t88" }, root_pane: { pane_id: "w9:p88" } } }),
             stderr: "",
+            timedOut: false,
           };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
@@ -2822,15 +2831,15 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             cwd: capturedCwd,
             encoding: "utf8",
           }).trim();
-          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
-          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
-          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "" };
+          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "", timedOut: false };
         }
-        return { ok: false, exitCode: 1, stdout: "", stderr: "tab close failed" };
+        return { ok: false, exitCode: 1, stdout: "", stderr: "tab close failed", timedOut: false };
       },
     });
     assert.equal(unclosedTabReport.ok, false);
@@ -2845,7 +2854,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       liveNotify: false,
       runner: (command, args) => {
         if (command === "herdr" && (args[0] === "--version" || args[0] === "status")) {
-          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "", timedOut: false };
         }
         if (command === "patmat" && args[0] === "who") {
           return {
@@ -2853,10 +2862,11 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             exitCode: 0,
             stdout: JSON.stringify([{ pane_id: "w9:p-malformed", name: "" }]),
             stderr: "",
+            timedOut: false,
           };
         }
         if (command === "patmat" && args[0] === "card") {
-          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
           const cwdIdx = args.indexOf("--cwd");
@@ -2866,6 +2876,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             exitCode: 0,
             stdout: JSON.stringify({ result: { tab: { tab_id: "w9:t99" }, root_pane: { pane_id: "w9:p99" } } }),
             stderr: "",
+            timedOut: false,
           };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
@@ -2873,21 +2884,21 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             cwd: capturedCwd,
             encoding: "utf8",
           }).trim();
-          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
-          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
-          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "" };
+          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
-          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "list") {
-          return { ok: true, exitCode: 0, stdout: JSON.stringify([{ tab_id: "w9:t99" }]), stderr: "" };
+          return { ok: true, exitCode: 0, stdout: JSON.stringify([{ tab_id: "w9:t99" }]), stderr: "", timedOut: false };
         }
-        return { ok: false, exitCode: 1, stdout: "", stderr: "unexpected" };
+        return { ok: false, exitCode: 1, stdout: "", stderr: "unexpected", timedOut: false };
       },
     });
     assert.equal(leakedTabAndCardMismatch.ok, false);
@@ -2913,15 +2924,15 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
       const cardCalls: (readonly string[])[] = [];
       const entries = options.initialEntries.map((entry) => structuredClone(entry));
 
-      const runner: SmokeCommandRunner = (command, args) => {
+      const runner: LiveCommandRunner = (command, args) => {
         if (command === "herdr" && args[0] === "--version") {
-          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "herdr 0.9.5\n", stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "status") {
-          return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "server: running\n", stderr: "", timedOut: false };
         }
         if (command === "patmat" && args[0] === "doctor") {
-          return { ok: true, exitCode: 0, stdout: "All set.\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "All set.\n", stderr: "", timedOut: false };
         }
         if (command === "patmat" && args[0] === "card") {
           cardCalls.push([...args]);
@@ -2944,7 +2955,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
               ...(nextDoing !== undefined ? { doing: nextDoing } : {}),
             };
           }
-          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "" };
+          return { ok: true, exitCode: 0, stdout: "ok\n", stderr: "", timedOut: false };
         }
         if (command === "patmat" && args[0] === "who") {
           return {
@@ -2952,6 +2963,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             exitCode: 0,
             stdout: JSON.stringify(entries),
             stderr: "",
+            timedOut: false,
           };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "create") {
@@ -2967,6 +2979,7 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
               },
             }),
             stderr: "",
+            timedOut: false,
           };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "run") {
@@ -2974,17 +2987,17 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
             cwd: capturedCwd,
             encoding: "utf8",
           }).trim();
-          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "wait-output") {
-          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"output_matched"}\n', stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "pane" && args[1] === "read") {
-          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "" };
+          return { ok: true, exitCode: 0, stdout: `${computedSha}\n`, stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "close") {
           tabClosedState = true;
-          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "" };
+          return { ok: true, exitCode: 0, stdout: '{"type":"ok"}\n', stderr: "", timedOut: false };
         }
         if (command === "herdr" && args[0] === "tab" && args[1] === "list") {
           const tabs = tabClosedState
@@ -2993,9 +3006,9 @@ describe("Controlled Herdr + patmat E2E smoke loop (scripts/smoke-herdr-patmat.t
                 { tab_id: "w8:t1", root_pane: { pane_id: "w8:p1" } },
                 { tab_id: "w8:t90", root_pane: { pane_id: "w8:p90" } },
               ];
-          return { ok: true, exitCode: 0, stdout: JSON.stringify({ tabs }), stderr: "" };
+          return { ok: true, exitCode: 0, stdout: JSON.stringify({ tabs }), stderr: "", timedOut: false };
         }
-        return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command} ${args.join(" ")}` };
+        return { ok: false, exitCode: 1, stdout: "", stderr: `unexpected ${command} ${args.join(" ")}`, timedOut: false };
       };
 
       return { runner, cardCalls };

@@ -1,7 +1,12 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import type {
+  BranchProtectionPolicy,
+  BranchProtectionPort,
+  BranchProtectionQueryResult,
+} from "../adapters/github.ts";
+import { type GitHelperOptions, gitLsRemoteHeads } from "../adapters/live/runner.ts";
 import { resolveTierCliArgs } from "../dispatch/herdr-patmat.ts";
 import type {
   AgentLifecycleState,
@@ -75,20 +80,13 @@ export interface PreflightRepoProbe {
   ): Promise<RemoteInspectionResult> | RemoteInspectionResult;
 }
 
-export interface BranchProtectionPolicy {
-  readonly requiredApprovals: number;
-  readonly allowSquashMerge: boolean;
-  readonly requireMergeQueue?: boolean;
-  readonly requiredChecks?: readonly string[];
-  readonly hasDedicatedApprovalBot?: boolean;
-}
+export type {
+  BranchProtectionPolicy,
+  BranchProtectionPort,
+  BranchProtectionQueryResult,
+};
 
-export interface PreflightBranchProtectionProbe {
-  getBranchProtection(
-    repoId: string,
-    branch: string,
-  ): Promise<BranchProtectionPolicy | undefined> | BranchProtectionPolicy | undefined;
-}
+export type PreflightBranchProtectionProbe = BranchProtectionPort;
 
 export interface CredentialCheckResult {
   readonly present: boolean;
@@ -255,41 +253,23 @@ export interface PreflightReport {
   readonly blockedCapabilities: readonly CliCapabilityProbeResult[];
 }
 
-function parseLsRemoteHeads(output: string): Map<string, string> {
-  const refs = new Map<string, string>();
-  for (const match of output.matchAll(/^(\S+)\s+refs\/heads\/(\S+)$/gm)) {
-    const [, sha, branch] = match;
-    if (sha !== undefined && branch !== undefined) {
-      refs.set(branch, sha);
-    }
-  }
-  return refs;
-}
-
 export function createGitPreflightRepoProbe(
   repoDir: string,
   remoteName = "origin",
+  options: GitHelperOptions = {},
 ): PreflightRepoProbe {
   return {
     inspectRemote(_repoId: string, baseBranch: string): RemoteInspectionResult {
-      let stdout: string;
-      try {
-        stdout = execFileSync("git", ["ls-remote", "--heads", remoteName], {
-          cwd: repoDir,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { ok: false, error: message };
+      const res = gitLsRemoteHeads(repoDir, remoteName, options);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
       }
 
-      const refs = parseLsRemoteHeads(stdout);
-      const branches = [...refs.keys()].sort();
+      const branches = [...res.refs.keys()].sort();
       if (branches.length === 0) {
         return { ok: true, isEmpty: true, branches };
       }
-      const baseBranchSha = refs.get(baseBranch);
+      const baseBranchSha = res.refs.get(baseBranch);
       return {
         ok: true,
         isEmpty: false,
@@ -420,14 +400,11 @@ function evaluateRemoteInspection(
   return inspection.baseBranchSha;
 }
 
-function evaluateBranchProtection(
-  policy: BranchProtectionPolicy | undefined,
+function evaluateProtectionPolicy(
+  policy: BranchProtectionPolicy,
   baseBranch: string,
   findings: PreflightFinding[],
 ): void {
-  if (policy === undefined) {
-    return;
-  }
   if (policy.requiredApprovals > 0 && policy.hasDedicatedApprovalBot !== true) {
     findings.push({
       code: "branch_protection_requires_external_approval",
@@ -450,6 +427,50 @@ function evaluateBranchProtection(
         "Enable squash merges on the repository or opt into candidate-PR-only mode at the Startup Gate.",
     });
   }
+}
+
+function evaluateBranchProtection(
+  result: BranchProtectionQueryResult,
+  baseBranch: string,
+  findings: PreflightFinding[],
+): void {
+  if (result.status === "auth_failed") {
+    findings.push({
+      code: "missing_credential",
+      severity: "blocking",
+      degradableToCandidatePrOnly: false,
+      subject: "GH_TOKEN",
+      summary: result.message,
+      remediation:
+        "Authenticate GitHub CLI (`gh auth login`) or provide a valid `GH_TOKEN` with repository read access.",
+    });
+    return;
+  }
+  if (result.status === "command_failed") {
+    findings.push({
+      code: "remote_unreachable",
+      severity: "blocking",
+      degradableToCandidatePrOnly: false,
+      subject: baseBranch,
+      summary: result.message,
+      remediation:
+        "Verify GitHub CLI availability, network connectivity, and repository access before launching Linear Mode.",
+    });
+    return;
+  }
+  if (result.status === "invalid_response") {
+    findings.push({
+      code: "remote_unreachable",
+      severity: "blocking",
+      degradableToCandidatePrOnly: false,
+      subject: baseBranch,
+      summary: result.message,
+      remediation:
+        "Inspect `gh api` output and GitHub CLI version for malformed JSON responses.",
+    });
+    return;
+  }
+  evaluateProtectionPolicy(result.policy, baseBranch, findings);
 }
 
 async function checkCredentials(

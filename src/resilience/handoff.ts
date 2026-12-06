@@ -1,4 +1,10 @@
-import { execFileSync } from "node:child_process";
+import {
+  type GitHelperOptions,
+  gitMergeBase,
+  gitRevParse,
+  gitStatusPorcelainZ,
+  type LiveCommandRunner,
+} from "../adapters/live/runner.ts";
 import { isNonEmptyString } from "../domain/guards.ts";
 import type {
   ModelTierConfig,
@@ -32,8 +38,6 @@ const MAX_SUMMARY_LENGTH = 2000;
 const DEFAULT_HARD_TAKEOVER_SUMMARY =
   "Hard takeover Handoff synthesized from workspace state and intent journal";
 
-export type GitCommandRunner = (cwd: string, args: readonly string[]) => string;
-
 export class HandoffValidationError extends Error {
   override readonly name = "HandoffValidationError";
 
@@ -57,7 +61,7 @@ export interface WorkspaceGitState {
 export interface InspectWorkspaceGitStateOptions {
   readonly workspaceDir: string;
   readonly baseRef?: string | undefined;
-  readonly runGit?: GitCommandRunner | undefined;
+  readonly runner?: LiveCommandRunner | undefined;
 }
 
 export type HandoffArtifactKind =
@@ -173,7 +177,7 @@ export interface SynthesizeHardTakeoverInput {
   readonly nextSteps?: readonly string[] | undefined;
   readonly artifactPointers?: readonly HandoffArtifactPointer[] | undefined;
   readonly writerIsolation: WriterIsolationEvidence;
-  readonly runGit?: GitCommandRunner | undefined;
+  readonly runner?: LiveCommandRunner | undefined;
   readonly createdAt?: string | undefined;
 }
 
@@ -192,7 +196,7 @@ export type SubagentFallbackMode =
       readonly isolateWriter: () =>
         | Promise<WriterIsolationResult>
         | WriterIsolationResult;
-      readonly runGit?: GitCommandRunner | undefined;
+      readonly runner?: LiveCommandRunner | undefined;
     };
 
 export interface ExecuteSubagentTierFallbackOptions {
@@ -278,43 +282,23 @@ export interface CoordinatorSoftHandoffResult {
   readonly secondaryHandle: SpawnedSubagentHandle;
 }
 
-function defaultRunGit(cwd: string, args: readonly string[]): string {
-  return execFileSync("git", [...args], {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
-function tryGitTrimmed(
-  runGit: GitCommandRunner,
-  cwd: string,
-  args: readonly string[],
-): string | null {
-  try {
-    const out = runGit(cwd, args).trim();
-    return out === "" ? null : out;
-  } catch {
-    return null;
-  }
-}
-
 function resolveBaseSha(
-  runGit: GitCommandRunner,
   cwd: string,
   headSha: string | null,
   baseRef: string | null,
+  gitOpts: GitHelperOptions,
 ): string | null {
   if (baseRef === null) {
     return null;
   }
   if (headSha !== null) {
-    const mergeBase = tryGitTrimmed(runGit, cwd, ["merge-base", "HEAD", baseRef]);
-    if (mergeBase !== null) {
-      return mergeBase;
+    const mergeBase = gitMergeBase(cwd, "HEAD", baseRef, gitOpts);
+    if (mergeBase.ok) {
+      return mergeBase.value;
     }
   }
-  return tryGitTrimmed(runGit, cwd, ["rev-parse", baseRef]);
+  const revParse = gitRevParse(cwd, [baseRef], gitOpts);
+  return revParse.ok ? revParse.value : null;
 }
 
 interface StatusBuckets {
@@ -396,26 +380,48 @@ function parseUntrackedDirectoriesZ(raw: string): readonly string[] {
   return dirs;
 }
 
+function readWorkspaceGitStatuses(
+  cwd: string,
+  gitOpts: GitHelperOptions,
+): { readonly fullStdout: string; readonly normalStdout: string } {
+  const fullStatus = gitStatusPorcelainZ(cwd, {
+    ...gitOpts,
+    untrackedMode: "all",
+  });
+  if (!fullStatus.ok) {
+    throw new Error(`git status failed: ${fullStatus.error}`);
+  }
+  const normalStatus = gitStatusPorcelainZ(cwd, {
+    ...gitOpts,
+    untrackedMode: "normal",
+  });
+  if (!normalStatus.ok) {
+    throw new Error(`git status failed: ${normalStatus.error}`);
+  }
+  return { fullStdout: fullStatus.stdout, normalStdout: normalStatus.stdout };
+}
+
 export function inspectWorkspaceGitState(
   options: InspectWorkspaceGitStateOptions,
 ): WorkspaceGitState {
   if (!isNonEmptyString(options.workspaceDir)) {
     throw new HandoffValidationError("workspaceDir must be a non-empty string");
   }
-  const runGit = options.runGit !== undefined ? options.runGit : defaultRunGit;
+  const gitOpts: GitHelperOptions =
+    options.runner !== undefined ? { runner: options.runner } : {};
   const cwd = options.workspaceDir;
-  const headSha = tryGitTrimmed(runGit, cwd, ["rev-parse", "HEAD"]);
-  const branch = tryGitTrimmed(runGit, cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const headRes = gitRevParse(cwd, ["HEAD"], gitOpts);
+  const headSha = headRes.ok ? headRes.value : null;
+  const branchRes = gitRevParse(cwd, ["--abbrev-ref", "HEAD"], gitOpts);
+  const branch = branchRes.ok ? branchRes.value : null;
   const baseRef = isNonEmptyString(options.baseRef)
     ? options.baseRef.trim()
     : null;
-  const baseSha = resolveBaseSha(runGit, cwd, headSha, baseRef);
-
-  const fullStatus = runGit(cwd, ["status", "--porcelain=v1", "-uall", "-z"]);
-  const normalStatus = runGit(cwd, ["status", "--porcelain=v1", "-unormal", "-z"]);
+  const baseSha = resolveBaseSha(cwd, headSha, baseRef, gitOpts);
+  const { fullStdout, normalStdout } = readWorkspaceGitStatuses(cwd, gitOpts);
   const { stagedFiles, unstagedFiles, untrackedFiles } =
-    parsePorcelainStatusZ(fullStatus);
-  const untrackedDirectories = parseUntrackedDirectoriesZ(normalStatus);
+    parsePorcelainStatusZ(fullStdout);
+  const untrackedDirectories = parseUntrackedDirectoriesZ(normalStdout);
 
   return {
     headSha,
@@ -727,7 +733,7 @@ function resolveHardTakeoverResumeTarget(
       : inspectWorkspaceGitState({
           workspaceDir: resumeWorkspaceDir,
           baseRef: input.baseRef,
-          runGit: input.runGit,
+          runner: input.runner,
         });
   return buildWorkspaceResumeTarget(resumeWorkspaceDir, targetState);
 }
@@ -794,7 +800,7 @@ export function synthesizeHardTakeoverHandoff(
   const workspaceState = inspectWorkspaceGitState({
     workspaceDir: input.workspaceDir,
     baseRef: input.baseRef,
-    runGit: input.runGit,
+    runner: input.runner,
   });
   const resumeTarget = resolveHardTakeoverResumeTarget(
     input,
@@ -911,7 +917,7 @@ async function prepareFallbackHandoff(
     nextSteps: options.mode.nextSteps,
     artifactPointers: options.mode.artifactPointers,
     writerIsolation: isolation.evidence,
-    runGit: options.mode.runGit,
+    runner: options.mode.runner,
   });
 
   return { ok: true, handoff, workspaceDir: effectiveWorkspaceDir };

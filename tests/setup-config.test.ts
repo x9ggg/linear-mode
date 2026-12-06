@@ -142,9 +142,21 @@ describe("CLI auto-detection adapter", () => {
   it("local CLI probe handles executables whose --version fails gracefully", async () => {
     const probe = createLocalCliProbe((cmd, args) => {
       if (cmd === "which" && args[0] === "custom-tool") {
-        return "/usr/local/bin/custom-tool\n";
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: "/usr/local/bin/custom-tool\n",
+          stderr: "",
+          timedOut: false,
+        };
       }
-      return undefined;
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: "version failed",
+        timedOut: false,
+      };
     });
 
     const result = await probe.probe("custom-tool");
@@ -153,7 +165,13 @@ describe("CLI auto-detection adapter", () => {
       path: "/usr/local/bin/custom-tool",
     });
 
-    const emptyPathProbe = createLocalCliProbe(() => "   \n");
+    const emptyPathProbe = createLocalCliProbe(() => ({
+      ok: true,
+      exitCode: 0,
+      stdout: "   \n",
+      stderr: "",
+      timedOut: false,
+    }));
     assert.deepEqual(await emptyPathProbe.probe("blank-tool"), { found: false });
   });
 
@@ -183,18 +201,48 @@ describe("Real CLI probe, setup defaults, host-sync decoupling, and router I/O s
       const headBefore = repo.headSha();
       const probe = createLocalCliProbe((cmd, args) => {
         if (cmd === "which" && args[0] === "claude") {
-          return "/usr/local/bin/claude\n";
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: "/usr/local/bin/claude\n",
+            stderr: "",
+            timedOut: false,
+          };
         }
         if (cmd === "/usr/local/bin/claude" && args[0] === "--version") {
-          return "claude 2.1.0\n";
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: "claude 2.1.0\n",
+            stderr: "",
+            timedOut: false,
+          };
         }
         if (cmd === "which" && args[0] === "codex") {
-          return "/usr/local/bin/codex\n";
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: "/usr/local/bin/codex\n",
+            stderr: "",
+            timedOut: false,
+          };
         }
         if (cmd === "/usr/local/bin/codex" && args[0] === "--version") {
-          return "codex 0.42.0\n";
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: "codex 0.42.0\n",
+            stderr: "",
+            timedOut: false,
+          };
         }
-        return undefined;
+        return {
+          ok: false,
+          exitCode: 1,
+          stdout: "",
+          stderr: "not found",
+          timedOut: false,
+        };
       });
 
       const detected = await detectInstalledClis(probe, ["claude", "codex", "missing"]);

@@ -17,7 +17,6 @@ import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   CONTRACT_FIXTURE_PATH,
-  createDefaultContractRunner,
   loadHerdrPatmatContract,
   runLiveContractCheck,
   validateHerdrWaitHelpContract,
@@ -40,7 +39,8 @@ import {
   resolveTypecheckToolchain,
   runTypecheck,
 } from "../scripts/typecheck.ts";
-import { createHerdrPatmatPreflightTransport } from "../src/adapters/live-cli.ts";
+import { createHerdrPatmatPreflightTransport } from "../src/adapters/live/herdr-patmat-probe.ts";
+import { createSpawnLiveRunner } from "../src/adapters/live/runner.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TYPECHECK_SCRIPT = join(REPO_ROOT, "scripts", "typecheck.ts");
@@ -1059,18 +1059,22 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
         if (cmd === "patmat" && args[0] === "help") {
           return {
             ok: true,
+            exitCode: 0,
             stdout: "--name --full-name --role --cwd --force",
             stderr: "",
+            timedOut: false,
           };
         }
         if (cmd === "herdr" && args[0] === "agent") {
           return {
             ok: true,
+            exitCode: 0,
             stdout: "--until --timeout idle working blocked done unknown",
             stderr: "",
+            timedOut: false,
           };
         }
-        return { ok: true, stdout: "[]", stderr: "" };
+        return { ok: true, exitCode: 0, stdout: "[]", stderr: "", timedOut: false };
       },
     });
     assert.equal(okRun.ok, true);
@@ -1082,8 +1086,10 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
       requireLive: false,
       runner: () => ({
         ok: false,
+        exitCode: 1,
         stdout: "",
         stderr: "operation not permitted",
+        timedOut: false,
         errorCode: "EPERM",
       }),
     });
@@ -1093,13 +1099,19 @@ describe("scripts/check-live-contract.ts and captured Herdr 0.9.5 / patmat fixtu
     const strictFail = runLiveContractCheck({
       contract,
       requireLive: true,
-      runner: () => ({ ok: false, stdout: "", stderr: "socket unavailable" }),
+      runner: () => ({
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: "socket unavailable",
+        timedOut: false,
+      }),
     });
     assert.equal(strictFail.ok, false);
     assert.equal(strictFail.exitCode, 1);
     assert.equal(strictFail.violations.length, 3);
 
-    const defaultRunner = createDefaultContractRunner();
+    const defaultRunner = createSpawnLiveRunner(5_000);
     const nodeOk = defaultRunner(process.execPath, [
       "-e",
       "process.stdout.write('ok')",

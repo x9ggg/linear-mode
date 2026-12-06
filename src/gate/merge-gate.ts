@@ -1,6 +1,19 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import type {
+  BranchProtectionPolicy,
+  CiCheckConclusion,
+  CiCheckRun,
+  MergeGateRemotePort,
+  MergePrCommand,
+  PullRequestSnapshot,
+  RemoteMergeExecutionResult,
+  RemotePrMergeStatus,
+} from "../adapters/github.ts";
+import {
+  type GitHelperOptions,
+  gitStatusPorcelainZ,
+} from "../adapters/live/runner.ts";
 import {
   hasNonEmptyStrings,
   isEnumString,
@@ -43,24 +56,19 @@ import {
   type SpecRedLineAuthorization,
 } from "./redline.ts";
 
+export type {
+  BranchProtectionPolicy,
+  CiCheckConclusion,
+  CiCheckRun,
+  MergePrCommand,
+  PullRequestSnapshot,
+  RemoteMergeExecutionResult,
+  RemotePrMergeStatus,
+};
+
+export type MergeGateRemoteAdapter = MergeGateRemotePort;
+
 export type CiMode = "required_checks" | "none";
-
-export type CiCheckConclusion =
-  | "success"
-  | "pass"
-  | "failure"
-  | "skipped"
-  | "pending"
-  | "cancelled"
-  | "timed_out"
-  | "neutral";
-
-export interface CiCheckRun {
-  readonly name: string;
-  readonly conclusion: CiCheckConclusion;
-  readonly trustedSource: boolean;
-  readonly source?: string;
-}
 
 export interface CiGateConfig {
   readonly mode: CiMode;
@@ -74,23 +82,6 @@ export interface CircuitBreakerSignal {
   readonly scope: CircuitBreakerScope;
   readonly ticketId?: string;
   readonly reason: string;
-}
-
-export interface PullRequestBranchProtection {
-  readonly requiredApprovingReviewCount?: number;
-  readonly hasDedicatedApproverBot?: boolean;
-}
-
-export interface PullRequestSnapshot {
-  readonly prNumber: number;
-  readonly headBranch: string;
-  readonly headSha: string;
-  readonly baseBranch: string;
-  readonly baseRefOid: string;
-  readonly state: "OPEN" | "QUEUED" | "MERGED" | "CLOSED";
-  readonly mergeable: boolean;
-  readonly checks: readonly CiCheckRun[];
-  readonly branchProtection?: PullRequestBranchProtection;
 }
 
 export interface MergeGateCandidate {
@@ -504,8 +495,8 @@ function checkBranchProtectionCeiling(
   if (protection === undefined) {
     return undefined;
   }
-  const requiredCount = protection.requiredApprovingReviewCount ?? 0;
-  if (requiredCount > 0 && protection.hasDedicatedApproverBot !== true) {
+  const requiredCount = protection.requiredApprovals;
+  if (requiredCount > 0 && protection.hasDedicatedApprovalBot !== true) {
     return rejectGate(
       "external_approval_required",
       `Target branch "${pr.baseBranch}" requires ${requiredCount} external approving review(s) without a dedicated approver bot/GitHub App; route verified PR #${pr.prNumber} to Human Queue`,
@@ -606,49 +597,6 @@ export type MergePrRemoteRef = Extract<
   RemoteArtifactRef,
   { readonly kind: "merge_pr" }
 >;
-
-export interface MergePrCommand {
-  readonly prNumber: number;
-  readonly method: "squash";
-  readonly matchHeadCommit: string;
-  readonly idempotencyKey: string;
-}
-
-export type RemoteMergeExecutionResult =
-  | {
-      readonly ok: true;
-      readonly state: "MERGED";
-      readonly mergeCommitSha: string;
-    }
-  | {
-      readonly ok: true;
-      readonly state: "QUEUED";
-    }
-  | {
-      readonly ok: false;
-      readonly error: string;
-    };
-
-export interface RemotePrMergeStatus {
-  readonly prNumber: number;
-  readonly state: "OPEN" | "QUEUED" | "DEQUEUED" | "MERGED" | "CLOSED";
-  readonly baseBranch: string;
-  readonly headSha: string;
-  readonly mergeCommitSha?: string;
-  readonly dequeueReason?: string;
-}
-
-export interface MergeGateRemoteAdapter {
-  getPullRequest(
-    prNumber: number,
-  ): PullRequestSnapshot | undefined | Promise<PullRequestSnapshot | undefined>;
-  mergePullRequest(
-    command: MergePrCommand,
-  ): RemoteMergeExecutionResult | Promise<RemoteMergeExecutionResult>;
-  getMergeStatus(
-    prNumber: number,
-  ): RemotePrMergeStatus | undefined | Promise<RemotePrMergeStatus | undefined>;
-}
 
 export interface ExecuteMergeGateInput {
   readonly controlPlane: RunControlPlane;
@@ -1427,18 +1375,15 @@ export interface SafePostMergeCleanupResult {
 
 export function inspectGitWorktreeDirty(
   worktreePath: string,
+  options: GitHelperOptions = {},
 ): WorktreeDirtyInspection {
-  const output = execFileSync("git", ["-C", worktreePath, "status", "--porcelain"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const entries = output
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim() !== "");
+  const res = gitStatusPorcelainZ(worktreePath, options);
+  if (!res.ok) {
+    throw new Error(`git status failed: ${res.error}`);
+  }
   return {
-    dirty: entries.length > 0,
-    entries,
+    dirty: res.entries.length > 0,
+    entries: res.entries,
   };
 }
 
@@ -1786,14 +1731,18 @@ function isCiCheckRunShape(value: unknown): boolean {
   );
 }
 
+function isBoolean(value: unknown): boolean {
+  return typeof value === "boolean";
+}
+
 function isBranchProtectionShape(value: unknown): boolean {
   return (
     isPlainRecord(value) &&
-    isOptionalValue(value.requiredApprovingReviewCount, isNonNegativeInteger) &&
-    isOptionalValue(
-      value.hasDedicatedApproverBot,
-      (entry) => typeof entry === "boolean",
-    )
+    isNonNegativeInteger(value.requiredApprovals) &&
+    typeof value.allowSquashMerge === "boolean" &&
+    isOptionalValue(value.requireMergeQueue, isBoolean) &&
+    isOptionalValue(value.requiredChecks, isStringArrayOfNonEmptyStrings) &&
+    isOptionalValue(value.hasDedicatedApprovalBot, isBoolean)
   );
 }
 
