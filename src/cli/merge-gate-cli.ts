@@ -3,13 +3,11 @@ import { isNonEmptyString } from "../domain/guards.ts";
 import {
   evaluateMergeGate,
   type EvaluateMergeGateResult,
-  executeMergeGate,
-  type ExecuteMergeGateResult,
-  isMergeGateCliPayload,
+  landVerifiedPullRequest,
+  type LandVerifiedPullRequestResult,
   type MergeGateCliPayload,
   type MergeGateRemoteAdapter,
-  reconcileRemoteMerge,
-  type ReconcileRemoteMergeResult,
+  parseMergeGateCliPayload,
 } from "../gate/merge-gate.ts";
 import {
   openRunControlPlane,
@@ -30,8 +28,7 @@ import {
 
 interface MergeGateExecuteOutput {
   readonly mode: "execute";
-  readonly execution: ExecuteMergeGateResult;
-  readonly reconciliation?: ReconcileRemoteMergeResult;
+  readonly landing: LandVerifiedPullRequestResult;
 }
 
 function formatMergeGateOutput(
@@ -53,19 +50,14 @@ function formatMergeGateExecuteOutput(
   if (asJson) {
     return JSON.stringify(result, null, 2);
   }
-  if (result.reconciliation?.status === "merged") {
-    return `Merge Gate EXECUTED & MERGED: PR #${result.reconciliation.prNumber} (landedSha=${result.reconciliation.landedSha.slice(0, 12)}, unlockDownstream=true)`;
+  const { landing } = result;
+  if (landing.status === "merged") {
+    return `Merge Gate EXECUTED & MERGED: PR #${landing.prNumber} (landedSha=${landing.landedSha.slice(0, 12)}, unlockDownstream=true)`;
   }
-  if (result.reconciliation !== undefined) {
-    return `Merge Gate EXECUTE ${result.execution.status} -> reconcile ${result.reconciliation.status}: ${result.reconciliation.reason}`;
+  if (landing.status === "rejected") {
+    return `Merge Gate EXECUTE rejected (${landing.code}): ${landing.reason}`;
   }
-  const detail =
-    "reason" in result.execution
-      ? result.execution.reason
-      : "error" in result.execution
-        ? result.execution.error
-        : result.execution.status;
-  return `Merge Gate EXECUTE ${result.execution.status}: ${detail}`;
+  return `Merge Gate EXECUTE ${landing.status}: ${landing.reason}`;
 }
 
 function loadMergeGateRequest(
@@ -91,23 +83,14 @@ function loadMergeGateRequest(
   if (!loaded.ok) {
     return loaded;
   }
-  if (!isMergeGateCliPayload(loaded.data)) {
+  const parsed = parseMergeGateCliPayload(loaded.data);
+  if (!parsed.ok) {
     return {
       ok: false,
       error: `Invalid merge-gate input payload in "${inputPath}": expected expectedEpoch, candidate, pr, ci, and redLine`,
     };
   }
-  return { ok: true, stateRoot, payload: loaded.data };
-}
-
-function shouldReconcileAfterExecute(
-  execution: ExecuteMergeGateResult,
-): boolean {
-  return (
-    execution.status === "merge_submitted" ||
-    execution.status === "queued" ||
-    execution.status === "unreconciled_pending_intent"
-  );
+  return { ok: true, stateRoot, payload: parsed.value };
 }
 
 function resolveTrustedCheckSources(
@@ -180,7 +163,7 @@ async function runMergeGateExecute(
     io,
     trustedRes.trustedCheckSources,
   );
-  const execution = await executeMergeGate({
+  const landing = await landVerifiedPullRequest({
     controlPlane,
     expectedEpoch: payload.expectedEpoch,
     prNumber: payload.pr.prNumber,
@@ -191,31 +174,19 @@ async function runMergeGateExecute(
       ? { circuitBreakers: payload.circuitBreakers }
       : {}),
     remote,
+    maxPolls: pollFlags.first,
+    pollIntervalMs: pollFlags.second,
+    ...(io.sleep !== undefined ? { sleep: io.sleep } : {}),
   });
-  const reconciliation = shouldReconcileAfterExecute(execution)
-    ? await reconcileRemoteMerge({
-        runId: payload.candidate.runId,
-        ticketId: payload.candidate.ticketId,
-        prNumber: payload.pr.prNumber,
-        expectedBaseBranch: payload.candidate.expectedBaseBranch,
-        expectedHeadSha: payload.candidate.expectedHeadSha,
-        remote,
-        maxPolls: pollFlags.first,
-        pollIntervalMs: pollFlags.second,
-        ...(io.sleep !== undefined ? { sleep: io.sleep } : {}),
-        intentFence: { controlPlane, expectedEpoch: payload.expectedEpoch },
-      })
-    : undefined;
   const outputPayload: MergeGateExecuteOutput = {
     mode: "execute",
-    execution,
-    ...(reconciliation !== undefined ? { reconciliation } : {}),
+    landing,
   };
   io.stdout(
     `${formatMergeGateExecuteOutput(outputPayload, flags.booleans.has("--json"))}\n`,
   );
   return {
-    exitCode: reconciliation?.status === "merged" ? 0 : 1,
+    exitCode: landing.status === "merged" ? 0 : 1,
     command: "merge-gate",
   };
 }

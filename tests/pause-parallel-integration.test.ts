@@ -2711,8 +2711,8 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     });
     assertCondition(finalGateBlocked.status === "final_merge_blocked");
     assert.equal(finalGateBlocked.mainBranchMerged, false);
-    assertCondition(finalGateBlocked.mergeResult.status === "rejected");
-    assert.equal(finalGateBlocked.mergeResult.code, "circuit_breaker_active");
+    assertCondition(finalGateBlocked.landing.status === "rejected");
+    assert.equal(finalGateBlocked.landing.code, "circuit_breaker_active");
 
     // 4b. Final Merge Gate submitted but remote stays QUEUED (not MERGED) -> final_merge_blocked
     const queuedSnapshot = makeFrozenSnapshot(
@@ -2798,8 +2798,8 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
       finalReconcileQueued.plan.integrationBranch,
       "integration/spec-guard-queued",
     );
-    assert.equal(finalReconcileQueued.reconciliation?.status, "queued");
-    assert.equal(finalReconcileQueued.reconciliation?.polls, 2);
+    assertCondition(finalReconcileQueued.landing.status === "queued");
+    assert.equal(finalReconcileQueued.landing.polls, 2);
 
     // 4c. Required human item incomplete blocks main merge even when all child tickets landed
     const blockedByHumanItem = await runIntegrationBranchMode({
@@ -3046,8 +3046,9 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     assertCondition(mergedViaQueue.status === "merged_to_default");
     assert.equal(mergedViaQueue.mainBranchMerged, true);
-    assert.equal(mergedViaQueue.mergeResult.status, "queued");
-    assert.equal(mergedViaQueue.reconciliation.status, "merged");
+    assert.equal(mergedViaQueue.landing.status, "merged");
+    assert.equal(mergedViaQueue.landing.intentOutcome, "reconciled");
+    assert.equal(mergedViaQueue.landing.polls, 2);
     assert.equal(mergedViaQueue.mainLandedSha, mainLandedSha);
     assert.equal(statusCalls, 2);
     assert.equal(controlPlane.inspect.intents().intents[0]?.status, "reconciled");
@@ -3138,8 +3139,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
 
     assertCondition(dequeued.status === "final_merge_blocked");
     assert.equal(dequeued.mainBranchMerged, false);
-    assert.equal(dequeued.mergeResult.status, "queued");
-    assert.equal(dequeued.reconciliation?.status, "dequeued");
+    assert.equal(dequeued.landing.status, "dequeued");
     assert.equal(dqControlPlane.inspect.intents().intents[0]?.status, "aborted");
   });
 
@@ -3714,7 +3714,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     assert.equal(rawUnauthResult.mainBranchMerged, false);
   });
 
-  it("forwards integrationHeadSha as expectedHeadSha to reconcileRemoteMerge in executeFinalIntegrationMerge so only the matching pending merge intent settles", async () => {
+  it("forwards integrationHeadSha as expectedHeadSha to landVerifiedPullRequest in executeFinalIntegrationMerge so only the matching pending merge intent settles", async () => {
     const runId = "run-int-branch-reconcile-sha";
     const { controlPlane } = createTempControlPlane(runId);
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });

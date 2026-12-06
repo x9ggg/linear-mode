@@ -46,8 +46,7 @@ import {
 } from "../src/config/config.ts";
 import { isPlainRecord } from "../src/domain/guards.ts";
 import {
-  executeMergeGate,
-  reconcileRemoteMerge,
+  landVerifiedPullRequest,
 } from "../src/gate/merge-gate.ts";
 import {
   recordRoundVerdictsAndFinalize,
@@ -1049,7 +1048,7 @@ describe("Live stateless subprocess runner & adapters (runner.ts, gh-remote.ts, 
     await assert.rejects(() => Promise.resolve(adapter.getPullRequest(501)));
     await assert.rejects(() => Promise.resolve(adapter.getPullRequest(502)));
 
-    // ADR-0002 external-approval rejection blocks executeMergeGate before invoking gh pr merge
+    // ADR-0002 external-approval rejection blocks landVerifiedPullRequest before invoking gh pr merge
     const stateRoot = createTempDir("linear-gh-mg-");
     try {
       const { controlPlane } = seedPassingRunLedger({
@@ -1057,7 +1056,7 @@ describe("Live stateless subprocess runner & adapters (runner.ts, gh-remote.ts, 
         runId: "run-gh-1",
         headSha: SHA_HEAD,
       });
-      const blocked = await executeMergeGate({
+      const blocked = await landVerifiedPullRequest({
         controlPlane,
         expectedEpoch: 1,
         prNumber: 42,
@@ -1277,7 +1276,7 @@ describe("Live stateless subprocess runner & adapters (runner.ts, gh-remote.ts, 
     assert.equal(noRepoBpSnap?.branchProtection, undefined);
     statusOverride = undefined;
 
-    // Empty trustedCheckSources also fails closed and causes executeMergeGate to reject with ci_untrusted_source
+    // Empty trustedCheckSources also fails closed and causes landVerifiedPullRequest to reject with ci_untrusted_source
     const emptyTrustAdapter = createGhRemoteAdapter(
       {
         repoDir: "/tmp/repo",
@@ -1302,7 +1301,7 @@ describe("Live stateless subprocess runner & adapters (runner.ts, gh-remote.ts, 
         runId: "run-gh-untrusted",
         headSha: SHA_HEAD,
       });
-      const untrustedBlocked = await executeMergeGate({
+      const untrustedBlocked = await landVerifiedPullRequest({
         controlPlane,
         expectedEpoch: 1,
         prNumber: 42,
@@ -1878,7 +1877,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
     }
   });
 
-  it("supports merge-gate --execute with executeMergeGate + reconcileRemoteMerge via injected remote or default live gh adapter", async () => {
+  it("supports merge-gate --execute with landVerifiedPullRequest via injected remote or default live gh adapter", async () => {
     const tempDir = createTempDir("linear-cli-mg-exec-");
     try {
       const stateRoot = join(tempDir, "state");
@@ -1988,9 +1987,9 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       );
       assert.equal(noTrustRes.exitCode, 1);
       const noTrustJson = parseJsonRecord(noTrustCap.getStdout());
-      const noTrustExec = getRecordField(noTrustJson, "execution");
-      assert.equal(getStringField(noTrustExec, "status"), "rejected");
-      assert.equal(getStringField(noTrustExec, "code"), "ci_untrusted_source");
+      const noTrustLanding = getRecordField(noTrustJson, "landing");
+      assert.equal(getStringField(noTrustLanding, "status"), "rejected");
+      assert.equal(getStringField(noTrustLanding, "code"), "ci_untrusted_source");
 
       // 2b. Empty --trusted-check-sources fails closed with exitCode 1
       const emptyTrustFlagCap = createCapturedIo({
@@ -2039,13 +2038,10 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.equal(execRes.exitCode, 0);
       const execJson = parseJsonRecord(execCap.getStdout());
       assert.equal(getStringField(execJson, "mode"), "execute");
-      assert.equal(
-        getStringField(getRecordField(execJson, "execution"), "status"),
-        "merge_submitted",
-      );
-      const execRec = getRecordField(execJson, "reconciliation");
-      assert.equal(getStringField(execRec, "status"), "merged");
-      assert.equal(getStringField(execRec, "landedSha"), SHA_MERGED);
+      const execLanding = getRecordField(execJson, "landing");
+      assert.equal(getStringField(execLanding, "status"), "merged");
+      assert.equal(getStringField(execLanding, "intentOutcome"), "executed");
+      assert.equal(getStringField(execLanding, "landedSha"), SHA_MERGED);
 
       // 2d. Payload trustedCheckSources also works cleanly without CLI flag
       seedPassingRunLedger({
@@ -2084,8 +2080,12 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.equal(payloadTrustRes.exitCode, 0);
       const payloadTrustJson = parseJsonRecord(payloadTrustCap.getStdout());
       assert.equal(
-        getStringField(getRecordField(payloadTrustJson, "reconciliation"), "status"),
+        getStringField(getRecordField(payloadTrustJson, "landing"), "status"),
         "merged",
+      );
+      assert.equal(
+        getStringField(getRecordField(payloadTrustJson, "landing"), "landedSha"),
+        SHA_MERGED,
       );
 
       // Text output on idempotent repeat (already committed intent -> reused -> reconcile merged)
@@ -2163,7 +2163,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         queuedCap.io,
       );
       assert.equal(queuedRes.exitCode, 1);
-      assert.ok(queuedCap.getStdout().includes("reconcile queued"));
+      assert.ok(queuedCap.getStdout().includes("Merge Gate EXECUTE queued:"));
       assert.deepEqual(queuedSleeps, [25]);
 
       // 3b. Invalid numeric flags (--max-polls / --poll-interval-ms) fail at CLI boundary before executing merge
@@ -2221,10 +2221,10 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       assert.ok(
         pendingRejCap
           .getStdout()
-          .includes("EXECUTE unreconciled_pending_intent -> reconcile pr_not_found"),
+          .includes("Merge Gate EXECUTE pr_not_found:"),
       );
 
-      // 5. --execute rejected cleanly (fresh run, PR not found) -> skips reconcile, exitCode 1
+      // 5. --execute rejected cleanly (fresh run, PR not found) -> skips merge, exitCode 1
       seedPassingRunLedger({
         stateRoot,
         runId: "run-mg-missing",
@@ -2249,7 +2249,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         rejCap.io,
       );
       assert.equal(rejRes.exitCode, 1);
-      assert.ok(rejCap.getStdout().includes("EXECUTE rejected"));
+      assert.ok(rejCap.getStdout().includes("Merge Gate EXECUTE rejected (pr_not_found):"));
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -3624,13 +3624,35 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
     }
   });
 
-  it("reconciles live adapter merge result cleanly through reconcileRemoteMerge", async () => {
-    let viewPoll = 0;
+  it("lands and reconciles live adapter merge result cleanly through landVerifiedPullRequest", async () => {
+    let mergeSubmitted = false;
+    let statusPoll = 0;
     const runner: LiveCommandRunner = (cmd, args) => {
       if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
         assertValidGhPrViewJsonArgs(args);
-        viewPoll += 1;
-        if (viewPoll === 1) {
+        if (!mergeSubmitted) {
+          return okCmd(
+            JSON.stringify({
+              number: 99,
+              url: "https://github.com/acme/repo/pull/99",
+              headRefName: "feat/t-1",
+              headRefOid: SHA_HEAD,
+              baseRefName: "main",
+              baseRefOid: SHA_BASE,
+              state: "OPEN",
+              mergeable: "MERGEABLE",
+              statusCheckRollup: [
+                {
+                  name: "ci/test",
+                  conclusion: "SUCCESS",
+                  app: { slug: "github-actions" },
+                },
+              ],
+            }),
+          );
+        }
+        statusPoll += 1;
+        if (statusPoll === 1) {
           return okCmd(
             JSON.stringify({
               number: 99,
@@ -3652,34 +3674,72 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
           }),
         );
       }
-      if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
-        return okCmd(
-          JSON.stringify({
-            data: {
-              repository: {
-                pullRequest: {
-                  mergeQueueEntry: { state: "QUEUED", position: 1 },
+      if (cmd === "gh" && args[0] === "pr" && args[1] === "merge") {
+        mergeSubmitted = true;
+        return okCmd("Pull request #99 has been added to the merge queue\n");
+      }
+      if (cmd === "gh" && args[0] === "api") {
+        if (args[1] === "graphql") {
+          return okCmd(
+            JSON.stringify({
+              data: {
+                repository: {
+                  pullRequest: {
+                    mergeQueueEntry: mergeSubmitted
+                      ? { state: "QUEUED", position: 1 }
+                      : null,
+                  },
                 },
               },
-            },
-          }),
-        );
+            }),
+          );
+        }
+        if (args[1] === "repos/acme/repo") {
+          return okCmd(JSON.stringify({ allow_squash_merge: true }));
+        }
+        return failCmd("HTTP 404");
       }
       return failCmd(`unexpected ${cmd} ${args.join(" ")}`);
     };
-    const remote = createGhRemoteAdapter({ repoDir: "/tmp/repo" }, runner);
-    const rec = await reconcileRemoteMerge({
-      runId: "run-rec-1",
-      ticketId: "T-1",
-      prNumber: 99,
-      expectedBaseBranch: "main",
-      remote,
-      maxPolls: 3,
-    });
-    assert.equal(rec.status, "merged");
-    if (rec.status === "merged") {
-      assert.equal(rec.landedSha, SHA_MERGED);
-      assert.equal(rec.polls, 2);
+    const stateRoot = createTempDir("linear-gh-land-");
+    try {
+      const { controlPlane } = seedPassingRunLedger({
+        stateRoot,
+        runId: "run-rec-1",
+        headSha: SHA_HEAD,
+      });
+      const remote = createGhRemoteAdapter(
+        { repoDir: "/tmp/repo", trustedCheckSources: ["github-actions"] },
+        runner,
+      );
+      const landed = await landVerifiedPullRequest({
+        controlPlane,
+        expectedEpoch: 1,
+        prNumber: 99,
+        candidate: {
+          runId: "run-rec-1",
+          ticketId: "T-1",
+          round: 1,
+          expectedHeadSha: SHA_HEAD,
+          expectedBaseBranch: "main",
+          expectedBaseRefOid: SHA_BASE,
+        },
+        ci: { mode: "required_checks", requiredChecks: ["ci/test"] },
+        redLine: {
+          policy: DEFAULT_RED_LINE_POLICY,
+          changeset: [{ path: "src/app.ts", status: "modified" }],
+        },
+        remote,
+        maxPolls: 3,
+      });
+      assert.equal(landed.status, "merged");
+      if (landed.status === "merged") {
+        assert.equal(landed.landedSha, SHA_MERGED);
+        assert.equal(landed.intentOutcome, "reconciled");
+        assert.equal(landed.polls, 2);
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
     }
   });
 

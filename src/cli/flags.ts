@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import type { CliProbe } from "../adapters/cli-probe.ts";
+import type { MergeGateRemotePort } from "../adapters/github.ts";
 import type { LiveCommandRunner } from "../adapters/live/runner.ts";
-import type { MergeGateRemoteAdapter } from "../gate/merge-gate.ts";
 import {
   isNonEmptyString,
   isPlainRecord,
@@ -16,7 +16,7 @@ export interface CliIo {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly cliProbe?: CliProbe;
   readonly liveCommandRunner?: LiveCommandRunner;
-  readonly mergeGateRemote?: MergeGateRemoteAdapter;
+  readonly mergeGateRemote?: MergeGateRemotePort;
   readonly readTextFile?: (filePath: string) => string;
   readonly sleep?: (ms: number) => Promise<void>;
 }

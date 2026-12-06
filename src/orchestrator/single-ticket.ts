@@ -39,15 +39,10 @@ import type {
 import {
   type CiGateConfig,
   type CircuitBreakerSignal,
-  type ExecuteMergeGateResult,
-  executeMergeGate,
-  type MergeGateRemoteAdapter,
+  landVerifiedPullRequest,
+  type LandVerifiedPullRequestResult,
   type PostMergeCleanupExecutor,
-  type ReconcileRemoteMergeResult,
   type RegisteredWorktree,
-  reconcileRemoteMerge,
-  runSafePostMergeCleanup,
-  type SafePostMergeCleanupResult,
 } from "../gate/merge-gate.ts";
 import {
   type AbsoluteHumanRule,
@@ -59,7 +54,6 @@ import {
 import {
   type AnonymizedRegressionItem,
   type PremiseAttackInput,
-  queryApprovedRoundEvidencePaths,
   recordRoundVerdictsAndFinalize,
   type RequiredSeatSpec,
   type ReviewerDispatchSpec,
@@ -390,9 +384,10 @@ export type SingleTicketLoopResult =
       readonly landedSha: string;
       readonly roundsExecuted: number;
       readonly fixRoundsUsed: number;
-      readonly mergeResult: ExecuteMergeGateResult;
-      readonly reconciliation: ReconcileRemoteMergeResult;
-      readonly cleanup: SafePostMergeCleanupResult;
+      readonly landing: Extract<
+        LandVerifiedPullRequestResult,
+        { readonly status: "merged" }
+      >;
       readonly unlockDownstream: true;
       readonly actionLog: readonly ActionLogEntry[];
     }
@@ -439,8 +434,7 @@ export type SingleTicketLoopResult =
       readonly prNumber: number;
       readonly headSha: string;
       readonly reason: string;
-      readonly mergeResult?: ExecuteMergeGateResult;
-      readonly reconciliation?: ReconcileRemoteMergeResult;
+      readonly landing: LandVerifiedPullRequestResult;
       readonly unlockDownstream: false;
       readonly routeToHumanQueue: true;
       readonly actionLog: readonly ActionLogEntry[];
@@ -2646,55 +2640,37 @@ interface MergePhaseParams {
   readonly registeredWorktree: RegisteredWorktree;
 }
 
-function buildMergeBlockedResult(
+function buildMergeOutcomeTicketFields(
   ctx: LoopContext,
   params: MergePhaseParams,
-  reason: string,
-  mergeResult: ExecuteMergeGateResult,
-  reconciliation?: ReconcileRemoteMergeResult,
-): Extract<SingleTicketLoopResult, { readonly status: "merge_blocked" }> {
-  ctx.log("merge_gate", "Coordinator", "merge_blocked", reason);
+) {
   return {
-    status: "merge_blocked",
     ticketId: ctx.options.ticket.ticketId,
     playbook: params.decision.playbook,
     playbookDecision: params.decision,
     ubModeDiscipline: params.discipline,
-    prCreated: true,
+    prCreated: true as const,
     prNumber: params.prNumber,
     headSha: params.approvedHeadSha,
-    reason,
-    mergeResult,
-    ...(reconciliation !== undefined ? { reconciliation } : {}),
-    unlockDownstream: false,
-    routeToHumanQueue: true,
     actionLog: [...ctx.actionLog],
   };
 }
 
-async function submitGateMerge(
+function buildMergeBlockedResult(
   ctx: LoopContext,
   params: MergePhaseParams,
-): Promise<ExecuteMergeGateResult> {
-  return executeMergeGate({
-    controlPlane: ctx.options.controlPlane,
-    expectedEpoch: ctx.options.expectedEpoch,
-    prNumber: params.prNumber,
-    candidate: {
-      runId: ctx.runId,
-      ticketId: ctx.options.ticket.ticketId,
-      round: params.approvedRound,
-      expectedHeadSha: params.approvedHeadSha,
-      expectedBaseBranch: ctx.targetBaseBranch,
-      expectedBaseRefOid: ctx.targetBaseSha,
-    },
-    ci: ctx.options.ci,
-    redLine: buildRedLineConfig(ctx, params.changeset),
-    ...(ctx.options.circuitBreakers !== undefined
-      ? { circuitBreakers: ctx.options.circuitBreakers }
-      : {}),
-    remote: ctx.options.remote,
-  });
+  reason: string,
+  landing: LandVerifiedPullRequestResult,
+): Extract<SingleTicketLoopResult, { readonly status: "merge_blocked" }> {
+  ctx.log("merge_gate", "Coordinator", "merge_blocked", reason);
+  return {
+    status: "merge_blocked",
+    ...buildMergeOutcomeTicketFields(ctx, params),
+    reason,
+    landing,
+    unlockDownstream: false,
+    routeToHumanQueue: true,
+  };
 }
 
 function resolveEffectiveLandingMode(
@@ -2745,31 +2721,6 @@ function buildCandidatePrReadyResult(
   };
 }
 
-function buildReconcileMergeOptions(
-  ctx: LoopContext,
-  params: MergePhaseParams,
-): Parameters<typeof reconcileRemoteMerge>[0] {
-  return {
-    runId: ctx.runId,
-    ticketId: ctx.options.ticket.ticketId,
-    prNumber: params.prNumber,
-    expectedBaseBranch: ctx.targetBaseBranch,
-    expectedHeadSha: params.approvedHeadSha,
-    remote: ctx.options.remote,
-    ...(ctx.options.reconcileMaxPolls !== undefined
-      ? { maxPolls: ctx.options.reconcileMaxPolls }
-      : {}),
-    ...(ctx.options.reconcilePollIntervalMs !== undefined
-      ? { pollIntervalMs: ctx.options.reconcilePollIntervalMs }
-      : {}),
-    ...(ctx.options.sleep !== undefined ? { sleep: ctx.options.sleep } : {}),
-    intentFence: {
-      controlPlane: ctx.options.controlPlane,
-      expectedEpoch: ctx.options.expectedEpoch,
-    },
-  };
-}
-
 async function runMergeReconcileCleanupPhase(
   ctx: LoopContext,
   params: MergePhaseParams,
@@ -2790,75 +2741,69 @@ async function runMergeReconcileCleanupPhase(
     });
   }
 
-  const mergeResult = await submitGateMerge(ctx, params);
-  if (mergeResult.status !== "merge_submitted" && mergeResult.status !== "queued") {
-    const reason =
-      mergeResult.status === "merge_failed"
-        ? mergeResult.error
-        : mergeResult.reason;
-    return buildMergeBlockedResult(ctx, params, reason, mergeResult);
-  }
+  const landingResult = await landVerifiedPullRequest({
+    controlPlane: ctx.options.controlPlane,
+    expectedEpoch: ctx.options.expectedEpoch,
+    prNumber: params.prNumber,
+    candidate: {
+      runId: ctx.runId,
+      ticketId: ctx.options.ticket.ticketId,
+      round: params.approvedRound,
+      expectedHeadSha: params.approvedHeadSha,
+      expectedBaseBranch: ctx.targetBaseBranch,
+      expectedBaseRefOid: ctx.targetBaseSha,
+    },
+    ci: ctx.options.ci,
+    redLine: buildRedLineConfig(ctx, params.changeset),
+    ...(ctx.options.circuitBreakers !== undefined
+      ? { circuitBreakers: ctx.options.circuitBreakers }
+      : {}),
+    remote: ctx.options.remote,
+    ...(ctx.options.reconcileMaxPolls !== undefined
+      ? { maxPolls: ctx.options.reconcileMaxPolls }
+      : {}),
+    ...(ctx.options.reconcilePollIntervalMs !== undefined
+      ? { pollIntervalMs: ctx.options.reconcilePollIntervalMs }
+      : {}),
+    ...(ctx.options.sleep !== undefined ? { sleep: ctx.options.sleep } : {}),
+    cleanup: {
+      branchName: params.headBranch,
+      worktreePath: params.worktreePath,
+      registeredWorktrees: [params.registeredWorktree],
+      executor: ctx.options.workspace.cleanupExecutor,
+      ...(ctx.options.cleanupMaxAttempts !== undefined
+        ? { maxAttempts: ctx.options.cleanupMaxAttempts }
+        : {}),
+    },
+  });
 
-  const reconciliation = await reconcileRemoteMerge(
-    buildReconcileMergeOptions(ctx, params),
-  );
-
-  if (reconciliation.status !== "merged") {
+  if (landingResult.status !== "merged") {
     return buildMergeBlockedResult(
       ctx,
       params,
-      reconciliation.reason,
-      mergeResult,
-      reconciliation,
+      landingResult.reason,
+      landingResult,
     );
   }
 
-  const evidenceArtifactPaths = queryApprovedRoundEvidencePaths(
-    ctx.options.controlPlane,
-    {
-      ticketId: ctx.options.ticket.ticketId,
-      round: params.approvedRound,
-    },
-  );
-  const cleanup = await runSafePostMergeCleanup({
-    runId: ctx.runId,
-    reconciliation,
-    controlPlane: ctx.options.controlPlane,
-    paths: ctx.options.controlPlane.inspect.paths,
-    evidenceArtifactPaths,
-    branchName: params.headBranch,
-    worktreePath: params.worktreePath,
-    registeredWorktrees: [params.registeredWorktree],
-    executor: ctx.options.workspace.cleanupExecutor,
-    ...(ctx.options.cleanupMaxAttempts !== undefined
-      ? { maxAttempts: ctx.options.cleanupMaxAttempts }
-      : {}),
-  });
-  ctx.log(
-    "cleanup",
-    "Coordinator",
-    `post_merge_cleanup_${cleanup.code}`,
-    `Landed SHA ${reconciliation.landedSha}; ledgerIntact=${String(cleanup.ledgerIntact)}, evidenceIntact=${String(cleanup.evidenceIntact)}`,
-  );
+  if (landingResult.cleanup !== undefined) {
+    ctx.log(
+      "cleanup",
+      "Coordinator",
+      `post_merge_cleanup_${landingResult.cleanup.code}`,
+      `Landed SHA ${landingResult.landedSha}; ledgerIntact=${String(landingResult.cleanup.ledgerIntact)}, evidenceIntact=${String(landingResult.cleanup.evidenceIntact)}`,
+    );
+  }
 
   return {
     status: "merged",
-    ticketId: ctx.options.ticket.ticketId,
-    playbook: params.decision.playbook,
-    playbookDecision: params.decision,
-    ubModeDiscipline: params.discipline,
-    prCreated: true,
-    prNumber: params.prNumber,
+    ...buildMergeOutcomeTicketFields(ctx, params),
     headBranch: params.headBranch,
-    headSha: params.approvedHeadSha,
-    landedSha: reconciliation.landedSha,
+    landedSha: landingResult.landedSha,
     roundsExecuted: params.roundsExecuted,
     fixRoundsUsed: params.fixRoundsUsed,
-    mergeResult,
-    reconciliation,
-    cleanup,
+    landing: landingResult,
     unlockDownstream: true,
-    actionLog: [...ctx.actionLog],
   };
 }
 

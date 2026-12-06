@@ -4,12 +4,10 @@ import type { RoleName } from "../domain/types.ts";
 import {
   type CiGateConfig,
   type CircuitBreakerSignal,
-  type ExecuteMergeGateResult,
-  executeMergeGate,
+  landVerifiedPullRequest,
+  type LandVerifiedPullRequestResult,
   type MergeGateRedLineInput,
   type MergeGateRemoteAdapter,
-  type ReconcileRemoteMergeResult,
-  reconcileRemoteMerge,
 } from "../gate/merge-gate.ts";
 import type { SpecAcceptanceCriterion } from "../planner/splitter.ts";
 import type {
@@ -152,8 +150,10 @@ export type FinalIntegrationMergeResult =
       readonly mainLandedSha: string;
       readonly landedChildren: readonly IntegrationChildLandingReceipt[];
       readonly closeout: SpecCloseoutResult;
-      readonly mergeResult: ExecuteMergeGateResult;
-      readonly reconciliation: ReconcileRemoteMergeResult;
+      readonly landing: Extract<
+        LandVerifiedPullRequestResult,
+        { readonly status: "merged" }
+      >;
       readonly tickets: readonly SchedulerTicketNode[];
       readonly breakerState: CircuitBreakerState;
     }
@@ -192,8 +192,7 @@ export type FinalIntegrationMergeResult =
       readonly finalPrNumber: number;
       readonly integrationHeadSha: string;
       readonly closeout: SpecCloseoutResult;
-      readonly mergeResult: ExecuteMergeGateResult;
-      readonly reconciliation?: ReconcileRemoteMergeResult;
+      readonly landing: LandVerifiedPullRequestResult;
       readonly landedChildren: readonly IntegrationChildLandingReceipt[];
       readonly tickets: readonly SchedulerTicketNode[];
       readonly breakerState: CircuitBreakerState;
@@ -459,7 +458,7 @@ async function submitAndReconcileFinalMerge(
   landedChildren: readonly IntegrationChildLandingReceipt[],
 ): Promise<FinalIntegrationMergeResult> {
   const finalTicketId = `spec-integration:${input.plan.specId}`;
-  const mergeResult = await executeMergeGate({
+  const landing = await landVerifiedPullRequest({
     controlPlane: input.controlPlane,
     expectedEpoch: input.expectedEpoch,
     prNumber: finalPr.prNumber,
@@ -477,6 +476,7 @@ async function submitAndReconcileFinalMerge(
       ? { circuitBreakers: finalPr.circuitBreakers }
       : {}),
     remote: input.remote,
+    ...input.reconcileOptions,
   });
 
   const shared = {
@@ -484,48 +484,22 @@ async function submitAndReconcileFinalMerge(
     finalPrNumber: finalPr.prNumber,
     integrationHeadSha: input.integrationHeadSha,
     closeout,
-    mergeResult,
+    landing,
     landedChildren,
     tickets: input.tickets,
     breakerState: input.breakerState,
   };
 
-  if (
-    mergeResult.status !== "merge_submitted" &&
-    mergeResult.status !== "queued"
-  ) {
+  if (landing.status !== "merged") {
     return { status: "final_merge_blocked", mainBranchMerged: false, ...shared };
-  }
-
-  const reconciliation = await reconcileRemoteMerge({
-    runId: input.runId,
-    ticketId: finalTicketId,
-    prNumber: finalPr.prNumber,
-    expectedBaseBranch: input.plan.defaultBranch,
-    expectedHeadSha: input.integrationHeadSha,
-    remote: input.remote,
-    intentFence: {
-      controlPlane: input.controlPlane,
-      expectedEpoch: input.expectedEpoch,
-    },
-    ...input.reconcileOptions,
-  });
-
-  if (reconciliation.status !== "merged") {
-    return {
-      status: "final_merge_blocked",
-      mainBranchMerged: false,
-      reconciliation,
-      ...shared,
-    };
   }
 
   return {
     status: "merged_to_default",
     mainBranchMerged: true,
-    mainLandedSha: reconciliation.landedSha,
-    reconciliation,
+    mainLandedSha: landing.landedSha,
     ...shared,
+    landing,
   };
 }
 

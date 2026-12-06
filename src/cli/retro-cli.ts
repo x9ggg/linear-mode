@@ -1,6 +1,6 @@
+import type { RemotePrMergeStatus } from "../adapters/github.ts";
 import { createGhRemoteAdapter } from "../adapters/live/gh-remote.ts";
 import type { MergedPrSummary } from "../audit/digest.ts";
-import type { RemotePrMergeStatus } from "../gate/merge-gate.ts";
 import {
   formatRetroContextMarkdown,
   loadRetroContext,
