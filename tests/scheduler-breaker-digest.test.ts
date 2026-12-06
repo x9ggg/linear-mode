@@ -15,16 +15,20 @@ import { resolveCapabilityMatrixFromContext } from "../src/dispatch/role-dispatc
 import { evaluateAutoMergeLockPolicy } from "../src/domain/landing-policy.ts";
 import { requestHumanPause } from "../src/orchestrator/pause-resume.ts";
 import {
-  createInitialCircuitBreakerState,
-  evaluateCircuitBreaker,
-  evaluateSpecCloseout,
   fetchAllPaginatedIssues,
-  isUpstreamDependencySatisfied,
   type RoleCapabilityRouting,
-  runMultiTicketScheduler,
+  runSpecOrchestrator,
   type SchedulerTicketNode,
-  selectFrontierTickets,
+  SchedulerValidationError,
+  type TicketExecutionContext,
+  type TicketLandingInput,
+  type TicketLandingOutcome,
+  type TicketPhase1Outcome,
 } from "../src/orchestrator/scheduler.ts";
+import {
+  computeSpecSnapshotHash,
+  type FrozenRunSnapshot,
+} from "../src/preflight/gate.ts";
 import {
   AGENT_READY_LABEL,
   classifyTicketType,
@@ -1141,6 +1145,100 @@ describe("Redacted Audit Digest, impact-sorted Human Queue & Herdr notification"
   });
 });
 
+const DEFAULT_BASE_SHA = "0000000000000000000000000000000000000000";
+
+function makeOrchestratorSnapshot(
+  overrides: Partial<FrozenRunSnapshot> = {},
+): FrozenRunSnapshot {
+  return {
+    schemaVersion: 1,
+    snapshotHash: "a".repeat(64),
+    frozenAt: "2026-12-04T16:00:00.000Z",
+    repoId: "x9ggg/linear-mode",
+    baseBranch: "main",
+    baseSha: DEFAULT_BASE_SHA,
+    specId: "spec-1",
+    specSnapshotHash: computeSpecSnapshotHash("# Spec\nAutonomous delivery\n"),
+    executionMode: "full_auto",
+    integrationBranchMode: "per_ticket_pr",
+    degraded: false,
+    degradedReasons: [],
+    authorizedWrites: ["push_branch", "create_pr", "comment_pr", "merge_pr"],
+    effectiveRedLine: {
+      categoryRules: {
+        auth_permissions_secrets: "require_spec",
+        destructive_db_migration: "require_spec",
+        production_deploy_pipeline: "require_spec",
+        breaking_external_api: "require_spec",
+        new_paid_dependency: "require_spec",
+      },
+      absoluteProtectedPaths: [],
+      customRules: {},
+      blockWorkflowChanges: true,
+    },
+    confirmedRedLineRelaxations: [],
+    budgets: {
+      runWallClockMs: 600_000,
+      ticketWallClockMs: 300_000,
+      maxSubagentSpawns: 30,
+      maxFixRounds: 3,
+    },
+    skillSnapshot: [],
+    modelSnapshot: [],
+    blockedCapabilities: [],
+    ...overrides,
+  };
+}
+
+function makePendingNode(
+  ticketId: string,
+  overrides: Partial<SchedulerTicketNode> = {},
+): SchedulerTicketNode {
+  return {
+    ticketId,
+    title: `Ticket ${ticketId}`,
+    labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+    blockedBy: [],
+    acceptanceCriteriaIds: ["AC-1"],
+    status: "pending",
+    ...overrides,
+  };
+}
+
+function allocateTmpWorktree(input: { readonly ticketId: string }) {
+  return {
+    worktreePath: `/tmp/wt-sched/${input.ticketId}`,
+    branchName: `ticket/${input.ticketId}`,
+  };
+}
+
+function makeReadyToLandOutcome(
+  ctx: TicketExecutionContext,
+  prNumber: number,
+  headSha = "1".repeat(40),
+): TicketPhase1Outcome {
+  return {
+    status: "ready_to_land",
+    prNumber,
+    targetBranch: ctx.targetBranch,
+    headBranch: ctx.worktree.branchName,
+    headSha,
+    reviewSummary: "All seats PASS",
+    verificationSummary: "Clean checkout PASS",
+  };
+}
+
+function makeMergedLandingOutcome(
+  input: TicketLandingInput,
+  landedSha = "2".repeat(40),
+): TicketLandingOutcome {
+  return {
+    status: "merged",
+    prNumber: input.prNumber,
+    landedSha,
+  };
+}
+
 describe("Paginated issue fetching & strict dependency unlock semantics", () => {
   it("fetches all pages beyond GitHub's 30-item default page size and excludes parent Specs and non-executable tickets", async () => {
     const gh = createFakeGh();
@@ -1289,15 +1387,12 @@ describe("Paginated issue fetching & strict dependency unlock semantics", () => 
     );
   });
 
-  it("never unlocks downstream Ticket C when upstream B is wontfix, manually closed without landedSha, queued, human-queued, or circuit-broken", () => {
-    const baseTicketC: SchedulerTicketNode = {
-      ticketId: "C",
+  it("never unlocks downstream Ticket C when upstream B is wontfix, unverified, queued, human-queued, or halted, and ignores spec/pre-halted/blocked nodes", async () => {
+    const baseTicketC = makePendingNode("C", {
       title: "Downstream C",
-      labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
       blockedBy: ["B"],
       acceptanceCriteriaIds: ["AC-3"],
-      status: "pending",
-    };
+    });
 
     const nonUnlockingUpstreamCases: readonly SchedulerTicketNode[] = [
       {
@@ -1472,22 +1567,46 @@ describe("Paginated issue fetching & strict dependency unlock semantics", () => 
     ];
 
     for (const upstreamB of nonUnlockingUpstreamCases) {
-      assert.equal(
-        isUpstreamDependencySatisfied(upstreamB),
-        false,
-        `Upstream case "${upstreamB.title}" must NOT satisfy dependency`,
-      );
-      const frontier = selectFrontierTickets(
-        [upstreamB, baseTicketC],
-        createInitialCircuitBreakerState(),
-      );
+      const res = await runSpecOrchestrator({
+        runId: "run-dep-lock",
+        snapshot: makeOrchestratorSnapshot(),
+        specTitle: "Dependency Lock Check",
+        acceptanceCriteria: [{ id: "AC-3", description: "Downstream C" }],
+        tickets: [
+          upstreamB,
+          baseTicketC,
+          makePendingNode("SPEC-BODY", {
+            body: formatSpecTypeMarker("spec-1"),
+            labels: [AGENT_READY_LABEL],
+            acceptanceCriteriaIds: [],
+          }),
+          makePendingNode("HALT-BY-STATE"),
+          makePendingNode("HALT-BY-STATUS", { status: "circuit_breaker" }),
+          makePendingNode("HUMAN-BY-LABEL", { labels: [TICKET_TYPE_LABEL, HUMAN_QUEUE_LABEL] }),
+          makePendingNode("HUMAN-BY-STATUS", { labels: [TICKET_TYPE_LABEL], status: "human_queue" }),
+          makePendingNode("CAP-BLOCKED", { requiredRoles: ["Verifier"] }),
+        ],
+        roleRoutings: [{ role: "Verifier", primaryCli: "grok" }],
+        initialBreakerState: {
+          runHalted: false,
+          haltedTicketIds: ["HALT-BY-STATE"],
+          disabledCapabilities: [{ cli: "grok", reason: "down" }],
+          events: [],
+        },
+        allocateWorktree: allocateTmpWorktree,
+        executeTicket: (ticket) => {
+          throw new Error(`Unexpected dispatch of ${ticket.ticketId} for "${upstreamB.title}"`);
+        },
+        landTicket: () => {
+          throw new Error("Unexpected landTicket");
+        },
+      });
       assert.deepEqual(
-        frontier.runnable.map((t) => t.ticketId),
+        res.dispatchedTicketIds,
         [],
         `Downstream C must NOT unlock for "${upstreamB.title}"`,
       );
-      assert.equal(frontier.blockedByUpstream.length, 1);
-      assert.equal(frontier.blockedByUpstream[0]?.ticketId, "C");
+      assert.equal(res.specClosed, false);
     }
 
     const unlockingUpstreamCases: readonly SchedulerTicketNode[] = [
@@ -1535,21 +1654,87 @@ describe("Paginated issue fetching & strict dependency unlock semantics", () => 
     ];
 
     for (const upstreamB of unlockingUpstreamCases) {
-      assert.equal(isUpstreamDependencySatisfied(upstreamB), true);
-      const frontier = selectFrontierTickets(
-        [upstreamB, baseTicketC],
-        createInitialCircuitBreakerState(),
+      const res = await runSpecOrchestrator({
+        runId: "run-dep-unlock",
+        snapshot: makeOrchestratorSnapshot(),
+        specTitle: "Dependency Unlock Check",
+        acceptanceCriteria: [
+          { id: "AC-2", description: "Upstream" },
+          { id: "AC-3", description: "Downstream" },
+        ],
+        tickets: [upstreamB, baseTicketC],
+        allocateWorktree: allocateTmpWorktree,
+        executeTicket: (_t, ctx) => makeReadyToLandOutcome(ctx, 200),
+        landTicket: (input) => makeMergedLandingOutcome(input),
+        runCrossTicketAcceptance: (input) => ({
+          integratedBaseSha: input.integratedBaseSha,
+          passed: true,
+          verifiedAt: "2026-12-04T16:00:00Z",
+          criteriaEvidence: input.acceptanceCriteria.map((c) => ({
+            criterionId: c.id,
+            passed: true,
+            evidenceRef: `ev/${c.id}.log`,
+            summary: "ok",
+          })),
+        }),
+      });
+      assert.deepEqual(res.dispatchedTicketIds, ["C"]);
+      assert.equal(res.specClosed, true);
+    }
+  });
+
+  it("validates upfront orchestrator options via SchedulerValidationError before any dispatch or side effect", async () => {
+    const baseOpts = {
+      runId: "run-val",
+      snapshot: makeOrchestratorSnapshot(),
+      specTitle: "Valid Spec",
+      acceptanceCriteria: [{ id: "AC-1", description: "One" }],
+      tickets: [makePendingNode("V-1")],
+      allocateWorktree: () => {
+        throw new Error("Should not allocate on validation failure");
+      },
+      executeTicket: () => {
+        throw new Error("Should not execute on validation failure");
+      },
+      landTicket: () => {
+        throw new Error("Should not land on validation failure");
+      },
+    };
+
+    const invalidCases = [
+      { ...baseOpts, runId: "  " },
+      { ...baseOpts, specTitle: "" },
+      { ...baseOpts, snapshot: makeOrchestratorSnapshot({ specId: " " }) },
+      { ...baseOpts, snapshot: makeOrchestratorSnapshot({ baseBranch: "" }) },
+      { ...baseOpts, initialBaseSha: "not-a-sha" },
+      { ...baseOpts, snapshot: makeOrchestratorSnapshot({ maxParallelTickets: 0 }) },
+      { ...baseOpts, maxRequeuePerTicket: 0 },
+      { ...baseOpts, tickets: [makePendingNode("DUP"), makePendingNode("DUP")] },
+    ];
+    for (const bad of invalidCases) {
+      await assert.rejects(() => runSpecOrchestrator(bad), SchedulerValidationError);
+    }
+
+    const stateRoot = makeTempStateRoot();
+    try {
+      const controlPlane = openRunControlPlane({
+        runId: "run-val-cp",
+        stateRoot,
+        now: () => "2026-12-04T16:00:00Z",
+      });
+      controlPlane.lifecycle.init({ holderId: "coord", tier: "primary" });
+      await assert.rejects(
+        () => runSpecOrchestrator({ ...baseOpts, controlPlane }),
+        SchedulerValidationError,
       );
-      assert.deepEqual(
-        frontier.runnable.map((t) => t.ticketId),
-        ["C"],
-      );
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
     }
   });
 });
 
-describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Closeout (Testing Decision #4)", () => {
-  it("runs 4-ticket DAG (A merges, B -> Human Queue / breaker, C blocked by B, D independent merges), keeps Spec OPEN, emits redacted Digest + Herdr notification, then finishes C and closes Spec after B lands + cross-ticket acceptance passes", async () => {
+describe("Multi-Ticket Push-Right Spec Orchestrator, 3-Tier Circuit Breaker & Spec Closeout", () => {
+  it("runs 4-ticket DAG (A and D land, B -> Human Queue / breaker, C blocked by B), keeps Spec OPEN, emits redacted Digest + Herdr notification, then finishes C and closes Spec after B lands + cross-ticket acceptance passes", async () => {
     const { transport, control } = createInMemoryTransport();
     const specCriteria = [
       { id: "AC-A", description: "Slice A behavior" },
@@ -1559,65 +1744,33 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     ] as const;
 
     const initialTickets: readonly SchedulerTicketNode[] = [
-      {
-        ticketId: "A",
-        issueNumber: 11,
-        title: "Prefix-safe A",
-        labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-        blockedBy: [],
-        acceptanceCriteriaIds: ["AC-A"],
-        status: "pending",
-      },
-      {
-        ticketId: "B",
-        issueNumber: 12,
-        title: "Risky B (blocks C)",
-        labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-        blockedBy: [],
-        acceptanceCriteriaIds: ["AC-B"],
-        status: "pending",
-      },
-      {
-        ticketId: "C",
-        issueNumber: 13,
-        title: "Dependent C (blocked by B)",
-        labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-        blockedBy: ["B"],
-        acceptanceCriteriaIds: ["AC-C"],
-        status: "pending",
-      },
-      {
-        ticketId: "D",
-        issueNumber: 14,
-        title: "Independent D",
-        labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-        blockedBy: [],
-        acceptanceCriteriaIds: ["AC-D"],
-        status: "pending",
-      },
+      makePendingNode("A", { issueNumber: 11, title: "Prefix-safe A", acceptanceCriteriaIds: ["AC-A"] }),
+      makePendingNode("B", { issueNumber: 12, title: "Risky B (blocks C)", acceptanceCriteriaIds: ["AC-B"] }),
+      makePendingNode("C", { issueNumber: 13, title: "Dependent C (blocked by B)", blockedBy: ["B"], acceptanceCriteriaIds: ["AC-C"] }),
+      makePendingNode("D", { issueNumber: 14, title: "Independent D", acceptanceCriteriaIds: ["AC-D"] }),
     ];
 
     let specCloseCalls = 0;
     let acceptanceCalls = 0;
 
     // Pass 1: A and D merge; B triggers Ticket-level Circuit Breaker; C must NOT be dispatched; Spec stays OPEN
-    const pass1 = await runMultiTicketScheduler({
+    const pass1 = await runSpecOrchestrator({
       runId: "run-dag-4",
-      specId: "spec-1",
+      snapshot: makeOrchestratorSnapshot({ baseSha: "0000000aaaa" }),
       specTitle: "4-Ticket Push-Right Spec",
       acceptanceCriteria: specCriteria,
-      baseBranch: "main",
-      initialBaseSha: "0000000aaaa",
       tickets: initialTickets,
       notifier: transport,
       now: () => "2026-12-04T16:00:00.000Z",
-      executeTicket: (ticket) => {
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: (ticket, ctx) => {
         if (ticket.ticketId === "A") {
           return {
-            status: "merged",
+            status: "ready_to_land",
             prNumber: 101,
+            targetBranch: ctx.targetBranch,
+            headBranch: ctx.worktree.branchName,
             headSha: "1111111aaaa",
-            landedSha: "aaaa1111111",
             reviewSummary: "A blind review PASS",
             verificationSummary: "A clean checkout PASS",
             tradeoffs: [
@@ -1657,16 +1810,22 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         }
         if (ticket.ticketId === "D") {
           return {
-            status: "merged",
+            status: "ready_to_land",
             prNumber: 104,
+            targetBranch: ctx.targetBranch,
+            headBranch: ctx.worktree.branchName,
             headSha: "4444444dddd",
-            landedSha: "dddd4444444",
             reviewSummary: "D blind review PASS",
             verificationSummary: "D clean checkout PASS",
           };
         }
         throw new Error(`Unexpected dispatch of ${ticket.ticketId}`);
       },
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        landedSha: input.ticket.ticketId === "A" ? "aaaa1111111" : "dddd4444444",
+      }),
       runCrossTicketAcceptance: () => {
         acceptanceCalls += 1;
         throw new Error("Cross-ticket acceptance must not run while B and C are incomplete");
@@ -1679,6 +1838,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.deepEqual(pass1.dispatchedTicketIds, ["A", "B", "D"]);
     assert.equal(pass1.dispatchedTicketIds.includes("C"), false);
     assert.equal(pass1.specClosed, false);
+    assert.equal(pass1.mainBranchMerged, false);
     assert.equal(pass1.specStatus, "open_awaiting_human");
     assert.equal(specCloseCalls, 0);
     assert.equal(acceptanceCalls, 0);
@@ -1729,27 +1889,32 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     const observedAcceptanceShas: string[] = [];
     const closedSpecPayloads: { specId: string; integratedBaseSha: string }[] = [];
 
-    const pass2 = await runMultiTicketScheduler({
+    const pass2 = await runSpecOrchestrator({
       runId: "run-dag-4-resume",
-      specId: "spec-1",
+      snapshot: makeOrchestratorSnapshot({ baseSha: "bbbb2222222" }),
       specTitle: "4-Ticket Push-Right Spec",
       acceptanceCriteria: specCriteria,
-      baseBranch: "main",
-      initialBaseSha: "bbbb2222222",
       tickets: resumedTickets,
       notifier: transport,
       now: () => "2026-12-04T16:30:00.000Z",
-      executeTicket: (ticket) => {
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: (ticket, ctx) => {
         assert.equal(ticket.ticketId, "C");
         return {
-          status: "merged",
+          status: "ready_to_land",
           prNumber: 103,
+          targetBranch: ctx.targetBranch,
+          headBranch: ctx.worktree.branchName,
           headSha: "3333333cccc",
-          landedSha: "cccc3333333",
           reviewSummary: "C blind review PASS",
           verificationSummary: "C clean checkout PASS",
         };
       },
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        landedSha: "cccc3333333",
+      }),
       runCrossTicketAcceptance: (input) => {
         acceptanceCalls += 1;
         observedAcceptanceShas.push(input.integratedBaseSha);
@@ -1783,6 +1948,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       { specId: "spec-1", integratedBaseSha: "cccc3333333" },
     ]);
     assert.equal(pass2.specClosed, true);
+    assert.equal(pass2.mainBranchMerged, true);
     assert.equal(pass2.specStatus, "closed_accepted");
     assert.equal(pass2.auditDigest.specClosed, true);
     assert.equal(pass2.auditDigest.specAcceptance?.integratedBaseSha, "cccc3333333");
@@ -1791,56 +1957,29 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(control.getNotifications()[1]?.sound, "done");
   });
 
-  it("enforces all 3 Circuit Breaker scopes: ticket isolates subgraph, cli_capability falls back or limits impact, and run halts all external side effects immediately", async () => {
+  it("enforces all 3 Circuit Breaker scopes: ticket isolates subgraph, cli_capability falls back or blocks unfallbackable role, and run halts all external side effects immediately", async () => {
     const roleRoutings: readonly RoleCapabilityRouting[] = [
       { role: "Implementer", primaryCli: "codex", secondaryCli: "claude" },
       { role: "Verifier", primaryCli: "grok" },
     ];
 
-    // 1. cli_capability with healthy Secondary fallback -> switches to secondary and completes T1;
-    //    cli_capability with NO secondary on Verifier -> blocks only T2 (needs Verifier), while T3 (doesn't need Verifier) still finishes!
     const fallbackAttempts: string[] = [];
-    const cliCapResult = await runMultiTicketScheduler({
+    const cliCapResult = await runSpecOrchestrator({
       runId: "run-cb-cli",
-      specId: "spec-cb",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-cb", baseSha: "aaaa0000" }),
       specTitle: "CLI Capability Circuit Breaker",
       acceptanceCriteria: [
         { id: "AC-1", description: "T1" },
         { id: "AC-2", description: "T2" },
         { id: "AC-3", description: "T3" },
       ],
-      baseBranch: "main",
-      initialBaseSha: "aaaa0000",
       roleRoutings,
       tickets: [
-        {
-          ticketId: "T1",
-          title: "Needs Implementer (has fallback)",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          requiredRoles: ["Implementer"],
-          status: "pending",
-        },
-        {
-          ticketId: "T2",
-          title: "Needs Verifier (no fallback)",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-2"],
-          requiredRoles: ["Verifier"],
-          status: "pending",
-        },
-        {
-          ticketId: "T3",
-          title: "Unrelated ticket using Implementer secondary",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-3"],
-          requiredRoles: ["Implementer"],
-          status: "pending",
-        },
+        makePendingNode("T1", { title: "Needs Implementer (has fallback)", acceptanceCriteriaIds: ["AC-1"], requiredRoles: ["Implementer"] }),
+        makePendingNode("T2", { title: "Needs Verifier (no fallback)", acceptanceCriteriaIds: ["AC-2"], requiredRoles: ["Verifier"] }),
+        makePendingNode("T3", { title: "Unrelated ticket using Implementer secondary", acceptanceCriteriaIds: ["AC-3"], requiredRoles: ["Implementer"] }),
       ],
+      allocateWorktree: allocateTmpWorktree,
       executeTicket: (ticket, ctx) => {
         const primaryRole = ticket.requiredRoles?.[0];
         assertDefined(primaryRole);
@@ -1882,15 +2021,12 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
             recoveryEntryPoint: "Fix grok CLI or configure secondary Verifier",
           };
         }
-        return {
-          status: "merged",
-          prNumber: ticket.ticketId === "T1" ? 201 : 203,
-          headSha: "11112222",
-          landedSha: ticket.ticketId === "T1" ? "bbbb1111" : "cccc3333",
-          reviewSummary: "PASS",
-          verificationSummary: "PASS",
-        };
+        return makeReadyToLandOutcome(ctx, ticket.ticketId === "T1" ? 201 : 203, "11112222");
       },
+      landTicket: (input) => makeMergedLandingOutcome(
+        input,
+        input.ticket.ticketId === "T1" ? "bbbb1111" : "cccc3333",
+      ),
     });
 
     assert.deepEqual(fallbackAttempts, [
@@ -1918,37 +2054,61 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       true,
     );
 
-    // 2. Run-level Circuit Breaker: global credential breach immediately halts ALL new dispatches and external side effects!
+    // Whole-CLI disable (tier omitted) disables both primary and secondary when same CLI
+    const wholeCliDispatched: string[] = [];
+    const wholeCliResult = await runSpecOrchestrator({
+      runId: "run-cb-whole-cli",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-whole-cli", baseSha: "aaaa0000" }),
+      specTitle: "Whole CLI Disable",
+      acceptanceCriteria: [{ id: "AC-1", description: "One" }],
+      roleRoutings: [{ role: "Verifier", primaryCli: "grok", secondaryCli: "grok" }],
+      tickets: [
+        makePendingNode("W1", { requiredRoles: ["Verifier"] }),
+        makePendingNode("W2", { requiredRoles: ["Verifier"] }),
+      ],
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: (ticket) => {
+        wholeCliDispatched.push(ticket.ticketId);
+        return {
+          status: "circuit_breaker",
+          breaker: {
+            id: "cb-grok-all",
+            scope: "cli_capability",
+            code: "binary_removed",
+            cli: "grok",
+            reason: "grok uninstalled",
+            triggeredAt: "2026-12-04T17:05:00.000Z",
+          },
+          recoveryEntryPoint: "Install grok",
+        };
+      },
+      landTicket: () => {
+        throw new Error("Should not land");
+      },
+    });
+    assert.deepEqual(wholeCliDispatched, ["W1"]);
+    assert.equal(wholeCliResult.tickets.find((t) => t.ticketId === "W1")?.status, "circuit_breaker");
+    assert.equal(
+      wholeCliResult.auditDigest.humanQueue.find((h) => h.itemId === "W2")?.category,
+      "cli_capability_blocked",
+    );
+
+    // Run-level Circuit Breaker: global credential breach immediately halts ALL new dispatches and external side effects!
     const dispatchedAfterRunBreaker: string[] = [];
     let specClosedOnRunBreaker = false;
-    const runBreakerResult = await runMultiTicketScheduler({
+    const runBreakerResult = await runSpecOrchestrator({
       runId: "run-cb-global",
-      specId: "spec-global",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-global", baseSha: "aaaa0000" }),
       specTitle: "Run-level Circuit Breaker",
       acceptanceCriteria: [
         { id: "AC-1", description: "First" },
         { id: "AC-2", description: "Second" },
       ],
-      baseBranch: "main",
-      initialBaseSha: "aaaa0000",
       tickets: [
-        {
-          ticketId: "R1",
-          title: "Hits global auth breach",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
-        {
-          ticketId: "R2",
-          title: "Must never run after global halt",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-2"],
-          status: "pending",
-        },
+        makePendingNode("R1", { title: "Hits global auth breach", acceptanceCriteriaIds: ["AC-1"] }),
+        makePendingNode("R2", { title: "Must never run after global halt", acceptanceCriteriaIds: ["AC-2"] }),
       ],
+      allocateWorktree: allocateTmpWorktree,
       executeTicket: (ticket) => {
         dispatchedAfterRunBreaker.push(ticket.ticketId);
         return {
@@ -1962,6 +2122,9 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           },
           recoveryEntryPoint: "Rotate GitHub token and re-run preflight",
         };
+      },
+      landTicket: () => {
+        throw new Error("Must not land on run breaker");
       },
       closeSpecIssue: () => {
         specClosedOnRunBreaker = true;
@@ -1984,236 +2147,22 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       runBreakerResult.auditDigest.humanQueue[0]?.recoveryEntryPoint,
       "Rotate GitHub token and re-run preflight",
     );
-
-    // Direct evaluateCircuitBreaker & selectFrontierTickets pure contract checks across all 3 scopes
-    const initial = createInitialCircuitBreakerState();
-    const ticketEval = evaluateCircuitBreaker(initial, {
-      id: "e1",
-      scope: "ticket",
-      code: "fix_cap",
-      ticketId: "X1",
-      reason: "3 fix rounds exhausted",
-      triggeredAt: "2026-12-04T17:20:00.000Z",
-    });
-    assertCondition(ticketEval.scope === "ticket");
-    assert.equal(ticketEval.action, "halt_ticket_and_dependents");
-    assert.equal(ticketEval.haltAllSideEffects, false);
-    assert.equal(ticketEval.routeToHumanQueue, true);
-    assert.equal(ticketEval.haltedTicketId, "X1");
-    assert.deepEqual(ticketEval.nextState.haltedTicketIds, ["X1"]);
-
-    // Duplicate ticketId and missing ticketId keep haltedTicketIds clean
-    const dupTicketEval = evaluateCircuitBreaker(ticketEval.nextState, {
-      id: "e1b",
-      scope: "ticket",
-      code: "fix_cap",
-      ticketId: "X1",
-      reason: "repeat",
-      triggeredAt: "2026-12-04T17:20:01.000Z",
-    });
-    assert.deepEqual(dupTicketEval.nextState.haltedTicketIds, ["X1"]);
-    const noIdTicketEval = evaluateCircuitBreaker(ticketEval.nextState, {
-      id: "e1c",
-      scope: "ticket",
-      code: "fix_cap",
-      reason: "no ticket id",
-      triggeredAt: "2026-12-04T17:20:02.000Z",
-    });
-    assertCondition(noIdTicketEval.scope === "ticket");
-    assert.equal(noIdTicketEval.haltedTicketId, undefined);
-    assert.deepEqual(noIdTicketEval.nextState.haltedTicketIds, ["X1"]);
-
-    // cli_capability fallback vs blocked vs whole-CLI disable (tier undefined) & dedup
-    const capFallback = evaluateCircuitBreaker(
-      initial,
-      {
-        id: "c1",
-        scope: "cli_capability",
-        code: "quota",
-        cli: "codex",
-        tier: "primary",
-        reason: "codex primary down",
-        triggeredAt: "2026-12-04T17:20:10.000Z",
-      },
-      roleRoutings,
-    );
-    assertCondition(capFallback.scope === "cli_capability");
-    assert.equal(capFallback.action, "disable_capability_and_fallback");
-    assert.equal(capFallback.routeToHumanQueue, false);
-    assert.equal(capFallback.disabledCli, "codex");
-    assert.deepEqual(capFallback.fallbackRoles, ["Implementer"]);
-    assert.deepEqual(capFallback.blockedRoles, []);
-    assert.equal(capFallback.nextState.disabledCapabilities[0]?.tier, "primary");
-
-    const capDup = evaluateCircuitBreaker(
-      capFallback.nextState,
-      {
-        id: "c1-dup",
-        scope: "cli_capability",
-        code: "quota",
-        cli: "codex",
-        tier: "primary",
-        reason: "duplicate",
-        triggeredAt: "2026-12-04T17:20:11.000Z",
-      },
-      roleRoutings,
-    );
-    assert.equal(capDup.nextState.disabledCapabilities.length, 1);
-
-    const capDiffTier = evaluateCircuitBreaker(
-      capFallback.nextState,
-      {
-        id: "c1-sec",
-        scope: "cli_capability",
-        code: "quota",
-        cli: "codex",
-        tier: "secondary",
-        reason: "codex secondary down",
-        triggeredAt: "2026-12-04T17:20:12.000Z",
-      },
-      roleRoutings,
-    );
-    assert.equal(capDiffTier.nextState.disabledCapabilities.length, 2);
-
-    const capNoCli = evaluateCircuitBreaker(
-      capFallback.nextState,
-      {
-        id: "c-none",
-        scope: "cli_capability",
-        code: "unknown",
-        reason: "no cli provided",
-        triggeredAt: "2026-12-04T17:20:13.000Z",
-      },
-      roleRoutings,
-    );
-    assertCondition(capNoCli.scope === "cli_capability");
-    assert.equal(capNoCli.disabledCli, undefined);
-    assert.equal(capNoCli.nextState.disabledCapabilities.length, 1);
-
-    // Disabling whole CLI (tier omitted) disables both primary and secondary when same CLI
-    const capWholeCli = evaluateCircuitBreaker(
-      initial,
-      {
-        id: "c-all",
-        scope: "cli_capability",
-        code: "binary_removed",
-        cli: "grok",
-        reason: "grok uninstalled",
-        triggeredAt: "2026-12-04T17:20:14.000Z",
-      },
-      [{ role: "Verifier", primaryCli: "grok", secondaryCli: "grok" }],
-    );
-    assertCondition(capWholeCli.scope === "cli_capability");
-    assert.equal(capWholeCli.action, "block_dependent_paths");
-    assert.equal(capWholeCli.routeToHumanQueue, true);
-    assert.deepEqual(capWholeCli.blockedRoles, ["Verifier"]);
-    assert.equal(capWholeCli.nextState.disabledCapabilities[0]?.tier, undefined);
-
-    const runEval = evaluateCircuitBreaker(ticketEval.nextState, {
-      id: "e2",
-      scope: "run",
-      code: "token_revoked",
-      reason: "Global token invalid",
-      triggeredAt: "2026-12-04T17:21:00.000Z",
-    });
-    assert.equal(runEval.action, "halt_entire_run");
-    assert.equal(runEval.haltAllSideEffects, true);
-    assert.equal(runEval.routeToHumanQueue, true);
-    assert.equal(runEval.nextState.runHalted, true);
-
-    // selectFrontierTickets isolates body-marked Specs, haltedTicketIds, status=circuit_breaker, labeled human, status=human_queue, and single blocked capability
-    const frontierCheck = selectFrontierTickets(
-      [
-        {
-          ticketId: "SPEC-BODY",
-          title: "Parent spec by body marker only",
-          body: formatSpecTypeMarker("spec-1"),
-          labels: [AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: [],
-          status: "pending",
-        },
-        {
-          ticketId: "HALT-BY-STATE",
-          title: "Pending but in haltedTicketIds",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
-        {
-          ticketId: "HALT-BY-STATUS",
-          title: "Marked circuit_breaker directly",
-          labels: [TICKET_TYPE_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "circuit_breaker",
-        },
-        {
-          ticketId: "HUMAN-BY-LABEL",
-          title: "Pending but has ready-for-human label",
-          labels: [TICKET_TYPE_LABEL, HUMAN_QUEUE_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
-        {
-          ticketId: "HUMAN-BY-STATUS",
-          title: "Marked human_queue without label",
-          labels: [TICKET_TYPE_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "human_queue",
-        },
-        {
-          ticketId: "CAP-BLOCKED",
-          title: "Blocked by Verifier capability",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          requiredRoles: ["Verifier"],
-          status: "pending",
-        },
-      ],
-      {
-        runHalted: false,
-        haltedTicketIds: ["HALT-BY-STATE"],
-        disabledCapabilities: [{ cli: "grok", reason: "down" }],
-        events: [],
-      },
-      { roleRoutings },
-    );
-    assert.deepEqual(frontierCheck.ignoredSpecIds, ["SPEC-BODY"]);
-    assert.deepEqual(
-      frontierCheck.haltedTickets.map((t) => t.ticketId),
-      ["HALT-BY-STATE", "HALT-BY-STATUS"],
-    );
-    assert.deepEqual(
-      frontierCheck.skippedHuman.map((t) => t.ticketId),
-      ["HUMAN-BY-LABEL", "HUMAN-BY-STATUS"],
-    );
-    assert.equal(frontierCheck.blockedByCapability.length, 1);
-    assert.equal(frontierCheck.blockedByCapability[0]?.ticketId, "CAP-BLOCKED");
-    assert.deepEqual(frontierCheck.runnable, []);
   });
 
-  it("handles investigation closures, routed_human outcomes, pre-blocked capability/human items, initial runHalted state, and optional closeSpecIssue", async () => {
+  it("handles investigation closures, routed_human outcomes, pre-blocked capability/human items, initial runHalted state, and omitted closeSpecIssue", async () => {
     const roleRoutings: readonly RoleCapabilityRouting[] = [
       { role: "Verifier", primaryCli: "grok" },
     ];
 
-    // Scenario A: investigation unlocks downstream, routed_human (with & without PR/summaries) + pre-existing human/cap/requiredHumanItems
-    const mixed = await runMultiTicketScheduler({
+    const mixed = await runSpecOrchestrator({
       runId: "run-mixed",
-      specId: "spec-mixed",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-mixed", baseSha: "aaaa1111" }),
       specTitle: "Mixed outcomes",
       acceptanceCriteria: [
         { id: "AC-1", description: "Investigation" },
         { id: "AC-2", description: "Follow-up" },
         { id: "AC-3", description: "Routed human" },
       ],
-      baseBranch: "main",
-      initialBaseSha: "aaaa1111",
       roleRoutings,
       initialBreakerState: {
         runHalted: false,
@@ -2246,42 +2195,10 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         },
       ],
       tickets: [
-        {
-          ticketId: "INV",
-          title: "Research spike",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          requiredRoles: ["Researcher"],
-          status: "pending",
-        },
-        {
-          ticketId: "AFTER-INV",
-          title: "Uses investigation findings",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: ["INV"],
-          acceptanceCriteriaIds: ["AC-2"],
-          requiredRoles: ["Implementer"],
-          status: "pending",
-        },
-        {
-          ticketId: "ROUTE-1",
-          title: "Routed human with defaults",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-3"],
-          requiredRoles: ["Implementer"],
-          status: "pending",
-        },
-        {
-          ticketId: "ROUTE-2",
-          title: "Routed human with PR and summaries",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-3"],
-          requiredRoles: ["Implementer"],
-          status: "pending",
-        },
+        makePendingNode("INV", { title: "Research spike", acceptanceCriteriaIds: ["AC-1"], requiredRoles: ["Researcher"] }),
+        makePendingNode("AFTER-INV", { title: "Uses investigation findings", blockedBy: ["INV"], acceptanceCriteriaIds: ["AC-2"], requiredRoles: ["Implementer"] }),
+        makePendingNode("ROUTE-1", { title: "Routed human with defaults", acceptanceCriteriaIds: ["AC-3"], requiredRoles: ["Implementer"] }),
+        makePendingNode("ROUTE-2", { title: "Routed human with PR and summaries", acceptanceCriteriaIds: ["AC-3"], requiredRoles: ["Implementer"] }),
         {
           ticketId: "PRE-HUMAN",
           title: "Pre-existing human_queue without custom reason",
@@ -2290,26 +2207,11 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           acceptanceCriteriaIds: ["AC-3"],
           status: "human_queue",
         },
-        {
-          ticketId: "PRE-CAP-BLOCKED",
-          title: "Pre-blocked by Verifier capability",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-3"],
-          requiredRoles: ["Verifier"],
-          status: "pending",
-        },
-        {
-          ticketId: "BREAKER-NO-ROLES",
-          title: "Hits ticket breaker without PR",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-3"],
-          requiredRoles: ["Implementer"],
-          status: "pending",
-        },
+        makePendingNode("PRE-CAP-BLOCKED", { title: "Pre-blocked by Verifier capability", acceptanceCriteriaIds: ["AC-3"], requiredRoles: ["Verifier"] }),
+        makePendingNode("BREAKER-NO-ROLES", { title: "Hits ticket breaker without PR", acceptanceCriteriaIds: ["AC-3"], requiredRoles: ["Implementer"] }),
       ],
-      executeTicket: (ticket) => {
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: (ticket, ctx) => {
         if (ticket.ticketId === "INV") {
           return {
             status: "closed_investigation",
@@ -2327,14 +2229,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           };
         }
         if (ticket.ticketId === "AFTER-INV") {
-          return {
-            status: "merged",
-            prNumber: 301,
-            headSha: "1111aaaa",
-            landedSha: "2222bbbb",
-            reviewSummary: "PASS",
-            verificationSummary: "PASS",
-          };
+          return makeReadyToLandOutcome(ctx, 301, "1111aaaa");
         }
         if (ticket.ticketId === "ROUTE-1") {
           return {
@@ -2366,6 +2261,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           recoveryEntryPoint: "Clarify spec",
         };
       },
+      landTicket: (input) => makeMergedLandingOutcome(input, "2222bbbb"),
     });
     assert.deepEqual(mixed.dispatchedTicketIds, [
       "INV",
@@ -2442,13 +2338,11 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(hqLeaf.blockingImpact, 0);
 
     // Scenario B: pre-halted run with default reason/recovery and mix of spec, completed, and incomplete tickets
-    const preHalted = await runMultiTicketScheduler({
+    const preHalted = await runSpecOrchestrator({
       runId: "run-prehalted",
-      specId: "spec-prehalted",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-prehalted", baseSha: "aaaa1111" }),
       specTitle: "Pre-halted run",
       acceptanceCriteria: [{ id: "AC-1", description: "One" }],
-      baseBranch: "main",
-      initialBaseSha: "aaaa1111",
       initialBreakerState: {
         runHalted: true,
         haltedTicketIds: [],
@@ -2478,17 +2372,14 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
             landedSha: "aaaa1111",
           },
         },
-        {
-          ticketId: "PENDING",
-          title: "Still pending",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
+        makePendingNode("PENDING", { title: "Still pending" }),
       ],
+      allocateWorktree: allocateTmpWorktree,
       executeTicket: () => {
         throw new Error("Must not execute any ticket when runHalted is true");
+      },
+      landTicket: () => {
+        throw new Error("Must not land any ticket when runHalted is true");
       },
     });
     assert.equal(preHalted.dispatchedTicketIds.length, 0);
@@ -2506,31 +2397,15 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     );
 
     // Scenario C: Spec closeout works cleanly when closeSpecIssue callback is omitted
-    const noCloseHook = await runMultiTicketScheduler({
+    const noCloseHook = await runSpecOrchestrator({
       runId: "run-no-hook",
-      specId: "spec-no-hook",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-no-hook", baseSha: "aaaa1111" }),
       specTitle: "No close hook",
       acceptanceCriteria: [{ id: "AC-1", description: "One" }],
-      baseBranch: "main",
-      initialBaseSha: "aaaa1111",
-      tickets: [
-        {
-          ticketId: "ONLY",
-          title: "Only ticket",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
-      ],
-      executeTicket: () => ({
-        status: "merged",
-        prNumber: 401,
-        headSha: "11112222",
-        landedSha: "bbbb2222",
-        reviewSummary: "PASS",
-        verificationSummary: "PASS",
-      }),
+      tickets: [makePendingNode("ONLY", { title: "Only ticket" })],
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: (_t, ctx) => makeReadyToLandOutcome(ctx, 401, "11112222"),
+      landTicket: (input) => makeMergedLandingOutcome(input, "bbbb2222"),
       runCrossTicketAcceptance: (input) => ({
         integratedBaseSha: input.integratedBaseSha,
         passed: true,
@@ -2544,7 +2419,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.equal(noCloseHook.specStatus, "closed_accepted");
   });
 
-  it("refuses to close parent Spec when tickets or human items remain, acceptance report is missing/failed, SHA drifted, or any criterion lacks evidence", () => {
+  it("refuses to close parent Spec when tickets or human items remain, acceptance report is missing/failed, SHA drifted, or any criterion lacks evidence", async () => {
     const completedTicket: SchedulerTicketNode = {
       ticketId: "A",
       title: "Done A",
@@ -2564,28 +2439,42 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       { id: "AC-2", description: "Two" },
     ] as const;
 
-    const singleIncompleteTicket = evaluateSpecCloseout({
+    let closeCalls = 0;
+    const baseOpts = {
+      runId: "run-closeout-fail",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-close-fail", baseSha: "aaaa1111" }),
+      specTitle: "Closeout Failure Checks",
+      acceptanceCriteria: criteria,
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: (_t: SchedulerTicketNode, ctx: TicketExecutionContext) =>
+        makeReadyToLandOutcome(ctx, 11),
+      landTicket: (input: TicketLandingInput) => makeMergedLandingOutcome(input, "aaaa1111"),
+      closeSpecIssue: () => {
+        closeCalls += 1;
+      },
+    };
+
+    const incompleteTicket = await runSpecOrchestrator({
+      ...baseOpts,
       tickets: [
         completedTicket,
         {
           ticketId: "B",
-          title: "Still pending",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
+          title: "Still human_queue",
+          labels: [TICKET_TYPE_LABEL, HUMAN_QUEUE_LABEL],
           blockedBy: [],
           acceptanceCriteriaIds: ["AC-2"],
-          status: "pending",
+          status: "human_queue",
         },
       ],
-      acceptanceCriteria: criteria,
-      currentBaseSha: "aaaa1111",
-      breakerState: createInitialCircuitBreakerState(),
     });
-    assert.equal(singleIncompleteTicket.canCloseSpec, false);
-    assert.equal(singleIncompleteTicket.reason, "incomplete_deliverables");
-    assert.deepEqual(singleIncompleteTicket.incompleteTicketIds, ["B"]);
-    assert.deepEqual(singleIncompleteTicket.incompleteHumanItemIds, []);
+    assert.equal(incompleteTicket.closeout.canCloseSpec, false);
+    assert.equal(incompleteTicket.closeout.reason, "incomplete_deliverables");
+    assert.deepEqual(incompleteTicket.closeout.incompleteTicketIds, ["B"]);
+    assert.deepEqual(incompleteTicket.closeout.incompleteHumanItemIds, []);
 
-    const missingHumanItem = evaluateSpecCloseout({
+    const missingHumanItem = await runSpecOrchestrator({
+      ...baseOpts,
       tickets: [completedTicket],
       requiredHumanItems: [
         {
@@ -2596,38 +2485,31 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           recoveryEntryPoint: "Complete DNS flip",
         },
       ],
-      acceptanceCriteria: criteria,
-      currentBaseSha: "aaaa1111",
-      breakerState: createInitialCircuitBreakerState(),
-      acceptanceReport: {
-        integratedBaseSha: "aaaa1111",
-        passed: true,
-        verifiedAt: "2026-12-04T18:00:00.000Z",
-        criteriaEvidence: [
-          { criterionId: "AC-1", passed: true, evidenceRef: "e1", summary: "ok" },
-          { criterionId: "AC-2", passed: true, evidenceRef: "e2", summary: "ok" },
-        ],
+      runCrossTicketAcceptance: () => {
+        throw new Error("Must not run acceptance while human item incomplete");
       },
     });
-    assert.equal(missingHumanItem.canCloseSpec, false);
-    assert.equal(missingHumanItem.reason, "incomplete_deliverables");
-    assert.deepEqual(missingHumanItem.incompleteHumanItemIds, ["HQ-1"]);
+    assert.equal(missingHumanItem.closeout.canCloseSpec, false);
+    assert.equal(missingHumanItem.closeout.reason, "incomplete_deliverables");
+    assert.deepEqual(missingHumanItem.closeout.incompleteHumanItemIds, ["HQ-1"]);
 
-    const missingReport = evaluateSpecCloseout({
+    const missingReport = await runSpecOrchestrator({
+      ...baseOpts,
       tickets: [completedTicket],
-      acceptanceCriteria: criteria,
-      currentBaseSha: "aaaa1111",
-      breakerState: createInitialCircuitBreakerState(),
     });
-    assert.equal(missingReport.canCloseSpec, false);
-    assert.equal(missingReport.reason, "missing_cross_ticket_acceptance");
+    assert.equal(missingReport.closeout.canCloseSpec, false);
+    assert.equal(missingReport.closeout.reason, "missing_cross_ticket_acceptance");
+    assert.equal(
+      missingReport.auditDigest.humanQueue.find(
+        (h) => h.itemId === "spec-acceptance:spec-close-fail",
+      )?.category,
+      "acceptance_pending",
+    );
 
-    const shaMismatch = evaluateSpecCloseout({
+    const shaMismatch = await runSpecOrchestrator({
+      ...baseOpts,
       tickets: [completedTicket],
-      acceptanceCriteria: criteria,
-      currentBaseSha: "aaaa1111",
-      breakerState: createInitialCircuitBreakerState(),
-      acceptanceReport: {
+      runCrossTicketAcceptance: () => ({
         integratedBaseSha: "bbbb2222",
         passed: true,
         verifiedAt: "2026-12-04T18:00:00.000Z",
@@ -2635,17 +2517,15 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           { criterionId: "AC-1", passed: true, evidenceRef: "e1", summary: "ok" },
           { criterionId: "AC-2", passed: true, evidenceRef: "e2", summary: "ok" },
         ],
-      },
+      }),
     });
-    assert.equal(shaMismatch.canCloseSpec, false);
-    assert.equal(shaMismatch.reason, "integrated_base_sha_mismatch");
+    assert.equal(shaMismatch.closeout.canCloseSpec, false);
+    assert.equal(shaMismatch.closeout.reason, "integrated_base_sha_mismatch");
 
-    const failedAcceptance = evaluateSpecCloseout({
+    const failedAcceptance = await runSpecOrchestrator({
+      ...baseOpts,
       tickets: [completedTicket],
-      acceptanceCriteria: criteria,
-      currentBaseSha: "aaaa1111",
-      breakerState: createInitialCircuitBreakerState(),
-      acceptanceReport: {
+      runCrossTicketAcceptance: () => ({
         integratedBaseSha: "aaaa1111",
         passed: false,
         verifiedAt: "2026-12-04T18:00:00.000Z",
@@ -2653,17 +2533,21 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           { criterionId: "AC-1", passed: true, evidenceRef: "e1", summary: "ok" },
           { criterionId: "AC-2", passed: true, evidenceRef: "e2", summary: "ok" },
         ],
-      },
+      }),
     });
-    assert.equal(failedAcceptance.canCloseSpec, false);
-    assert.equal(failedAcceptance.reason, "cross_ticket_acceptance_failed");
+    assert.equal(failedAcceptance.closeout.canCloseSpec, false);
+    assert.equal(failedAcceptance.closeout.reason, "cross_ticket_acceptance_failed");
+    assert.equal(
+      failedAcceptance.auditDigest.humanQueue.find(
+        (h) => h.itemId === "spec-acceptance:spec-close-fail",
+      )?.category,
+      "acceptance_pending",
+    );
 
-    const missingCriterionEvidence = evaluateSpecCloseout({
+    const missingCriterionEvidence = await runSpecOrchestrator({
+      ...baseOpts,
       tickets: [completedTicket],
-      acceptanceCriteria: criteria,
-      currentBaseSha: "aaaa1111",
-      breakerState: createInitialCircuitBreakerState(),
-      acceptanceReport: {
+      runCrossTicketAcceptance: () => ({
         integratedBaseSha: "aaaa1111",
         passed: true,
         verifiedAt: "2026-12-04T18:00:00.000Z",
@@ -2671,14 +2555,21 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           { criterionId: "AC-1", passed: true, evidenceRef: "e1", summary: "ok" },
           { criterionId: "AC-2", passed: true, evidenceRef: "   ", summary: "blank ref" },
         ],
-      },
+      }),
     });
-    assert.equal(missingCriterionEvidence.canCloseSpec, false);
-    assert.equal(missingCriterionEvidence.reason, "missing_criterion_evidence");
-    assert.deepEqual(missingCriterionEvidence.missingCriteriaIds, ["AC-2"]);
+    assert.equal(missingCriterionEvidence.closeout.canCloseSpec, false);
+    assert.equal(missingCriterionEvidence.closeout.reason, "missing_criterion_evidence");
+    assert.deepEqual(missingCriterionEvidence.closeout.missingCriteriaIds, ["AC-2"]);
+    assert.match(
+      missingCriterionEvidence.auditDigest.humanQueue.find(
+        (h) => h.itemId === "spec-acceptance:spec-close-fail",
+      )?.reason ?? "",
+      /AC-2/,
+    );
+    assert.equal(closeCalls, 0);
   });
 
-  it("halts frontier dispatch immediately when paused via controlPlane or checkPaused without closing Spec", async () => {
+  it("halts frontier dispatch and closeout immediately when paused or inactive via controlPlane without closing Spec", async () => {
     const stateRoot = makeTempStateRoot();
     try {
       const controlPlane = openRunControlPlane({
@@ -2688,7 +2579,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       });
       controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-      // 1. Pre-paused controlPlane -> dispatches 0 tickets
+      // 1. Pre-paused controlPlane -> dispatches 0 tickets and surfaces pause item in Human Queue
       await requestHumanPause({
         controlPlane,
         expectedEpoch: 1,
@@ -2703,27 +2594,20 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         },
       });
 
-      const prePaused = await runMultiTicketScheduler({
+      const prePaused = await runSpecOrchestrator({
         runId: "run-sched-paused",
-        specId: "spec-pause",
+        snapshot: makeOrchestratorSnapshot({ specId: "spec-pause", baseSha: "1".repeat(40) }),
         specTitle: "Paused Spec",
         acceptanceCriteria: [{ id: "AC-1", description: "One" }],
-        baseBranch: "main",
-        initialBaseSha: "1".repeat(40),
         controlPlane,
         expectedEpoch: 1,
-        tickets: [
-          {
-            ticketId: "P1",
-            title: "Should not run while paused",
-            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-            blockedBy: [],
-            acceptanceCriteriaIds: ["AC-1"],
-            status: "pending",
-          },
-        ],
+        tickets: [makePendingNode("P1", { title: "Should not run while paused" })],
+        allocateWorktree: allocateTmpWorktree,
         executeTicket: () => {
           throw new Error("Must not dispatch tickets while paused");
+        },
+        landTicket: () => {
+          throw new Error("Must not land while paused");
         },
       });
 
@@ -2732,8 +2616,13 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       assert.deepEqual(prePaused.dispatchedTicketIds, []);
       assert.equal(prePaused.specClosed, false);
       assert.equal(prePaused.auditDigest.automatableFrontierExhausted, false);
+      const prePauseHq = prePaused.auditDigest.humanQueue.find(
+        (h) => h.itemId === "pause:run-sched-paused",
+      );
+      assertDefined(prePauseHq, "Expected pause recovery item in Human Queue");
+      assert.deepEqual(prePauseHq.blockedTicketIds, ["P1"]);
 
-      // 2. Mid-run pause via controlPlane after T1 lands -> halts before T2
+      // 2. Mid-run pause via controlPlane after M1 lands -> halts before M2 with M2 in Human Queue
       const midControlPlane = openRunControlPlane({
         runId: "run-sched-mid-pause",
         stateRoot,
@@ -2741,38 +2630,27 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       });
       midControlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-      const midPaused = await runMultiTicketScheduler({
+      const midPaused = await runSpecOrchestrator({
         runId: "run-sched-mid-pause",
-        specId: "spec-pause-mid",
+        snapshot: makeOrchestratorSnapshot({ specId: "spec-pause-mid", baseSha: "1".repeat(40) }),
         specTitle: "Mid-Paused Spec",
         acceptanceCriteria: [
           { id: "AC-1", description: "One" },
           { id: "AC-2", description: "Two" },
         ],
-        baseBranch: "main",
-        initialBaseSha: "1".repeat(40),
         controlPlane: midControlPlane,
         expectedEpoch: 1,
         tickets: [
-          {
-            ticketId: "M1",
-            title: "First ticket",
-            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-            blockedBy: [],
-            acceptanceCriteriaIds: ["AC-1"],
-            status: "pending",
-          },
-          {
-            ticketId: "M2",
-            title: "Second ticket blocked by pause",
-            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-            blockedBy: [],
-            acceptanceCriteriaIds: ["AC-2"],
-            status: "pending",
-          },
+          makePendingNode("M1", { title: "First ticket", acceptanceCriteriaIds: ["AC-1"] }),
+          makePendingNode("M2", { title: "Second ticket blocked by pause", acceptanceCriteriaIds: ["AC-2"] }),
         ],
-        executeTicket: async (ticket) => {
+        allocateWorktree: allocateTmpWorktree,
+        executeTicket: (ticket, ctx) => {
           assert.equal(ticket.ticketId, "M1");
+          return makeReadyToLandOutcome(ctx, 301, "a".repeat(40));
+        },
+        landTicket: async (input) => {
+          const outcome = makeMergedLandingOutcome(input, "2".repeat(40));
           await requestHumanPause({
             controlPlane: midControlPlane,
             expectedEpoch: 1,
@@ -2786,14 +2664,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
               tickets: [],
             },
           });
-          return {
-            status: "merged",
-            prNumber: 301,
-            headSha: "a".repeat(40),
-            landedSha: "2".repeat(40),
-            reviewSummary: "PASS",
-            verificationSummary: "PASS",
-          };
+          return outcome;
         },
       });
 
@@ -2801,39 +2672,47 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       assert.equal(midPaused.externalSideEffectsHalted, true);
       assert.deepEqual(midPaused.dispatchedTicketIds, ["M1"]);
       assert.equal(midPaused.tickets.find((t) => t.ticketId === "M2")?.status, "pending");
+      assert.deepEqual(
+        midPaused.auditDigest.humanQueue.find((h) => h.itemId === "pause:run-sched-mid-pause")
+          ?.blockedTicketIds,
+        ["M2"],
+      );
 
-      // 3. checkPaused flipping true right as the last ticket finishes skips cross-ticket acceptance & closeSpecIssue
-      let pausedFlag = false;
+      // 3. Control-plane pause right as the last ticket finishes skips cross-ticket acceptance & closeSpecIssue
+      const tailControlPlane = openRunControlPlane({
+        runId: "run-sched-tail-pause",
+        stateRoot,
+        now: () => "2026-12-04T18:12:00.000Z",
+      });
+      tailControlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
       let acceptanceCalled = false;
       let closeCalled = false;
-      const tailPaused = await runMultiTicketScheduler({
+      const tailPaused = await runSpecOrchestrator({
         runId: "run-sched-tail-pause",
-        specId: "spec-pause-tail",
+        snapshot: makeOrchestratorSnapshot({ specId: "spec-pause-tail", baseSha: "1".repeat(40) }),
         specTitle: "Tail-Paused Spec",
         acceptanceCriteria: [{ id: "AC-1", description: "One" }],
-        baseBranch: "main",
-        initialBaseSha: "1".repeat(40),
-        checkPaused: () => pausedFlag,
-        tickets: [
-          {
-            ticketId: "L1",
-            title: "Only ticket",
-            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-            blockedBy: [],
-            acceptanceCriteriaIds: ["AC-1"],
-            status: "pending",
-          },
-        ],
-        executeTicket: () => {
-          pausedFlag = true;
-          return {
-            status: "merged",
-            prNumber: 302,
-            headSha: "b".repeat(40),
-            landedSha: "3".repeat(40),
-            reviewSummary: "PASS",
-            verificationSummary: "PASS",
-          };
+        controlPlane: tailControlPlane,
+        expectedEpoch: 1,
+        tickets: [makePendingNode("L1", { title: "Only ticket" })],
+        allocateWorktree: allocateTmpWorktree,
+        executeTicket: (_t, ctx) => makeReadyToLandOutcome(ctx, 302, "b".repeat(40)),
+        landTicket: async (input) => {
+          const outcome = makeMergedLandingOutcome(input, "3".repeat(40));
+          await requestHumanPause({
+            controlPlane: tailControlPlane,
+            expectedEpoch: 1,
+            initiator: "human",
+            message: "Pause before cross-ticket acceptance",
+            baseline: {
+              specId: "spec-pause-tail",
+              specSnapshotHash: "a".repeat(64),
+              baseBranch: "main",
+              baseSha: "3".repeat(40),
+              tickets: [],
+            },
+          });
+          return outcome;
         },
         runCrossTicketAcceptance: () => {
           acceptanceCalled = true;
@@ -2850,84 +2729,156 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       assert.equal(closeCalled, false);
       assert.equal(tailPaused.specClosed, false);
       assert.equal(tailPaused.auditDigest.automatableFrontierExhausted, false);
+      assert.equal(
+        tailPaused.auditDigest.humanQueue.some((h) => h.itemId === "pause:run-sched-tail-pause"),
+        true,
+      );
+
+      // 4. Control-plane pause DURING cross-ticket acceptance in per_ticket_pr mode fences out closeSpecIssue
+      const accPauseControlPlane = openRunControlPlane({
+        runId: "run-sched-acc-pause",
+        stateRoot,
+        now: () => "2026-12-04T18:13:00.000Z",
+      });
+      accPauseControlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+      let accCloseCalled = false;
+      const pausedDuringAcceptance = await runSpecOrchestrator({
+        runId: "run-sched-acc-pause",
+        snapshot: makeOrchestratorSnapshot({ specId: "spec-pause-acc", baseSha: "1".repeat(40) }),
+        specTitle: "Paused During Acceptance Spec",
+        acceptanceCriteria: [{ id: "AC-1", description: "One" }],
+        controlPlane: accPauseControlPlane,
+        expectedEpoch: 1,
+        tickets: [makePendingNode("A1", { title: "Completed before acceptance pause" })],
+        allocateWorktree: allocateTmpWorktree,
+        executeTicket: (_t, ctx) => makeReadyToLandOutcome(ctx, 303, "c".repeat(40)),
+        landTicket: (input) => makeMergedLandingOutcome(input, "4".repeat(40)),
+        runCrossTicketAcceptance: async (input) => {
+          await requestHumanPause({
+            controlPlane: accPauseControlPlane,
+            expectedEpoch: 1,
+            initiator: "human",
+            message: "Pause during acceptance before closeSpecIssue",
+            baseline: {
+              specId: "spec-pause-acc",
+              specSnapshotHash: "a".repeat(64),
+              baseBranch: "main",
+              baseSha: input.integratedBaseSha,
+              tickets: [],
+            },
+          });
+          return {
+            integratedBaseSha: input.integratedBaseSha,
+            passed: true,
+            criteriaEvidence: [
+              { criterionId: "AC-1", passed: true, evidenceRef: "ev/ac-1", summary: "ok" },
+            ],
+            verifiedAt: "2026-12-04T18:13:00.000Z",
+          };
+        },
+        closeSpecIssue: () => {
+          accCloseCalled = true;
+          throw new Error("Must not call closeSpecIssue after run paused during acceptance");
+        },
+      });
+      assert.equal(pausedDuringAcceptance.pausedDuringRun, true);
+      assert.equal(pausedDuringAcceptance.externalSideEffectsHalted, true);
+      assert.equal(pausedDuringAcceptance.mainBranchMerged, false);
+      assert.equal(pausedDuringAcceptance.specClosed, false);
+      assert.equal(accCloseCalled, false);
+      assert.equal(
+        pausedDuringAcceptance.auditDigest.humanQueue.some(
+          (h) => h.itemId === "pause:run-sched-acc-pause",
+        ),
+        true,
+      );
+
+      // 5. Non-paused inactive (failed) controlPlane halts before dispatch and populates Human Queue
+      const failedControlPlane = openRunControlPlane({
+        runId: "run-sched-failed-cp",
+        stateRoot,
+        now: () => "2026-12-04T18:14:00.000Z",
+      });
+      failedControlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+      failedControlPlane.lease(1, "coord-primary").finish({ status: "failed" });
+      const inactiveResult = await runSpecOrchestrator({
+        runId: "run-sched-failed-cp",
+        snapshot: makeOrchestratorSnapshot({ specId: "spec-inactive", baseSha: "1".repeat(40) }),
+        specTitle: "Inactive Checkpoint Spec",
+        acceptanceCriteria: [{ id: "AC-1", description: "One" }],
+        controlPlane: failedControlPlane,
+        expectedEpoch: 1,
+        tickets: [makePendingNode("I1", { title: "Blocked by failed checkpoint" })],
+        allocateWorktree: allocateTmpWorktree,
+        executeTicket: () => {
+          throw new Error("Must not execute when checkpoint is already failed");
+        },
+        landTicket: () => {
+          throw new Error("Must not land when checkpoint is already failed");
+        },
+      });
+      assert.equal(inactiveResult.pausedDuringRun, false);
+      assert.equal(inactiveResult.externalSideEffectsHalted, true);
+      const inactiveHq = inactiveResult.auditDigest.humanQueue.find(
+        (h) => h.itemId === "pause:run-sched-failed-cp",
+      );
+      assertDefined(inactiveHq, "Expected halted recovery item in Human Queue");
+      assert.deepEqual(inactiveHq.blockedTicketIds, ["I1"]);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
   });
 
-  it("checks default execution roles and bounds capability retries when requiredRoles is omitted so scheduler never spins infinitely", async () => {
+  it("checks default execution roles and bounds capability retries when requiredRoles is omitted so orchestrator never spins infinitely", async () => {
     const roleRoutings: readonly RoleCapabilityRouting[] = [
       { role: "Implementer", primaryCli: "codex", secondaryCli: "claude" },
       { role: "Verifier", primaryCli: "grok" },
     ];
 
-    // 1. selectFrontierTickets blocks a ticket omitting requiredRoles when a default execution role (Verifier) is blocked
-    const frontier = selectFrontierTickets(
-      [
-        {
-          ticketId: "OMIT-1",
-          title: "Omits requiredRoles",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
-      ],
-      {
+    // 1. Pre-blocked Verifier disables a ticket omitting requiredRoles via default execution roles
+    const preBlocked = await runSpecOrchestrator({
+      runId: "run-omit-preblocked",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-omit-pre", baseSha: "a".repeat(40) }),
+      specTitle: "Omitted requiredRoles pre-blocked",
+      acceptanceCriteria: [{ id: "AC-1", description: "One" }],
+      roleRoutings,
+      initialBreakerState: {
         runHalted: false,
         haltedTicketIds: [],
         disabledCapabilities: [{ cli: "grok", reason: "grok offline" }],
         events: [],
       },
-      { roleRoutings },
-    );
-    assert.deepEqual(frontier.runnable, []);
-    assert.equal(frontier.blockedByCapability.length, 1);
-    assert.equal(frontier.blockedByCapability[0]?.ticketId, "OMIT-1");
-    assert.deepEqual(frontier.blockedByCapability[0]?.blockedRoles, ["Verifier"]);
+      tickets: [makePendingNode("OMIT-1", { title: "Omits requiredRoles" })],
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: () => {
+        throw new Error("Must not dispatch OMIT-1 when default Verifier role is blocked");
+      },
+      landTicket: () => {
+        throw new Error("Must not land OMIT-1");
+      },
+    });
+    assert.deepEqual(preBlocked.dispatchedTicketIds, []);
+    assert.equal(preBlocked.auditDigest.humanQueue[0]?.itemId, "OMIT-1");
+    assert.equal(preBlocked.auditDigest.humanQueue[0]?.category, "cli_capability_blocked");
 
-    // 2. Ticket omitting requiredRoles hits cli_capability with healthy secondary (retried once -> succeeds),
-    //    second omitting ticket hits repeated cli_capability even with fallback active -> bounded at 2 attempts (no infinite loop),
-    //    third omitting ticket hits Verifier cli_capability with no secondary -> immediately routed to human_queue on attempt 1!
+    // 2. OMIT-OK retries once on fallback, OMIT-REPEAT bounds at 2 attempts, OMIT-BLOCKED routes immediately on attempt 1
     const counts = new Map<string, number>();
-    const res = await runMultiTicketScheduler({
+    const res = await runSpecOrchestrator({
       runId: "run-omit-roles-cap",
-      specId: "spec-omit-roles",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-omit-roles", baseSha: "a".repeat(40) }),
       specTitle: "Omitted requiredRoles capability safety",
       acceptanceCriteria: [
         { id: "AC-1", description: "One" },
         { id: "AC-2", description: "Two" },
         { id: "AC-3", description: "Three" },
       ],
-      baseBranch: "main",
-      initialBaseSha: "a".repeat(40),
       roleRoutings,
       tickets: [
-        {
-          ticketId: "OMIT-OK",
-          title: "Fallback works without explicit requiredRoles",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
-        {
-          ticketId: "OMIT-REPEAT",
-          title: "Repeats cli_capability even after fallback",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-2"],
-          status: "pending",
-        },
-        {
-          ticketId: "OMIT-BLOCKED",
-          title: "Trips unfallbackable Verifier breaker while Implementer fallback is active",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-3"],
-          status: "pending",
-        },
+        makePendingNode("OMIT-OK", { title: "Fallback works without explicit requiredRoles", acceptanceCriteriaIds: ["AC-1"] }),
+        makePendingNode("OMIT-REPEAT", { title: "Repeats cli_capability even after fallback", acceptanceCriteriaIds: ["AC-2"] }),
+        makePendingNode("OMIT-BLOCKED", { title: "Trips unfallbackable Verifier breaker while Implementer fallback is active", acceptanceCriteriaIds: ["AC-3"] }),
       ],
+      allocateWorktree: allocateTmpWorktree,
       executeTicket: (ticket, ctx) => {
         const count = (counts.get(ticket.ticketId) ?? 0) + 1;
         counts.set(ticket.ticketId, count);
@@ -2979,15 +2930,9 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
             recoveryEntryPoint: "Restore Verifier",
           };
         }
-        return {
-          status: "merged",
-          prNumber: 401,
-          headSha: "b".repeat(40),
-          landedSha: "c".repeat(40),
-          reviewSummary: "PASS",
-          verificationSummary: "PASS",
-        };
+        return makeReadyToLandOutcome(ctx, 401, "b".repeat(40));
       },
+      landTicket: (input) => makeMergedLandingOutcome(input, "c".repeat(40)),
     });
 
     assert.equal(counts.get("OMIT-OK"), 2);
@@ -3006,7 +2951,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     );
   });
 
-  it("propagates optional degradation section from runMultiTicketScheduler into Audit Digest and Markdown", async () => {
+  it("propagates optional degradation section from runSpecOrchestrator into Audit Digest and Markdown", async () => {
     const matrix = resolveCapabilityMatrixFromContext({
       env: { CLAUDECODE: "1" },
     });
@@ -3023,30 +2968,23 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       notes: ["Running outside Herdr with host-native subagent fallback"],
     });
 
-    const result = await runMultiTicketScheduler({
+    const result = await runSpecOrchestrator({
       runId: "run-sched-degraded",
-      specId: "spec-degraded",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-degraded", baseSha: "a".repeat(40) }),
       specTitle: "Degraded transport scheduler run",
       acceptanceCriteria: [{ id: "AC-1", description: "Candidate PR routed" }],
-      baseBranch: "main",
-      initialBaseSha: "a".repeat(40),
       degradation,
-      tickets: [
-        {
-          ticketId: "D1",
-          title: "Deliver candidate PR",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
-      ],
+      tickets: [makePendingNode("D1", { title: "Deliver candidate PR" })],
+      allocateWorktree: allocateTmpWorktree,
       executeTicket: () => ({
         status: "routed_human",
         reason: policy.reason,
         recoveryEntryPoint: "Merge PR #55 via Human Queue",
         prNumber: 55,
       }),
+      landTicket: () => {
+        throw new Error("Should not land routed_human");
+      },
     });
 
     assertDefined(result.auditDigest.degradation);
@@ -3060,9 +2998,9 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
 
   it("includes ready-for-human pending tickets, wontfix tickets (and downstream blocked impact), and closed_unverified tickets in Audit Digest humanQueue without dispatching them", async () => {
     const dispatched: string[] = [];
-    const result = await runMultiTicketScheduler({
+    const result = await runSpecOrchestrator({
       runId: "run-hq-completeness",
-      specId: "spec-hq",
+      snapshot: makeOrchestratorSnapshot({ specId: "spec-hq", baseSha: "a".repeat(40) }),
       specTitle: "Human Queue Completeness",
       acceptanceCriteria: [
         { id: "AC-1", description: "Automatable slice" },
@@ -3071,25 +3009,9 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
         { id: "AC-4", description: "Pending wontfix labeled ticket" },
         { id: "AC-5", description: "Closed unverified ticket" },
       ],
-      baseBranch: "main",
-      initialBaseSha: "a".repeat(40),
       tickets: [
-        {
-          ticketId: "AUTO-1",
-          title: "Automatable slice",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-1"],
-          status: "pending",
-        },
-        {
-          ticketId: "HUMAN-PENDING",
-          title: "Manual vault cutover",
-          labels: [TICKET_TYPE_LABEL, HUMAN_QUEUE_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-2"],
-          status: "pending",
-        },
+        makePendingNode("AUTO-1", { title: "Automatable slice", acceptanceCriteriaIds: ["AC-1"] }),
+        makePendingNode("HUMAN-PENDING", { title: "Manual vault cutover", labels: [TICKET_TYPE_LABEL, HUMAN_QUEUE_LABEL], acceptanceCriteriaIds: ["AC-2"] }),
         {
           ticketId: "WONTFIX-UP",
           title: "Retired legacy migration",
@@ -3098,22 +3020,8 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           acceptanceCriteriaIds: ["AC-3"],
           status: "wontfix",
         },
-        {
-          ticketId: "BLOCKED-BY-WONTFIX",
-          title: "Downstream stuck behind wontfix",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: ["WONTFIX-UP"],
-          acceptanceCriteriaIds: ["AC-3"],
-          status: "pending",
-        },
-        {
-          ticketId: "WONTFIX-LABELED-PENDING",
-          title: "Pending ticket carrying wontfix label",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL, WONTFIX_LABEL],
-          blockedBy: [],
-          acceptanceCriteriaIds: ["AC-4"],
-          status: "pending",
-        },
+        makePendingNode("BLOCKED-BY-WONTFIX", { title: "Downstream stuck behind wontfix", blockedBy: ["WONTFIX-UP"], acceptanceCriteriaIds: ["AC-3"] }),
+        makePendingNode("WONTFIX-LABELED-PENDING", { title: "Pending ticket carrying wontfix label", labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL, WONTFIX_LABEL], acceptanceCriteriaIds: ["AC-4"] }),
         {
           ticketId: "CLOSED-UNVERIFIED",
           title: "Closed without verified landedSha",
@@ -3122,26 +3030,14 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           acceptanceCriteriaIds: ["AC-5"],
           status: "closed_unverified",
         },
-        {
-          ticketId: "DANGLING-UPSTREAM",
-          title: "Blocked by missing external ticket",
-          labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-          blockedBy: ["EXT-MISSING-99"],
-          acceptanceCriteriaIds: ["AC-5"],
-          status: "pending",
-        },
+        makePendingNode("DANGLING-UPSTREAM", { title: "Blocked by missing external ticket", blockedBy: ["EXT-MISSING-99"], acceptanceCriteriaIds: ["AC-5"] }),
       ],
-      executeTicket: (ticket) => {
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: (ticket, ctx) => {
         dispatched.push(ticket.ticketId);
-        return {
-          status: "merged",
-          prNumber: 501,
-          headSha: "1".repeat(40),
-          landedSha: "2".repeat(40),
-          reviewSummary: "PASS",
-          verificationSummary: "PASS",
-        };
+        return makeReadyToLandOutcome(ctx, 501, "1".repeat(40));
       },
+      landTicket: (input) => makeMergedLandingOutcome(input, "2".repeat(40)),
     });
 
     assert.deepEqual(dispatched, ["AUTO-1"]);
@@ -3157,7 +3053,6 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
     assert.match(wontfixUp.reason, /BLOCKED-BY-WONTFIX/);
     assert.match(wontfixUp.recoveryEntryPoint, /waiver|dependencies/i);
 
-    // Impact-sorted: WONTFIX-UP (blocks 1 downstream) ranks before zero-impact items
     assert.equal(queue[0]?.itemId, "WONTFIX-UP");
 
     const humanPending = queue.find((item) => item.itemId === "HUMAN-PENDING");
@@ -3188,28 +3083,22 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       });
       controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-      const result = await runMultiTicketScheduler({
+      const result = await runSpecOrchestrator({
         runId: "run-persist-digest",
-        specId: "spec-persist",
+        snapshot: makeOrchestratorSnapshot({ specId: "spec-persist", baseSha: "a".repeat(40) }),
         specTitle: "Persist Audit Digest",
         acceptanceCriteria: [{ id: "AC-1", description: "Verify capability breaker PR & persistence" }],
-        baseBranch: "main",
-        initialBaseSha: "a".repeat(40),
         controlPlane,
         expectedEpoch: 1,
         roleRoutings: [{ role: "Verifier", primaryCli: "grok" }],
         now: () => "2026-12-04T19:05:00.000Z",
         tickets: [
-          {
-            ticketId: "CAP-PR",
+          makePendingNode("CAP-PR", {
             title: "Hits unfallbackable Verifier breaker with candidate PR",
-            labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-            blockedBy: [],
-            acceptanceCriteriaIds: ["AC-1"],
             requiredRoles: ["Verifier"],
-            status: "pending",
-          },
+          }),
         ],
+        allocateWorktree: allocateTmpWorktree,
         executeTicket: () => ({
           status: "circuit_breaker",
           breaker: {
@@ -3225,6 +3114,9 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           recoveryEntryPoint: "Inspect PR #777 and restore grok",
           prNumber: 777,
         }),
+        landTicket: () => {
+          throw new Error("Should not land breaker");
+        },
       });
 
       const capTicket = result.tickets.find((t) => t.ticketId === "CAP-PR");
@@ -3268,24 +3160,17 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
           tickets: [],
         },
       });
-      const pausedRes = await runMultiTicketScheduler({
+      const pausedRes = await runSpecOrchestrator({
         runId: "run-paused-no-digest",
-        specId: "spec-paused",
+        snapshot: makeOrchestratorSnapshot({ specId: "spec-paused", baseSha: "a".repeat(40) }),
         specTitle: "Paused Digest Guard",
         acceptanceCriteria: [{ id: "AC-1", description: "guard" }],
-        baseBranch: "main",
-        initialBaseSha: "a".repeat(40),
         controlPlane: pausedPlane,
         expectedEpoch: 1,
         tickets: [],
-        executeTicket: () => ({
-          status: "merged",
-          prNumber: 1,
-          headSha: "b".repeat(40),
-          landedSha: "b".repeat(40),
-          reviewSummary: "ok",
-          verificationSummary: "ok",
-        }),
+        allocateWorktree: allocateTmpWorktree,
+        executeTicket: (_t, ctx) => makeReadyToLandOutcome(ctx, 1, "b".repeat(40)),
+        landTicket: (input) => makeMergedLandingOutcome(input, "b".repeat(40)),
       });
       assert.equal(pausedRes.auditDigestPath, undefined);
       assert.equal(existsSync(pausedPlane.inspect.paths.auditDigestFile), false);
@@ -3299,40 +3184,24 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       stalePlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
       await assert.rejects(
         () =>
-          runMultiTicketScheduler({
+          runSpecOrchestrator({
             runId: "run-stale-no-digest",
-            specId: "spec-stale",
+            snapshot: makeOrchestratorSnapshot({ specId: "spec-stale", baseSha: "a".repeat(40) }),
             specTitle: "Stale Digest Guard",
             acceptanceCriteria: [{ id: "AC-1", description: "guard" }],
-            baseBranch: "main",
-            initialBaseSha: "a".repeat(40),
             controlPlane: stalePlane,
             expectedEpoch: 1,
-            tickets: [
-              {
-                ticketId: "STALE-1",
-                title: "Bumps epoch mid-flight",
-                labels: [TICKET_TYPE_LABEL, AGENT_READY_LABEL],
-                blockedBy: [],
-                acceptanceCriteriaIds: ["AC-1"],
-                status: "pending",
-              },
-            ],
-            executeTicket: () => {
+            tickets: [makePendingNode("STALE-1", { title: "Bumps epoch mid-flight" })],
+            allocateWorktree: allocateTmpWorktree,
+            executeTicket: (_t, ctx) => {
               stalePlane.lifecycle.bumpLeaseEpoch({
                 expectedCurrentEpoch: 1,
                 nextHolderId: "coord-secondary",
                 tier: "secondary",
               });
-              return {
-                status: "merged",
-                prNumber: 9,
-                headSha: "c".repeat(40),
-                landedSha: "c".repeat(40),
-                reviewSummary: "ok",
-                verificationSummary: "ok",
-              };
+              return makeReadyToLandOutcome(ctx, 9, "c".repeat(40));
             },
+            landTicket: (input) => makeMergedLandingOutcome(input, "c".repeat(40)),
           }),
         StaleLeaseEpochError,
       );

@@ -55,7 +55,7 @@ import {
   validateInvestigationClosure,
 } from "../playbook/router.ts";
 import type { FrozenRunSnapshot } from "../preflight/gate.ts";
-import type { SerializedVerificationLock } from "./parallel.ts";
+import type { SerializedVerificationLock } from "./scheduler.ts";
 import type {
   InactiveRunResult,
   InactiveRunStatus,
@@ -232,11 +232,28 @@ export interface RunSingleTicketLoopOptions {
   readonly policyVersion?: string;
   readonly targetBaseBranch?: string;
   readonly targetBaseSha?: string;
+  readonly landingPhase?: "inline" | "deferred";
   readonly nowMs?: () => number;
   readonly cleanupMaxAttempts?: number;
   readonly reconcileMaxPolls?: number;
   readonly reconcilePollIntervalMs?: number;
   readonly sleep?: (ms: number) => Promise<void>;
+}
+
+export interface DeferredLandingCandidate {
+  readonly decision: PersistedPlaybookDecision;
+  readonly discipline: UbModeDisciplineContext;
+  readonly prNumber: number;
+  readonly headBranch: string;
+  readonly approvedRound: number;
+  readonly approvedHeadSha: string;
+  readonly roundsExecuted: number;
+  readonly fixRoundsUsed: number;
+  readonly changeset: readonly ChangesetFile[];
+  readonly worktreePath: string;
+  readonly registeredWorktree: RegisteredWorktree;
+  readonly targetBaseBranch: string;
+  readonly targetBaseSha: string;
 }
 
 interface SingleTicketHaltedResultBase {
@@ -293,6 +310,24 @@ export type SingleTicketLoopResult =
         { readonly status: "merged" }
       >;
       readonly unlockDownstream: true;
+      readonly actionLog: readonly ActionLogEntry[];
+    }
+  | {
+      readonly status: "ready_to_land";
+      readonly ticketId: string;
+      readonly playbook: PlaybookKind;
+      readonly playbookDecision: PersistedPlaybookDecision;
+      readonly ubModeDiscipline: UbModeDisciplineContext;
+      readonly prCreated: true;
+      readonly prNumber: number;
+      readonly headBranch: string;
+      readonly headSha: string;
+      readonly targetBranch: string;
+      readonly targetBaseSha: string;
+      readonly roundsExecuted: number;
+      readonly fixRoundsUsed: number;
+      readonly candidate: DeferredLandingCandidate;
+      readonly unlockDownstream: false;
       readonly actionLog: readonly ActionLogEntry[];
     }
   | {
@@ -2162,6 +2197,33 @@ function buildMergeBlockedResult(
   };
 }
 
+function buildReadyToLandResult(
+  ctx: LoopContext,
+  params: MergePhaseParams,
+): Extract<SingleTicketLoopResult, { readonly status: "ready_to_land" }> {
+  ctx.log(
+    "merge_gate",
+    "Coordinator",
+    "defer_landing_phase",
+    `Deferred landing of verified PR #${params.prNumber} (${params.approvedHeadSha.slice(0, 12)}) onto ${ctx.targetBaseBranch} for serial Phase 2`,
+  );
+  return {
+    status: "ready_to_land",
+    ...buildMergeOutcomeTicketFields(ctx, params),
+    headBranch: params.headBranch,
+    targetBranch: ctx.targetBaseBranch,
+    targetBaseSha: ctx.targetBaseSha,
+    roundsExecuted: params.roundsExecuted,
+    fixRoundsUsed: params.fixRoundsUsed,
+    candidate: {
+      ...params,
+      targetBaseBranch: ctx.targetBaseBranch,
+      targetBaseSha: ctx.targetBaseSha,
+    },
+    unlockDownstream: false,
+  };
+}
+
 function buildCandidatePrReadyResult(
   ctx: LoopContext,
   params: MergePhaseParams,
@@ -2341,7 +2403,7 @@ async function runCodeDeliveryPipeline(
     return convergenceResult.breaker;
   }
 
-  return runMergeReconcileCleanupPhase(ctx, {
+  const mergeParams: MergePhaseParams = {
     decision,
     discipline,
     prNumber: prCreated.prNumber,
@@ -2353,7 +2415,23 @@ async function runCodeDeliveryPipeline(
     changeset: convergenceResult.latestChangeset,
     worktreePath: prepared.worktreePath,
     registeredWorktree: prepared.registeredWorktree,
+  };
+  if (ctx.options.landingPhase === "deferred") {
+    return buildReadyToLandResult(ctx, mergeParams);
+  }
+  return runMergeReconcileCleanupPhase(ctx, mergeParams);
+}
+
+export async function landDeferredSingleTicket(
+  options: RunSingleTicketLoopOptions,
+  candidate: DeferredLandingCandidate,
+): Promise<SingleTicketLoopResult> {
+  const ctx = createLoopContext({
+    ...options,
+    targetBaseBranch: options.targetBaseBranch ?? candidate.targetBaseBranch,
+    targetBaseSha: options.targetBaseSha ?? candidate.targetBaseSha,
   });
+  return runMergeReconcileCleanupPhase(ctx, candidate);
 }
 
 export async function runSingleTicketLoop(

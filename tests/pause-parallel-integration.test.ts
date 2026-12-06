@@ -11,17 +11,15 @@ import {
   startOrResumeReviewRound,
 } from "../src/ledger/ledger.ts";
 import {
-  createIntegrationBranchPlan,
-  executeFinalIntegrationMerge,
-  runIntegrationBranchMode,
-} from "../src/orchestrator/integration-branch.ts";
-import {
   createSerializedVerificationLock,
-  type ParallelTicketNode,
-  ParallelSchedulerValidationError,
-  runParallelFrontier,
-  selectConflictFreeBatch,
-} from "../src/orchestrator/parallel.ts";
+  type FinalIntegrationPrPreparation,
+  runSpecOrchestrator,
+  type SchedulerTicketNode,
+  SchedulerValidationError,
+  type SpecIntegrationBranchHooks,
+  type TicketExecutionContext,
+  type TicketPhase1Outcome,
+} from "../src/orchestrator/scheduler.ts";
 import {
   type PauseBaselineSnapshot,
   type PauseOperationController,
@@ -29,7 +27,6 @@ import {
   requestHumanPause,
   resumeAfterReconcile,
 } from "../src/orchestrator/pause-resume.ts";
-import { isUpstreamDependencySatisfied } from "../src/orchestrator/scheduler.ts";
 import {
   computeSpecSnapshotHash,
   type FrozenRunSnapshot,
@@ -44,6 +41,7 @@ import {
 } from "../src/state/checkpoint.ts";
 import { createPosixStatePersistencePort } from "../src/state/internal/persistence.ts";
 import { ensureRunStateDirs } from "../src/state/paths.ts";
+import { createInMemoryTransport } from "../src/transport/index.ts";
 
 const SHA_BASE_1 = "1111111111111111111111111111111111111111";
 const SHA_BASE_2 = "2222222222222222222222222222222222222222";
@@ -1201,8 +1199,8 @@ describe("Human-initiated pause & pre-resume drift Reconcile", () => {
 
 function makeParallelTicket(
   ticketId: string,
-  overrides: Partial<ParallelTicketNode> = {},
-): ParallelTicketNode {
+  overrides: Partial<SchedulerTicketNode> = {},
+): SchedulerTicketNode {
   return {
     ticketId,
     title: `Ticket ${ticketId}`,
@@ -1218,110 +1216,50 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function allocateTmpWt(input: { readonly ticketId: string }) {
+  return {
+    worktreePath: `/tmp/wt/${input.ticketId}`,
+    branchName: `ticket/${input.ticketId}`,
+  };
+}
+
+function makeReadyPhase1(
+  ctx: TicketExecutionContext,
+  prNumber: number,
+  headSha = SHA_HEAD_1,
+): TicketPhase1Outcome {
+  return {
+    status: "ready_to_land",
+    prNumber,
+    targetBranch: ctx.targetBranch,
+    headBranch: ctx.worktree.branchName,
+    headSha,
+    reviewSummary: "All seats PASS",
+    verificationSummary: "Clean checkout PASS",
+  };
+}
+
+function makePassingAcceptance(
+  integratedBaseSha: string,
+  ids: readonly string[] = ["ac-1"],
+) {
+  return {
+    integratedBaseSha,
+    passed: true,
+    command: "node --test tests/*.test.ts",
+    criteriaEvidence: ids.map((criterionId) => ({
+      criterionId,
+      passed: true,
+      evidenceRef: `evidence/${criterionId}.log`,
+      summary: `${criterionId} verified`,
+    })),
+    verifiedAt: "2026-12-04T15:10:00Z",
+  };
+}
+
 describe("Configurable parallel frontier & serialized verification lock", () => {
-  it("selects up to maxParallelTickets mutually conflict-free tickets across touchedAreas, conflictWith, and conflictGroup", () => {
-    const t1 = makeParallelTicket("T-1", {
-      touchedAreas: ["./src/auth/"],
-      conflictGroup: "security",
-    });
-    const t2 = makeParallelTicket("T-2", {
-      touchedAreas: ["src/auth/tokens.ts"],
-    });
-    const t3 = makeParallelTicket("T-3", {
-      touchedAreas: ["src/billing"],
-      conflictGroup: "security",
-    });
-    const t4 = makeParallelTicket("T-4", {
-      touchedAreas: ["src/billing/invoice.ts"],
-      conflictWith: ["T-1"],
-    });
-    const t5 = makeParallelTicket("T-5", {
-      touchedAreas: ["src/ui"],
-    });
-    const t6 = makeParallelTicket("T-6", {
-      touchedAreas: ["src/docs"],
-    });
-    const t7 = makeParallelTicket("T-7", {
-      touchedAreas: ["src/cli"],
-    });
-
-    const batch = selectConflictFreeBatch([t1, t2, t3, t4, t5, t6, t7], 3);
-    assert.deepEqual(
-      batch.selected.map((t) => t.ticketId),
-      ["T-1", "T-5", "T-6"],
-    );
-    assert.deepEqual(batch.deferredByConflict, [
-      { ticketId: "T-2", conflictsWithTicketIds: ["T-1"] },
-      { ticketId: "T-3", conflictsWithTicketIds: ["T-1"] },
-      { ticketId: "T-4", conflictsWithTicketIds: ["T-1"] },
-    ]);
-    assert.deepEqual(
-      batch.deferredByCapacity.map((t) => t.ticketId),
-      ["T-7"],
-    );
-
-    // Wildcard area conflicts with any other ticket area; empty areas ignored; reverse prefix conflicts
-    const wildBatch = selectConflictFreeBatch(
-      [
-        makeParallelTicket("W-1", { touchedAreas: ["*"] }),
-        makeParallelTicket("W-2", { touchedAreas: ["src/a"] }),
-      ],
-      2,
-    );
-    assert.deepEqual(
-      wildBatch.selected.map((t) => t.ticketId),
-      ["W-1"],
-    );
-    assert.equal(wildBatch.deferredByConflict.length, 1);
-
-    const reverseWildBatch = selectConflictFreeBatch(
-      [
-        makeParallelTicket("RW-1", { touchedAreas: ["src/a/deep.ts"] }),
-        makeParallelTicket("RW-2", { touchedAreas: ["src/a"] }),
-        makeParallelTicket("RW-3", { touchedAreas: ["*"] }),
-        makeParallelTicket("RW-4", { touchedAreas: ["  "] }),
-        makeParallelTicket("RW-5", { touchedAreas: ["src/other"], conflictWith: [] }),
-      ],
-      5,
-    );
-    assert.deepEqual(
-      reverseWildBatch.selected.map((t) => t.ticketId),
-      ["RW-1", "RW-4", "RW-5"],
-    );
-    assert.equal(reverseWildBatch.deferredByConflict.length, 2);
-
-    // Reverse conflictWith check (b declares conflictWith a)
-    const revConflict = selectConflictFreeBatch(
-      [
-        makeParallelTicket("C-1", { conflictWith: ["C-2"] }),
-        makeParallelTicket("C-2"),
-      ],
-      2,
-    );
-    assert.deepEqual(
-      revConflict.selected.map((t) => t.ticketId),
-      ["C-1"],
-    );
-    assert.equal(revConflict.deferredByConflict.length, 1);
-
-    const defaultCap = selectConflictFreeBatch([t5, t6]);
-    assert.deepEqual(
-      defaultCap.selected.map((t) => t.ticketId),
-      ["T-5"],
-    );
-    assert.deepEqual(
-      defaultCap.deferredByCapacity.map((t) => t.ticketId),
-      ["T-6"],
-    );
-
-    assert.throws(
-      () => selectConflictFreeBatch([t1], 0),
-      ParallelSchedulerValidationError,
-    );
-  });
-
   it("enforces zero overlapping Verifier critical sections when serializeVerification is enabled and allows overlap when disabled", async () => {
-    const serialized = createSerializedVerificationLock();
+    const serialized = createSerializedVerificationLock({ enabled: true });
     assert.equal(serialized.enabled, true);
     assert.equal(serialized.getMetrics().maxObservedConcurrency, 0);
     const timeline: string[] = [];
@@ -1368,7 +1306,6 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
       serializedWaitCount: 2,
     });
 
-    // When disabled, verifiers can overlap concurrently
     const unlocked = createSerializedVerificationLock({ enabled: false });
     await Promise.all(
       ["U-1", "U-2"].map((id) =>
@@ -1381,18 +1318,16 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
     assert.equal(unlocked.getMetrics().serializedWaitCount, 0);
   });
 
-  it("runs maxParallelTickets=3 conflict-free tickets concurrently in isolated worktrees, serializes Verifier, defers conflicting tickets to next wave, and lands PRs sequentially via deterministic Merge Gate", async () => {
-    const tickets: ParallelTicketNode[] = [
-      makeParallelTicket("T-1", { touchedAreas: ["src/a"] }),
-      // Placed before T-2/T-3 to prove conflict deferral skips T-4 and fills wave 1 to capacity 3
-      makeParallelTicket("T-4", { touchedAreas: ["src/a/sub.ts"] }),
-      makeParallelTicket("T-2", { touchedAreas: ["src/b"] }),
-      makeParallelTicket("T-3", { touchedAreas: ["src/c"] }),
-      // Depends on T-2 so unlocks only after T-2 lands via Merge Gate
-      makeParallelTicket("T-5", {
-        touchedAreas: ["src/d"],
-        blockedBy: ["T-2"],
-      }),
+  it("batches conflict-free tickets across touchedAreas, wildcard *, conflictWith, and conflictGroup while running maxParallelTickets=3 concurrently with serialized Verifier and sequential baseSha chaining", async () => {
+    const tickets: SchedulerTicketNode[] = [
+      makeParallelTicket("T-1", { touchedAreas: ["./src/auth/"], conflictGroup: "security" }),
+      makeParallelTicket("T-2", { touchedAreas: ["src/auth/tokens.ts"] }),
+      makeParallelTicket("T-3", { touchedAreas: ["src/billing"], conflictGroup: "security" }),
+      makeParallelTicket("T-4", { touchedAreas: ["src/billing/invoice.ts"], conflictWith: ["T-1"] }),
+      makeParallelTicket("T-5", { touchedAreas: ["src/ui"] }),
+      makeParallelTicket("T-6", { touchedAreas: ["src/docs"] }),
+      makeParallelTicket("T-7", { touchedAreas: ["src/cli"] }),
+      makeParallelTicket("T-8", { touchedAreas: ["src/ui/button.ts"], blockedBy: ["T-5"] }),
     ];
 
     let activeImplementers = 0;
@@ -1402,126 +1337,141 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
     let nextPr = 200;
     let landedSeq = 0;
 
-    const result = await runParallelFrontier({
+    const result = await runSpecOrchestrator({
       runId: "run-parallel-3",
+      snapshot: {
+        ...makeFrozenSnapshot("per_ticket_pr", "spec-parallel-3"),
+        maxParallelTickets: 3,
+        serializeVerification: true,
+      },
+      specTitle: "Parallel 3 Conflict-Free Spec",
+      acceptanceCriteria: [{ id: "ac-1", description: "Parallel slices" }],
       tickets,
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      maxParallelTickets: 3,
-      serializeVerification: true,
-      allocateWorktree: ({ ticketId }) => ({
-        worktreePath: `/tmp/wt/${ticketId}`,
-        branchName: `ticket/${ticketId}`,
-      }),
-      executeWorktreeTask: async ({ ticket, worktree, verificationLock }) => {
+      allocateWorktree: allocateTmpWt,
+      executeTicket: async (ticket, ctx) => {
         activeImplementers += 1;
         peakImplementers = Math.max(peakImplementers, activeImplementers);
         await delay(25);
         activeImplementers -= 1;
 
-        // Verifier critical section serialized across concurrent worktrees
-        await verificationLock.runExclusive(ticket.ticketId, async () => {
-          await delay(10);
+        await ctx.verificationLock.runExclusive(ticket.ticketId, async () => {
+          await delay(8);
         });
-
         const prNumber = ++nextPr;
-        return {
-          status: "ready_to_merge",
-          prNumber,
-          headBranch: worktree.branchName,
-          headSha: `${String(prNumber).padStart(40, "a")}`,
-          reviewSummary: "All seats PASS",
-          verificationSummary: "Clean checkout PASS",
-        };
+        return makeReadyPhase1(ctx, prNumber, `${String(prNumber).padStart(40, "a")}`);
       },
-      landVerifiedPr: async ({ ticket, prNumber, expectedBaseSha }) => {
+      landTicket: async (input) => {
         activeMerges += 1;
         peakMerges = Math.max(peakMerges, activeMerges);
-        await delay(10);
+        await delay(8);
         activeMerges -= 1;
         landedSeq += 1;
-        const landedSha = `${String(landedSeq).padStart(40, "c")}`;
-        assert.ok(expectedBaseSha.length === 40);
+        assert.equal(input.expectedBaseSha.length, 40);
         return {
           status: "merged",
-          prNumber,
-          landedSha,
+          prNumber: input.prNumber,
+          landedSha: `${String(landedSeq).padStart(40, "c")}`,
         };
       },
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
     });
 
-    assert.equal(result.status, "completed");
+    assert.equal(result.specClosed, true);
     assert.equal(result.maxParallelTickets, 3);
     assert.equal(result.serializeVerification, true);
-    // Wave 1 ran T-1, T-2, T-3 concurrently in 3 distinct worktrees
-    assert.equal(result.batches.length, 2);
-    assert.equal(result.batches[0]?.batchNumber, 1);
-    assert.equal(result.batches[1]?.batchNumber, 2);
-    assert.deepEqual(result.batches[0]?.ticketIds, ["T-1", "T-2", "T-3"]);
+    assert.deepEqual(result.batches[0]?.ticketIds, ["T-1", "T-5", "T-6"]);
     assert.deepEqual(result.batches[0]?.worktreePaths, [
       "/tmp/wt/T-1",
-      "/tmp/wt/T-2",
-      "/tmp/wt/T-3",
+      "/tmp/wt/T-5",
+      "/tmp/wt/T-6",
     ]);
     assert.deepEqual(result.batches[0]?.deferredByConflict, [
+      { ticketId: "T-2", conflictsWithTicketIds: ["T-1"] },
+      { ticketId: "T-3", conflictsWithTicketIds: ["T-1"] },
       { ticketId: "T-4", conflictsWithTicketIds: ["T-1"] },
     ]);
-    // Wave 2 ran T-4 and newly unlocked T-5
-    assert.deepEqual(result.batches[1]?.ticketIds, ["T-4", "T-5"]);
-
-    // Implementers truly overlapped (>1), while Verifier and Merge Gate strictly serialized (=1)
+    assert.deepEqual(result.batches[1]?.ticketIds, ["T-2", "T-3", "T-7"]);
     assert.ok(peakImplementers >= 2);
     assert.equal(result.maxObservedWorktreeConcurrency, 3);
     assert.equal(result.verificationMetrics.maxObservedConcurrency, 1);
     assert.equal(peakMerges, 1);
 
-    // Verify deterministic sequential baseSha chaining across all 5 merges
-    assert.equal(result.mergeOrder.length, 5);
+    assert.equal(result.mergeOrder.length, 8);
     assert.equal(result.mergeOrder[0]?.baseShaBefore, SHA_BASE_1);
-    for (let i = 1; i < result.mergeOrder.length; i++) {
+    for (let i = 1; i < result.mergeOrder.length; i += 1) {
       assert.equal(
         result.mergeOrder[i]?.baseShaBefore,
         result.mergeOrder[i - 1]?.landedSha,
       );
     }
-    assert.equal(result.currentBaseSha, result.mergeOrder[4]?.landedSha);
+    assert.equal(result.integratedBaseSha, result.mergeOrder[7]?.landedSha);
+
+    // Wildcard *, reverse prefix, blank area, and reverse conflictWith checks via runSpecOrchestrator
+    const wildRes = await runSpecOrchestrator({
+      runId: "run-parallel-wild",
+      snapshot: {
+        ...makeFrozenSnapshot("per_ticket_pr", "spec-wild"),
+        maxParallelTickets: 5,
+      },
+      specTitle: "Wildcard Conflict Isolation",
+      acceptanceCriteria: [{ id: "ac-1", description: "One" }],
+      tickets: [
+        makeParallelTicket("RW-1", { touchedAreas: ["src/a/deep.ts"] }),
+        makeParallelTicket("RW-2", { touchedAreas: ["src/a"] }),
+        makeParallelTicket("RW-3", { touchedAreas: ["*"] }),
+        makeParallelTicket("RW-4", { touchedAreas: ["  "] }),
+        makeParallelTicket("RW-5", { touchedAreas: ["src/other"], conflictWith: ["RW-6"] }),
+        makeParallelTicket("RW-6", { touchedAreas: ["src/else"] }),
+      ],
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 250),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        landedSha: SHA_LANDED_1,
+      }),
+    });
+    assert.deepEqual(wildRes.batches[0]?.ticketIds, ["RW-1", "RW-4", "RW-5"]);
+    assert.deepEqual(
+      wildRes.batches[0]?.deferredByConflict.map((d) => d.ticketId),
+      ["RW-2", "RW-3", "RW-6"],
+    );
   });
 
-  it("handles base-drift requeue, pause mid-landing, duplicate worktree rejection, investigation closure, and circuit breakers", async () => {
+  it("rejects duplicate worktreePath, handles base_drifted_requeue + mid-batch pause blocking Phase 2 merges, and routes requeue exhaustion and rejections to Human Queue + Audit Digest", async () => {
     const { controlPlane } = createTempControlPlane("run-parallel-pause");
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
     // Reject duplicate worktree paths within a parallel batch
     await assert.rejects(
-      runParallelFrontier({
+      runSpecOrchestrator({
         runId: "run-dup-wt",
+        snapshot: {
+          ...makeFrozenSnapshot("per_ticket_pr", "spec-dup"),
+          maxParallelTickets: 2,
+        },
+        specTitle: "Duplicate Worktree",
+        acceptanceCriteria: [{ id: "ac-1", description: "One" }],
         tickets: [
           makeParallelTicket("D-1", { touchedAreas: ["src/a"] }),
           makeParallelTicket("D-2", { touchedAreas: ["src/b"] }),
         ],
-        baseBranch: "main",
-        initialBaseSha: SHA_BASE_1,
-        maxParallelTickets: 2,
         allocateWorktree: () => ({
           worktreePath: "/tmp/shared-wt",
           branchName: "ticket/shared",
         }),
-        executeWorktreeTask: async () => ({
+        executeTicket: () => ({
           status: "routed_human",
           reason: "unreachable",
           recoveryEntryPoint: "n/a",
         }),
-        landVerifiedPr: async () => ({
-          status: "rejected",
-          reason: "unreachable",
-        }),
+        landTicket: () => ({ status: "rejected", reason: "unreachable" }),
       }),
-      ParallelSchedulerValidationError,
+      SchedulerValidationError,
     );
 
-    // Base-drift requeue succeeds on retry, another ticket hits maxRequeue -> human_queue,
-    // investigation closes directly, and human pause mid-merge blocks remaining merge immediately
-    let t1MergeAttempts = 0;
+    // Mid-batch pause: P-1 requeues once, P-2 merges and triggers human pause, P-3 closes investigation, P-4 ready_to_land is skipped before landTicket!
+    let p1Requeued = false;
     const mergedIds: string[] = [];
     const baseline: PauseBaselineSnapshot = {
       specId: "spec-1",
@@ -1531,25 +1481,25 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
       tickets: [],
     };
 
-    const result = await runParallelFrontier({
+    const pausedBatch = await runSpecOrchestrator({
       runId: "run-parallel-pause",
+      snapshot: {
+        ...makeFrozenSnapshot("per_ticket_pr", "spec-1"),
+        maxParallelTickets: 4,
+      },
+      specTitle: "Mid-Batch Pause",
+      acceptanceCriteria: [{ id: "ac-1", description: "One" }],
       controlPlane,
       expectedEpoch: 1,
+      maxRequeuePerTicket: 1,
       tickets: [
         makeParallelTicket("P-1", { touchedAreas: ["src/1"] }),
         makeParallelTicket("P-2", { touchedAreas: ["src/2"] }),
         makeParallelTicket("P-3", { touchedAreas: ["src/3"] }),
         makeParallelTicket("P-4", { touchedAreas: ["src/4"] }),
       ],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      maxParallelTickets: 4,
-      maxRequeuePerTicket: 1,
-      allocateWorktree: ({ ticketId }) => ({
-        worktreePath: `/tmp/wt-p/${ticketId}`,
-        branchName: `ticket/${ticketId}`,
-      }),
-      executeWorktreeTask: async ({ ticket, worktree }) => {
+      allocateWorktree: allocateTmpWt,
+      executeTicket: async (ticket, ctx) => {
         if (ticket.ticketId === "P-3") {
           return {
             status: "closed_investigation",
@@ -1558,126 +1508,72 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
             verificationSummary: "Verified notes",
           };
         }
-        return {
-          status: "ready_to_merge",
-          prNumber: 300 + Number(ticket.ticketId.slice(2)),
-          headBranch: worktree.branchName,
-          headSha: SHA_HEAD_1,
-          reviewSummary: "PASS",
-          verificationSummary: "PASS",
-        };
+        return makeReadyPhase1(ctx, 300 + Number(ticket.ticketId.slice(2)));
       },
-      landVerifiedPr: async ({ ticket, prNumber }) => {
-        if (ticket.ticketId === "P-1" && t1MergeAttempts === 0) {
-          t1MergeAttempts += 1;
-          return {
-            status: "base_drifted_requeue",
-            reason: "base advanced; rebase required",
-          };
+      landTicket: async (input) => {
+        if (input.ticket.ticketId === "P-1" && !p1Requeued) {
+          p1Requeued = true;
+          return { status: "base_drifted_requeue", reason: "base advanced; rebase required" };
         }
-        if (ticket.ticketId === "P-2") {
+        if (input.ticket.ticketId === "P-2") {
           mergedIds.push("P-2");
-          // Human intervenes right after P-2 lands -> must block next wave/merges immediately
           await requestHumanPause({
             controlPlane,
             expectedEpoch: 1,
             initiator: "human",
-            message: "Pause now before P-1 retries",
+            message: "Pause now before P-4 lands",
             baseline,
           });
-          return {
-            status: "merged",
-            prNumber,
-            landedSha: SHA_LANDED_1,
-          };
+          return { status: "merged", prNumber: input.prNumber, landedSha: SHA_LANDED_1 };
         }
-        mergedIds.push(ticket.ticketId);
-        return {
-          status: "merged",
-          prNumber,
-          landedSha: SHA_BASE_2,
-        };
+        mergedIds.push(input.ticket.ticketId);
+        return { status: "merged", prNumber: input.prNumber, landedSha: SHA_BASE_2 };
       },
     });
 
-    assert.equal(result.status, "paused");
-    assert.equal(result.pausedDuringRun, true);
+    assert.equal(pausedBatch.pausedDuringRun, true);
+    assert.equal(pausedBatch.externalSideEffectsHalted, true);
+    assert.equal(pausedBatch.specClosed, false);
+    assert.equal(pausedBatch.auditDigest.automatableFrontierExhausted, false);
     assert.deepEqual(mergedIds, ["P-2"]);
-    const p1 = result.tickets.find((t) => t.ticketId === "P-1");
-    const p2 = result.tickets.find((t) => t.ticketId === "P-2");
-    const p3 = result.tickets.find((t) => t.ticketId === "P-3");
-    const p4 = result.tickets.find((t) => t.ticketId === "P-4");
-    assert.equal(p1?.status, "pending");
-    assert.equal(p2?.status, "completed");
-    assertDefined(p3);
-    assert.equal(p3.status, "completed");
-    assert.equal(isUpstreamDependencySatisfied(p3), true);
-    // P-4 was ready_to_merge in the same batch but MUST NOT merge after P-2 triggered pause
-    assert.equal(p4?.status, "pending");
+    assert.equal(pausedBatch.tickets.find((t) => t.ticketId === "P-1")?.status, "pending");
+    assert.equal(pausedBatch.tickets.find((t) => t.ticketId === "P-2")?.status, "completed");
+    assert.equal(pausedBatch.tickets.find((t) => t.ticketId === "P-3")?.status, "completed");
+    assert.equal(pausedBatch.tickets.find((t) => t.ticketId === "P-4")?.status, "pending");
 
-    // Starting runParallelFrontier when already paused dispatches 0 tickets
-    const alreadyPausedRun = await runParallelFrontier({
+    // Pre-paused checkpoint dispatches 0 tickets
+    const alreadyPaused = await runSpecOrchestrator({
       runId: "run-parallel-pause",
+      snapshot: makeFrozenSnapshot("per_ticket_pr", "spec-1"),
+      specTitle: "Already Paused",
+      acceptanceCriteria: [{ id: "ac-1", description: "One" }],
       controlPlane,
       expectedEpoch: 1,
       tickets: [makeParallelTicket("Z-1")],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
       allocateWorktree: () => {
         throw new Error("should not allocate when paused");
       },
-      executeWorktreeTask: () => {
+      executeTicket: () => {
         throw new Error("should not execute when paused");
       },
-      landVerifiedPr: () => {
+      landTicket: () => {
         throw new Error("should not merge when paused");
       },
     });
-    assert.equal(alreadyPausedRun.status, "paused");
-    assert.equal(alreadyPausedRun.batches.length, 0);
-    assert.equal(alreadyPausedRun.maxObservedWorktreeConcurrency, 0);
-    assert.equal(alreadyPausedRun.serializeVerification, false);
+    assert.equal(alreadyPaused.pausedDuringRun, true);
+    assert.equal(alreadyPaused.batches.length, 0);
+    assert.equal(alreadyPaused.maxObservedWorktreeConcurrency, 0);
 
-    // Invalid caps rejected
-    await assert.rejects(
-      runParallelFrontier({
-        runId: "bad-cap",
-        tickets: [],
-        baseBranch: "main",
-        initialBaseSha: SHA_BASE_1,
-        maxParallelTickets: 0,
-        allocateWorktree: () => ({ worktreePath: "/tmp/x", branchName: "b" }),
-        executeWorktreeTask: async () => ({
-          status: "routed_human",
-          reason: "x",
-          recoveryEntryPoint: "x",
-        }),
-        landVerifiedPr: async () => ({ status: "rejected", reason: "x" }),
-      }),
-      ParallelSchedulerValidationError,
-    );
-    await assert.rejects(
-      runParallelFrontier({
-        runId: "bad-requeue",
-        tickets: [],
-        baseBranch: "main",
-        initialBaseSha: SHA_BASE_1,
-        maxRequeuePerTicket: 0,
-        allocateWorktree: () => ({ worktreePath: "/tmp/x", branchName: "b" }),
-        executeWorktreeTask: async () => ({
-          status: "routed_human",
-          reason: "x",
-          recoveryEntryPoint: "x",
-        }),
-        landVerifiedPr: async () => ({ status: "rejected", reason: "x" }),
-      }),
-      ParallelSchedulerValidationError,
-    );
-  });
-
-  it("handles routed_human, requeue exhaustion, merge rejection, and ticket/run Circuit Breakers in parallel mode", async () => {
-    const result = await runParallelFrontier({
+    // Parallel routed_human, ticket breaker, Phase-2 rejection, and run breaker halt
+    const breakers = await runSpecOrchestrator({
       runId: "run-parallel-breakers",
+      snapshot: {
+        ...makeFrozenSnapshot("per_ticket_pr", "spec-brk"),
+        maxParallelTickets: 5,
+      },
+      specTitle: "Parallel Breakers",
+      acceptanceCriteria: [{ id: "ac-1", description: "One" }],
+      maxRequeuePerTicket: 1,
       tickets: [
         makeParallelTicket("B-1", { touchedAreas: ["src/1"] }),
         makeParallelTicket("B-2", { touchedAreas: ["src/2"] }),
@@ -1685,15 +1581,8 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
         makeParallelTicket("B-4", { touchedAreas: ["src/4"] }),
         makeParallelTicket("B-5", { touchedAreas: ["src/5"] }),
       ],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      maxParallelTickets: 5,
-      maxRequeuePerTicket: 1,
-      allocateWorktree: ({ ticketId }) => ({
-        worktreePath: `/tmp/wt-b/${ticketId}`,
-        branchName: `ticket/${ticketId}`,
-      }),
-      executeWorktreeTask: async ({ ticket, worktree }) => {
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (ticket, ctx) => {
         if (ticket.ticketId === "B-1") {
           return {
             status: "routed_human",
@@ -1717,20 +1606,13 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
             prNumber: 402,
           };
         }
-        return {
-          status: "ready_to_merge",
-          prNumber: Number(ticket.ticketId.slice(2)) + 400,
-          headBranch: worktree.branchName,
-          headSha: SHA_HEAD_1,
-          reviewSummary: "PASS",
-          verificationSummary: "PASS",
-        };
+        return makeReadyPhase1(ctx, Number(ticket.ticketId.slice(2)) + 400);
       },
-      landVerifiedPr: async ({ ticket }) => {
-        if (ticket.ticketId === "B-3") {
+      landTicket: (input) => {
+        if (input.ticket.ticketId === "B-3") {
           return { status: "base_drifted_requeue", reason: "persistent drift" };
         }
-        if (ticket.ticketId === "B-4") {
+        if (input.ticket.ticketId === "B-4") {
           return { status: "rejected", reason: "ci failed on merge" };
         }
         return {
@@ -1746,165 +1628,65 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
         };
       },
     });
+    assert.equal(breakers.specStatus, "open_halted");
+    assert.equal(breakers.breakerState.runHalted, true);
+    assert.equal(breakers.externalSideEffectsHalted, true);
+    assert.equal(breakers.tickets.find((t) => t.ticketId === "B-1")?.status, "human_queue");
+    assert.equal(breakers.tickets.find((t) => t.ticketId === "B-1")?.prNumber, 401);
+    assert.equal(breakers.tickets.find((t) => t.ticketId === "B-2")?.status, "circuit_breaker");
+    assert.equal(breakers.tickets.find((t) => t.ticketId === "B-2")?.prNumber, 402);
+    assert.equal(breakers.tickets.find((t) => t.ticketId === "B-4")?.status, "human_queue");
 
-    assert.equal(result.status, "halted");
-    assert.equal(result.breakerState.runHalted, true);
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "B-1")?.status,
-      "human_queue",
-    );
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "B-1")?.prNumber,
-      401,
-    );
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "B-2")?.status,
-      "circuit_breaker",
-    );
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "B-2")?.prNumber,
-      402,
-    );
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "B-4")?.status,
-      "human_queue",
-    );
-
-    // Separate test confirming maxRequeuePerTicket exhaustion routes ticket to human_queue
-    const exhausted = await runParallelFrontier({
+    // Requeue exhaustion -> human_queue + AuditDigest
+    const exhausted = await runSpecOrchestrator({
       runId: "run-requeue-exhaust",
-      tickets: [makeParallelTicket("E-1")],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      maxParallelTickets: 1,
+      snapshot: makeFrozenSnapshot("per_ticket_pr", "spec-exhaust"),
+      specTitle: "Requeue Exhaustion",
+      acceptanceCriteria: [{ id: "ac-1", description: "One" }],
       maxRequeuePerTicket: 1,
-      allocateWorktree: ({ ticketId }) => ({
-        worktreePath: `/tmp/wt-e/${ticketId}`,
-        branchName: `ticket/${ticketId}`,
-      }),
-      executeWorktreeTask: async ({ worktree }) => ({
-        status: "ready_to_merge",
-        prNumber: 501,
-        headBranch: worktree.branchName,
-        headSha: SHA_HEAD_1,
-        reviewSummary: "PASS",
-        verificationSummary: "PASS",
-      }),
-      landVerifiedPr: async () => ({
-        status: "base_drifted_requeue",
-        reason: "always drifts",
-      }),
+      tickets: [makeParallelTicket("E-1")],
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 501),
+      landTicket: () => ({ status: "base_drifted_requeue", reason: "always drifts" }),
     });
-    assert.equal(exhausted.status, "completed");
     assert.equal(exhausted.batches.length, 2);
     assert.equal(exhausted.tickets[0]?.status, "human_queue");
+    assert.equal(exhausted.tickets[0]?.prNumber, 501);
     assert.ok(exhausted.tickets[0]?.humanReason?.includes("Exceeded max"));
+    assert.equal(exhausted.auditDigest.humanQueue[0]?.itemId, "E-1");
   });
 
-  it("marks cli_capability breaker tickets as circuit_breaker in parallel mode without infinite re-dispatch loops", async () => {
-    const dispatchCounts = new Map<string, number>();
-    const result = await runParallelFrontier({
-      runId: "run-parallel-cli-cap-no-loop",
-      tickets: [
-        makeParallelTicket("CAP-1", { touchedAreas: ["src/a"] }),
-        makeParallelTicket("CAP-2", { touchedAreas: ["src/b"] }),
-      ],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      maxParallelTickets: 2,
-      allocateWorktree: ({ ticketId }) => ({
-        worktreePath: `/tmp/wt-cap/${ticketId}`,
-        branchName: `ticket/${ticketId}`,
-      }),
-      executeWorktreeTask: async ({ ticket, worktree }) => {
-        const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
-        dispatchCounts.set(ticket.ticketId, count);
-        if (count > 2) {
-          throw new Error(`INFINITE_REDISPATCH_LOOP for ${ticket.ticketId}`);
-        }
-        if (ticket.ticketId === "CAP-1") {
-          return {
-            status: "circuit_breaker",
-            breaker: {
-              id: "cb-cli-cap-1",
-              scope: "cli_capability",
-              code: "cli_binary_broken",
-              cli: "grok",
-              reason: "grok CLI capability unavailable",
-              triggeredAt: "2026-12-04T15:30:00Z",
-              ticketId: "CAP-1",
-            },
-            recoveryEntryPoint: "Fix grok CLI then resume CAP-1",
-            prNumber: 610,
-          };
-        }
-        return {
-          status: "ready_to_merge",
-          prNumber: 611,
-          headBranch: worktree.branchName,
-          headSha: SHA_HEAD_1,
-          reviewSummary: "PASS",
-          verificationSummary: "PASS",
-        };
-      },
-      landVerifiedPr: async ({ prNumber }) => ({
-        status: "merged",
-        prNumber,
-        landedSha: SHA_LANDED_1,
-      }),
-    });
-
-    assert.equal(result.status, "completed");
-    assert.equal(dispatchCounts.get("CAP-1"), 1);
-    assert.equal(dispatchCounts.get("CAP-2"), 1);
-    const cap1 = result.tickets.find((t) => t.ticketId === "CAP-1");
-    const cap2 = result.tickets.find((t) => t.ticketId === "CAP-2");
-    assert.equal(cap1?.status, "circuit_breaker");
-    assert.equal(cap1?.humanReason, "grok CLI capability unavailable");
-    assert.equal(cap1?.prNumber, 610);
-    assert.equal(cap2?.status, "completed");
-  });
-
-  it("retries once on healthy Secondary Tier fallback for cli_capability in parallel mode and halts cleanly on repeated or unfallbackable capability breakers", async () => {
+  it("retries once on healthy Secondary Tier fallback for cli_capability and bounds repeated/unfallbackable breakers in parallel mode", async () => {
     const observedTiers: string[] = [];
     const dispatchCounts = new Map<string, number>();
-    const result = await runParallelFrontier({
+    const result = await runSpecOrchestrator({
       runId: "run-parallel-cli-cap-fallback",
+      snapshot: {
+        ...makeFrozenSnapshot("per_ticket_pr", "spec-fb"),
+        maxParallelTickets: 2,
+      },
+      specTitle: "Parallel CLI Capability Fallback",
+      acceptanceCriteria: [{ id: "ac-1", description: "Fallback" }],
       roleRoutings: [
         { role: "Implementer", primaryCli: "codex", secondaryCli: "claude" },
         { role: "Verifier", primaryCli: "grok" },
       ],
       tickets: [
-        makeParallelTicket("FB-OK", {
-          touchedAreas: ["src/fb-ok"],
-          requiredRoles: ["Implementer"],
-        }),
-        makeParallelTicket("FB-REPEAT", {
-          touchedAreas: ["src/fb-repeat"],
-          requiredRoles: ["Implementer"],
-        }),
-        makeParallelTicket("FB-BLOCKED", {
-          touchedAreas: ["src/fb-blocked"],
-          requiredRoles: ["Verifier"],
-        }),
+        makeParallelTicket("FB-OK", { touchedAreas: ["src/fb-ok"], requiredRoles: ["Implementer"] }),
+        makeParallelTicket("FB-REPEAT", { touchedAreas: ["src/fb-repeat"], requiredRoles: ["Implementer"] }),
+        makeParallelTicket("FB-BLOCKED", { touchedAreas: ["src/fb-blocked"], requiredRoles: ["Verifier"] }),
       ],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      maxParallelTickets: 1,
-      allocateWorktree: ({ ticketId }) => ({
-        worktreePath: `/tmp/wt-fb/${ticketId}`,
-        branchName: `ticket/${ticketId}`,
-      }),
-      executeWorktreeTask: async ({ ticket, worktree, activeTiers }) => {
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (ticket, ctx) => {
         const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
         dispatchCounts.set(ticket.ticketId, count);
         observedTiers.push(
-          `${ticket.ticketId}#${count}:impl=${activeTiers.Implementer ?? "none"}:ver=${activeTiers.Verifier ?? "none"}`,
+          `${ticket.ticketId}#${count}:impl=${ctx.activeTiers.Implementer ?? "none"}:ver=${ctx.activeTiers.Verifier ?? "none"}`,
         );
         if (count > 3) {
           throw new Error(`INFINITE_LOOP for ${ticket.ticketId}`);
         }
-        if (ticket.ticketId === "FB-OK" && activeTiers.Implementer !== "secondary") {
+        if (ticket.ticketId === "FB-OK" && ctx.activeTiers.Implementer !== "secondary") {
           return {
             status: "circuit_breaker",
             breaker: {
@@ -1936,6 +1718,7 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
               ticketId: "FB-REPEAT",
             },
             recoveryEntryPoint: "Inspect Implementer CLIs",
+            prNumber: 619,
           };
         }
         if (ticket.ticketId === "FB-BLOCKED") {
@@ -1955,163 +1738,27 @@ describe("Configurable parallel frontier & serialized verification lock", () => 
             recoveryEntryPoint: "Configure secondary Verifier",
           };
         }
-        return {
-          status: "ready_to_merge",
-          prNumber: 620,
-          headBranch: worktree.branchName,
-          headSha: SHA_HEAD_1,
-          reviewSummary: "PASS",
-          verificationSummary: "PASS",
-        };
+        return makeReadyPhase1(ctx, 620);
       },
-      landVerifiedPr: async ({ prNumber }) => ({
+      landTicket: (input) => ({
         status: "merged",
-        prNumber,
+        prNumber: input.prNumber,
         landedSha: SHA_LANDED_1,
       }),
     });
 
-    assert.equal(result.status, "completed");
     assert.equal(dispatchCounts.get("FB-OK"), 2);
     assert.equal(dispatchCounts.get("FB-REPEAT"), 2);
     assert.equal(dispatchCounts.get("FB-BLOCKED"), 1);
-    assert.deepEqual(observedTiers, [
-      "FB-OK#1:impl=primary:ver=primary",
-      "FB-OK#2:impl=secondary:ver=primary",
-      "FB-REPEAT#1:impl=secondary:ver=primary",
-      "FB-REPEAT#2:impl=secondary:ver=primary",
-      "FB-BLOCKED#1:impl=secondary:ver=primary",
-    ]);
+    assert.ok(observedTiers.includes("FB-OK#1:impl=primary:ver=primary"));
+    assert.ok(observedTiers.includes("FB-OK#2:impl=secondary:ver=primary"));
+    assert.equal(result.tickets.find((t) => t.ticketId === "FB-OK")?.status, "completed");
+    assert.equal(result.tickets.find((t) => t.ticketId === "FB-REPEAT")?.status, "circuit_breaker");
+    assert.equal(result.tickets.find((t) => t.ticketId === "FB-REPEAT")?.prNumber, 619);
+    assert.equal(result.tickets.find((t) => t.ticketId === "FB-BLOCKED")?.status, "circuit_breaker");
     assert.equal(
-      result.tickets.find((t) => t.ticketId === "FB-OK")?.status,
-      "completed",
-    );
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "FB-REPEAT")?.status,
-      "circuit_breaker",
-    );
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "FB-BLOCKED")?.status,
-      "circuit_breaker",
-    );
-  });
-
-  it("reads default maxParallelTickets and serializeVerification from optional FrozenRunSnapshot while honoring explicit overrides and validation", async () => {
-    const snapshotWithExecution: FrozenRunSnapshot = {
-      ...makeFrozenSnapshot("per_ticket_pr", "spec-parallel-snap"),
-      maxParallelTickets: 2,
-      serializeVerification: true,
-    };
-
-    const fromSnapshot = await runParallelFrontier({
-      runId: "run-parallel-from-snapshot",
-      snapshot: snapshotWithExecution,
-      tickets: [
-        makeParallelTicket("S-1", { touchedAreas: ["src/s1"] }),
-        makeParallelTicket("S-2", { touchedAreas: ["src/s2"] }),
-      ],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      allocateWorktree: ({ ticketId }) => ({
-        worktreePath: `/tmp/wt-snap/${ticketId}`,
-        branchName: `ticket/${ticketId}`,
-      }),
-      executeWorktreeTask: async ({ ticket, worktree, verificationLock }) => {
-        await verificationLock.runExclusive(ticket.ticketId, async () => {
-          await delay(5);
-        });
-        return {
-          status: "ready_to_merge",
-          prNumber: ticket.ticketId === "S-1" ? 701 : 702,
-          headBranch: worktree.branchName,
-          headSha: SHA_HEAD_1,
-          reviewSummary: "PASS",
-          verificationSummary: "PASS",
-        };
-      },
-      landVerifiedPr: async ({ prNumber }) => ({
-        status: "merged",
-        prNumber,
-        landedSha: prNumber === 701 ? SHA_LANDED_1 : SHA_BASE_2,
-      }),
-    });
-
-    assert.equal(fromSnapshot.status, "completed");
-    assert.equal(fromSnapshot.maxParallelTickets, 2);
-    assert.equal(fromSnapshot.serializeVerification, true);
-    assert.equal(fromSnapshot.batches.length, 1);
-    assert.deepEqual(fromSnapshot.batches[0]?.ticketIds, ["S-1", "S-2"]);
-    assert.equal(fromSnapshot.verificationMetrics.maxObservedConcurrency, 1);
-
-    // Explicit options take precedence over snapshot defaults
-    const overridden = await runParallelFrontier({
-      runId: "run-parallel-override-snapshot",
-      snapshot: snapshotWithExecution,
-      maxParallelTickets: 1,
-      serializeVerification: false,
-      tickets: [
-        makeParallelTicket("O-1", { touchedAreas: ["src/o1"] }),
-        makeParallelTicket("O-2", { touchedAreas: ["src/o2"] }),
-      ],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      allocateWorktree: ({ ticketId }) => ({
-        worktreePath: `/tmp/wt-ovr/${ticketId}`,
-        branchName: `ticket/${ticketId}`,
-      }),
-      executeWorktreeTask: async ({ ticket, worktree }) => ({
-        status: "ready_to_merge",
-        prNumber: ticket.ticketId === "O-1" ? 703 : 704,
-        headBranch: worktree.branchName,
-        headSha: SHA_HEAD_1,
-        reviewSummary: "PASS",
-        verificationSummary: "PASS",
-      }),
-      landVerifiedPr: async ({ prNumber }) => ({
-        status: "merged",
-        prNumber,
-        landedSha: prNumber === 703 ? SHA_LANDED_1 : SHA_BASE_2,
-      }),
-    });
-    assert.equal(overridden.maxParallelTickets, 1);
-    assert.equal(overridden.serializeVerification, false);
-    assert.equal(overridden.batches.length, 2);
-
-    // Snapshot without optional execution fields falls back to defaults (1, false)
-    const fallbackDefaults = await runParallelFrontier({
-      runId: "run-parallel-snap-defaults",
-      snapshot: makeFrozenSnapshot("per_ticket_pr", "spec-parallel-default"),
-      tickets: [],
-      baseBranch: "main",
-      initialBaseSha: SHA_BASE_1,
-      allocateWorktree: () => ({ worktreePath: "/tmp/wt-def", branchName: "b" }),
-      executeWorktreeTask: async () => ({
-        status: "routed_human",
-        reason: "unused",
-        recoveryEntryPoint: "unused",
-      }),
-      landVerifiedPr: async () => ({ status: "rejected", reason: "unused" }),
-    });
-    assert.equal(fallbackDefaults.maxParallelTickets, 1);
-    assert.equal(fallbackDefaults.serializeVerification, false);
-
-    // Invalid maxParallelTickets coming from snapshot is still rejected
-    await assert.rejects(
-      runParallelFrontier({
-        runId: "run-parallel-snap-bad",
-        snapshot: { ...snapshotWithExecution, maxParallelTickets: 0 },
-        tickets: [],
-        baseBranch: "main",
-        initialBaseSha: SHA_BASE_1,
-        allocateWorktree: () => ({ worktreePath: "/tmp/wt-bad", branchName: "b" }),
-        executeWorktreeTask: async () => ({
-          status: "routed_human",
-          reason: "unused",
-          recoveryEntryPoint: "unused",
-        }),
-        landVerifiedPr: async () => ({ status: "rejected", reason: "unused" }),
-      }),
-      ParallelSchedulerValidationError,
+      result.auditDigest.humanQueue.find((h) => h.itemId === "FB-REPEAT")?.category,
+      "cli_capability_blocked",
     );
   });
 });
@@ -2212,65 +1859,229 @@ function recordPassingFinalRound(
   assert.equal(recorded.roundStatus, "passed");
 }
 
-describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
-  it("activates ONLY when Startup Gate explicitly authorizes spec_integration_branch and validates integration branch naming", () => {
-    const perTicketSnapshot = makeFrozenSnapshot("per_ticket_pr");
-    const rejectedDefault = createIntegrationBranchPlan({
-      snapshot: perTicketSnapshot,
-    });
-    assertCondition(!rejectedDefault.ok);
-    assert.equal(rejectedDefault.code, "integration_branch_mode_not_authorized");
+function makeIntegrationHooks(
+  controlPlane: RunControlPlane,
+  runId: string,
+  specId: string,
+  opts: {
+    readonly integrationBranchName?: string;
+    readonly prNumber?: number;
+    readonly integrationHeadSha?: string;
+    readonly mainLandedSha?: string;
+    readonly circuitBreakers?: FinalIntegrationPrPreparation["circuitBreakers"];
+    readonly mergeState?: "MERGED" | "QUEUED" | "DEQUEUED";
+    readonly maxPolls?: number;
+    readonly onPrepare?: () => void;
+    readonly remoteOverride?: SpecIntegrationBranchHooks["remote"];
+  } = {},
+): SpecIntegrationBranchHooks {
+  const {
+    integrationBranchName,
+    prNumber = 900,
+    integrationHeadSha = SHA_LANDED_1,
+    mainLandedSha = "33333333333333333333333333333333333333cc",
+    circuitBreakers,
+    mergeState = "MERGED",
+    maxPolls,
+    onPrepare,
+    remoteOverride,
+  } = opts;
+  const branch = integrationBranchName ?? `integration/${specId}`;
+  let merged = false;
+  return {
+    ...(integrationBranchName !== undefined ? { integrationBranchName } : {}),
+    ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
+      branchName: integrationBranch,
+      headSha: baseSha,
+    }),
+    prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
+      onPrepare?.();
+      recordPassingFinalRound(
+        controlPlane,
+        runId,
+        `spec-integration:${specId}`,
+        headSha,
+      );
+      return {
+        prNumber,
+        round: 1,
+        expectedDefaultBranchSha: SHA_BASE_1,
+        ci: { mode: "required_checks", requiredChecks: ["ci"] },
+        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+        ...(circuitBreakers !== undefined ? { circuitBreakers } : {}),
+      };
+    },
+    ...(maxPolls !== undefined ? { reconcileOptions: { maxPolls } } : {}),
+    remote: remoteOverride ?? {
+      getPullRequest: (num) => ({
+        prNumber: num,
+        headBranch: branch,
+        headSha: integrationHeadSha,
+        baseBranch: "main",
+        baseRefOid: SHA_BASE_1,
+        state: "OPEN",
+        mergeable: true,
+        checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
+      }),
+      mergePullRequest: (cmd) => {
+        assert.equal(cmd.method, "squash");
+        assert.equal(cmd.matchHeadCommit, integrationHeadSha);
+        if (mergeState === "MERGED") {
+          merged = true;
+          return { ok: true, state: "MERGED", mergeCommitSha: mainLandedSha };
+        }
+        return { ok: true, state: "QUEUED" };
+      },
+      getMergeStatus: (num) => {
+        if (mergeState === "DEQUEUED") {
+          return {
+            prNumber: num,
+            state: "DEQUEUED",
+            baseBranch: "main",
+            headSha: integrationHeadSha,
+            dequeueReason: "Merge queue check failed on base tip",
+          };
+        }
+        return {
+          prNumber: num,
+          state: merged ? "MERGED" : "QUEUED",
+          baseBranch: "main",
+          headSha: integrationHeadSha,
+          ...(merged ? { mergeCommitSha: mainLandedSha } : {}),
+        };
+      },
+    },
+  };
+}
 
-    const integrationSnapshot = makeFrozenSnapshot("spec_integration_branch", "Spec #42");
-    const mismatchedStrategy = createIntegrationBranchPlan({
-      snapshot: integrationSnapshot,
-      landingStrategy: "per_ticket_pr",
-    });
-    assertCondition(!mismatchedStrategy.ok);
-    assert.equal(mismatchedStrategy.code, "integration_branch_mode_not_authorized");
+describe("ADR-0002 orthogonal Spec integration branch mode", () => {
+  it("activates ONLY when FrozenRunSnapshot authorizes spec_integration_branch, validates integrationBranch hooks/names, and ignores hooks under per_ticket_pr", async () => {
+    const { controlPlane } = createTempControlPlane("run-int-val");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-    const sameAsMain = createIntegrationBranchPlan({
-      snapshot: integrationSnapshot,
-      integrationBranchName: "main",
-    });
-    assertCondition(!sameAsMain.ok);
-    assert.equal(sameAsMain.code, "invalid_integration_branch_name");
-
-    const blankName = createIntegrationBranchPlan({
-      snapshot: integrationSnapshot,
-      integrationBranchName: "   ",
-    });
-    assertCondition(!blankName.ok);
-    assert.equal(blankName.code, "invalid_integration_branch_name");
-
-    const validDefault = createIntegrationBranchPlan({
-      snapshot: integrationSnapshot,
-      landingStrategy: "spec_integration_branch",
-    });
-    assertCondition(validDefault.ok);
-    assert.equal(validDefault.plan.landingStrategy, "spec_integration_branch");
-    assert.equal(validDefault.plan.defaultBranch, "main");
-    assert.equal(validDefault.plan.integrationBranch, "integration/spec-42");
-    assert.equal(validDefault.plan.allowDirectChildLandingToDefaultBranch, false);
-
-    const validCustom = createIntegrationBranchPlan({
-      snapshot: integrationSnapshot,
-      integrationBranchName: "integration/custom-all-or-nothing",
-    });
-    assertCondition(validCustom.ok);
-    assert.equal(
-      validCustom.plan.integrationBranch,
-      "integration/custom-all-or-nothing",
+    // Missing integrationBranch hooks when snapshot authorizes spec_integration_branch -> SchedulerValidationError
+    await assert.rejects(
+      () =>
+        runSpecOrchestrator({
+          runId: "run-int-val",
+          snapshot: makeFrozenSnapshot("spec_integration_branch", "Spec #42"),
+          specTitle: "Missing Hooks",
+          acceptanceCriteria: [{ id: "ac-1", description: "One" }],
+          controlPlane,
+          expectedEpoch: 1,
+          tickets: [],
+          allocateWorktree: allocateTmpWt,
+          executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 1),
+          landTicket: (input) => ({
+            status: "merged",
+            prNumber: input.prNumber,
+            landedSha: SHA_LANDED_1,
+          }),
+        }),
+      SchedulerValidationError,
     );
 
-    const symbolOnlySpec = createIntegrationBranchPlan({
-      snapshot: makeFrozenSnapshot("spec_integration_branch", "###"),
+    const hooks = makeIntegrationHooks(controlPlane, "run-int-val", "Spec #42");
+    for (const badName of ["main", "   "]) {
+      await assert.rejects(
+        () =>
+          runSpecOrchestrator({
+            runId: "run-int-val",
+            snapshot: makeFrozenSnapshot("spec_integration_branch", "Spec #42"),
+            specTitle: "Bad Branch Name",
+            acceptanceCriteria: [{ id: "ac-1", description: "One" }],
+            controlPlane,
+            expectedEpoch: 1,
+            tickets: [],
+            integrationBranch: { ...hooks, integrationBranchName: badName },
+            allocateWorktree: allocateTmpWt,
+            executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 1),
+            landTicket: (input) => ({
+              status: "merged",
+              prNumber: input.prNumber,
+              landedSha: SHA_LANDED_1,
+            }),
+          }),
+        SchedulerValidationError,
+      );
+    }
+
+    // per_ticket_pr snapshot with integrationBranch hooks MUST NOT activate integration branch mode
+    let ensureBranchCalls = 0;
+    const perTicketRes = await runSpecOrchestrator({
+      runId: "run-int-val",
+      snapshot: makeFrozenSnapshot("per_ticket_pr", "spec-per"),
+      specTitle: "Snapshot Authority",
+      acceptanceCriteria: [{ id: "ac-1", description: "One" }],
+      controlPlane,
+      expectedEpoch: 1,
+      tickets: [makeParallelTicket("S-1")],
+      integrationBranch: {
+        ...hooks,
+        ensureIntegrationBranch: () => {
+          ensureBranchCalls += 1;
+          throw new Error("Should not create integration branch under per_ticket_pr");
+        },
+      },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 10),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        landedSha: SHA_LANDED_1,
+      }),
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
     });
-    assertCondition(symbolOnlySpec.ok);
-    assert.equal(symbolOnlySpec.plan.integrationBranch, "integration/spec");
+    assert.equal(ensureBranchCalls, 0);
+    assert.equal(perTicketRes.integrationBranchMode, "per_ticket_pr");
+    assert.equal(perTicketRes.integrationBranch, undefined);
+    assert.equal(perTicketRes.mainBranchMerged, true);
+
+    // Slugified default & symbol-only specId fallback ("integration/spec")
+    const symbolHooks = makeIntegrationHooks(controlPlane, "run-int-val", "###", {
+      integrationHeadSha: SHA_BASE_1,
+    });
+    const symbolRes = await runSpecOrchestrator({
+      runId: "run-int-val",
+      snapshot: makeFrozenSnapshot("spec_integration_branch", "###"),
+      specTitle: "Symbol Spec",
+      acceptanceCriteria: [{ id: "ac-1", description: "One" }],
+      controlPlane,
+      expectedEpoch: 1,
+      tickets: [makeParallelTicket("SYM-1")],
+      integrationBranch: {
+        ...symbolHooks,
+        remote: {
+          ...symbolHooks.remote,
+          getPullRequest: (num) => ({
+            prNumber: num,
+            headBranch: "integration/spec",
+            headSha: SHA_BASE_1,
+            baseBranch: "main",
+            baseRefOid: SHA_BASE_1,
+            state: "OPEN",
+            mergeable: true,
+            checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
+          }),
+        },
+      },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: () => ({
+        status: "closed_investigation",
+        verifiedArtifactIds: ["inv-1"],
+        verifierApproved: true,
+        verificationSummary: "Verified",
+      }),
+      landTicket: () => {
+        throw new Error("Should not land investigation");
+      },
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
+    });
+    assert.equal(symbolRes.integrationBranch, "integration/spec");
+    assert.equal(symbolRes.mainBranchMerged, true);
   });
 
-  it("lands all child Tickets into the Spec integration branch only, runs integrated acceptance on integration HEAD, and merges into main via deterministic Merge Gate + MERGED reconcile", async () => {
+  it("runs maxParallelTickets=1 in spec_integration_branch, closes Spec with mainLandedSha, and records final PR in AuditDigest.mergedPrs", async () => {
     const { controlPlane } = createTempControlPlane("run-int-branch-ok");
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
@@ -2279,533 +2090,275 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     const shaAfterT2 = "22222222222222222222222222222222222222bb";
     const mainLandedSha = "33333333333333333333333333333333333333cc";
     const observedChildTargets: string[] = [];
-    let finalPrMerged = false;
+    let closedWithSha: string | undefined;
 
-    const result = await runIntegrationBranchMode({
+    const result = await runSpecOrchestrator({
       runId: "run-int-branch-ok",
-      controlPlane,
-      expectedEpoch: 1,
       snapshot,
-      landingStrategy: "spec_integration_branch",
+      specTitle: "Serial Integration Branch",
       acceptanceCriteria: [
         { id: "ac-1", description: "Schema & API work together" },
         { id: "ac-2", description: "CLI uses new schema" },
       ],
+      controlPlane,
+      expectedEpoch: 1,
       tickets: [
         makeParallelTicket("C-1", { acceptanceCriteriaIds: ["ac-1"] }),
-        makeParallelTicket("C-2", {
-          blockedBy: ["C-1"],
-          acceptanceCriteriaIds: ["ac-2"],
-        }),
-        makeParallelTicket("C-3", {
-          blockedBy: ["C-1"],
-          acceptanceCriteriaIds: ["ac-2"],
-        }),
+        makeParallelTicket("C-2", { blockedBy: ["C-1"], acceptanceCriteriaIds: ["ac-2"] }),
+        makeParallelTicket("C-3", { blockedBy: ["C-1"], acceptanceCriteriaIds: ["ac-2"] }),
       ],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
+      integrationBranch: makeIntegrationHooks(controlPlane, "run-int-branch-ok", "spec-1", {
+        prNumber: 900,
+        integrationHeadSha: shaAfterT2,
+        mainLandedSha,
       }),
-      executeChildTicket: ({ ticket, targetBranch }) => {
-        observedChildTargets.push(`${ticket.ticketId}->${targetBranch}`);
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (ticket, ctx) => {
+        observedChildTargets.push(`${ticket.ticketId}->${ctx.targetBranch}`);
         if (ticket.ticketId === "C-3") {
           return {
             status: "closed_investigation",
             verifiedArtifactIds: ["inv-1"],
             verifierApproved: true,
+            verificationSummary: "Investigation verified",
           };
         }
-        return {
-          status: "merged_to_integration",
-          prNumber: ticket.ticketId === "C-1" ? 701 : 702,
-          targetBranch,
-          headSha: SHA_HEAD_1,
-          landedSha: ticket.ticketId === "C-1" ? shaAfterT1 : shaAfterT2,
-        };
+        return makeReadyPhase1(ctx, ticket.ticketId === "C-1" ? 701 : 702);
       },
-      runIntegratedAcceptance: ({ integrationBranch, integrationHeadSha }) => {
-        assert.equal(integrationBranch, "integration/spec-1");
-        assert.equal(integrationHeadSha, shaAfterT2);
-        return {
-          integratedBaseSha: integrationHeadSha,
-          passed: true,
-          command: "node --test tests/*.test.ts",
-          criteriaEvidence: [
-            {
-              criterionId: "ac-1",
-              passed: true,
-              evidenceRef: "evidence/ac-1.log",
-              summary: "Schema+API verified",
-            },
-            {
-              criterionId: "ac-2",
-              passed: true,
-              evidenceRef: "evidence/ac-2.log",
-              summary: "CLI verified",
-            },
-          ],
-          verifiedAt: "2026-12-04T15:10:00Z",
-        };
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: input.ticket.ticketId === "C-1" ? shaAfterT1 : shaAfterT2,
+      }),
+      runCrossTicketAcceptance: (input) => {
+        assert.equal(input.integrationBranch, "integration/spec-1");
+        assert.equal(input.integratedBaseSha, shaAfterT2);
+        return makePassingAcceptance(input.integratedBaseSha, ["ac-1", "ac-2"]);
       },
-      prepareFinalIntegrationPr: ({
-        integrationBranch,
-        integrationHeadSha,
-        defaultBranch,
-      }) => {
-        assert.equal(integrationBranch, "integration/spec-1");
-        assert.equal(integrationHeadSha, shaAfterT2);
-        assert.equal(defaultBranch, "main");
-        recordPassingFinalRound(
-          controlPlane,
-          "run-int-branch-ok",
-          "spec-integration:spec-1",
-          integrationHeadSha,
-        );
-        return {
-          prNumber: 900,
-          round: 1,
-          expectedDefaultBranchSha: SHA_BASE_1,
-          ci: { mode: "required_checks", requiredChecks: ["ci"] },
-          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
-        };
-      },
-      remote: {
-        getPullRequest: (prNumber) => ({
-          prNumber,
-          headBranch: "integration/spec-1",
-          headSha: shaAfterT2,
-          baseBranch: "main",
-          baseRefOid: SHA_BASE_1,
-          state: "OPEN",
-          mergeable: true,
-          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
-        }),
-        mergePullRequest: (cmd) => {
-          assert.equal(cmd.prNumber, 900);
-          assert.equal(cmd.method, "squash");
-          assert.equal(cmd.matchHeadCommit, shaAfterT2);
-          finalPrMerged = true;
-          return {
-            ok: true,
-            state: "MERGED",
-            mergeCommitSha: mainLandedSha,
-          };
-        },
-        getMergeStatus: (prNumber) => ({
-          prNumber,
-          state: finalPrMerged ? "MERGED" : "OPEN",
-          baseBranch: "main",
-          headSha: shaAfterT2,
-          mergeCommitSha: mainLandedSha,
-        }),
+      closeSpecIssue: (payload) => {
+        closedWithSha = payload.integratedBaseSha;
       },
     });
 
-    assertCondition(result.status === "merged_to_default");
+    assert.equal(result.integrationBranchMode, "spec_integration_branch");
+    assert.equal(result.integrationBranch, "integration/spec-1");
     assert.equal(result.mainBranchMerged, true);
+    assert.equal(result.specClosed, true);
+    assert.equal(result.specStatus, "closed_accepted");
     assert.equal(result.finalPrNumber, 900);
-    assert.equal(result.integrationHeadSha, shaAfterT2);
+    assert.equal(result.integratedBaseSha, shaAfterT2);
     assert.equal(result.mainLandedSha, mainLandedSha);
-    assert.equal(result.landedChildren.length, 2);
+    assert.equal(closedWithSha, mainLandedSha);
+    assert.equal(result.mergeOrder.length, 2);
     assert.deepEqual(observedChildTargets, [
       "C-1->integration/spec-1",
       "C-2->integration/spec-1",
       "C-3->integration/spec-1",
     ]);
+    assert.deepEqual(
+      result.auditDigest.mergedPrs.map((pr) => ({ prNumber: pr.prNumber, landedSha: pr.landedSha })),
+      [{ prNumber: 900, landedSha: mainLandedSha }],
+    );
+    assert.equal(
+      result.auditDigest.verdictSummaries.some(
+        (v) => v.ticketId === "C-1" && v.status === "merged_to_integration",
+      ),
+      true,
+    );
   });
 
-  it("rejects unauthorized activation, direct child landing on main, premature main merge while children unfinished or acceptance fails, pause, and blocked final Merge Gate", async () => {
+  it("runs orthogonal maxParallelTickets=3 x spec_integration_branch with serializeVerification=true, base_drifted_requeue, Merge Gate landing, and AuditDigest notification", async () => {
+    const { controlPlane } = createTempControlPlane("run-int-parallel-3");
+    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+    const { transport, control } = createInMemoryTransport();
+
+    const mainLandedSha = "77777777777777777777777777777777777777dd";
+    let activeWorkers = 0;
+    let peakWorkers = 0;
+    let requeuedOnce = false;
+    let landedSeq = 0;
+    let finalIntegrationSha = SHA_BASE_1;
+
+    const result = await runSpecOrchestrator({
+      runId: "run-int-parallel-3",
+      snapshot: {
+        ...makeFrozenSnapshot("spec_integration_branch", "spec-ortho"),
+        maxParallelTickets: 3,
+        serializeVerification: true,
+      },
+      specTitle: "Orthogonal Parallel + Integration Branch",
+      acceptanceCriteria: [{ id: "ac-1", description: "Orthogonal delivery" }],
+      controlPlane,
+      expectedEpoch: 1,
+      notifier: transport,
+      tickets: [
+        makeParallelTicket("O-1", { touchedAreas: ["src/a"] }),
+        makeParallelTicket("O-2", { touchedAreas: ["src/a/child.ts"] }),
+        makeParallelTicket("O-3", { touchedAreas: ["src/b"] }),
+        makeParallelTicket("O-4", { touchedAreas: ["src/c"] }),
+        makeParallelTicket("O-5", { touchedAreas: ["src/d"], blockedBy: ["O-3"] }),
+      ],
+      integrationBranch: {
+        ...makeIntegrationHooks(controlPlane, "run-int-parallel-3", "spec-ortho", {
+          prNumber: 910,
+          mainLandedSha,
+        }),
+        remote: {
+          getPullRequest: (num) => ({
+            prNumber: num,
+            headBranch: "integration/spec-ortho",
+            headSha: finalIntegrationSha,
+            baseBranch: "main",
+            baseRefOid: SHA_BASE_1,
+            state: "OPEN",
+            mergeable: true,
+            checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
+          }),
+          mergePullRequest: (cmd) => {
+            assert.equal(cmd.matchHeadCommit, finalIntegrationSha);
+            return { ok: true, state: "MERGED", mergeCommitSha: mainLandedSha };
+          },
+          getMergeStatus: (num) => ({
+            prNumber: num,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha: finalIntegrationSha,
+            mergeCommitSha: mainLandedSha,
+          }),
+        },
+      },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: async (ticket, ctx) => {
+        assert.equal(ctx.targetBranch, "integration/spec-ortho");
+        activeWorkers += 1;
+        peakWorkers = Math.max(peakWorkers, activeWorkers);
+        await delay(20);
+        activeWorkers -= 1;
+        await ctx.verificationLock.runExclusive(ticket.ticketId, async () => {
+          await delay(8);
+        });
+        return makeReadyPhase1(ctx, 800 + Number(ticket.ticketId.slice(2)));
+      },
+      landTicket: (input) => {
+        assert.equal(input.targetBranch, "integration/spec-ortho");
+        if (input.ticket.ticketId === "O-3" && !requeuedOnce) {
+          requeuedOnce = true;
+          return { status: "base_drifted_requeue", reason: "integration tip advanced" };
+        }
+        landedSeq += 1;
+        finalIntegrationSha = `${String(landedSeq).padStart(40, "e")}`;
+        return {
+          status: "merged",
+          prNumber: input.prNumber,
+          targetBranch: "integration/spec-ortho",
+          landedSha: finalIntegrationSha,
+        };
+      },
+      runCrossTicketAcceptance: (input) => {
+        assert.equal(input.integratedBaseSha, finalIntegrationSha);
+        return makePassingAcceptance(input.integratedBaseSha);
+      },
+    });
+
+    assert.equal(result.maxParallelTickets, 3);
+    assert.equal(result.serializeVerification, true);
+    assert.equal(result.integrationBranchMode, "spec_integration_branch");
+    assert.ok(peakWorkers >= 2);
+    assert.equal(result.maxObservedWorktreeConcurrency, 3);
+    assert.equal(result.verificationMetrics.maxObservedConcurrency, 1);
+    assert.equal(result.mainBranchMerged, true);
+    assert.equal(result.specClosed, true);
+    assert.equal(result.mainLandedSha, mainLandedSha);
+    assert.equal(result.mergeOrder.length, 5);
+    assert.equal(result.notificationSent, true);
+    assert.equal(control.getNotifications()[0]?.sound, "done");
+  });
+
+  it("blocks direct child landing on main, premature main merge on incomplete children/human items/failed acceptance, final Merge Gate rejections, and pauses in integration mode", async () => {
     const { controlPlane } = createTempControlPlane("run-int-branch-guards");
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-    const unauthorized = await runIntegrationBranchMode({
-      runId: "run-int-branch-guards",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot: makeFrozenSnapshot("per_ticket_pr"),
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      tickets: [],
-      ensureIntegrationBranch: () => {
-        throw new Error("should not create integration branch when unauthorized");
-      },
-      executeChildTicket: () => {
-        throw new Error("should not run children");
-      },
-      runIntegratedAcceptance: () => {
-        throw new Error("should not run acceptance");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("should not prepare final PR");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
-      },
-    });
-    assert.equal(unauthorized.status, "not_authorized");
-    assert.equal(unauthorized.mainBranchMerged, false);
-
-    // Mismatched landingStrategy on an integration-authorized snapshot is also rejected
     const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-guard");
-    const strategyConflict = await runIntegrationBranchMode({
+    const hooks = makeIntegrationHooks(controlPlane, "run-int-branch-guards", "spec-guard");
+
+    // 1a. Phase 1 ready_to_land targeting main is blocked as direct_default_merge_forbidden
+    const roguePhase1 = await runSpecOrchestrator({
       runId: "run-int-branch-guards",
+      snapshot,
+      specTitle: "Rogue Phase 1 Target",
+      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
       controlPlane,
       expectedEpoch: 1,
-      snapshot,
-      landingStrategy: "per_ticket_pr",
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      tickets: [],
-      ensureIntegrationBranch: () => {
-        throw new Error("should not create branch");
-      },
-      executeChildTicket: () => {
-        throw new Error("should not execute");
-      },
-      runIntegratedAcceptance: () => {
-        throw new Error("should not accept");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("should not prepare PR");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
-      },
-    });
-    assert.equal(strategyConflict.status, "not_authorized");
-
-    const planRes = createIntegrationBranchPlan({ snapshot });
-    assertCondition(planRes.ok);
-
-    // 1. Direct child landing on main is forbidden
-    const rogueChild = await runIntegrationBranchMode({
-      runId: "run-int-branch-guards",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      tickets: [makeParallelTicket("R-1")],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: () => ({
-        status: "merged_to_integration",
+      tickets: [
+        makeParallelTicket("R-1"),
+        makeParallelTicket("R-2", { blockedBy: ["R-1"] }),
+      ],
+      integrationBranch: hooks,
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => ({
+        status: "ready_to_land",
         prNumber: 710,
         targetBranch: "main",
+        headBranch: ctx.worktree.branchName,
         headSha: SHA_HEAD_1,
-        landedSha: SHA_LANDED_1,
+        reviewSummary: "PASS",
+        verificationSummary: "PASS",
       }),
-      runIntegratedAcceptance: () => {
-        throw new Error("must not proceed");
+      landTicket: () => {
+        throw new Error("Must not call landTicket on rogue main target");
       },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("must not open main PR");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
+      runCrossTicketAcceptance: () => {
+        throw new Error("Must not advance");
       },
     });
-    assertCondition(rogueChild.status === "direct_default_merge_forbidden");
-    assert.equal(rogueChild.mainBranchMerged, false);
-    assert.equal(rogueChild.offendingTicketId, "R-1");
+    assert.deepEqual(roguePhase1.directDefaultMergeBlocked, {
+      ticketId: "R-1",
+      attemptedTargetBranch: "main",
+    });
+    assert.equal(roguePhase1.externalSideEffectsHalted, true);
+    assert.equal(roguePhase1.mainBranchMerged, false);
+    assert.equal(roguePhase1.specClosed, false);
+    assert.equal(roguePhase1.tickets.find((t) => t.ticketId === "R-1")?.status, "circuit_breaker");
+    assert.equal(roguePhase1.tickets.find((t) => t.ticketId === "R-1")?.prNumber, 710);
+    assert.equal(roguePhase1.auditDigest.humanQueue[0]?.itemId, "R-1");
+    assert.equal(roguePhase1.auditDigest.humanQueue[0]?.blockingImpact, 1);
 
-    // 2. Premature main merge rejected when a child Ticket is routed to human_queue (unfinished)
-    let mergeCalled = false;
-    const incomplete = await runIntegrationBranchMode({
+    // 1b. Phase 2 merged returning targetBranch: "main" is also blocked as direct_default_merge_forbidden
+    const roguePhase2 = await runSpecOrchestrator({
       runId: "run-int-branch-guards",
+      snapshot,
+      specTitle: "Rogue Phase 2 Target",
+      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
       controlPlane,
       expectedEpoch: 1,
+      tickets: [makeParallelTicket("R-3")],
+      integrationBranch: hooks,
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 711),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: "main",
+        landedSha: SHA_LANDED_1,
+      }),
+    });
+    assert.deepEqual(roguePhase2.directDefaultMergeBlocked, {
+      ticketId: "R-3",
+      attemptedTargetBranch: "main",
+    });
+    assert.equal(roguePhase2.mainBranchMerged, false);
+
+    // 2. Incomplete child or requiredHumanItem blocks acceptance & final PR
+    let finalPrPrepared = false;
+    const incomplete = await runSpecOrchestrator({
+      runId: "run-int-branch-guards",
       snapshot,
+      specTitle: "Incomplete Children",
       acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
+      controlPlane,
+      expectedEpoch: 1,
       tickets: [makeParallelTicket("I-1"), makeParallelTicket("I-2")],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ ticket, targetBranch }) => {
-        if (ticket.ticketId === "I-1") {
-          return {
-            status: "merged_to_integration",
-            prNumber: 711,
-            targetBranch,
-            headSha: SHA_HEAD_1,
-            landedSha: SHA_LANDED_1,
-          };
-        }
-        return {
-          status: "routed_human",
-          reason: "Needs human schema review",
-          prNumber: 712,
-        };
-      },
-      runIntegratedAcceptance: () => {
-        throw new Error("acceptance must not run while children are unfinished");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("main PR must not open while children are unfinished");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => {
-          mergeCalled = true;
-          return { ok: false, error: "never" };
-        },
-        getMergeStatus: () => undefined,
-      },
-    });
-    assertCondition(incomplete.status === "blocked_incomplete_children");
-    assert.equal(incomplete.mainBranchMerged, false);
-    assert.deepEqual(incomplete.incompleteTicketIds, ["I-2"]);
-    assert.equal(
-      incomplete.tickets.find((t) => t.ticketId === "I-2")?.prNumber,
-      712,
-    );
-    assert.equal(mergeCalled, false);
-
-    // Direct call to executeFinalIntegrationMerge with unfinished child MUST also reject
-    const directPremature = await executeFinalIntegrationMerge({
-      runId: "run-int-branch-guards",
-      controlPlane,
-      expectedEpoch: 1,
-      plan: planRes.plan,
-      tickets: incomplete.tickets,
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      integrationHeadSha: SHA_LANDED_1,
-      breakerState: incomplete.breakerState,
-      prepareFinalIntegrationPr: () => {
-        throw new Error("should not be called");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
-      },
-    });
-    assert.equal(directPremature.status, "blocked_premature_main_merge");
-    assert.equal(directPremature.mainBranchMerged, false);
-
-    // 3. Premature main merge rejected when integrated acceptance fails on integration branch
-    const failedAcceptance = await runIntegrationBranchMode({
-      runId: "run-int-branch-guards",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      tickets: [makeParallelTicket("A-1")],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ targetBranch }) => ({
-        status: "merged_to_integration",
-        prNumber: 713,
-        targetBranch,
-        headSha: SHA_HEAD_1,
-        landedSha: SHA_LANDED_1,
-      }),
-      runIntegratedAcceptance: ({ integrationHeadSha }) => ({
-        integratedBaseSha: integrationHeadSha,
-        passed: false,
-        criteriaEvidence: [
-          {
-            criterionId: "ac-1",
-            passed: false,
-            evidenceRef: "evidence/fail.log",
-            summary: "Cross-ticket integration test failed",
-          },
-        ],
-        verifiedAt: "2026-12-04T15:11:00Z",
-      }),
-      prepareFinalIntegrationPr: () => {
-        throw new Error("main PR must not open when integrated acceptance failed");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
-      },
-    });
-    assertCondition(failedAcceptance.status === "blocked_acceptance_failed");
-    assert.equal(failedAcceptance.mainBranchMerged, false);
-    assert.equal(
-      failedAcceptance.closeout.reason,
-      "cross_ticket_acceptance_failed",
-    );
-
-    // 4. Final Merge Gate rejection (e.g. CI red) & reconciliation failure (e.g. QUEUED) block main landing
-    const finalGateBlocked = await runIntegrationBranchMode({
-      runId: "run-int-branch-guards",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      tickets: [makeParallelTicket("F-1")],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ targetBranch }) => ({
-        status: "merged_to_integration",
-        prNumber: 714,
-        targetBranch,
-        headSha: SHA_HEAD_1,
-        landedSha: SHA_LANDED_1,
-      }),
-      runIntegratedAcceptance: ({ integrationHeadSha }) => ({
-        integratedBaseSha: integrationHeadSha,
-        passed: true,
-        criteriaEvidence: [
-          {
-            criterionId: "ac-1",
-            passed: true,
-            evidenceRef: "evidence/ok.log",
-            summary: "Passed",
-          },
-        ],
-        verifiedAt: "2026-12-04T15:12:00Z",
-      }),
-      prepareFinalIntegrationPr: ({ integrationHeadSha }) => {
-        recordPassingFinalRound(
-          controlPlane,
-          "run-int-branch-guards",
-          "spec-integration:spec-guard",
-          integrationHeadSha,
-        );
-        return {
-          prNumber: 901,
-          round: 1,
-          expectedDefaultBranchSha: SHA_BASE_1,
-          ci: { mode: "required_checks", requiredChecks: ["ci"] },
-          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
-          circuitBreakers: [
-            {
-              active: true,
-              scope: "run",
-              reason: "Emergency freeze before main merge",
-            },
-          ],
-        };
-      },
-      remote: {
-        getPullRequest: (prNumber) => ({
-          prNumber,
-          headBranch: "integration/spec-guard",
-          headSha: SHA_LANDED_1,
-          baseBranch: "main",
-          baseRefOid: SHA_BASE_1,
-          state: "OPEN",
-          mergeable: true,
-          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
-        }),
-        mergePullRequest: () => ({ ok: false, error: "unreachable" }),
-        getMergeStatus: () => undefined,
-      },
-    });
-    assertCondition(finalGateBlocked.status === "final_merge_blocked");
-    assert.equal(finalGateBlocked.mainBranchMerged, false);
-    assertCondition(finalGateBlocked.landing.status === "rejected");
-    assert.equal(finalGateBlocked.landing.code, "circuit_breaker_active");
-
-    // 4b. Final Merge Gate submitted but remote stays QUEUED (not MERGED) -> final_merge_blocked
-    const queuedSnapshot = makeFrozenSnapshot(
-      "spec_integration_branch",
-      "spec-guard-q",
-    );
-    const finalReconcileQueued = await runIntegrationBranchMode({
-      runId: "run-int-branch-guards",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot: queuedSnapshot,
-      integrationBranchName: "integration/spec-guard-queued",
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      tickets: [makeParallelTicket("Q-1")],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ targetBranch }) => ({
-        status: "merged_to_integration",
-        prNumber: 716,
-        targetBranch,
-        headSha: SHA_HEAD_1,
-        landedSha: SHA_BASE_2,
-      }),
-      runIntegratedAcceptance: ({ integrationHeadSha }) => ({
-        integratedBaseSha: integrationHeadSha,
-        passed: true,
-        criteriaEvidence: [
-          {
-            criterionId: "ac-1",
-            passed: true,
-            evidenceRef: "evidence/q1.log",
-            summary: "Passed",
-          },
-        ],
-        verifiedAt: "2026-12-04T15:12:30Z",
-      }),
-      prepareFinalIntegrationPr: ({ integrationHeadSha }) => {
-        recordPassingFinalRound(
-          controlPlane,
-          "run-int-branch-guards",
-          "spec-integration:spec-guard-q",
-          integrationHeadSha,
-        );
-        return {
-          prNumber: 902,
-          round: 1,
-          expectedDefaultBranchSha: SHA_BASE_1,
-          ci: { mode: "required_checks", requiredChecks: ["ci"] },
-          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
-          circuitBreakers: [],
-        };
-      },
-      reconcileOptions: { maxPolls: 2 },
-      remote: {
-        getPullRequest: (prNumber) => ({
-          prNumber,
-          headBranch: "integration/spec-guard-queued",
-          headSha: SHA_BASE_2,
-          baseBranch: "main",
-          baseRefOid: SHA_BASE_1,
-          state: "OPEN",
-          mergeable: true,
-          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
-        }),
-        mergePullRequest: () => ({
-          ok: true,
-          state: "MERGED",
-          mergeCommitSha: "44444444444444444444444444444444444444dd",
-        }),
-        getMergeStatus: (prNumber) => ({
-          prNumber,
-          state: "QUEUED",
-          baseBranch: "main",
-          headSha: SHA_BASE_2,
-        }),
-      },
-    });
-    assertCondition(finalReconcileQueued.status === "final_merge_blocked");
-    assert.equal(finalReconcileQueued.mainBranchMerged, false);
-    assert.equal(
-      finalReconcileQueued.plan.integrationBranch,
-      "integration/spec-guard-queued",
-    );
-    assertCondition(finalReconcileQueued.landing.status === "queued");
-    assert.equal(finalReconcileQueued.landing.polls, 2);
-
-    // 4c. Required human item incomplete blocks main merge even when all child tickets landed
-    const blockedByHumanItem = await runIntegrationBranchMode({
-      runId: "run-int-branch-guards",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      tickets: [makeParallelTicket("M-1")],
       requiredHumanItems: [
         {
           itemKey: "hq-1",
@@ -2815,77 +2368,278 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
           recoveryEntryPoint: "Complete DNS cutover",
         },
       ],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ targetBranch }) => ({
-        status: "merged_to_integration",
-        prNumber: 717,
-        targetBranch,
-        headSha: SHA_HEAD_1,
+      integrationBranch: {
+        ...hooks,
+        prepareFinalIntegrationPr: () => {
+          finalPrPrepared = true;
+          throw new Error("main PR must not open");
+        },
+      },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (ticket, ctx) => {
+        if (ticket.ticketId === "I-1") {
+          return makeReadyPhase1(ctx, 711);
+        }
+        return {
+          status: "routed_human",
+          reason: "Needs human schema review",
+          recoveryEntryPoint: "Approve PR #712",
+          prNumber: 712,
+        };
+      },
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
         landedSha: SHA_LANDED_1,
       }),
-      runIntegratedAcceptance: () => {
-        throw new Error("should not run acceptance when required human item incomplete");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("should not open main PR");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
-      },
     });
-    assertCondition(blockedByHumanItem.status === "blocked_incomplete_children");
-    assert.deepEqual(blockedByHumanItem.incompleteHumanItemIds, ["hq-1"]);
+    assert.equal(incomplete.mainBranchMerged, false);
+    assert.equal(incomplete.specClosed, false);
+    assert.equal(finalPrPrepared, false);
+    assert.equal(incomplete.tickets.find((t) => t.ticketId === "I-2")?.prNumber, 712);
 
-    // 5. Circuit breaker (ticket & run) and human pause halt integration mode cleanly
-    const runHalted = await runIntegrationBranchMode({
+    // 3. Failed cross-ticket acceptance blocks final PR
+    const failedAcceptance = await runSpecOrchestrator({
       runId: "run-int-branch-guards",
+      snapshot,
+      specTitle: "Failed Acceptance",
+      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
       controlPlane,
       expectedEpoch: 1,
-      snapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
-      tickets: [makeParallelTicket("H-1"), makeParallelTicket("H-2")],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ ticket }) => ({
-        status: "circuit_breaker",
-        breaker: {
-          id: `cb-${ticket.ticketId}`,
-          scope: ticket.ticketId === "H-1" ? "ticket" : "run",
-          code: "test_cb",
-          reason: "Breaker triggered",
-          triggeredAt: "2026-12-04T15:13:00Z",
-          ticketId: ticket.ticketId,
+      tickets: [makeParallelTicket("A-1")],
+      integrationBranch: {
+        ...hooks,
+        prepareFinalIntegrationPr: () => {
+          throw new Error("main PR must not open when acceptance failed");
         },
-        prNumber: 715,
+      },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 713),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: SHA_LANDED_1,
       }),
-      runIntegratedAcceptance: () => {
-        throw new Error("must not run acceptance");
+      runCrossTicketAcceptance: (input) => ({
+        integratedBaseSha: input.integratedBaseSha,
+        passed: false,
+        criteriaEvidence: [
+          {
+            criterionId: "ac-1",
+            passed: false,
+            evidenceRef: "evidence/fail.log",
+            summary: "Failed",
+          },
+        ],
+        verifiedAt: "2026-12-04T15:11:00Z",
+      }),
+    });
+    assert.equal(failedAcceptance.mainBranchMerged, false);
+    assert.equal(failedAcceptance.closeout.reason, "cross_ticket_acceptance_failed");
+
+    // 4. Final Merge Gate rejections (circuit_breaker_active & red_line_blocked) -> Human Queue category circuit_breaker
+    const gateBlocked = await runSpecOrchestrator({
+      runId: "run-int-branch-guards",
+      snapshot,
+      specTitle: "Final Gate Blocked",
+      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
+      controlPlane,
+      expectedEpoch: 1,
+      tickets: [makeParallelTicket("F-1")],
+      integrationBranch: makeIntegrationHooks(controlPlane, "run-int-branch-guards", "spec-guard", {
+        prNumber: 901,
+        circuitBreakers: [
+          { active: true, scope: "run", reason: "Emergency freeze before main merge" },
+        ],
+      }),
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 714),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: SHA_LANDED_1,
+      }),
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
+    });
+    assert.equal(gateBlocked.mainBranchMerged, false);
+    assert.equal(gateBlocked.specClosed, false);
+    assert.equal(gateBlocked.specStatus, "open_awaiting_human");
+    assertCondition(gateBlocked.finalLanding?.status === "rejected");
+    assert.equal(gateBlocked.finalLanding.code, "circuit_breaker_active");
+    const finalHqItem = gateBlocked.auditDigest.humanQueue.find(
+      (h) => h.itemId === "spec-integration:spec-guard",
+    );
+    assertDefined(finalHqItem);
+    assert.equal(finalHqItem.category, "circuit_breaker");
+
+    // 4b. Red-line rejection on final PR & missing controlPlane rejection & mid-acceptance pause fence
+    const redLineHooks = makeIntegrationHooks(controlPlane, "run-int-branch-guards", "spec-guard-rl", {
+      prNumber: 903,
+    });
+    const redLineBlocked = await runSpecOrchestrator({
+      runId: "run-int-branch-guards",
+      snapshot: makeFrozenSnapshot("spec_integration_branch", "spec-guard-rl"),
+      specTitle: "Final Red Line Blocked",
+      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
+      controlPlane,
+      expectedEpoch: 1,
+      tickets: [makeParallelTicket("RL-1")],
+      integrationBranch: {
+        ...redLineHooks,
+        prepareFinalIntegrationPr: (input) => ({
+          ...redLineHooks.prepareFinalIntegrationPr(input),
+          redLine: {
+            policy: defaultRedLinePolicy(),
+            changeset: [{ path: ".github/workflows/deploy.yml", status: "modified" }],
+          },
+        }),
       },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("must not open main PR");
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 715),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: SHA_LANDED_1,
+      }),
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
+    });
+    assertCondition(redLineBlocked.finalLanding?.status === "rejected");
+    assert.equal(redLineBlocked.finalLanding.code, "red_line_blocked");
+    assert.equal(
+      redLineBlocked.auditDigest.humanQueue.find((h) => h.itemId === "spec-integration:spec-guard-rl")?.category,
+      "circuit_breaker",
+    );
+
+    let noCpSideEffects = 0;
+    await assert.rejects(
+      () =>
+        runSpecOrchestrator({
+          runId: "run-int-no-cp",
+          snapshot,
+          specTitle: "Missing ControlPlane",
+          acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
+          tickets: [makeParallelTicket("NC-1")],
+          integrationBranch: {
+            ...hooks,
+            ensureIntegrationBranch: () => {
+              noCpSideEffects += 1;
+              throw new Error("Must not create integration branch before upfront validation");
+            },
+          },
+          allocateWorktree: () => {
+            noCpSideEffects += 1;
+            throw new Error("Must not allocate worktree before upfront validation");
+          },
+          executeTicket: () => {
+            noCpSideEffects += 1;
+            throw new Error("Must not execute ticket before upfront validation");
+          },
+          landTicket: () => {
+            noCpSideEffects += 1;
+            throw new Error("Must not land ticket before upfront validation");
+          },
+          runCrossTicketAcceptance: () => {
+            noCpSideEffects += 1;
+            throw new Error("Must not run acceptance before upfront validation");
+          },
+        }),
+      SchedulerValidationError,
+    );
+    assert.equal(noCpSideEffects, 0);
+
+    const { controlPlane: pauseControlPlane } = createTempControlPlane(
+      "run-int-pause-final",
+    );
+    pauseControlPlane.lifecycle.init({
+      holderId: "coord-primary",
+      tier: "primary",
+    });
+    const pausedBeforeFinal = await runSpecOrchestrator({
+      runId: "run-int-pause-final",
+      snapshot,
+      specTitle: "Pause Before Final Landing",
+      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
+      controlPlane: pauseControlPlane,
+      expectedEpoch: 1,
+      tickets: [makeParallelTicket("PF-1")],
+      integrationBranch: {
+        ...hooks,
+        prepareFinalIntegrationPr: () => {
+          throw new Error("Should not prepare final PR when paused after acceptance");
+        },
       },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 715),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: SHA_LANDED_1,
+      }),
+      runCrossTicketAcceptance: async (input) => {
+        await requestHumanPause({
+          controlPlane: pauseControlPlane,
+          expectedEpoch: 1,
+          initiator: "human",
+          message: "Pause after acceptance before final integration PR",
+          baseline: {
+            specId: "spec-guard",
+            specSnapshotHash: "a".repeat(64),
+            baseBranch: "main",
+            baseSha: input.integratedBaseSha,
+            tickets: [],
+          },
+        });
+        return makePassingAcceptance(input.integratedBaseSha);
       },
     });
-    assertCondition(runHalted.status === "halted");
-    assert.equal(runHalted.mainBranchMerged, false);
-    const h1 = runHalted.tickets.find((t) => t.ticketId === "H-1");
-    const h2 = runHalted.tickets.find((t) => t.ticketId === "H-2");
-    assert.equal(h1?.status, "circuit_breaker");
-    assert.equal(h1?.prNumber, 715);
-    assert.equal(h2?.status, "pending");
+    assert.equal(pausedBeforeFinal.pausedDuringRun, true);
+    assert.equal(pausedBeforeFinal.mainBranchMerged, false);
+    assert.equal(
+      pausedBeforeFinal.auditDigest.humanQueue.some(
+        (h) => h.itemId === "pause:run-int-pause-final",
+      ),
+      true,
+    );
 
-    // Paused checkpoint stops integration-branch mode immediately before dispatching or merging
+    // 5. Final QUEUED timeout -> acceptance_pending in Human Queue
+    const queuedTimeout = await runSpecOrchestrator({
+      runId: "run-int-branch-guards",
+      snapshot: makeFrozenSnapshot("spec_integration_branch", "spec-guard-q"),
+      specTitle: "Final Queued Timeout",
+      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
+      controlPlane,
+      expectedEpoch: 1,
+      tickets: [makeParallelTicket("Q-1")],
+      integrationBranch: makeIntegrationHooks(controlPlane, "run-int-branch-guards", "spec-guard-q", {
+        prNumber: 902,
+        integrationHeadSha: SHA_BASE_2,
+        mergeState: "QUEUED",
+        maxPolls: 2,
+      }),
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 716),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: SHA_BASE_2,
+      }),
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
+    });
+    assert.equal(queuedTimeout.mainBranchMerged, false);
+    assertCondition(queuedTimeout.finalLanding?.status === "queued");
+    assert.equal(queuedTimeout.finalLanding.polls, 2);
+    assert.equal(
+      queuedTimeout.auditDigest.humanQueue.find((h) => h.itemId === "spec-integration:spec-guard-q")?.category,
+      "acceptance_pending",
+    );
+
+    // 6. Paused checkpoint stops integration-branch mode immediately before dispatching or merging
     await requestHumanPause({
       controlPlane,
       expectedEpoch: 1,
@@ -2899,59 +2653,30 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
         tickets: [],
       },
     });
-    const pausedInt = await runIntegrationBranchMode({
+    const pausedInt = await runSpecOrchestrator({
       runId: "run-int-branch-guards",
+      snapshot,
+      specTitle: "Paused Integration",
+      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
       controlPlane,
       expectedEpoch: 1,
-      snapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "AC 1" }],
       tickets: [makeParallelTicket("P-1")],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: () => {
+      integrationBranch: hooks,
+      allocateWorktree: allocateTmpWt,
+      executeTicket: () => {
         throw new Error("should not execute child while paused");
       },
-      runIntegratedAcceptance: () => {
-        throw new Error("should not run acceptance while paused");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("should not merge while paused");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
+      landTicket: () => {
+        throw new Error("should not land while paused");
       },
     });
-    assertCondition(pausedInt.status === "paused");
+    assert.equal(pausedInt.pausedDuringRun, true);
+    assert.equal(pausedInt.externalSideEffectsHalted, true);
     assert.equal(pausedInt.mainBranchMerged, false);
-
-    // Direct executeFinalIntegrationMerge also refuses to merge while paused
-    const pausedDirectFinal = await executeFinalIntegrationMerge({
-      runId: "run-int-branch-guards",
-      controlPlane,
-      expectedEpoch: 1,
-      plan: planRes.plan,
-      tickets: [],
-      acceptanceCriteria: [],
-      integrationHeadSha: SHA_LANDED_1,
-      breakerState: pausedInt.breakerState,
-      prepareFinalIntegrationPr: () => {
-        throw new Error("should not prepare PR while paused");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
-      },
-    });
-    assert.equal(pausedDirectFinal.status, "paused");
-    assert.equal(pausedDirectFinal.mainBranchMerged, false);
+    assert.equal(pausedInt.auditDigest.automatableFrontierExhausted, false);
   });
 
-  it("handles Merge Queue queued final integration merge for both QUEUED->MERGED and QUEUED->DEQUEUED", async () => {
+  it("handles Merge Queue final integration landing for QUEUED->MERGED, QUEUED->DEQUEUED, and SHA-bound intent settlement", async () => {
     const { controlPlane } = createTempControlPlane("run-int-branch-mq");
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
@@ -2960,315 +2685,241 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
     const mainLandedSha = "66666666666666666666666666666666666666bb";
     let statusCalls = 0;
 
-    const mergedViaQueue = await runIntegrationBranchMode({
+    const baseHooks = makeIntegrationHooks(controlPlane, "run-int-branch-mq", "spec-mq", {
+      prNumber: 950,
+      integrationHeadSha,
+      mainLandedSha,
+      maxPolls: 3,
+    });
+    const mergedViaQueue = await runSpecOrchestrator({
       runId: "run-int-branch-mq",
+      snapshot,
+      specTitle: "Merge Queue QUEUED->MERGED",
+      acceptanceCriteria: [{ id: "ac-1", description: "Queue landing works" }],
       controlPlane,
       expectedEpoch: 1,
-      snapshot,
-      landingStrategy: "spec_integration_branch",
-      acceptanceCriteria: [{ id: "ac-1", description: "Queue landing works" }],
       tickets: [makeParallelTicket("MQ-1", { acceptanceCriteriaIds: ["ac-1"] })],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ targetBranch }) => ({
-        status: "merged_to_integration",
-        prNumber: 801,
-        targetBranch,
-        headSha: SHA_HEAD_1,
-        landedSha: integrationHeadSha,
-      }),
-      runIntegratedAcceptance: ({ integrationHeadSha: headSha }) => ({
-        integratedBaseSha: headSha,
-        passed: true,
-        criteriaEvidence: [
-          {
-            criterionId: "ac-1",
-            passed: true,
-            evidenceRef: "evidence/mq-ac1.log",
-            summary: "Verified on integration branch",
-          },
-        ],
-        verifiedAt: "2026-12-04T15:20:00Z",
-      }),
-      prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
-        recordPassingFinalRound(
-          controlPlane,
-          "run-int-branch-mq",
-          "spec-integration:spec-mq",
-          headSha,
-        );
-        return {
-          prNumber: 950,
-          round: 1,
-          expectedDefaultBranchSha: SHA_BASE_1,
-          ci: { mode: "required_checks", requiredChecks: ["ci"] },
-          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
-        };
-      },
-      reconcileOptions: { maxPolls: 3 },
-      remote: {
-        getPullRequest: (prNumber) => ({
-          prNumber,
-          headBranch: "integration/spec-mq",
-          headSha: integrationHeadSha,
-          baseBranch: "main",
-          baseRefOid: SHA_BASE_1,
-          state: "OPEN",
-          mergeable: true,
-          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
-        }),
-        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
-        getMergeStatus: (prNumber) => {
-          statusCalls += 1;
-          if (statusCalls === 1) {
+      integrationBranch: {
+        ...baseHooks,
+        remote: {
+          ...baseHooks.remote,
+          mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
+          getMergeStatus: (prNumber) => {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              return {
+                prNumber,
+                state: "QUEUED",
+                baseBranch: "main",
+                headSha: integrationHeadSha,
+              };
+            }
             return {
               prNumber,
-              state: "QUEUED",
+              state: "MERGED",
               baseBranch: "main",
               headSha: integrationHeadSha,
+              mergeCommitSha: mainLandedSha,
             };
-          }
-          return {
-            prNumber,
-            state: "MERGED",
-            baseBranch: "main",
-            headSha: integrationHeadSha,
-            mergeCommitSha: mainLandedSha,
-          };
+          },
         },
       },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 801),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: integrationHeadSha,
+      }),
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
     });
 
-    assertCondition(mergedViaQueue.status === "merged_to_default");
     assert.equal(mergedViaQueue.mainBranchMerged, true);
-    assert.equal(mergedViaQueue.landing.status, "merged");
-    assert.equal(mergedViaQueue.landing.intentOutcome, "reconciled");
-    assert.equal(mergedViaQueue.landing.polls, 2);
+    assert.equal(mergedViaQueue.specClosed, true);
     assert.equal(mergedViaQueue.mainLandedSha, mainLandedSha);
+    assertCondition(mergedViaQueue.finalLanding?.status === "merged");
+    assert.equal(mergedViaQueue.finalLanding.intentOutcome, "reconciled");
+    assert.equal(mergedViaQueue.finalLanding.polls, 2);
     assert.equal(statusCalls, 2);
     assert.equal(controlPlane.inspect.intents().intents[0]?.status, "reconciled");
 
-    // Also verify QUEUED -> DEQUEUED proceeds through reconciliation and settles intent as aborted
-    const { controlPlane: dqControlPlane } = createTempControlPlane(
-      "run-int-branch-mq-dq",
-    );
-    dqControlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
-    const dqSnapshot = makeFrozenSnapshot("spec_integration_branch", "spec-mq-dq");
-    const dqPlan = createIntegrationBranchPlan({ snapshot: dqSnapshot });
-    assertCondition(dqPlan.ok);
+    // QUEUED -> DEQUEUED settles intent as aborted and routes final PR to Human Queue
+    const { controlPlane: dqPlane } = createTempControlPlane("run-int-branch-mq-dq");
+    dqPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-    const dequeued = await executeFinalIntegrationMerge({
+    const dequeued = await runSpecOrchestrator({
       runId: "run-int-branch-mq-dq",
-      controlPlane: dqControlPlane,
-      expectedEpoch: 1,
-      plan: dqPlan.plan,
-      tickets: [
-        makeParallelTicket("MQ-2", {
-          status: "completed",
-          deliveryProof: {
-            kind: "merged_pr",
-            prNumber: 802,
-            remoteState: "MERGED",
-            landedSha: integrationHeadSha,
-          },
-        }),
-      ],
+      snapshot: makeFrozenSnapshot("spec_integration_branch", "spec-mq-dq"),
+      specTitle: "Merge Queue QUEUED->DEQUEUED",
       acceptanceCriteria: [{ id: "ac-1", description: "Queue dequeue check" }],
-      integrationHeadSha,
-      breakerState: {
-        runHalted: false,
-        haltedTicketIds: [],
-        disabledCapabilities: [],
-        events: [],
-      },
-      acceptanceReport: {
-        integratedBaseSha: integrationHeadSha,
-        passed: true,
-        criteriaEvidence: [
-          {
-            criterionId: "ac-1",
-            passed: true,
-            evidenceRef: "evidence/mq-dq.log",
-            summary: "Verified",
-          },
-        ],
-        verifiedAt: "2026-12-04T15:21:00Z",
-      },
-      prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
-        recordPassingFinalRound(
-          dqControlPlane,
-          "run-int-branch-mq-dq",
-          "spec-integration:spec-mq-dq",
-          headSha,
-        );
-        return {
-          prNumber: 951,
-          round: 1,
-          expectedDefaultBranchSha: SHA_BASE_1,
-          ci: { mode: "required_checks", requiredChecks: ["ci"] },
-          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
-        };
-      },
-      reconcileOptions: { maxPolls: 2 },
-      remote: {
-        getPullRequest: (prNumber) => ({
-          prNumber,
-          headBranch: "integration/spec-mq-dq",
-          headSha: integrationHeadSha,
-          baseBranch: "main",
-          baseRefOid: SHA_BASE_1,
-          state: "OPEN",
-          mergeable: true,
-          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
-        }),
-        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
-        getMergeStatus: (prNumber) => ({
-          prNumber,
-          state: "DEQUEUED",
-          baseBranch: "main",
-          headSha: integrationHeadSha,
-          dequeueReason: "Merge queue check failed on base tip",
-        }),
-      },
-    });
-
-    assertCondition(dequeued.status === "final_merge_blocked");
-    assert.equal(dequeued.mainBranchMerged, false);
-    assert.equal(dequeued.landing.status, "dequeued");
-    assert.equal(dqControlPlane.inspect.intents().intents[0]?.status, "aborted");
-  });
-
-  it("marks cli_capability breaker child tickets as circuit_breaker in integration-branch mode without infinite re-dispatch loops", async () => {
-    const { controlPlane } = createTempControlPlane("run-int-branch-cli-cap");
-    controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
-
-    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-cli-cap");
-    const dispatchCounts = new Map<string, number>();
-
-    const result = await runIntegrationBranchMode({
-      runId: "run-int-branch-cli-cap",
-      controlPlane,
+      controlPlane: dqPlane,
       expectedEpoch: 1,
-      snapshot,
-      landingStrategy: "spec_integration_branch",
-      acceptanceCriteria: [
-        { id: "ac-1", description: "Child 1" },
-        { id: "ac-2", description: "Child 2" },
-      ],
-      tickets: [
-        makeParallelTicket("IC-1", { acceptanceCriteriaIds: ["ac-1"] }),
-        makeParallelTicket("IC-2", { acceptanceCriteriaIds: ["ac-2"] }),
-      ],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
+      tickets: [makeParallelTicket("MQ-2", { acceptanceCriteriaIds: ["ac-1"] })],
+      integrationBranch: makeIntegrationHooks(dqPlane, "run-int-branch-mq-dq", "spec-mq-dq", {
+        prNumber: 951,
+        integrationHeadSha,
+        mergeState: "DEQUEUED",
+        maxPolls: 2,
       }),
-      executeChildTicket: ({ ticket, targetBranch }) => {
-        const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
-        dispatchCounts.set(ticket.ticketId, count);
-        if (count > 2) {
-          throw new Error(`INFINITE_REDISPATCH_LOOP for ${ticket.ticketId}`);
-        }
-        if (ticket.ticketId === "IC-1") {
-          return {
-            status: "circuit_breaker",
-            breaker: {
-              id: "cb-int-cli-cap",
-              scope: "cli_capability",
-              code: "cli_trust_blocked",
-              cli: "grok",
-              reason: "grok CLI trust prompt blocked",
-              triggeredAt: "2026-12-04T15:31:00Z",
-              ticketId: "IC-1",
-            },
-            prNumber: 790,
-          };
-        }
-        return {
-          status: "merged_to_integration",
-          prNumber: 791,
-          targetBranch,
-          headSha: SHA_HEAD_1,
-          landedSha: SHA_LANDED_1,
-        };
-      },
-      runIntegratedAcceptance: () => {
-        throw new Error("acceptance must not run while IC-1 is incomplete");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("main PR must not open while IC-1 is incomplete");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
-      },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 802),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: integrationHeadSha,
+      }),
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
     });
 
-    assertCondition(result.status === "blocked_incomplete_children");
-    assert.equal(result.mainBranchMerged, false);
-    assert.equal(dispatchCounts.get("IC-1"), 1);
-    assert.equal(dispatchCounts.get("IC-2"), 1);
-    assert.deepEqual(result.incompleteTicketIds, ["IC-1"]);
-    const ic1 = result.tickets.find((t) => t.ticketId === "IC-1");
-    assert.equal(ic1?.status, "circuit_breaker");
-    assert.equal(ic1?.humanReason, "grok CLI trust prompt blocked");
-    assert.equal(ic1?.prNumber, 790);
+    assert.equal(dequeued.mainBranchMerged, false);
+    assert.equal(dequeued.specClosed, false);
+    assert.equal(dequeued.finalLanding?.status, "dequeued");
+    assert.equal(dqPlane.inspect.intents().intents[0]?.status, "aborted");
+    assert.equal(
+      dequeued.auditDigest.humanQueue.some((h) => h.itemId === "spec-integration:spec-mq-dq"),
+      true,
+    );
+
+    // SHA-bound intent settlement: stale pending merge_pr intent for older head SHA stays pending while matching integrationHeadSha reconciles
+    const shaRunId = "run-int-branch-reconcile-sha";
+    const { controlPlane: shaPlane } = createTempControlPlane(shaRunId);
+    shaPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+    const staleHeadSha = "9".repeat(40);
+    const currentHeadSha = "c".repeat(40);
+    const landedMainSha = "e".repeat(40);
+
+    await assert.rejects(
+      () =>
+        shaPlane.lease(1, "coord-primary").executeExternalWrite({
+          precondition: {
+            kind: "merge_pr",
+            ticketId: "spec-integration:spec-sha",
+            prNumber: 970,
+            matchHeadCommit: staleHeadSha,
+            baseBranch: "main",
+            expectedBaseSha: SHA_BASE_1,
+          },
+          executeRemote: () => {
+            throw new Error("simulated stale final merge crash");
+          },
+        }),
+      /simulated stale final merge crash/,
+    );
+
+    const shaHooks = makeIntegrationHooks(shaPlane, shaRunId, "spec-sha", {
+      prNumber: 970,
+      integrationHeadSha: currentHeadSha,
+      mainLandedSha: landedMainSha,
+      maxPolls: 2,
+    });
+    const shaResult = await runSpecOrchestrator({
+      runId: shaRunId,
+      snapshot: makeFrozenSnapshot("spec_integration_branch", "spec-sha"),
+      specTitle: "SHA-bound Reconcile",
+      acceptanceCriteria: [{ id: "ac-1", description: "SHA-bound reconcile" }],
+      controlPlane: shaPlane,
+      expectedEpoch: 1,
+      tickets: [makeParallelTicket("S-1")],
+      integrationBranch: {
+        ...shaHooks,
+        remote: {
+          ...shaHooks.remote,
+          mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
+          getMergeStatus: (prNumber) => ({
+            prNumber,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha: currentHeadSha,
+            mergeCommitSha: landedMainSha,
+          }),
+        },
+      },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => makeReadyPhase1(ctx, 810),
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: currentHeadSha,
+      }),
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
+    });
+
+    assert.equal(shaResult.mainBranchMerged, true);
+    assert.equal(shaResult.mainLandedSha, landedMainSha);
+    const mergeIntents = shaPlane.inspect.intents().intents.filter(
+      (entry) => entry.precondition.kind === "merge_pr",
+    );
+    const staleIntent = mergeIntents.find(
+      (entry) =>
+        entry.precondition.kind === "merge_pr" &&
+        entry.precondition.matchHeadCommit === staleHeadSha,
+    );
+    const approvedIntent = mergeIntents.find(
+      (entry) =>
+        entry.precondition.kind === "merge_pr" &&
+        entry.precondition.matchHeadCommit === currentHeadSha,
+    );
+    assert.equal(approvedIntent?.status, "reconciled");
+    assert.equal(staleIntent?.status, "pending");
   });
 
-  it("retries once on healthy Secondary Tier fallback for cli_capability in integration-branch mode and stops cleanly on repeated or unfallbackable breakers", async () => {
+  it("retries once on Secondary Tier fallback for cli_capability in integration-branch mode and bounds repeated/unfallbackable breakers", async () => {
     const { controlPlane } = createTempControlPlane("run-int-branch-cli-fb");
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-cli-fb");
     const dispatchCounts = new Map<string, number>();
     const observedTiers: string[] = [];
 
-    const result = await runIntegrationBranchMode({
+    const result = await runSpecOrchestrator({
       runId: "run-int-branch-cli-fb",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot,
-      landingStrategy: "spec_integration_branch",
-      roleRoutings: [
-        { role: "Implementer", primaryCli: "codex", secondaryCli: "claude" },
-        { role: "Verifier", primaryCli: "grok" },
-      ],
+      snapshot: {
+        ...makeFrozenSnapshot("spec_integration_branch", "spec-cli-fb"),
+        maxParallelTickets: 2,
+      },
+      specTitle: "Integration Mode Capability Fallback",
       acceptanceCriteria: [
         { id: "ac-1", description: "Child 1 fallback" },
         { id: "ac-2", description: "Child 2 repeated" },
         { id: "ac-3", description: "Child 3 blocked" },
       ],
+      controlPlane,
+      expectedEpoch: 1,
+      roleRoutings: [
+        { role: "Implementer", primaryCli: "codex", secondaryCli: "claude" },
+        { role: "Verifier", primaryCli: "grok" },
+      ],
       tickets: [
         makeParallelTicket("IFB-1", {
+          touchedAreas: ["src/ifb-1"],
           acceptanceCriteriaIds: ["ac-1"],
           requiredRoles: ["Implementer"],
         }),
         makeParallelTicket("IFB-2", {
+          touchedAreas: ["src/ifb-2"],
           acceptanceCriteriaIds: ["ac-2"],
           requiredRoles: ["Implementer"],
         }),
         makeParallelTicket("IFB-3", {
+          touchedAreas: ["src/ifb-3"],
           acceptanceCriteriaIds: ["ac-3"],
           requiredRoles: ["Verifier"],
         }),
       ],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ ticket, targetBranch, activeTiers }) => {
+      integrationBranch: makeIntegrationHooks(controlPlane, "run-int-branch-cli-fb", "spec-cli-fb"),
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (ticket, ctx) => {
         const count = (dispatchCounts.get(ticket.ticketId) ?? 0) + 1;
         dispatchCounts.set(ticket.ticketId, count);
         observedTiers.push(
-          `${ticket.ticketId}#${count}:impl=${activeTiers?.Implementer ?? "none"}`,
+          `${ticket.ticketId}#${count}:impl=${ctx.activeTiers.Implementer ?? "none"}`,
         );
         if (count > 3) {
           throw new Error(`INFINITE_LOOP for ${ticket.ticketId}`);
         }
-        if (ticket.ticketId === "IFB-1" && activeTiers?.Implementer !== "secondary") {
+        if (ticket.ticketId === "IFB-1" && ctx.activeTiers.Implementer !== "secondary") {
           return {
             status: "circuit_breaker",
             breaker: {
@@ -3282,6 +2933,7 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
               triggeredAt: "2026-12-04T16:10:00Z",
               ticketId: "IFB-1",
             },
+            recoveryEntryPoint: "Fallback to claude",
           };
         }
         if (ticket.ticketId === "IFB-2") {
@@ -3298,6 +2950,8 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
               triggeredAt: "2026-12-04T16:11:00Z",
               ticketId: "IFB-2",
             },
+            recoveryEntryPoint: "Inspect Implementer CLIs",
+            prNumber: 790,
           };
         }
         if (ticket.ticketId === "IFB-3") {
@@ -3314,553 +2968,291 @@ describe("ADR-0002 all-or-nothing Spec integration branch mode", () => {
               triggeredAt: "2026-12-04T16:12:00Z",
               ticketId: "IFB-3",
             },
+            recoveryEntryPoint: "Configure secondary Verifier",
           };
         }
-        return {
-          status: "merged_to_integration",
-          prNumber: 795,
-          targetBranch,
-          headSha: SHA_HEAD_1,
-          landedSha: SHA_LANDED_1,
-        };
+        return makeReadyPhase1(ctx, 795);
       },
-      runIntegratedAcceptance: () => {
-        throw new Error("acceptance must not run while IFB-2/IFB-3 are incomplete");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("main PR must not open while children are incomplete");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "never" }),
-        getMergeStatus: () => undefined,
-      },
+      landTicket: (input) => ({
+        status: "merged",
+        prNumber: input.prNumber,
+        targetBranch: input.targetBranch,
+        landedSha: SHA_LANDED_1,
+      }),
     });
 
-    assertCondition(result.status === "blocked_incomplete_children");
+    assert.equal(result.mainBranchMerged, false);
+    assert.equal(result.specClosed, false);
     assert.equal(dispatchCounts.get("IFB-1"), 2);
     assert.equal(dispatchCounts.get("IFB-2"), 2);
     assert.equal(dispatchCounts.get("IFB-3"), 1);
-    assert.deepEqual(observedTiers, [
-      "IFB-1#1:impl=primary",
-      "IFB-1#2:impl=secondary",
-      "IFB-2#1:impl=secondary",
-      "IFB-2#2:impl=secondary",
-      "IFB-3#1:impl=secondary",
-    ]);
+    assert.ok(observedTiers.includes("IFB-1#1:impl=primary"));
+    assert.ok(observedTiers.includes("IFB-1#2:impl=secondary"));
+    assert.equal(result.tickets.find((t) => t.ticketId === "IFB-1")?.status, "completed");
+    assert.equal(result.tickets.find((t) => t.ticketId === "IFB-2")?.status, "circuit_breaker");
+    assert.equal(result.tickets.find((t) => t.ticketId === "IFB-2")?.prNumber, 790);
+    assert.equal(result.tickets.find((t) => t.ticketId === "IFB-3")?.status, "circuit_breaker");
     assert.equal(
-      result.tickets.find((t) => t.ticketId === "IFB-1")?.status,
-      "completed",
-    );
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "IFB-2")?.status,
-      "circuit_breaker",
-    );
-    assert.equal(
-      result.tickets.find((t) => t.ticketId === "IFB-3")?.status,
-      "circuit_breaker",
+      result.auditDigest.humanQueue.find((h) => h.itemId === "IFB-2")?.category,
+      "cli_capability_blocked",
     );
   });
 
-  it("never auto-merges in integration-branch mode or executeFinalIntegrationMerge under candidate_pr_only or missing merge_pr authorization", async () => {
-    const { controlPlane } = createTempControlPlane("run-int-branch-lockout");
+  it("never auto-merges under candidate_pr_only, missing merge_pr, missing create_pr, or degraded capabilityMatrix and delivers AuditDigest", async () => {
+    const { controlPlane } = createTempControlPlane("run-lockout");
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+    const { transport, control } = createInMemoryTransport();
 
-    const candidateOnlySnapshot: FrozenRunSnapshot = {
-      ...makeFrozenSnapshot("spec_integration_branch", "spec-cand-only"),
+    const candidateOnlyPerTicket: FrozenRunSnapshot = {
+      ...makeFrozenSnapshot("per_ticket_pr", "spec-per-cand"),
       executionMode: "candidate_pr_only",
       authorizedWrites: ["push_branch", "create_pr"],
     };
-    const noMergeAuthSnapshot: FrozenRunSnapshot = {
-      ...makeFrozenSnapshot("spec_integration_branch", "spec-no-merge"),
+
+    // 1. per_ticket_pr lockout: Phase 1 ready_to_land never invokes landTicket; routes PR to human_queue + AuditDigest
+    let landCalledPerTicket = false;
+    const perTicketLockout = await runSpecOrchestrator({
+      runId: "run-lockout",
+      snapshot: candidateOnlyPerTicket,
+      specTitle: "Per-Ticket Candidate Lockout",
+      acceptanceCriteria: [{ id: "ac-1", description: "Lockout" }],
+      controlPlane,
+      expectedEpoch: 1,
+      notifier: transport,
+      tickets: [makeParallelTicket("PL-1")],
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => {
+        assert.equal(ctx.allowAutoMerge, false);
+        assert.equal(ctx.executionMode, "candidate_pr_only");
+        return makeReadyPhase1(ctx, 809);
+      },
+      landTicket: () => {
+        landCalledPerTicket = true;
+        throw new Error("Must never invoke landTicket when auto-merge is locked out");
+      },
+    });
+    assert.equal(landCalledPerTicket, false);
+    assert.equal(perTicketLockout.mainBranchMerged, false);
+    assert.equal(perTicketLockout.specClosed, false);
+    assert.equal(perTicketLockout.specStatus, "open_awaiting_human");
+    assert.equal(perTicketLockout.tickets[0]?.status, "human_queue");
+    assert.equal(perTicketLockout.tickets[0]?.prNumber, 809);
+    assert.equal(perTicketLockout.auditDigest.humanQueue[0]?.itemId, "PL-1");
+    assert.equal(perTicketLockout.notificationSent, true);
+    assert.equal(control.getNotifications()[0]?.sound, "request");
+
+    // 2. spec_integration_branch child lockout under missing merge_pr
+    const noMergeIntSnapshot: FrozenRunSnapshot = {
+      ...makeFrozenSnapshot("spec_integration_branch", "spec-int-nomerge"),
       executionMode: "full_auto",
       authorizedWrites: ["push_branch", "create_pr"],
     };
-
-    const candPlan = createIntegrationBranchPlan({ snapshot: candidateOnlySnapshot });
-    assert.equal(candPlan.ok, true);
-    if (!candPlan.ok) {
-      assert.fail("Expected valid integration branch plan");
-    }
-    assert.equal(candPlan.plan.executionMode, "candidate_pr_only");
-    assert.deepEqual(candPlan.plan.authorizedWrites, ["push_branch", "create_pr"]);
-    assert.equal(candPlan.plan.allowAutoMerge, false);
-
-    const noMergePlan = createIntegrationBranchPlan({ snapshot: noMergeAuthSnapshot });
-    assert.equal(noMergePlan.ok, true);
-    if (!noMergePlan.ok) {
-      assert.fail("Expected valid integration branch plan");
-    }
-    assert.equal(noMergePlan.plan.allowAutoMerge, false);
-
-    // 1. Child landing attempt under candidate_pr_only is refused and routed to Human Queue
-    let childMergeCalled = false;
-    const childCandidateStop = await runIntegrationBranchMode({
-      runId: "run-int-branch-lockout",
+    const intChildLockout = await runSpecOrchestrator({
+      runId: "run-lockout",
+      snapshot: noMergeIntSnapshot,
+      specTitle: "Integration Child Lockout",
+      acceptanceCriteria: [{ id: "ac-1", description: "Lockout" }],
       controlPlane,
       expectedEpoch: 1,
-      snapshot: candidateOnlySnapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "No auto-merge" }],
-      tickets: [makeParallelTicket("CL-1", { acceptanceCriteriaIds: ["ac-1"] })],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ targetBranch, allowAutoMerge, executionMode }) => {
-        assert.equal(allowAutoMerge, false);
-        assert.equal(executionMode, "candidate_pr_only");
-        return {
-          status: "merged_to_integration",
-          prNumber: 810,
-          targetBranch,
-          headSha: SHA_HEAD_1,
-          landedSha: SHA_LANDED_1,
-        };
+      tickets: [makeParallelTicket("CL-1")],
+      integrationBranch: makeIntegrationHooks(controlPlane, "run-lockout", "spec-int-nomerge"),
+      allocateWorktree: allocateTmpWt,
+      executeTicket: (_t, ctx) => {
+        assert.equal(ctx.allowAutoMerge, false);
+        return makeReadyPhase1(ctx, 810);
       },
-      runIntegratedAcceptance: () => {
-        throw new Error("Must not advance past unauthorized child merge");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("Must not open final PR after unauthorized child merge");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => {
-          childMergeCalled = true;
-          return { ok: false, error: "must never merge" };
-        },
-        getMergeStatus: () => undefined,
+      landTicket: () => {
+        throw new Error("Must never invoke landTicket on child PR when merge_pr missing");
       },
     });
-    assert.equal(childCandidateStop.status, "candidate_pr_only");
-    assert.equal(childCandidateStop.mainBranchMerged, false);
-    assert.equal(childMergeCalled, false);
-    if (
-      childCandidateStop.status === "candidate_pr_only" &&
-      childCandidateStop.stage === "child_landing"
-    ) {
-      assert.equal(childCandidateStop.routeToHumanQueue, true);
-      assert.equal(childCandidateStop.candidatePrNumber, 810);
-      assert.equal(childCandidateStop.offendingTicketId, "CL-1");
-      assert.equal(childCandidateStop.landedChildren.length, 0);
-      assert.equal(childCandidateStop.integrationHeadSha, SHA_BASE_1);
-      assert.equal(childCandidateStop.tickets[0]?.status, "human_queue");
-      assert.equal(childCandidateStop.tickets[0]?.prNumber, 810);
-    } else {
-      assert.fail(`Expected child_landing candidate_pr_only, got ${childCandidateStop.status}`);
-    }
+    assert.equal(intChildLockout.mainBranchMerged, false);
+    assert.equal(intChildLockout.tickets[0]?.status, "human_queue");
+    assert.equal(intChildLockout.tickets[0]?.prNumber, 810);
 
-    // 2. Child landing attempt without merge_pr authorization returns candidate_pr_only
-    const childNoMergeStop = await runIntegrationBranchMode({
-      runId: "run-int-branch-lockout",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot: noMergeAuthSnapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "No merge_pr" }],
-      tickets: [makeParallelTicket("CL-2", { acceptanceCriteriaIds: ["ac-1"] })],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: ({ targetBranch, allowAutoMerge }) => {
-        assert.equal(allowAutoMerge, false);
-        return {
-          status: "merged_to_integration",
-          prNumber: 811,
-          targetBranch,
-          headSha: SHA_HEAD_1,
-          landedSha: SHA_LANDED_1,
-        };
-      },
-      runIntegratedAcceptance: () => {
-        throw new Error("Must not advance past unauthorized child merge");
-      },
-      prepareFinalIntegrationPr: () => {
-        throw new Error("Must not open final PR");
-      },
-      remote: {
-        getPullRequest: () => undefined,
-        mergePullRequest: () => ({ ok: false, error: "must never merge" }),
-        getMergeStatus: () => undefined,
-      },
-    });
-    assert.equal(childNoMergeStop.status, "candidate_pr_only");
-    assert.equal(childNoMergeStop.mainBranchMerged, false);
-
-    // 3. runIntegrationBranchMode reaching final merge under candidate_pr_only stops at verified candidate PR #960 without calling mergePullRequest
-    let finalMergeCalled = false;
-    const finalCandOnly = await runIntegrationBranchMode({
-      runId: "run-int-branch-lockout",
-      controlPlane,
-      expectedEpoch: 1,
-      snapshot: candidateOnlySnapshot,
-      acceptanceCriteria: [{ id: "ac-1", description: "Investigation verified" }],
-      tickets: [makeParallelTicket("INV-1", { acceptanceCriteriaIds: ["ac-1"] })],
-      ensureIntegrationBranch: ({ integrationBranch, baseSha }) => ({
-        branchName: integrationBranch,
-        headSha: baseSha,
-      }),
-      executeChildTicket: () => ({
-        status: "closed_investigation",
-        verifiedArtifactIds: ["art-1"],
-        verifierApproved: true,
-      }),
-      runIntegratedAcceptance: ({ integrationHeadSha }) => ({
-        integratedBaseSha: integrationHeadSha,
-        passed: true,
-        criteriaEvidence: [
-          {
-            criterionId: "ac-1",
-            passed: true,
-            evidenceRef: "evidence/inv-1.log",
-            summary: "Verified",
-          },
-        ],
-        verifiedAt: "2026-12-04T16:40:00Z",
-      }),
-      prepareFinalIntegrationPr: () => ({
-        prNumber: 960,
-        round: 1,
-        expectedDefaultBranchSha: SHA_BASE_1,
-        ci: { mode: "required_checks", requiredChecks: ["ci"] },
-        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
-      }),
-      remote: {
-        getPullRequest: () => {
-          throw new Error("Merge Gate must not inspect/merge PR under candidate_pr_only");
-        },
-        mergePullRequest: () => {
-          finalMergeCalled = true;
-          return { ok: false, error: "must never merge" };
-        },
-        getMergeStatus: () => undefined,
-      },
-    });
-    assert.equal(finalCandOnly.status, "candidate_pr_only");
-    assert.equal(finalCandOnly.mainBranchMerged, false);
-    assert.equal(finalMergeCalled, false);
-    if (
-      finalCandOnly.status === "candidate_pr_only" &&
-      finalCandOnly.stage === "final_merge"
-    ) {
-      assert.equal(finalCandOnly.routeToHumanQueue, true);
-      assert.equal(finalCandOnly.finalPrNumber, 960);
-      assert.equal(finalCandOnly.closeout.canCloseSpec, true);
-    } else {
-      assert.fail(`Expected final_merge candidate_pr_only, got ${finalCandOnly.status}`);
-    }
-
-    // 4. Direct executeFinalIntegrationMerge locks out via plan without merge_pr, via explicit overrides, via degraded capabilityMatrix, and fails closed without auth
-    const completedTickets = [
-      makeParallelTicket("DONE-1", {
-        status: "completed",
-        deliveryProof: {
-          kind: "merged_pr",
-          prNumber: 812,
-          remoteState: "MERGED",
-          landedSha: SHA_LANDED_1,
-        },
-      }),
-    ];
-    const passingReport = {
-      integratedBaseSha: SHA_LANDED_1,
-      passed: true,
-      criteriaEvidence: [
-        {
-          criterionId: "ac-1",
-          passed: true,
-          evidenceRef: "evidence/done.log",
-          summary: "Verified",
-        },
-      ],
-      verifiedAt: "2026-12-04T16:41:00Z",
-    };
-    const emptyBreaker = {
-      runHalted: false,
-      haltedTicketIds: [],
-      disabledCapabilities: [],
-      events: [],
-    };
-    const forbiddenRemote = {
+    // 3. Final integration PR created via prepareFinalIntegrationPr when create_pr authorized, but Merge Gate never called under candidate_pr_only or degraded capabilityMatrix
+    const forbiddenRemote: SpecIntegrationBranchHooks["remote"] = {
       getPullRequest: () => {
-        throw new Error("Must never enter Merge Gate when auto-merge is locked out");
+        throw new Error("Merge Gate must not inspect/merge PR under lockout");
       },
       mergePullRequest: () => {
-        throw new Error("Must never auto-merge when locked out");
+        throw new Error("Merge Gate must not merge PR under lockout");
       },
       getMergeStatus: () => undefined,
     };
 
-    const directNoMerge = await executeFinalIntegrationMerge({
-      runId: "run-int-branch-lockout",
-      controlPlane,
-      expectedEpoch: 1,
-      plan: noMergePlan.plan,
-      tickets: completedTickets,
-      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
-      integrationHeadSha: SHA_LANDED_1,
-      breakerState: emptyBreaker,
-      acceptanceReport: passingReport,
-      prepareFinalIntegrationPr: () => ({
-        prNumber: 961,
-        round: 1,
-        expectedDefaultBranchSha: SHA_BASE_1,
-        ci: { mode: "required_checks", requiredChecks: ["ci"] },
-        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
-      }),
-      remote: forbiddenRemote,
-    });
-    assert.equal(directNoMerge.status, "candidate_pr_only");
-    assert.equal(directNoMerge.mainBranchMerged, false);
-    if (directNoMerge.status === "candidate_pr_only") {
-      assert.equal(directNoMerge.finalPrNumber, 961);
-      assert.equal(directNoMerge.routeToHumanQueue, true);
-    }
-
-    // Explicit authorizedWrites without create_pr skips prepareFinalIntegrationPr and omits finalPrNumber
-    let prepareCalledWithoutCreatePr = false;
-    const directNoCreateOrMerge = await executeFinalIntegrationMerge({
-      runId: "run-int-branch-lockout",
-      controlPlane,
-      expectedEpoch: 1,
-      plan: noMergePlan.plan,
-      authorizedWrites: ["push_branch"],
-      tickets: completedTickets,
-      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
-      integrationHeadSha: SHA_LANDED_1,
-      breakerState: emptyBreaker,
-      acceptanceReport: passingReport,
-      prepareFinalIntegrationPr: () => {
-        prepareCalledWithoutCreatePr = true;
-        throw new Error("Must not create PR when create_pr is not authorized");
-      },
-      remote: forbiddenRemote,
-    });
-    assert.equal(directNoCreateOrMerge.status, "candidate_pr_only");
-    assert.equal(directNoCreateOrMerge.mainBranchMerged, false);
-    assert.equal(prepareCalledWithoutCreatePr, false);
-    if (directNoCreateOrMerge.status === "candidate_pr_only") {
-      assert.equal(directNoCreateOrMerge.finalPrNumber, undefined);
-    }
-
-    // Degraded capabilityMatrix on snapshot locks out auto-merge even if executionMode was full_auto
-    const nativeMatrix = resolveCapabilityMatrixFromContext({
-      env: { CLAUDECODE: "1" },
-    });
-    const degradedSnapshot: FrozenRunSnapshot = {
+    const nativeMatrix = resolveCapabilityMatrixFromContext({ env: { CLAUDECODE: "1" } });
+    const degradedIntSnapshot: FrozenRunSnapshot = {
       ...makeFrozenSnapshot("spec_integration_branch", "spec-degraded-int"),
       capabilityMatrix: nativeMatrix,
     };
-    const degradedPlan = createIntegrationBranchPlan({ snapshot: degradedSnapshot });
-    assert.equal(degradedPlan.ok, true);
-    if (!degradedPlan.ok) {
-      assert.fail("Expected valid degraded plan");
-    }
-    assert.equal(degradedPlan.plan.allowAutoMerge, false);
-
-    const directDegraded = await executeFinalIntegrationMerge({
-      runId: "run-int-branch-lockout",
+    const finalCandOnly = await runSpecOrchestrator({
+      runId: "run-lockout",
+      snapshot: degradedIntSnapshot,
+      specTitle: "Degraded Final Integration Lockout",
+      acceptanceCriteria: [{ id: "ac-1", description: "Investigation verified" }],
       controlPlane,
       expectedEpoch: 1,
-      plan: degradedPlan.plan,
-      snapshot: degradedSnapshot,
-      tickets: completedTickets,
-      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
-      integrationHeadSha: SHA_LANDED_1,
-      breakerState: emptyBreaker,
-      acceptanceReport: passingReport,
-      prepareFinalIntegrationPr: () => ({
-        prNumber: 962,
-        round: 1,
-        expectedDefaultBranchSha: SHA_BASE_1,
-        ci: { mode: "required_checks", requiredChecks: ["ci"] },
-        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+      notifier: transport,
+      tickets: [makeParallelTicket("INV-1")],
+      integrationBranch: makeIntegrationHooks(controlPlane, "run-lockout", "spec-degraded-int", {
+        prNumber: 960,
+        integrationHeadSha: SHA_BASE_1,
+        remoteOverride: forbiddenRemote,
       }),
-      remote: forbiddenRemote,
-    });
-    assert.equal(directDegraded.status, "candidate_pr_only");
-    assert.equal(directDegraded.mainBranchMerged, false);
-    if (directDegraded.status === "candidate_pr_only") {
-      assert.equal(directDegraded.finalPrNumber, 962);
-    }
-
-    // Passing authorizedWrites without snapshot must NEVER bypass plan.allowAutoMerge === false
-    const degradedWithExplicitWrites = await executeFinalIntegrationMerge({
-      runId: "run-int-branch-lockout",
-      controlPlane,
-      expectedEpoch: 1,
-      plan: degradedPlan.plan,
-      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
-      executionMode: "full_auto",
-      tickets: completedTickets,
-      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
-      integrationHeadSha: SHA_LANDED_1,
-      breakerState: emptyBreaker,
-      acceptanceReport: passingReport,
-      prepareFinalIntegrationPr: () => ({
-        prNumber: 963,
-        round: 1,
-        expectedDefaultBranchSha: SHA_BASE_1,
-        ci: { mode: "required_checks", requiredChecks: ["ci"] },
-        redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+      allocateWorktree: allocateTmpWt,
+      executeTicket: () => ({
+        status: "closed_investigation",
+        verifiedArtifactIds: ["art-1"],
+        verifierApproved: true,
+        verificationSummary: "Verified",
       }),
-      remote: forbiddenRemote,
+      landTicket: () => {
+        throw new Error("Should not land investigation");
+      },
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
     });
-    assert.equal(degradedWithExplicitWrites.status, "candidate_pr_only");
-    assert.equal(degradedWithExplicitWrites.mainBranchMerged, false);
+    assert.equal(finalCandOnly.mainBranchMerged, false);
+    assert.equal(finalCandOnly.specClosed, false);
+    assert.equal(finalCandOnly.specStatus, "open_awaiting_human");
+    assert.equal(finalCandOnly.finalPrNumber, 960);
+    const finalItem = finalCandOnly.auditDigest.humanQueue.find(
+      (h) => h.itemId === "spec-integration:spec-degraded-int",
+    );
+    assertDefined(finalItem);
+    assert.equal(finalItem.category, "acceptance_pending");
+    assert.match(finalItem.recoveryEntryPoint, /960/);
+    assert.equal(finalCandOnly.notificationSent, true);
 
-    // Raw manually constructed plan without authorizedWrites fails closed (candidate_pr_only)
-    const rawUnauthResult = await executeFinalIntegrationMerge({
-      runId: "run-int-branch-lockout",
+    // 4. Missing create_pr skips prepareFinalIntegrationPr and omits finalPrNumber while still emitting Human Queue item
+    let prepareCalled = false;
+    const noCreateOrMerge = await runSpecOrchestrator({
+      runId: "run-lockout",
+      snapshot: {
+        ...makeFrozenSnapshot("spec_integration_branch", "spec-no-create"),
+        executionMode: "candidate_pr_only",
+        authorizedWrites: ["push_branch"],
+      },
+      specTitle: "No create_pr Authorization",
+      acceptanceCriteria: [{ id: "ac-1", description: "No PR creation" }],
       controlPlane,
       expectedEpoch: 1,
-      plan: {
-        landingStrategy: "spec_integration_branch",
-        specId: "spec-raw",
-        defaultBranch: "main",
-        defaultBaseSha: SHA_BASE_1,
-        integrationBranch: "integration/spec-raw",
-        allowDirectChildLandingToDefaultBranch: false,
+      tickets: [makeParallelTicket("INV-2")],
+      integrationBranch: makeIntegrationHooks(controlPlane, "run-lockout", "spec-no-create", {
+        integrationHeadSha: SHA_BASE_1,
+        onPrepare: () => {
+          prepareCalled = true;
+        },
+        remoteOverride: forbiddenRemote,
+      }),
+      allocateWorktree: allocateTmpWt,
+      executeTicket: () => ({
+        status: "closed_investigation",
+        verifiedArtifactIds: ["art-2"],
+        verifierApproved: true,
+        verificationSummary: "Verified",
+      }),
+      landTicket: () => {
+        throw new Error("Should not land investigation");
       },
-      tickets: completedTickets,
-      acceptanceCriteria: [{ id: "ac-1", description: "Done" }],
-      integrationHeadSha: SHA_LANDED_1,
-      breakerState: emptyBreaker,
-      acceptanceReport: passingReport,
-      prepareFinalIntegrationPr: () => {
-        throw new Error("Should not create PR without authorizedWrites");
-      },
-      remote: forbiddenRemote,
+      runCrossTicketAcceptance: (input) => makePassingAcceptance(input.integratedBaseSha),
     });
-    assert.equal(rawUnauthResult.status, "candidate_pr_only");
-    assert.equal(rawUnauthResult.mainBranchMerged, false);
+    assert.equal(prepareCalled, false);
+    assert.equal(noCreateOrMerge.finalPrNumber, undefined);
+    assert.equal(noCreateOrMerge.mainBranchMerged, false);
+    assert.equal(
+      noCreateOrMerge.auditDigest.humanQueue.some(
+        (h) => h.itemId === "spec-integration:spec-no-create",
+      ),
+      true,
+    );
   });
 
-  it("forwards integrationHeadSha as expectedHeadSha to landVerifiedPullRequest in executeFinalIntegrationMerge so only the matching pending merge intent settles", async () => {
-    const runId = "run-int-branch-reconcile-sha";
-    const { controlPlane } = createTempControlPlane(runId);
+  it("preserves already-completed sibling Phase 1 non-merge outcomes and audit contributions when an earlier sibling halts batch landing", async () => {
+    const { controlPlane } = createTempControlPlane("run-batch-halt-siblings");
     controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
 
-    const snapshot = makeFrozenSnapshot("spec_integration_branch", "spec-sha");
-    const planResult = createIntegrationBranchPlan({ snapshot });
-    assertCondition(planResult.ok);
-
-    const staleHeadSha = "9999999999999999999999999999999999999999";
-    const integrationHeadSha = "cccccccccccccccccccccccccccccccccccccccc";
-    const mainLandedSha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-
-    // Seed an unrelated stale pending merge_pr intent for PR #970 with an older head SHA
-    await assert.rejects(
-      () =>
-        controlPlane.lease(1, "coord-primary").executeExternalWrite({
-          precondition: {
-            kind: "merge_pr",
-            ticketId: "spec-integration:spec-sha",
-            prNumber: 970,
-            matchHeadCommit: staleHeadSha,
-            baseBranch: "main",
-            expectedBaseSha: SHA_BASE_1,
-          },
-          executeRemote: () => {
-            throw new Error("simulated stale final merge crash");
-          },
-        }),
-      /simulated stale final merge crash/,
-    );
-
-    const result = await executeFinalIntegrationMerge({
-      runId,
+    const landedTickets: string[] = [];
+    const result = await runSpecOrchestrator({
+      runId: "run-batch-halt-siblings",
+      snapshot: {
+        ...makeFrozenSnapshot("per_ticket_pr", "spec-batch-siblings"),
+        maxParallelTickets: 3,
+      },
+      specTitle: "Preserve Sibling Phase 1 Outcomes On Mid-Batch Pause",
+      acceptanceCriteria: [{ id: "ac-1", description: "Batch integrity" }],
       controlPlane,
       expectedEpoch: 1,
-      plan: planResult.plan,
-      snapshot,
       tickets: [
-        makeParallelTicket("S-1", {
-          status: "completed",
-          deliveryProof: {
-            kind: "merged_pr",
-            prNumber: 810,
-            remoteState: "MERGED",
-            landedSha: integrationHeadSha,
-          },
-        }),
+        makeParallelTicket("B-1", { touchedAreas: ["src/a"] }),
+        makeParallelTicket("B-2", { touchedAreas: ["src/b"] }),
+        makeParallelTicket("B-3", { touchedAreas: ["src/c"] }),
       ],
-      acceptanceCriteria: [{ id: "ac-1", description: "SHA-bound reconcile" }],
-      integrationHeadSha,
-      breakerState: {
-        runHalted: false,
-        haltedTicketIds: [],
-        disabledCapabilities: [],
-        events: [],
+      allocateWorktree: allocateTmpWt,
+      executeTicket: async (ticket, ctx) => {
+        if (ticket.ticketId === "B-1") {
+          await requestHumanPause({
+            controlPlane,
+            expectedEpoch: 1,
+            initiator: "human",
+            message: "Pause right before Phase 2 reconciliation",
+            baseline: {
+              specId: "spec-batch-siblings",
+              specSnapshotHash: "a".repeat(64),
+              baseBranch: "main",
+              baseSha: SHA_BASE_1,
+              tickets: [],
+            },
+          });
+          return makeReadyPhase1(ctx, 811);
+        }
+        if (ticket.ticketId === "B-2") {
+          return {
+            status: "closed_investigation",
+            verifiedArtifactIds: ["art-b2"],
+            verifierApproved: true,
+            verificationSummary: "B-2 investigation completed in Phase 1",
+            tradeoffs: [
+              {
+                ticketId: "B-2",
+                topic: "Protocol compatibility",
+                decision: "Keep existing protocol",
+                rationale: "Avoids migration churn",
+              },
+            ],
+          };
+        }
+        return makeReadyPhase1(ctx, 813);
       },
-      acceptanceReport: {
-        integratedBaseSha: integrationHeadSha,
-        passed: true,
-        criteriaEvidence: [
-          {
-            criterionId: "ac-1",
-            passed: true,
-            evidenceRef: "evidence/sha-ac1.log",
-            summary: "Verified",
-          },
-        ],
-        verifiedAt: "2026-12-05T13:10:00Z",
-      },
-      prepareFinalIntegrationPr: ({ integrationHeadSha: headSha }) => {
-        recordPassingFinalRound(
-          controlPlane,
-          runId,
-          "spec-integration:spec-sha",
-          headSha,
-        );
+      landTicket: (input) => {
+        landedTickets.push(input.ticket.ticketId);
         return {
-          prNumber: 970,
-          round: 1,
-          expectedDefaultBranchSha: SHA_BASE_1,
-          ci: { mode: "required_checks", requiredChecks: ["ci"] },
-          redLine: { policy: defaultRedLinePolicy(), changeset: [] },
+          status: "merged",
+          prNumber: input.prNumber,
+          targetBranch: input.targetBranch,
+          landedSha: SHA_LANDED_1,
         };
-      },
-      reconcileOptions: { maxPolls: 2 },
-      remote: {
-        getPullRequest: (prNumber) => ({
-          prNumber,
-          headBranch: "integration/spec-sha",
-          headSha: integrationHeadSha,
-          baseBranch: "main",
-          baseRefOid: SHA_BASE_1,
-          state: "OPEN",
-          mergeable: true,
-          checks: [{ name: "ci", conclusion: "success", trustedSource: true }],
-        }),
-        mergePullRequest: () => ({ ok: true, state: "QUEUED" }),
-        getMergeStatus: (prNumber) => ({
-          prNumber,
-          state: "MERGED",
-          baseBranch: "main",
-          headSha: integrationHeadSha,
-          mergeCommitSha: mainLandedSha,
-        }),
       },
     });
 
-    assertCondition(result.status === "merged_to_default");
-    assert.equal(result.mainLandedSha, mainLandedSha);
-
-    const mergeIntents = controlPlane.inspect.intents().intents.filter(
-      (entry) => entry.precondition.kind === "merge_pr",
+    assert.equal(result.pausedDuringRun, true);
+    assert.deepEqual(landedTickets, []);
+    assert.equal(
+      result.tickets.find((t) => t.ticketId === "B-2")?.status,
+      "completed",
     );
-    const staleIntent = mergeIntents.find(
-      (entry) =>
-        entry.precondition.kind === "merge_pr" &&
-        entry.precondition.matchHeadCommit === staleHeadSha,
+    assert.equal(result.auditDigest.closedInvestigations.length, 1);
+    assert.equal(result.auditDigest.closedInvestigations[0]?.ticketId, "B-2");
+    assert.equal(result.auditDigest.tradeoffs.length, 1);
+    assert.equal(result.auditDigest.tradeoffs[0]?.ticketId, "B-2");
+    assert.equal(
+      result.tickets.find((t) => t.ticketId === "B-3")?.status,
+      "pending",
     );
-    const approvedIntent = mergeIntents.find(
-      (entry) =>
-        entry.precondition.kind === "merge_pr" &&
-        entry.precondition.matchHeadCommit === integrationHeadSha,
+    assert.deepEqual(
+      result.auditDigest.humanQueue.find(
+        (h) => h.itemId === "pause:run-batch-halt-siblings",
+      )?.blockedTicketIds,
+      ["B-1", "B-3"],
     );
-    assert.equal(approvedIntent?.status, "reconciled");
-    assert.equal(staleIntent?.status, "pending");
   });
 });

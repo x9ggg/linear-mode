@@ -29,9 +29,14 @@ import {
   queryRedactedRetroLedgerSummaries,
   startOrResumeReviewRound,
 } from "../src/ledger/ledger.ts";
-import { createSerializedVerificationLock } from "../src/orchestrator/parallel.ts";
+import {
+  createSerializedVerificationLock,
+  runSpecOrchestrator,
+} from "../src/orchestrator/scheduler.ts";
 import {
   buildUbModeDisciplineContext,
+  type DeferredLandingCandidate,
+  landDeferredSingleTicket,
   mergeCumulativeChangeset,
   runSingleTicketLoop,
   type SingleTicketRemoteAdapter,
@@ -6114,6 +6119,258 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       );
       assert.equal(approvedIntent?.status, "reconciled");
       assert.equal(staleIntent?.status, "pending");
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("supports deferred two-phase landing (Phase 1 ready_to_land -> Phase 2 landDeferredSingleTicket) aligned with runSpecOrchestrator", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-two-phase-"));
+    try {
+      const runId = "run-two-phase-single";
+      const baseSha = "1".repeat(40);
+      const driftedBaseSha = "2".repeat(40);
+      const headSha = "3".repeat(40);
+      const landedSha = "4".repeat(40);
+
+      const controlPlane = openRunControlPlane({
+        runId,
+        stateRoot,
+        now: () => "2026-12-05T12:00:00.000Z",
+      });
+      const paths = controlPlane.inspect.paths;
+      ensureRunStateDirs(paths);
+      controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+      const evidenceFile = join(paths.evidenceDir, "ver-two-phase.log");
+      writeFileSync(evidenceFile, "OK\n", "utf8");
+
+      const config = makeTestConfig();
+      const snapshot = makeFrozenSnapshot(config, baseSha);
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseSha });
+      let currentRemoteBaseSha = baseSha;
+      let mergeAttempts = 0;
+
+      const remote: SingleTicketRemoteAdapter = {
+        ...gh.remote,
+        getPullRequest: (prNumber) => {
+          const snap = gh.remote.getPullRequest(prNumber);
+          return snap === undefined
+            ? undefined
+            : { ...snap, baseRefOid: currentRemoteBaseSha };
+        },
+        mergePullRequest: (cmd) => {
+          mergeAttempts += 1;
+          assert.equal(cmd.matchHeadCommit, headSha);
+          return {
+            ok: true,
+            state: "MERGED",
+            mergeCommitSha: landedSha,
+          };
+        },
+        getMergeStatus: (prNumber) => ({
+          prNumber,
+          state: "MERGED",
+          baseBranch: "main",
+          headSha,
+          mergeCommitSha: landedSha,
+        }),
+      };
+
+      const { transport } = makeLoopTestTransport({
+        onTask(ctx) {
+          if (ctx.handle.fullName.includes(":researcher:")) {
+            return JSON.stringify({
+              researchNotesPath: "docs/research/two-phase.md",
+              interfaceDesignSummary: "two-phase deferred landing",
+            });
+          }
+          if (ctx.handle.fullName.includes(":implementer:")) {
+            return JSON.stringify({
+              headBranch: "ticket/t-two-phase",
+              headSha,
+              changeset: [{ status: "added", path: "src/two-phase.ts" }],
+              unslopCompleted: true,
+              redundantCommentsCleaned: true,
+              actionLog: [{ action: "impl", reason: "deferred phase 1" }],
+            });
+          }
+          const seatId = parseHandleSeat(ctx.handle.fullName);
+          if (seatId.startsWith("ver-")) {
+            return JSON.stringify({
+              runId,
+              ticketId: "t-two-phase",
+              round: 1,
+              headSha,
+              seatId,
+              role: "Verifier",
+              verdict: "PASS",
+              summary: "Verified cleanly",
+              defects: [],
+              evidence: {
+                checkoutSha: headSha,
+                cleanCheckout: true,
+                commands: [
+                  { command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] },
+                ],
+              },
+            });
+          }
+          return JSON.stringify({
+            runId,
+            ticketId: "t-two-phase",
+            round: 1,
+            headSha,
+            seatId,
+            role: "Reviewer",
+            verdict: "PASS",
+            summary: "Approved",
+            defects: [],
+          });
+        },
+      });
+
+      const workspace: SingleTicketWorkspaceAdapter = {
+        repoDir: "/tmp/mock-two-phase-repo",
+        prepareTicketWorktree: () => ({
+          worktreePath: "/tmp/wt-two-phase",
+          branchName: "ticket/t-two-phase",
+          registeredWorktree: { runId, worktreePath: "/tmp/wt-two-phase" },
+        }),
+        prepareVerifierCheckout: ({ headSha: sha }) => ({
+          cwd: "/tmp/ver-two-phase",
+          checkoutState: {
+            checkoutSha: sha,
+            isClean: true,
+            stagedFiles: [],
+            unstagedFiles: [],
+            untrackedFiles: [],
+            isImplementerWorktree: false,
+          },
+        }),
+        cleanupExecutor: {
+          deleteRemoteBranch: () => ({ ok: true }),
+          removeWorktree: () => ({ ok: true }),
+        },
+      };
+
+      const sharedLoopOptions = {
+        snapshot,
+        config,
+        controlPlane,
+        expectedEpoch: 1,
+        dispatcher: makeTestHerdrDispatcher({
+          config,
+          controlPlane,
+          expectedEpoch: 1,
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+        }),
+        ticket: {
+          ticketId: "t-two-phase",
+          title: "Two-phase deferred landing alignment",
+          body: "Split Phase 1 verification and Phase 2 serial landing",
+          acceptanceCriteria: ["AC-1"],
+        },
+        ci: { mode: "required_checks" as const, requiredChecks: ["unit-tests"] },
+        remote,
+        workspace,
+        toolProbe: { isInstalled: () => true },
+      };
+
+      const deferredCandidates = new Map<string, DeferredLandingCandidate>();
+      let observedPhase2Drifted = false;
+
+      const specResult = await runSpecOrchestrator({
+        runId,
+        snapshot,
+        specTitle: "Two-Phase Alignment Spec",
+        acceptanceCriteria: [
+          { id: "AC-1", description: "Single ticket lands via deferred Phase 2" },
+        ],
+        controlPlane,
+        expectedEpoch: 1,
+        tickets: [
+          {
+            ticketId: "t-two-phase",
+            title: "Two-phase deferred landing alignment",
+            status: "pending",
+            labels: ["ready-for-agent"],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-1"],
+          },
+        ],
+        allocateWorktree: ({ ticketId }) => ({
+          worktreePath: `/tmp/wt-${ticketId}`,
+          branchName: `ticket/${ticketId}`,
+        }),
+        executeTicket: async (ticket, ctx) => {
+          const phase1 = await runSingleTicketLoop({
+            ...sharedLoopOptions,
+            landingPhase: "deferred",
+            targetBaseBranch: ctx.targetBranch,
+            targetBaseSha: ctx.baseSha,
+            verificationLock: ctx.verificationLock,
+          });
+          assert.equal(phase1.status, "ready_to_land");
+          assert.equal(mergeAttempts, 0);
+          deferredCandidates.set(ticket.ticketId, phase1.candidate);
+          return {
+            status: "ready_to_land",
+            prNumber: phase1.prNumber,
+            targetBranch: phase1.targetBranch,
+            headBranch: phase1.headBranch,
+            headSha: phase1.headSha,
+            reviewSummary: "PASS",
+            verificationSummary: "PASS",
+          };
+        },
+        landTicket: async (input) => {
+          const candidate = deferredCandidates.get(input.ticket.ticketId);
+          assert.ok(candidate !== undefined);
+
+          currentRemoteBaseSha = driftedBaseSha;
+          const drifted = await landDeferredSingleTicket(
+            {
+              ...sharedLoopOptions,
+              targetBaseBranch: input.targetBranch,
+              targetBaseSha: input.expectedBaseSha,
+            },
+            candidate,
+          );
+          assert.equal(drifted.status, "merge_blocked");
+          assert.equal(drifted.landing.status, "rejected");
+          assert.equal(drifted.landing.code, "base_ref_drifted");
+          observedPhase2Drifted = true;
+
+          currentRemoteBaseSha = baseSha;
+          const landed = await landDeferredSingleTicket(sharedLoopOptions, candidate);
+          assert.equal(landed.status, "merged");
+          return {
+            status: "merged",
+            prNumber: landed.prNumber,
+            targetBranch: input.targetBranch,
+            landedSha: landed.landedSha,
+          };
+        },
+        runCrossTicketAcceptance: ({ integratedBaseSha }) => ({
+          integratedBaseSha,
+          passed: true,
+          criteriaEvidence: [
+            {
+              criterionId: "AC-1",
+              passed: true,
+              evidenceRef: evidenceFile,
+              summary: "Verified two-phase landing",
+            },
+          ],
+          verifiedAt: "2026-12-05T12:05:00.000Z",
+        }),
+      });
+
+      assert.equal(observedPhase2Drifted, true);
+      assert.equal(mergeAttempts, 1);
+      assert.equal(specResult.specClosed, true);
+      assert.equal(specResult.integratedBaseSha, landedSha);
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
