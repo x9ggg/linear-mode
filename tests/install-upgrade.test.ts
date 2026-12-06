@@ -1,0 +1,1172 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { LiveCommandRunner } from "../src/adapters/live/runner.ts";
+import { type CliIo, runCli } from "../src/cli.ts";
+import {
+  installLinearMode,
+  loadInstallManifest,
+  resolveDefaultManifestPath,
+  upgradeLinearMode,
+} from "../src/install/installer.ts";
+import {
+  type InteractiveInputStream,
+  selectAgentsInteractively,
+} from "../src/install/selector.ts";
+import {
+  detectInstalledAgents,
+  getAgentSkillTargetSpec,
+  resolveTargetIds,
+} from "../src/install/targets.ts";
+
+const REPO_ROOT = resolve(fileURLToPath(new URL("../", import.meta.url)));
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function createFakeWhichRunner(
+  installedClis: Readonly<Record<string, string>>,
+): LiveCommandRunner {
+  return (command, args) => {
+    if (command === "which") {
+      const target = args[0] ?? "";
+      const resolved = installedClis[target];
+      if (resolved !== undefined) {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: `${resolved}\n`,
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: "not found",
+        timedOut: false,
+      };
+    }
+    return {
+      ok: true,
+      exitCode: 0,
+      stdout: "1.0.0\n",
+      stderr: "",
+      timedOut: false,
+    };
+  };
+}
+
+function createFakeInteractiveStream(options: {
+  readonly isTTY: boolean;
+  readonly rawModeSupported: boolean;
+}) {
+  const emitter = new EventEmitter();
+  const rawModeCalls: boolean[] = [];
+  let paused = false;
+  let resumed = false;
+
+  const stream: InteractiveInputStream = {
+    isTTY: options.isTTY,
+    ...(options.rawModeSupported
+      ? {
+          setRawMode(mode: boolean) {
+            rawModeCalls.push(mode);
+          },
+        }
+      : {}),
+    resume() {
+      resumed = true;
+      paused = false;
+    },
+    pause() {
+      paused = true;
+    },
+    on(event, listener) {
+      emitter.on(event, listener);
+    },
+    off(event, listener) {
+      emitter.off(event, listener);
+    },
+  };
+
+  return {
+    stream,
+    emitChunk: (chunk: string | Buffer) => emitter.emit("data", chunk),
+    rawModeCalls,
+    getState: () => ({ resumed, paused }),
+  };
+}
+
+function createCapturedCliIo(overrides: Partial<CliIo> = {}) {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const io: CliIo = {
+    stdout: (text) => stdout.push(text),
+    stderr: (text) => stderr.push(text),
+    ...overrides,
+  };
+  return {
+    io,
+    getStdout: () => stdout.join(""),
+    getStderr: () => stderr.join(""),
+  };
+}
+
+function runGitChecked(cwd: string, args: readonly string[]): string {
+  const res = spawnSync("git", [...args], {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Linear Mode Test",
+      GIT_AUTHOR_EMAIL: "test@linear-mode.local",
+      GIT_COMMITTER_NAME: "Linear Mode Test",
+      GIT_COMMITTER_EMAIL: "test@linear-mode.local",
+    },
+  });
+  assert.equal(
+    res.status,
+    0,
+    `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`,
+  );
+  return res.stdout.trim();
+}
+
+function createFixtureSkillRepo(dir: string, extraSkills: readonly string[] = []): void {
+  mkdirSync(join(dir, "skills/linear-mode"), { recursive: true });
+  mkdirSync(join(dir, "skills/setup-linear-mode"), { recursive: true });
+  mkdirSync(join(dir, "skills/linear-retro"), { recursive: true });
+  mkdirSync(join(dir, "skills/not-a-skill"), { recursive: true });
+  mkdirSync(join(dir, "bin"), { recursive: true });
+
+  writeFileSync(
+    join(dir, "skills/linear-mode/SKILL.md"),
+    "---\nname: linear-mode\n---\n# Linear Mode\n",
+  );
+  writeFileSync(
+    join(dir, "skills/setup-linear-mode/SKILL.md"),
+    "---\nname: setup-linear-mode\n---\n# Setup\n",
+  );
+  writeFileSync(
+    join(dir, "skills/linear-retro/SKILL.md"),
+    "---\nname: linear-retro\n---\n# Retro\n",
+  );
+  writeFileSync(join(dir, "skills/README.txt"), "ignore non-dir\n");
+  for (const extra of extraSkills) {
+    mkdirSync(join(dir, "skills", extra, "nested"), { recursive: true });
+    writeFileSync(
+      join(dir, "skills", extra, "SKILL.md"),
+      `---\nname: ${extra}\n---\n# ${extra}\n`,
+    );
+    writeFileSync(join(dir, "skills", extra, "nested/ref.md"), "ref\n");
+  }
+  writeFileSync(
+    join(dir, "bin/linear-mode.ts"),
+    `#!/usr/bin/env node\nimport { runCli } from ${JSON.stringify(join(REPO_ROOT, "src/cli.ts"))};\nconst r = await runCli(process.argv.slice(2));\nprocess.exitCode = r.exitCode;\n`,
+  );
+}
+
+function createBareAndWorkingRemoteRepos(rootDir: string) {
+  const bareDir = join(rootDir, "remote.git");
+  const seedDir = join(rootDir, "seed");
+  const managedDir = join(rootDir, "managed");
+  mkdirSync(bareDir, { recursive: true });
+  mkdirSync(seedDir, { recursive: true });
+  runGitChecked(bareDir, ["init", "--bare", "-b", "main"]);
+  runGitChecked(seedDir, ["init", "-b", "main"]);
+  createFixtureSkillRepo(seedDir);
+  runGitChecked(seedDir, ["add", "."]);
+  runGitChecked(seedDir, ["commit", "-m", "initial skills"]);
+  runGitChecked(seedDir, ["remote", "add", "origin", bareDir]);
+  runGitChecked(seedDir, ["push", "-u", "origin", "main"]);
+  runGitChecked(rootDir, ["clone", "--branch", "main", bareDir, managedDir]);
+  return { bareDir, seedDir, managedDir };
+}
+
+describe("Agent detection and target resolution", () => {
+  it("detects installed Agents via CLI and home directories without false-positive Gemini for Antigravity", async () => {
+    const home = makeTempDir("lm-detect-home-");
+    const project = makeTempDir("lm-detect-proj-");
+    try {
+      mkdirSync(join(home, ".claude"), { recursive: true });
+      mkdirSync(join(home, ".gemini/config"), { recursive: true });
+      mkdirSync(join(home, ".agents"), { recursive: true });
+
+      const detected = await detectInstalledAgents({
+        homeDir: home,
+        projectDir: project,
+        runner: createFakeWhichRunner({
+          claude: "/usr/local/bin/claude",
+          codex: "/usr/local/bin/codex",
+        }),
+      });
+
+      const byId = new Map(detected.map((entry) => [entry.id, entry]));
+      assert.deepEqual(byId.get("claude")?.detectedBy, ["cli", "dir"]);
+      assert.equal(byId.get("claude")?.cliPath, "/usr/local/bin/claude");
+      assert.deepEqual(byId.get("codex")?.detectedBy, ["cli"]);
+      assert.deepEqual(byId.get("agy")?.detectedBy, ["dir"]);
+      assert.equal(byId.get("gemini")?.detected, false);
+      assert.deepEqual(byId.get("agents")?.detectedBy, ["dir"]);
+      assert.equal(byId.get("cursor")?.detected, false);
+
+      assert.equal(
+        byId.get("agy")?.globalSkillsDir,
+        join(home, ".gemini/config/skills"),
+      );
+      assert.equal(
+        byId.get("agy")?.projectSkillsDir,
+        join(project, ".agents/skills"),
+      );
+
+      const resolvedAliases = resolveTargetIds(
+        ["claude-code", "antigravity", "agent-skills"],
+        detected,
+      );
+      assert.deepEqual(resolvedAliases, {
+        ok: true,
+        targets: ["claude", "agy", "agents"],
+      });
+
+      const resolvedDetected = resolveTargetIds(["detected"], detected);
+      assert.deepEqual(resolvedDetected, {
+        ok: true,
+        targets: ["claude", "codex", "agy", "agents"],
+      });
+
+      const resolvedAll = resolveTargetIds(["all"], detected);
+      assert.equal(resolvedAll.ok, true);
+      if (resolvedAll.ok) {
+        assert.equal(resolvedAll.targets.length, 8);
+      }
+
+      const invalid = resolveTargetIds(["unknown-agent"], detected);
+      assert.equal(invalid.ok, false);
+      const empty = resolveTargetIds([], detected);
+      assert.equal(empty.ok, false);
+      assert.equal(getAgentSkillTargetSpec("claude").displayName, "Claude Code");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Interactive Agent selector (raw mode, line mode, and non-TTY)", () => {
+  it("supports raw-mode keyboard navigation, toggling, empty guard, all-toggle, and cancel", async () => {
+    const home = makeTempDir("lm-sel-home-");
+    try {
+      mkdirSync(join(home, ".claude"), { recursive: true });
+      const detected = await detectInstalledAgents({
+        homeDir: home,
+        runner: createFakeWhichRunner({}),
+      });
+
+      const raw = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: true,
+      });
+      const out: string[] = [];
+      const pending = selectAgentsInteractively({
+        detected,
+        scope: "global",
+        homeDir: home,
+        stdin: raw.stream,
+        stdout: (text) => out.push(text),
+      });
+
+      // Deselect claude (index 0) and try submitting empty -> warning notice
+      raw.emitChunk(" ");
+      raw.emitChunk("\r");
+      // Toggle all on, then back to detected, move down to codex (1) and cursor (2), toggle with Space and number key
+      raw.emitChunk("a");
+      raw.emitChunk("a");
+      raw.emitChunk("\u001b[B");
+      raw.emitChunk(" ");
+      raw.emitChunk("k");
+      raw.emitChunk("\u001b[A");
+      raw.emitChunk("4");
+      raw.emitChunk("x"); // noop
+      raw.emitChunk(Buffer.from("\r", "utf8"));
+
+      const res = await pending;
+      assert.deepEqual(res, {
+        ok: true,
+        selected: ["claude", "codex", "agy"],
+        interactive: true,
+      });
+      assert.deepEqual(raw.rawModeCalls, [true, false]);
+      assert.equal(raw.getState().paused, true);
+      assert.ok(out.join("").includes("Select at least one Agent"));
+
+      // Coalesced raw chunk regression (e.g. fast typing or SSH packet batching: Down + Space + '3' + Enter)
+      const coalesced = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: true,
+      });
+      const coalescedPromise = selectAgentsInteractively({
+        detected,
+        scope: "global",
+        homeDir: home,
+        stdin: coalesced.stream,
+        stdout: () => {},
+      });
+      coalesced.emitChunk("\u001b[B 3\r");
+      assert.deepEqual(await coalescedPromise, {
+        ok: true,
+        selected: ["claude", "codex", "cursor"],
+        interactive: true,
+      });
+
+      // Cancel flow with q
+      const cancelStream = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: true,
+      });
+      const cancelPromise = selectAgentsInteractively({
+        detected,
+        scope: "project",
+        homeDir: home,
+        stdin: cancelStream.stream,
+        stdout: () => {},
+      });
+      cancelStream.emitChunk("q");
+      assert.deepEqual(await cancelPromise, { ok: false, cancelled: true });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("supports line-mode fallback and non-TTY automatic defaults", async () => {
+    const home = makeTempDir("lm-line-home-");
+    try {
+      const detected = await detectInstalledAgents({
+        homeDir: home,
+        runner: createFakeWhichRunner({}),
+      });
+
+      // Non-TTY falls back to shared agents when nothing detected
+      const nonTty = await selectAgentsInteractively({
+        detected,
+        scope: "global",
+        homeDir: home,
+        stdout: () => {},
+      });
+      assert.deepEqual(nonTty, {
+        ok: true,
+        selected: ["agents"],
+        interactive: false,
+      });
+
+      // Line mode: invalid input then valid number + alias
+      const lineTty = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: false,
+      });
+      const out: string[] = [];
+      const linePromise = selectAgentsInteractively({
+        detected,
+        scope: "global",
+        homeDir: home,
+        initialSelected: ["claude"],
+        stdin: lineTty.stream,
+        stdout: (text) => out.push(text),
+      });
+      lineTty.emitChunk("bogus\n");
+      await new Promise((r) => setTimeout(r, 10));
+      lineTty.emitChunk("1, antigravity\n");
+      assert.deepEqual(await linePromise, {
+        ok: true,
+        selected: ["claude", "agy"],
+        interactive: true,
+      });
+      assert.ok(out.join("").includes('Unknown selection "bogus"'));
+
+      // Line mode empty enter accepts defaults, and q cancels
+      const defaultTty = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: false,
+      });
+      const defaultPromise = selectAgentsInteractively({
+        detected,
+        scope: "global",
+        homeDir: home,
+        initialSelected: ["codex"],
+        stdin: defaultTty.stream,
+        stdout: () => {},
+      });
+      defaultTty.emitChunk("\n");
+      assert.deepEqual(await defaultPromise, {
+        ok: true,
+        selected: ["codex"],
+        interactive: true,
+      });
+
+      const cancelTty = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: false,
+      });
+      const cancelPromise = selectAgentsInteractively({
+        detected,
+        scope: "global",
+        homeDir: home,
+        stdin: cancelTty.stream,
+        stdout: () => {},
+      });
+      cancelTty.emitChunk("quit\n");
+      assert.deepEqual(await cancelPromise, { ok: false, cancelled: true });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Skill installer (symlink, copy, conflicts, project dedup, CLI shim)", () => {
+  it("installs symlinks + executable CLI shim + manifest idempotently and protects unmanaged targets", () => {
+    const root = makeTempDir("lm-inst-");
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    const binDir = join(home, ".local/bin");
+    try {
+      mkdirSync(home, { recursive: true });
+      createFixtureSkillRepo(repo);
+
+      const first = installLinearMode({
+        repoRoot: repo,
+        agents: ["claude", "agy"],
+        homeDir: home,
+        binDir,
+        env: { HOME: home, PATH: "/usr/bin:/bin" },
+        now: () => new Date("2026-12-07T00:00:00.000Z"),
+      });
+      assert.equal(first.ok, true);
+      if (!first.ok) {
+        return;
+      }
+      assert.equal(first.conflicts.length, 0);
+      assert.equal(first.records.length, 6);
+      assert.ok(first.records.every((rec) => rec.status === "installed"));
+      assert.equal(first.shim?.status, "installed");
+      assert.equal(first.shim?.pathConfigured, false);
+
+      const claudeLink = join(home, ".claude/skills/linear-mode");
+      assert.equal(lstatSync(claudeLink).isSymbolicLink(), true);
+      assert.equal(
+        resolve(dirname(claudeLink), readlinkSync(claudeLink)),
+        resolve(repo, "skills/linear-mode"),
+      );
+
+      // Verify generated CLI shim actually runs
+      const shimRun = spawnSync(join(binDir, "linear-mode"), ["--help"], {
+        encoding: "utf8",
+      });
+      assert.equal(shimRun.status, 0, shimRun.stderr);
+      assert.ok(shimRun.stdout.includes("install"));
+      assert.ok(shimRun.stdout.includes("upgrade"));
+
+      // Manifest persisted cleanly
+      const manifestPath = resolveDefaultManifestPath(home);
+      const manifest = loadInstallManifest(manifestPath);
+      assert.deepEqual(manifest?.agents, ["claude", "agy"]);
+      assert.equal(manifest?.mode, "symlink");
+
+      // Re-run is completely idempotent
+      const second = installLinearMode({
+        repoRoot: repo,
+        agents: ["claude", "agy"],
+        homeDir: home,
+        binDir,
+        env: { HOME: home, PATH: `${binDir}:/usr/bin` },
+      });
+      assert.equal(second.ok, true);
+      if (second.ok) {
+        assert.ok(second.records.every((rec) => rec.status === "unchanged"));
+        assert.equal(second.shim?.status, "unchanged");
+        assert.equal(second.shim?.pathConfigured, true);
+      }
+
+      // Unmanaged directory + unmanaged symlink + unmanaged shim conflict without --force
+      const cursorSkillDir = join(home, ".cursor/skills/linear-mode");
+      mkdirSync(cursorSkillDir, { recursive: true });
+      writeFileSync(join(cursorSkillDir, "custom.md"), "mine");
+      const codexSkillLink = join(home, ".codex/skills/linear-mode");
+      mkdirSync(dirname(codexSkillLink), { recursive: true });
+      const foreignDir = join(root, "foreign-custom");
+      mkdirSync(foreignDir, { recursive: true });
+      symlinkSync(foreignDir, codexSkillLink, "dir");
+      writeFileSync(join(binDir, "linear-mode"), "#!/bin/sh\necho custom\n");
+
+      const conflicted = installLinearMode({
+        repoRoot: repo,
+        agents: ["cursor", "codex"],
+        skills: ["linear-mode"],
+        homeDir: home,
+        binDir,
+        env: { HOME: home },
+      });
+      assert.equal(conflicted.ok, true);
+      if (conflicted.ok) {
+        assert.equal(conflicted.conflicts.length, 3);
+        assert.equal(conflicted.manifestPath, undefined);
+      }
+
+      // With --force, all conflicts are replaced cleanly
+      const forced = installLinearMode({
+        repoRoot: repo,
+        agents: ["cursor", "codex"],
+        skills: ["linear-mode"],
+        homeDir: home,
+        binDir,
+        force: true,
+        env: { HOME: home },
+      });
+      assert.equal(forced.ok, true);
+      if (forced.ok) {
+        assert.equal(forced.conflicts.length, 0);
+        assert.ok(forced.records.every((rec) => rec.status === "updated"));
+        assert.equal(forced.shim?.status, "updated");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("supports copy mode change tracking, project scope deduplication, and validation errors", () => {
+    const root = makeTempDir("lm-copy-");
+    const home = join(root, "home");
+    const project = join(root, "project");
+    const repo = join(root, "repo");
+    try {
+      mkdirSync(home, { recursive: true });
+      mkdirSync(project, { recursive: true });
+      createFixtureSkillRepo(repo, ["extra-skill"]);
+
+      // Project scope deduplicates shared .agents/skills path across codex + agy + agents
+      const copyFirst = installLinearMode({
+        repoRoot: repo,
+        agents: ["codex", "agy", "agents"],
+        scope: "project",
+        projectDir: project,
+        homeDir: home,
+        mode: "copy",
+        skills: ["extra-skill"],
+      });
+      assert.equal(copyFirst.ok, true);
+      if (!copyFirst.ok) {
+        return;
+      }
+      assert.equal(copyFirst.shim, undefined);
+      assert.equal(copyFirst.manifestPath, undefined);
+      assert.equal(copyFirst.records.length, 3);
+      assert.ok(copyFirst.records.every((rec) => rec.status === "installed"));
+      assert.equal(
+        existsSync(join(project, ".agents/skills/extra-skill/nested/ref.md")),
+        true,
+      );
+
+      // Repeat copy is unchanged
+      const copyRepeat = installLinearMode({
+        repoRoot: repo,
+        agents: ["agents"],
+        scope: "project",
+        projectDir: project,
+        homeDir: home,
+        mode: "copy",
+        skills: ["extra-skill"],
+      });
+      assert.equal(copyRepeat.ok, true);
+      if (copyRepeat.ok) {
+        assert.equal(copyRepeat.records[0]?.status, "unchanged");
+      }
+
+      // Modify source file -> copy detects hash change and updates
+      writeFileSync(
+        join(repo, "skills/extra-skill/nested/ref.md"),
+        "updated-ref\n",
+      );
+      const copyUpdated = installLinearMode({
+        repoRoot: repo,
+        agents: ["agents"],
+        scope: "project",
+        projectDir: project,
+        homeDir: home,
+        mode: "copy",
+        skills: ["extra-skill"],
+      });
+      assert.equal(copyUpdated.ok, true);
+      if (copyUpdated.ok) {
+        assert.equal(copyUpdated.records[0]?.status, "updated");
+        assert.equal(
+          readFileSync(
+            join(project, ".agents/skills/extra-skill/nested/ref.md"),
+            "utf8",
+          ),
+          "updated-ref\n",
+        );
+      }
+
+      // Switching managed copy -> symlink automatically replaces without --force
+      const toSymlink = installLinearMode({
+        repoRoot: repo,
+        agents: ["agents"],
+        scope: "project",
+        projectDir: project,
+        homeDir: home,
+        mode: "symlink",
+        skills: ["extra-skill"],
+      });
+      assert.equal(toSymlink.ok, true);
+      if (toSymlink.ok) {
+        assert.equal(toSymlink.records[0]?.status, "updated");
+      }
+
+      // Switching managed symlink -> copy automatically replaces without --force
+      const backToCopy = installLinearMode({
+        repoRoot: repo,
+        agents: ["agents"],
+        scope: "project",
+        projectDir: project,
+        homeDir: home,
+        mode: "copy",
+        skills: ["extra-skill"],
+      });
+      assert.equal(backToCopy.ok, true);
+      if (backToCopy.ok) {
+        assert.equal(backToCopy.records[0]?.status, "updated");
+      }
+
+      // Unmanaged file conflict in copy mode
+      const fileConflictPath = join(project, ".claude/skills/extra-skill");
+      mkdirSync(dirname(fileConflictPath), { recursive: true });
+      writeFileSync(fileConflictPath, "not-a-dir");
+      const fileConflict = installLinearMode({
+        repoRoot: repo,
+        agents: ["claude"],
+        scope: "project",
+        projectDir: project,
+        homeDir: home,
+        mode: "copy",
+        skills: ["extra-skill"],
+      });
+      assert.equal(fileConflict.ok, true);
+      if (fileConflict.ok) {
+        assert.equal(fileConflict.conflicts.length, 1);
+      }
+
+      // Validation errors
+      assert.equal(
+        installLinearMode({ repoRoot: repo, agents: [] }).ok,
+        false,
+      );
+      assert.equal(
+        installLinearMode({ repoRoot: join(root, "empty"), agents: ["claude"] })
+          .ok,
+        false,
+      );
+      assert.equal(
+        installLinearMode({
+          repoRoot: repo,
+          agents: ["claude"],
+          skills: ["does-not-exist"],
+        }).ok,
+        false,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Upgrade engine, CLI commands, and install.sh end-to-end", () => {
+  it("pulls latest git commits, syncs newly added skills to saved agents, supports --ref, and blocks dirty worktrees", async () => {
+    const root = makeTempDir("lm-upg-");
+    const home = join(root, "home");
+    const binDir = join(home, ".local/bin");
+    try {
+      mkdirSync(home, { recursive: true });
+      const { seedDir, managedDir } = createBareAndWorkingRemoteRepos(root);
+
+      const initial = installLinearMode({
+        repoRoot: managedDir,
+        agents: ["claude", "codex"],
+        mode: "copy",
+        homeDir: home,
+        binDir,
+        env: { HOME: home },
+      });
+      assert.equal(initial.ok, true);
+
+      // Push a new skill + tag to origin
+      mkdirSync(join(seedDir, "skills/new-helper"), { recursive: true });
+      writeFileSync(
+        join(seedDir, "skills/new-helper/SKILL.md"),
+        "---\nname: new-helper\n---\n# New Helper\n",
+      );
+      runGitChecked(seedDir, ["add", "."]);
+      runGitChecked(seedDir, ["commit", "-m", "add new-helper skill"]);
+      runGitChecked(seedDir, ["tag", "v0.2.0"]);
+      runGitChecked(seedDir, ["push", "origin", "main", "--tags"]);
+
+      const upgraded = await upgradeLinearMode({
+        homeDir: home,
+        env: { HOME: home },
+      });
+      assert.equal(upgraded.ok, true);
+      if (!upgraded.ok) {
+        return;
+      }
+      assert.equal(upgraded.repoUpdated, true);
+      assert.notEqual(upgraded.previousCommit, upgraded.currentCommit);
+      assert.equal(
+        existsSync(join(home, ".claude/skills/new-helper/SKILL.md")),
+        true,
+      );
+      assert.equal(
+        existsSync(join(home, ".codex/skills/new-helper/SKILL.md")),
+        true,
+      );
+
+      // Re-running upgrade is up to date
+      const upToDate = await upgradeLinearMode({
+        homeDir: home,
+        env: { HOME: home },
+      });
+      assert.equal(upToDate.ok, true);
+      if (upToDate.ok) {
+        assert.equal(upToDate.repoUpdated, false);
+      }
+
+      // Upgrading to explicit tag ref works cleanly
+      const byTag = await upgradeLinearMode({
+        ref: "v0.2.0",
+        homeDir: home,
+        env: { HOME: home },
+      });
+      assert.equal(byTag.ok, true);
+
+      // Upgrading back to branch ref works cleanly
+      const byBranch = await upgradeLinearMode({
+        ref: "main",
+        homeDir: home,
+        env: { HOME: home },
+      });
+      assert.equal(byBranch.ok, true);
+
+      // Dirty worktree is rejected safely
+      writeFileSync(join(managedDir, "dirty.txt"), "uncommitted");
+      const dirty = await upgradeLinearMode({
+        homeDir: home,
+        env: { HOME: home },
+      });
+      assert.equal(dirty.ok, false);
+      if (!dirty.ok) {
+        assert.equal(dirty.reason, "dirty_worktree");
+      }
+
+      // Missing git repo is rejected safely
+      const missingRepo = await upgradeLinearMode({
+        repoDir: join(root, "no-such-repo"),
+        homeDir: home,
+        env: { HOME: home },
+      });
+      assert.equal(missingRepo.ok, false);
+      if (!missingRepo.ok) {
+        assert.equal(missingRepo.reason, "repo_not_found");
+      }
+
+      // Exercise default homeDir resolution, explicit manifestPath/mode, and git failure paths
+      const customManifest = join(root, "custom-manifest.json");
+      const viaEnv = await upgradeLinearMode({
+        repoDir: managedDir,
+        skipPull: true,
+        mode: "symlink",
+        manifestPath: customManifest,
+        env: { HOME: home },
+      });
+      assert.equal(viaEnv.ok, true);
+
+      const failPull = await upgradeLinearMode({
+        repoDir: managedDir,
+        ref: "nonexistent-ref-xyz",
+        homeDir: home,
+        env: { HOME: home },
+        runner: (cmd, args) => {
+          if (cmd === "git" && args[0] === "status") {
+            return { ok: true, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+            return { ok: true, exitCode: 0, stdout: "abc1234\n", stderr: "", timedOut: false };
+          }
+          return { ok: false, exitCode: 1, stdout: "", stderr: "ref not found", timedOut: false };
+        },
+      });
+      assert.equal(failPull.ok, false);
+      if (!failPull.ok) {
+        assert.equal(failPull.reason, "git_upgrade_failed");
+      }
+
+      const failRevParse = await upgradeLinearMode({
+        repoDir: managedDir,
+        homeDir: home,
+        env: { HOME: home },
+        runner: (cmd, args) => {
+          if (cmd === "git" && args[0] === "status") {
+            return { ok: true, exitCode: 0, stdout: "", stderr: "", timedOut: false };
+          }
+          return { ok: false, exitCode: 1, stdout: "", stderr: "bad HEAD", timedOut: false };
+        },
+      });
+      assert.equal(failRevParse.ok, false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces CLI pre-I/O validation and executes install/upgrade subcommands via runCli", async () => {
+    const root = makeTempDir("lm-cli-");
+    const home = join(root, "home");
+    const binDir = join(home, ".local/bin");
+    try {
+      mkdirSync(join(home, ".claude"), { recursive: true });
+      const { managedDir } = createBareAndWorkingRemoteRepos(root);
+
+      let probeCalls = 0;
+      const throwingRunner: LiveCommandRunner = () => {
+        probeCalls += 1;
+        throw new Error("should not be called before flag validation");
+      };
+
+      // Pre-I/O rejections
+      for (const badArgs of [
+        ["install", "--all", "--agents", "claude"],
+        ["install", "--agents", "nonexistent-agent"],
+        ["upgrade", "--reconfigure", "--agents", "claude"],
+        ["upgrade", "--agents", "nonexistent-agent"],
+      ]) {
+        const cap = createCapturedCliIo({ liveCommandRunner: throwingRunner });
+        const res = await runCli(badArgs, cap.io);
+        assert.equal(res.exitCode, 1);
+      }
+      assert.equal(probeCalls, 0);
+
+      // --list-agents (text + json)
+      const listCap = createCapturedCliIo({
+        env: { HOME: home },
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const listRes = await runCli(["install", "--list-agents"], listCap.io);
+      assert.equal(listRes.exitCode, 0);
+      assert.ok(listCap.getStdout().includes("Claude Code"));
+
+      const listJsonCap = createCapturedCliIo({
+        env: { HOME: home },
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const listJsonRes = await runCli(
+        ["install", "--list-agents", "--json"],
+        listJsonCap.io,
+      );
+      assert.equal(listJsonRes.exitCode, 0);
+      assert.ok(listJsonCap.getStdout().includes('"scope": "global"'));
+
+      // Non-interactive install via --yes
+      const installCap = createCapturedCliIo({
+        env: { HOME: home, PATH: "/usr/bin" },
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const installRes = await runCli(
+        [
+          "install",
+          "--yes",
+          "--repo-dir",
+          managedDir,
+          "--bin-dir",
+          binDir,
+        ],
+        installCap.io,
+      );
+      assert.equal(installRes.exitCode, 0, installCap.getStderr());
+      assert.ok(installCap.getStdout().includes("PATH hint:"));
+
+      // Upgrade via --reconfigure with fake interactive TTY stream
+      const tty = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: true,
+      });
+      const upgCap = createCapturedCliIo({
+        env: { HOME: home, PATH: binDir },
+        stdin: tty.stream,
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const upgPromise = runCli(
+        ["upgrade", "--skip-pull", "--reconfigure", "--repo-dir", managedDir],
+        upgCap.io,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      tty.emitChunk("4"); // also select agy
+      tty.emitChunk("\r");
+      const upgRes = await upgPromise;
+      assert.equal(upgRes.exitCode, 0, upgCap.getStderr());
+      assert.equal(
+        existsSync(join(home, ".gemini/config/skills/linear-mode/SKILL.md")),
+        true,
+      );
+
+      // Upgrade with --json
+      const jsonUpgCap = createCapturedCliIo({
+        env: { HOME: home, PATH: binDir },
+      });
+      const jsonUpgRes = await runCli(
+        ["upgrade", "--skip-pull", "--agents", "claude", "--json"],
+        jsonUpgCap.io,
+      );
+      assert.equal(jsonUpgRes.exitCode, 0, jsonUpgCap.getStderr());
+      assert.ok(jsonUpgCap.getStdout().includes('"skippedPull": true'));
+
+      // Install with --all --json, --agents, interactive cancel, conflict, and missing repo skills
+      const allCap = createCapturedCliIo({
+        env: { HOME: home, XDG_CONFIG_HOME: join(root, "xdg-cfg") },
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const allRes = await runCli(
+        ["install", "--all", "--skills", "linear-mode", "--repo-dir", managedDir, "--bin-dir", binDir, "--json"],
+        allCap.io,
+      );
+      assert.equal(allRes.exitCode, 0, allCap.getStderr());
+      assert.ok(allCap.getStdout().includes('"opencode"'));
+
+      const agentsCap = createCapturedCliIo({
+        env: { HOME: home },
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const agentsRes = await runCli(
+        ["install", "--agents", "claude", "--repo-dir", managedDir, "--no-bin"],
+        agentsCap.io,
+      );
+      assert.equal(agentsRes.exitCode, 0, agentsCap.getStderr());
+
+      const cancelInstallTty = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: true,
+      });
+      const cancelInstallCap = createCapturedCliIo({
+        env: { HOME: home },
+        stdin: cancelInstallTty.stream,
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const cancelInstallPromise = runCli(
+        ["install", "--repo-dir", managedDir],
+        cancelInstallCap.io,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      cancelInstallTty.emitChunk("q");
+      assert.equal((await cancelInstallPromise).exitCode, 1);
+      assert.ok(cancelInstallCap.getStderr().includes("cancelled"));
+
+      // Conflict exit code 1 + invalid skill exit code 1
+      const badSkillCap = createCapturedCliIo({
+        env: { HOME: home },
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const badSkillRes = await runCli(
+        ["install", "--agents", "claude", "--skills", "missing-skill", "--repo-dir", managedDir],
+        badSkillCap.io,
+      );
+      assert.equal(badSkillRes.exitCode, 1);
+
+      const conflictDir = join(home, ".kimi/skills/linear-mode");
+      rmSync(conflictDir, { recursive: true, force: true });
+      mkdirSync(conflictDir, { recursive: true });
+      writeFileSync(join(conflictDir, "local.md"), "unmanaged");
+      const conflictCap = createCapturedCliIo({
+        env: { HOME: home },
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const conflictRes = await runCli(
+        ["install", "--agents", "kimi", "--skills", "linear-mode", "--repo-dir", managedDir, "--no-bin"],
+        conflictCap.io,
+      );
+      assert.equal(conflictRes.exitCode, 1);
+      assert.ok(conflictCap.getStderr().includes("Conflict:"));
+
+      // Upgrade failure & cancel & corrupted manifest fallback
+      const corruptManifest = resolveDefaultManifestPath(home, {
+        HOME: home,
+        XDG_CONFIG_HOME: join(root, "corrupt-cfg"),
+      });
+      mkdirSync(dirname(corruptManifest), { recursive: true });
+      writeFileSync(corruptManifest, "{not-valid-json");
+      assert.equal(loadInstallManifest(corruptManifest), undefined);
+      writeFileSync(corruptManifest, JSON.stringify({ schemaVersion: 1, installHome: "x", binDir: "y", mode: "invalid", updatedAt: "z", agents: ["claude"] }));
+      assert.equal(loadInstallManifest(corruptManifest), undefined);
+      writeFileSync(corruptManifest, JSON.stringify({ schemaVersion: 1, installHome: "", binDir: "y", mode: "symlink", updatedAt: "z", agents: ["claude"] }));
+      assert.equal(loadInstallManifest(corruptManifest), undefined);
+      writeFileSync(corruptManifest, JSON.stringify({ schemaVersion: 1, installHome: "x", binDir: "y", mode: "symlink", updatedAt: "z", agents: ["all", 42] }));
+      assert.equal(loadInstallManifest(corruptManifest), undefined);
+
+      const failUpgCap = createCapturedCliIo({
+        env: { HOME: home, XDG_DATA_HOME: join(root, "xdg-data") },
+      });
+      const failUpgRes = await runCli(
+        ["upgrade", "--repo-dir", join(root, "missing-repo")],
+        failUpgCap.io,
+      );
+      assert.equal(failUpgRes.exitCode, 1);
+      assert.ok(failUpgCap.getStderr().includes("Upgrade failed"));
+
+      const cancelUpgTty = createFakeInteractiveStream({
+        isTTY: true,
+        rawModeSupported: true,
+      });
+      const cancelUpgCap = createCapturedCliIo({
+        env: { HOME: home },
+        stdin: cancelUpgTty.stream,
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      const cancelUpgPromise = runCli(
+        ["upgrade", "--skip-pull", "--reconfigure", "--repo-dir", managedDir],
+        cancelUpgCap.io,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      cancelUpgTty.emitChunk("\u0003");
+      assert.equal((await cancelUpgPromise).exitCode, 1);
+      assert.ok(cancelUpgCap.getStderr().includes("cancelled"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs install.sh end-to-end for one-line fresh install and one-line repeat upgrade", () => {
+    const root = makeTempDir("lm-sh-");
+    const home = join(root, "home");
+    const installHome = join(root, "share/linear-mode");
+    const binDir = join(root, "bin");
+    const xdgConfig = join(root, "config");
+    try {
+      mkdirSync(home, { recursive: true });
+      const { bareDir, seedDir } = createBareAndWorkingRemoteRepos(root);
+      const env = {
+        ...process.env,
+        HOME: home,
+        XDG_CONFIG_HOME: xdgConfig,
+        LINEAR_MODE_REPO_URL: bareDir,
+        LINEAR_MODE_HOME: installHome,
+        LINEAR_MODE_BIN_DIR: binDir,
+        LINEAR_MODE_REF: "main",
+      };
+
+      const helpRun = spawnSync(
+        "bash",
+        [join(REPO_ROOT, "install.sh"), "--help"],
+        { encoding: "utf8", env },
+      );
+      assert.equal(helpRun.status, 0);
+      assert.ok(helpRun.stdout.includes("Linear Mode one-line installer"));
+
+      // First run: fresh clone + install into selected agents
+      const firstInstall = spawnSync(
+        "bash",
+        [join(REPO_ROOT, "install.sh"), "--agents", "claude,agy"],
+        { encoding: "utf8", env },
+      );
+      assert.equal(
+        firstInstall.status,
+        0,
+        `${firstInstall.stdout}\n${firstInstall.stderr}`,
+      );
+      assert.equal(
+        existsSync(join(home, ".claude/skills/linear-mode/SKILL.md")),
+        true,
+      );
+      assert.equal(
+        existsSync(join(home, ".gemini/config/skills/linear-mode/SKILL.md")),
+        true,
+      );
+      assert.equal(existsSync(join(binDir, "linear-mode")), true);
+
+      // Push a new skill upstream and re-run the exact same install.sh with no args -> upgrades seamlessly
+      mkdirSync(join(seedDir, "skills/release-check"), { recursive: true });
+      writeFileSync(
+        join(seedDir, "skills/release-check/SKILL.md"),
+        "---\nname: release-check\n---\n# Release Check\n",
+      );
+      runGitChecked(seedDir, ["add", "."]);
+      runGitChecked(seedDir, ["commit", "-m", "add release-check"]);
+      runGitChecked(seedDir, ["push", "origin", "main"]);
+
+      const repeatUpgrade = spawnSync("bash", [join(REPO_ROOT, "install.sh")], {
+        encoding: "utf8",
+        env,
+      });
+      assert.equal(
+        repeatUpgrade.status,
+        0,
+        `${repeatUpgrade.stdout}\n${repeatUpgrade.stderr}`,
+      );
+      assert.ok(repeatUpgrade.stdout.includes("Updated repository:"));
+      assert.equal(
+        existsSync(join(home, ".claude/skills/release-check/SKILL.md")),
+        true,
+      );
+      assert.equal(
+        existsSync(join(home, ".gemini/config/skills/release-check/SKILL.md")),
+        true,
+      );
+
+      // Headless piped stdin without a controlling /dev/tty falls back cleanly instead of ENXIO
+      const headlessHome = join(root, "headless-home");
+      const headlessInstall = join(root, "headless-share");
+      const headlessBin = join(root, "headless-bin");
+      mkdirSync(join(headlessHome, ".claude"), { recursive: true });
+      const pipedRes = spawnSync("bash", [], {
+        input: readFileSync(join(REPO_ROOT, "install.sh"), "utf8"),
+        encoding: "utf8",
+        env: {
+          ...env,
+          HOME: headlessHome,
+          XDG_CONFIG_HOME: join(root, "headless-config"),
+          LINEAR_MODE_HOME: headlessInstall,
+          LINEAR_MODE_BIN_DIR: headlessBin,
+        },
+      });
+      assert.equal(
+        pipedRes.status,
+        0,
+        `${pipedRes.stdout}\n${pipedRes.stderr}`,
+      );
+      assert.equal(
+        existsSync(join(headlessHome, ".claude/skills/linear-mode/SKILL.md")),
+        true,
+      );
+
+      // Dirty worktree blocks install.sh upgrade safely
+      writeFileSync(join(installHome, "untracked.tmp"), "dirty");
+      const dirtyRun = spawnSync("bash", [join(REPO_ROOT, "install.sh")], {
+        encoding: "utf8",
+        env,
+      });
+      assert.notEqual(dirtyRun.status, 0);
+      assert.ok(dirtyRun.stderr.includes("uncommitted changes"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -8,6 +8,7 @@ const result = await runCli(process.argv.slice(2), {
   stderr: (text) => {
     process.stderr.write(text);
   },
+  stdin: process.stdin,
   cwd: process.cwd(),
   env: process.env,
 });

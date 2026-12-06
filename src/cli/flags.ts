@@ -6,11 +6,13 @@ import {
 } from "../adapters/live/gh-remote.ts";
 import type { LiveCommandRunner } from "../adapters/live/runner.ts";
 import { isNonEmptyString } from "../domain/guards.ts";
+import type { InteractiveInputStream } from "../install/selector.ts";
 import type { HerdrPatmatTransport } from "../transport/index.ts";
 
 export interface CliIo {
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
+  readonly stdin?: InteractiveInputStream;
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly sleep?: (ms: number) => Promise<void>;

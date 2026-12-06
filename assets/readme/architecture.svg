@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="530" viewBox="0 0 1200 530"
+     role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Linear Mode Trust Boundaries &amp; Layered Architecture</title>
+  <desc id="arch-desc">Architecture diagram showing the Trusted Control Plane (Coordinator, external Run Checkpoint and Run Ledger, SHA-bound Merge Gate), the Herdr plus patmat transport seam with fail-closed native fallback, and 4 token-stripped isolated Worker Roles.</desc>
+
+  <defs>
+    <marker id="a-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="a-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#10B981"/>
+    </marker>
+    <marker id="a-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="530" rx="24" fill="#0B0F14"/>
+  <rect x="1" y="1" width="1198" height="528" rx="23" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header -->
+  <g transform="translate(48 44)">
+    <text x="0" y="0"
+          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="16" font-weight="600" letter-spacing="1.2" fill="#38BDF8">
+      LAYERED TRUST &amp; CONTROL-PLANE ARCHITECTURE
+    </text>
+    <text x="0" y="34"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="30" font-weight="700" fill="#F8FAFC">
+      Why workers cannot self-merge or drift past your Spec
+    </text>
+  </g>
+
+  <!-- Column 1: Trusted Control Plane -->
+  <g id="control-plane" transform="translate(48 106)">
+    <rect x="0" y="0" width="336" height="384" rx="16" fill="#101822" stroke="#10B981" stroke-width="1.8"/>
+    <text x="20" y="34"
+          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="18" font-weight="700" fill="#34D399">
+      TRUSTED CONTROL PLANE
+    </text>
+    <text x="20" y="58"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#94A3B8">
+      Holds GitHub write &amp; merge tokens
+    </text>
+
+    <!-- Coordinator card -->
+    <rect x="18" y="78" width="300" height="84" rx="12" fill="#152130" stroke="#26384E" stroke-width="1.5"/>
+    <text x="34" y="109"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="22" font-weight="700" fill="#F8FAFC">Coordinator</text>
+    <text x="34" y="138"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#94A3B8">Lease Epoch · Run Watchdog</text>
+
+    <!-- External state card -->
+    <rect x="18" y="178" width="300" height="84" rx="12" fill="#152130" stroke="#26384E" stroke-width="1.5"/>
+    <text x="34" y="209"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="22" font-weight="700" fill="#F8FAFC">External State</text>
+    <text x="34" y="238"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#94A3B8">Run Checkpoint + Run Ledger</text>
+
+    <!-- Merge Gate card -->
+    <rect x="18" y="278" width="300" height="86" rx="12" fill="#0F2721" stroke="#10B981" stroke-width="1.5"/>
+    <text x="34" y="310"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="22" font-weight="700" fill="#ECFDF5">Merge Gate</text>
+    <text x="34" y="339"
+          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="18" fill="#6EE7B7">--match-head-commit</text>
+  </g>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="384" y1="226" x2="424" y2="226" stroke="#38BDF8" stroke-width="3" marker-end="url(#a-cyan)"/>
+  <line x1="428" y1="322" x2="388" y2="322" stroke="#10B981" stroke-width="3" marker-end="url(#a-green)"/>
+
+  <!-- Column 2: Transport Seam -->
+  <g id="transport-seam" transform="translate(430 106)">
+    <rect x="0" y="0" width="276" height="384" rx="16" fill="#101822" stroke="#38BDF8" stroke-width="1.8"/>
+    <text x="20" y="34"
+          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="18" font-weight="700" fill="#38BDF8">
+      TRANSPORT SEAM
+    </text>
+    <text x="20" y="58"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#94A3B8">
+      ADR-0001 isolation layer
+    </text>
+
+    <!-- First-class Herdr + patmat -->
+    <rect x="18" y="78" width="240" height="142" rx="12" fill="#122433" stroke="#38BDF8" stroke-width="1.5"/>
+    <text x="34" y="109"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="22" font-weight="700" fill="#F8FAFC">Herdr + patmat</text>
+    <text x="34" y="138"
+          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="18" fill="#7DD3FC">HERDR_ENV=1</text>
+    <text x="34" y="168"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#CBD5E1">• Cross-vendor CLIs</text>
+    <text x="34" y="196"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#CBD5E1">• Strip GH tokens</text>
+
+    <!-- Fail-closed Fallback -->
+    <rect x="18" y="236" width="240" height="128" rx="12" fill="#221B10" stroke="#F59E0B" stroke-width="1.5"/>
+    <text x="34" y="267"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="21" font-weight="700" fill="#FEF3C7">Native Fallback</text>
+    <text x="34" y="296"
+          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="18" fill="#FCD34D">Outside Herdr</text>
+    <text x="34" y="325"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#FDE68A">Locks to candidate</text>
+    <text x="34" y="349"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#FDE68A">PR + Human Queue</text>
+  </g>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="706" y1="226" x2="746" y2="226" stroke="#38BDF8" stroke-width="3" marker-end="url(#a-cyan)"/>
+  <line x1="750" y1="322" x2="710" y2="322" stroke="#F59E0B" stroke-width="3" stroke-dasharray="6 4" marker-end="url(#a-amber)"/>
+
+  <!-- Column 3: Token-Stripped Isolated Workers (ends at x=1152 for exact symmetry with x=48) -->
+  <g id="isolated-workers" transform="translate(752 106)">
+    <rect x="0" y="0" width="400" height="384" rx="16" fill="#101822" stroke="#334155" stroke-width="1.8"/>
+    <text x="20" y="34"
+          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          font-size="18" font-weight="700" fill="#E2E8F0">
+      ISOLATED WORKER ROLES
+    </text>
+    <text x="20" y="58"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#94A3B8">
+      Zero GitHub write or merge tokens
+    </text>
+
+    <!-- Researcher -->
+    <rect x="18" y="78" width="364" height="62" rx="10" fill="#15202E" stroke="#28394E" stroke-width="1.5"/>
+    <text x="34" y="106"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#F8FAFC">Researcher</text>
+    <text x="34" y="130"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#94A3B8">Read-only research &amp; seam notes</text>
+
+    <!-- Implementer -->
+    <rect x="18" y="152" width="364" height="62" rx="10" fill="#15202E" stroke="#28394E" stroke-width="1.5"/>
+    <text x="34" y="180"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#F8FAFC">Implementer</text>
+    <text x="34" y="204"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#94A3B8">Isolated worktree · TDD · ub-mode</text>
+
+    <!-- Reviewer[] -->
+    <rect x="18" y="226" width="364" height="62" rx="10" fill="#152432" stroke="#38BDF8" stroke-width="1.5"/>
+    <text x="34" y="254"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#F8FAFC">Reviewer[] Seats</text>
+    <text x="34" y="278"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#7DD3FC">Cross-vendor blind · read-only sandbox</text>
+
+    <!-- Verifier[] -->
+    <rect x="18" y="300" width="364" height="64" rx="10" fill="#0F2620" stroke="#10B981" stroke-width="1.5"/>
+    <text x="34" y="328"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="20" font-weight="700" fill="#ECFDF5">Verifier[] Seats</text>
+    <text x="34" y="352"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+          font-size="18" fill="#6EE7B7">Clean detached checkout @ headSha</text>
+  </g>
+</svg>
