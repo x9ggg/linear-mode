@@ -18,6 +18,7 @@ import {
   isPositiveInteger,
   isValidGitSha,
 } from "../domain/guards.ts";
+import type { ParseResult, ValidationIssue } from "../domain/types.ts";
 import {
   queryRedactedRetroLedgerSummaries,
   type RedactedLedgerRoundSummary,
@@ -90,6 +91,88 @@ export interface RetroRemoteEvidenceEntry {
   readonly prNumber?: number;
   readonly ref: string;
   readonly summary: string;
+}
+
+function readOptionalEvidencePrNumber(
+  item: Record<string, unknown>,
+  path: string,
+  errors: ValidationIssue[],
+): number | undefined {
+  const prNumber = item.prNumber;
+  if (prNumber === undefined) {
+    return undefined;
+  }
+  if (!isPositiveInteger(prNumber)) {
+    errors.push({
+      path: `${path}.prNumber`,
+      message: "must be a positive integer",
+    });
+    return undefined;
+  }
+  return prNumber;
+}
+
+function readRequiredEvidenceString(
+  item: Record<string, unknown>,
+  key: string,
+  path: string,
+  errors: ValidationIssue[],
+): string | undefined {
+  const value = item[key];
+  if (isNonEmptyString(value)) {
+    return value;
+  }
+  errors.push({ path: `${path}.${key}`, message: "must be a non-empty string" });
+  return undefined;
+}
+
+function parseRetroRemoteEvidenceItem(
+  item: unknown,
+  path: string,
+  errors: ValidationIssue[],
+): RetroRemoteEvidenceEntry | undefined {
+  if (!isPlainRecord(item)) {
+    errors.push({ path, message: "must be a JSON object" });
+    return undefined;
+  }
+  const startErrors = errors.length;
+  const prNumber = readOptionalEvidencePrNumber(item, path, errors);
+  const ref = readRequiredEvidenceString(item, "ref", path, errors);
+  const summary = readRequiredEvidenceString(item, "summary", path, errors);
+  if (errors.length > startErrors || ref === undefined || summary === undefined) {
+    return undefined;
+  }
+  return {
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ref,
+    summary,
+  };
+}
+
+export function parseRetroRemoteEvidenceEntries(
+  raw: unknown,
+): ParseResult<readonly RetroRemoteEvidenceEntry[]> {
+  if (!Array.isArray(raw)) {
+    return {
+      ok: false,
+      errors: [{ path: "$", message: "expected a JSON array" }],
+    };
+  }
+  const errors: ValidationIssue[] = [];
+  const entries: RetroRemoteEvidenceEntry[] = [];
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const parsed = parseRetroRemoteEvidenceItem(
+      raw[idx],
+      `remotePrEvidence[${idx}]`,
+      errors,
+    );
+    if (parsed !== undefined) {
+      entries.push(parsed);
+    }
+  }
+  return errors.length > 0
+    ? { ok: false, errors }
+    : { ok: true, value: entries };
 }
 
 export type RetroSeatVerdictSummary = RedactedSeatVerdictSummary;
