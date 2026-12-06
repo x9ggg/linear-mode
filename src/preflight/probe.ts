@@ -1,20 +1,24 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import type {
   BranchProtectionPolicy,
   BranchProtectionPort,
   BranchProtectionQueryResult,
 } from "../adapters/github.ts";
-import { type GitHelperOptions, gitLsRemoteHeads } from "../adapters/live/runner.ts";
-import { resolveTierCliArgs } from "../dispatch/herdr-patmat.ts";
+import { gitLsRemoteHeads } from "../adapters/live/runner.ts";
+import {
+  listRolePairs,
+  resolveModelTier,
+  type RolePairDescriptor,
+} from "../config/config.ts";
+import { isNonEmptyString, isPlainRecord } from "../domain/guards.ts";
 import type {
+  DetectedCli,
   LinearModeConfig,
-  ModelTierConfig,
   ParentSessionContext,
   RoleName,
-  RolesConfig,
-  RoleTierPair,
 } from "../domain/types.ts";
 import { redactSensitiveText } from "../ledger/redaction.ts";
 import type {
@@ -64,68 +68,6 @@ export interface PreflightFinding {
   readonly subject?: string;
 }
 
-export type RemoteInspectionResult =
-  | { readonly ok: false; readonly error: string }
-  | {
-      readonly ok: true;
-      readonly isEmpty: true;
-      readonly branches: readonly string[];
-    }
-  | {
-      readonly ok: true;
-      readonly isEmpty: false;
-      readonly branches: readonly string[];
-      readonly baseBranchSha?: string;
-    };
-
-export interface PreflightRepoProbe {
-  inspectRemote(
-    repoId: string,
-    baseBranch: string,
-  ): Promise<RemoteInspectionResult> | RemoteInspectionResult;
-}
-
-export type {
-  BranchProtectionPolicy,
-  BranchProtectionPort,
-  BranchProtectionQueryResult,
-};
-
-export type PreflightBranchProtectionProbe = BranchProtectionPort;
-
-export interface CredentialCheckResult {
-  readonly present: boolean;
-  readonly detail?: string;
-}
-
-export interface PreflightCredentialProbe {
-  check(
-    credentialName: string,
-  ): Promise<CredentialCheckResult> | CredentialCheckResult;
-}
-
-export interface SkillCheckResult {
-  readonly found: boolean;
-  readonly version?: string;
-  readonly path?: string;
-}
-
-export interface PreflightSkillProbe {
-  check(skillName: string): Promise<SkillCheckResult> | SkillCheckResult;
-}
-
-export type WorktreeParentInspection =
-  | { readonly status: "missing" }
-  | { readonly status: "not_directory" }
-  | { readonly status: "untrusted" }
-  | { readonly status: "trusted" };
-
-export interface PreflightWorktreeParentProbe {
-  inspect(
-    parentDir: string,
-  ): Promise<WorktreeParentInspection> | WorktreeParentInspection;
-}
-
 export interface PreflightTimeouts {
   readonly ackTimeoutMs: number;
   readonly replyTimeoutMs: number;
@@ -133,18 +75,21 @@ export interface PreflightTimeouts {
 
 export interface RunPreflightOptions {
   readonly repoId: string;
+  readonly repoDir: string;
   readonly baseBranch: string;
   readonly config: LinearModeConfig;
   readonly worktreeParentDir: string;
+  readonly trustedWorktreeParents: readonly string[];
+  readonly env: Readonly<Record<string, string | undefined>>;
   readonly timeouts: PreflightTimeouts;
   readonly parentSession?: ParentSessionContext;
+  readonly detectedClis?: readonly DetectedCli[];
   readonly requiredCredentials?: readonly string[];
   readonly requiredSkills?: readonly string[];
-  readonly repoProbe: PreflightRepoProbe;
-  readonly branchProtectionProbe: PreflightBranchProtectionProbe;
-  readonly credentialProbe: PreflightCredentialProbe;
-  readonly skillProbe: PreflightSkillProbe;
-  readonly worktreeParentProbe: PreflightWorktreeParentProbe;
+  readonly extraSkillDirs?: readonly string[];
+  readonly cwd?: string;
+  readonly remoteName?: string;
+  readonly branchProtectionProbe: BranchProtectionPort;
   readonly transport: HerdrPatmatTransport;
 }
 
@@ -212,151 +157,66 @@ export interface PreflightReport {
   readonly blockedCapabilities: readonly CliCapabilityProbeResult[];
 }
 
-export function createGitPreflightRepoProbe(
-  repoDir: string,
-  remoteName = "origin",
-  options: GitHelperOptions = {},
-): PreflightRepoProbe {
-  return {
-    inspectRemote(_repoId: string, baseBranch: string): RemoteInspectionResult {
-      const res = gitLsRemoteHeads(repoDir, remoteName, options);
-      if (!res.ok) {
-        return { ok: false, error: res.error };
-      }
-
-      const branches = [...res.refs.keys()].sort();
-      if (branches.length === 0) {
-        return { ok: true, isEmpty: true, branches };
-      }
-      const baseBranchSha = res.refs.get(baseBranch);
-      return {
-        ok: true,
-        isEmpty: false,
-        branches,
-        ...(baseBranchSha !== undefined ? { baseBranchSha } : {}),
-      };
-    },
-  };
-}
-
-export function createEnvCredentialProbe(
-  env: Readonly<Record<string, string | undefined>>,
-): PreflightCredentialProbe {
-  return {
-    check(credentialName: string): CredentialCheckResult {
-      const value = env[credentialName];
-      const present = typeof value === "string" && value.trim() !== "";
-      return { present };
-    },
-  };
-}
-
-function extractSkillVersion(content: string): string {
-  const fmMatch = /^---\r?\n[\s\S]*?\r?\n---/.exec(content);
-  const verMatch =
-    fmMatch !== null ? /^version:\s*(\S.*)$/m.exec(fmMatch[0]) : null;
-  const version = verMatch?.[1];
-  if (version !== undefined) {
-    return version.trim();
-  }
-  const digest = createHash("sha256").update(content).digest("hex");
-  return `sha256:${digest.slice(0, 12)}`;
-}
-
-export function createFsSkillProbe(
-  searchDirs: readonly string[],
-): PreflightSkillProbe {
-  return {
-    check(skillName: string): SkillCheckResult {
-      for (const dir of searchDirs) {
-        const skillPath = join(dir, skillName, "SKILL.md");
-        if (existsSync(skillPath)) {
-          const content = readFileSync(skillPath, "utf8");
-          return {
-            found: true,
-            version: extractSkillVersion(content),
-            path: skillPath,
-          };
-        }
-      }
-      return { found: false };
-    },
-  };
-}
-
-export function createFsWorktreeParentProbe(
-  trustedParents: readonly string[],
-): PreflightWorktreeParentProbe {
-  const normalizedTrusted = new Set(trustedParents.map((dir) => resolve(dir)));
-  return {
-    inspect(parentDir: string): WorktreeParentInspection {
-      if (!existsSync(parentDir)) {
-        return { status: "missing" };
-      }
-      if (!statSync(parentDir).isDirectory()) {
-        return { status: "not_directory" };
-      }
-      return normalizedTrusted.has(resolve(parentDir))
-        ? { status: "trusted" }
-        : { status: "untrusted" };
-    },
-  };
-}
-
-function evaluateRemoteInspection(
-  inspection: RemoteInspectionResult,
-  baseBranch: string,
+function inspectGitRemote(
+  options: RunPreflightOptions,
   findings: PreflightFinding[],
 ): string | undefined {
-  if (!inspection.ok) {
+  const res = gitLsRemoteHeads(
+    options.repoDir,
+    options.remoteName ?? "origin",
+  );
+  if (!res.ok) {
     findings.push({
       code: "remote_unreachable",
       severity: "blocking",
       degradableToCandidatePrOnly: false,
-      subject: baseBranch,
-      summary: `Remote repository could not be inspected: ${inspection.error}`,
+      subject: options.baseBranch,
+      summary: `Remote repository could not be inspected: ${res.error}`,
       remediation: "Verify network access, remote URL, and read credentials.",
     });
     return undefined;
   }
 
-  if (inspection.isEmpty) {
+  const branches = [...res.refs.keys()].sort();
+  if (branches.length === 0) {
     findings.push({
       code: "empty_repository",
       severity: "blocking",
       degradableToCandidatePrOnly: false,
-      subject: baseBranch,
+      subject: options.baseBranch,
       summary: "Target remote repository is empty and has no commits or branches.",
-      remediation: `Push an initial commit to "${baseBranch}" before launching Linear Mode.`,
+      remediation: `Push an initial commit to "${options.baseBranch}" before launching Linear Mode.`,
     });
     return undefined;
   }
 
-  if (inspection.baseBranchSha === undefined) {
+  const baseBranchSha = res.refs.get(options.baseBranch);
+  if (baseBranchSha === undefined) {
     findings.push({
       code: "missing_base_branch",
       severity: "blocking",
       degradableToCandidatePrOnly: false,
-      subject: baseBranch,
-      summary: `Baseline branch "${baseBranch}" does not exist on remote (found: ${inspection.branches.join(", ")}).`,
-      remediation: `Create and push "${baseBranch}" or select an existing baseline branch.`,
+      subject: options.baseBranch,
+      summary: `Baseline branch "${options.baseBranch}" does not exist on remote (found: ${branches.join(", ")}).`,
+      remediation: `Create and push "${options.baseBranch}" or select an existing baseline branch.`,
     });
     return undefined;
   }
 
-  if (!GIT_SHA_PATTERN.test(inspection.baseBranchSha)) {
+  if (!GIT_SHA_PATTERN.test(baseBranchSha)) {
     findings.push({
       code: "invalid_base_sha",
       severity: "blocking",
       degradableToCandidatePrOnly: false,
-      subject: baseBranch,
-      summary: `Baseline branch "${baseBranch}" resolved to an invalid commit SHA.`,
-      remediation: "Inspect remote refs and ensure the baseline branch points to a valid 40-character commit SHA.",
+      subject: options.baseBranch,
+      summary: `Baseline branch "${options.baseBranch}" resolved to an invalid commit SHA.`,
+      remediation:
+        "Inspect remote refs and ensure the baseline branch points to a valid 40-character commit SHA.",
     });
     return undefined;
   }
 
-  return inspection.baseBranchSha;
+  return baseBranchSha;
 }
 
 function evaluateProtectionPolicy(
@@ -432,14 +292,13 @@ function evaluateBranchProtection(
   evaluateProtectionPolicy(result.policy, baseBranch, findings);
 }
 
-async function checkCredentials(
+function checkCredentials(
   requiredCredentials: readonly string[],
-  credentialProbe: PreflightCredentialProbe,
+  env: Readonly<Record<string, string | undefined>>,
   findings: PreflightFinding[],
-): Promise<void> {
+): void {
   for (const name of requiredCredentials) {
-    const result = await credentialProbe.check(name);
-    if (!result.present) {
+    if (!isNonEmptyString(env[name])) {
       findings.push({
         code: "missing_credential",
         severity: "blocking",
@@ -452,11 +311,11 @@ async function checkCredentials(
   }
 }
 
-async function checkWorktreeParent(
+function checkWorktreeParent(
   worktreeParentDir: string,
-  probe: PreflightWorktreeParentProbe,
+  trustedWorktreeParents: readonly string[],
   findings: PreflightFinding[],
-): Promise<boolean> {
+): boolean {
   const trimmed = worktreeParentDir.trim();
   if (!isAbsolute(trimmed) || resolve(trimmed) === "/") {
     findings.push({
@@ -471,8 +330,7 @@ async function checkWorktreeParent(
     return false;
   }
 
-  const inspection = await probe.inspect(trimmed);
-  if (inspection.status === "missing" || inspection.status === "not_directory") {
+  if (!existsSync(trimmed) || !statSync(trimmed).isDirectory()) {
     findings.push({
       code: "worktree_parent_invalid",
       severity: "blocking",
@@ -484,7 +342,12 @@ async function checkWorktreeParent(
     return false;
   }
 
-  if (inspection.status === "untrusted") {
+  const resolvedTrustedSet = new Set(
+    trustedWorktreeParents
+      .filter((dir) => dir.trim() !== "")
+      .map((dir) => resolve(dir)),
+  );
+  if (!resolvedTrustedSet.has(resolve(trimmed))) {
     findings.push({
       code: "worktree_parent_untrusted",
       severity: "blocking",
@@ -499,15 +362,112 @@ async function checkWorktreeParent(
   return true;
 }
 
-async function checkSkills(
+function extractSkillVersion(content: string): string {
+  const fmMatch = /^---\r?\n[\s\S]*?\r?\n---/.exec(content);
+  const verMatch =
+    fmMatch !== null ? /^version:\s*(\S.*)$/m.exec(fmMatch[0]) : null;
+  const version = verMatch?.[1];
+  if (version !== undefined) {
+    return version.trim();
+  }
+  const digest = createHash("sha256").update(content).digest("hex");
+  return `sha256:${digest.slice(0, 12)}`;
+}
+
+function parseSkillDirList(raw: string): readonly string[] {
+  return raw
+    .split(delimiter)
+    .flatMap((part) => part.split(","))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== "");
+}
+
+function resolveHomeDir(
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  if (isNonEmptyString(env.HOME)) {
+    return env.HOME.trim();
+  }
+  if (isNonEmptyString(env.USERPROFILE)) {
+    return env.USERPROFILE.trim();
+  }
+  const fallback = homedir();
+  return isNonEmptyString(fallback) ? fallback : undefined;
+}
+
+function resolveSkillSearchDirs(options: RunPreflightOptions): readonly string[] {
+  const baseCwd = options.cwd ?? options.repoDir;
+  const extraDirs = (options.extraSkillDirs ?? [])
+    .map((dir) => dir.trim())
+    .filter((dir) => dir !== "")
+    .map((dir) => resolve(baseCwd, dir));
+  const envRaw = options.env.LINEAR_MODE_SKILLS_DIRS;
+  const envDirs = isNonEmptyString(envRaw)
+    ? parseSkillDirList(envRaw).map((dir) => resolve(baseCwd, dir))
+    : [];
+  const home = resolveHomeDir(options.env);
+  const homeDirs =
+    home !== undefined
+      ? [
+          join(home, ".agents", "skills"),
+          join(home, ".gemini", "config", "skills"),
+          join(home, ".claude", "skills"),
+        ]
+      : [];
+  return [
+    ...new Set([
+      ...extraDirs,
+      ...envDirs,
+      resolve(baseCwd, "skills"),
+      resolve(options.repoDir, "skills"),
+      ...homeDirs.map((dir) => resolve(dir)),
+    ]),
+  ];
+}
+
+function isIgnorableSkillReadError(error: unknown): boolean {
+  if (!isPlainRecord(error) || typeof error.code !== "string") {
+    return false;
+  }
+  return (
+    error.code === "ENOENT" ||
+    error.code === "ENOTDIR" ||
+    error.code === "EACCES" ||
+    error.code === "EPERM"
+  );
+}
+
+function findSkillInDirs(
+  skillName: string,
+  searchDirs: readonly string[],
+): VerifiedSkillSnapshot | undefined {
+  for (const dir of searchDirs) {
+    const skillPath = join(dir, skillName, "SKILL.md");
+    try {
+      const content = readFileSync(skillPath, "utf8");
+      return {
+        name: skillName,
+        version: extractSkillVersion(content),
+        path: skillPath,
+      };
+    } catch (error) {
+      if (!isIgnorableSkillReadError(error)) {
+        throw error;
+      }
+    }
+  }
+  return undefined;
+}
+
+function checkSkills(
   requiredSkills: readonly string[],
-  skillProbe: PreflightSkillProbe,
+  searchDirs: readonly string[],
   findings: PreflightFinding[],
-): Promise<readonly VerifiedSkillSnapshot[]> {
+): readonly VerifiedSkillSnapshot[] {
   const verified: VerifiedSkillSnapshot[] = [];
   for (const skillName of requiredSkills) {
-    const result = await skillProbe.check(skillName);
-    if (!result.found) {
+    const found = findSkillInDirs(skillName, searchDirs);
+    if (found === undefined) {
       findings.push({
         code: "missing_skill",
         severity: "blocking",
@@ -518,11 +478,7 @@ async function checkSkills(
       });
       continue;
     }
-    verified.push({
-      name: skillName,
-      version: result.version !== undefined ? result.version : "unversioned",
-      ...(result.path !== undefined ? { path: result.path } : {}),
-    });
+    verified.push(found);
   }
   return verified.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -553,94 +509,46 @@ function validateTimeouts(
   return true;
 }
 
-export interface RolePairDescriptor {
-  readonly role: RoleName;
-  readonly seatId?: string;
-  readonly pair: RoleTierPair;
-}
-
 interface CapabilityTarget {
   readonly capabilityKey: string;
   readonly cli: string;
   readonly model: string;
-  readonly afkArgs: readonly string[];
+  readonly cliArgs: readonly string[];
   readonly usedBy: RoleTierBinding[];
-}
-
-export function listRolePairs(roles: RolesConfig): readonly RolePairDescriptor[] {
-  return [
-    { role: "Coordinator", pair: roles.Coordinator },
-    { role: "Researcher", pair: roles.Researcher },
-    { role: "Implementer", pair: roles.Implementer },
-    ...roles.Reviewer.map((seat) => ({
-      role: "Reviewer" as const,
-      seatId: seat.seatId,
-      pair: seat,
-    })),
-    ...roles.Verifier.map((seat) => ({
-      role: "Verifier" as const,
-      seatId: seat.seatId,
-      pair: seat,
-    })),
-  ];
-}
-
-export function resolveProbeCliArgs(
-  tier: ModelTierConfig,
-  cli: string,
-  parent?: ParentSessionContext,
-): readonly string[] {
-  return resolveTierCliArgs(
-    {
-      cli,
-      afkArgs: tier.afkArgs,
-      reasoningBudget: tier.reasoningBudget,
-    },
-    {
-      parentAfkArgs: parent?.afkArgs,
-      parentReasoningBudget: parent?.reasoningBudget,
-    },
-  );
-}
-
-export function resolveCapabilityFields(
-  tier: ModelTierConfig,
-  parent: ParentSessionContext | undefined,
-): {
-  readonly capabilityKey: string;
-  readonly cli: string;
-  readonly model: string;
-  readonly afkArgs: readonly string[];
-} {
-  const cli =
-    tier.cli === "inherit-parent" && parent !== undefined ? parent.cli : tier.cli;
-  const model =
-    tier.model === "inherit-parent" && parent !== undefined
-      ? parent.model
-      : tier.model;
-  const afkArgs = resolveProbeCliArgs(tier, cli, parent);
-  const capabilityKey = `${cli}::${model}::${afkArgs.join("\0")}`;
-  return { capabilityKey, cli, model, afkArgs };
 }
 
 function collectCapabilityTargets(
   pairs: readonly RolePairDescriptor[],
-  parent: ParentSessionContext | undefined,
+  options: RunPreflightOptions,
 ): readonly CapabilityTarget[] {
   const targets = new Map<string, CapabilityTarget>();
+  const tierOptions = {
+    parentSession: options.parentSession,
+    detectedClis: options.detectedClis,
+  };
   for (const descriptor of pairs) {
     for (const tierName of ["primary", "secondary"] as const) {
-      const fields = resolveCapabilityFields(descriptor.pair[tierName], parent);
+      const resolved = resolveModelTier(
+        descriptor.pair[tierName],
+        options.config,
+        tierOptions,
+      );
       const binding: RoleTierBinding = {
         role: descriptor.role,
         ...(descriptor.seatId !== undefined ? { seatId: descriptor.seatId } : {}),
         tier: tierName,
       };
-      const existing = targets.get(fields.capabilityKey);
+      const existing = targets.get(resolved.capabilityKey);
       if (existing !== undefined) {
         existing.usedBy.push(binding);
       } else {
-        targets.set(fields.capabilityKey, { ...fields, usedBy: [binding] });
+        targets.set(resolved.capabilityKey, {
+          capabilityKey: resolved.capabilityKey,
+          cli: resolved.cli,
+          model: resolved.model,
+          cliArgs: resolved.cliArgs,
+          usedBy: [binding],
+        });
       }
     }
   }
@@ -939,7 +847,7 @@ async function probeCapabilityTarget(
       {
         cli: target.cli,
         model: target.model,
-        args: target.afkArgs,
+        args: target.cliArgs,
         name: probeId,
         fullName: probeId,
         role: "preflight-probe",
@@ -1030,19 +938,25 @@ function resolveProbeStatus(
 
 function buildRoleAvailabilityReport(
   pairs: readonly RolePairDescriptor[],
-  parent: ParentSessionContext | undefined,
+  options: RunPreflightOptions,
   probesByKey: ReadonlyMap<string, CliCapabilityProbeResult>,
   findings: PreflightFinding[],
 ): readonly RoleAvailability[] {
   const results: RoleAvailability[] = [];
+  const tierOptions = {
+    parentSession: options.parentSession,
+    detectedClis: options.detectedClis,
+  };
   for (const descriptor of pairs) {
-    const primaryKey = resolveCapabilityFields(
+    const primaryKey = resolveModelTier(
       descriptor.pair.primary,
-      parent,
+      options.config,
+      tierOptions,
     ).capabilityKey;
-    const secondaryKey = resolveCapabilityFields(
+    const secondaryKey = resolveModelTier(
       descriptor.pair.secondary,
-      parent,
+      options.config,
+      tierOptions,
     ).capabilityKey;
     const primaryStatus = resolveProbeStatus(probesByKey, primaryKey);
     const secondaryStatus = resolveProbeStatus(probesByKey, secondaryKey);
@@ -1078,7 +992,7 @@ async function runCliConnectivityProbes(
   readonly roleAvailability: readonly RoleAvailability[];
 }> {
   const pairs = listRolePairs(options.config.roles);
-  const targets = collectCapabilityTargets(pairs, options.parentSession);
+  const targets = collectCapabilityTargets(pairs, options);
   const cliProbes: CliCapabilityProbeResult[] = [];
   const probesByKey = new Map<string, CliCapabilityProbeResult>();
 
@@ -1109,7 +1023,7 @@ async function runCliConnectivityProbes(
 
   const roleAvailability = buildRoleAvailabilityReport(
     pairs,
-    options.parentSession,
+    options,
     probesByKey,
     findings,
   );
@@ -1153,15 +1067,7 @@ export async function runPreflight(
   const findings: PreflightFinding[] = [];
   const timeoutsValid = validateTimeouts(options.timeouts, findings);
 
-  const inspection = await options.repoProbe.inspectRemote(
-    options.repoId,
-    options.baseBranch,
-  );
-  const baseSha = evaluateRemoteInspection(
-    inspection,
-    options.baseBranch,
-    findings,
-  );
+  const baseSha = inspectGitRemote(options, findings);
 
   const protection = await options.branchProtectionProbe.getBranchProtection(
     options.repoId,
@@ -1170,28 +1076,19 @@ export async function runPreflight(
   evaluateBranchProtection(protection, options.baseBranch, findings);
 
   const requiredCredentials =
-    options.requiredCredentials !== undefined
-      ? options.requiredCredentials
-      : DEFAULT_REQUIRED_CREDENTIALS;
-  await checkCredentials(
-    requiredCredentials,
-    options.credentialProbe,
-    findings,
-  );
+    options.requiredCredentials ?? DEFAULT_REQUIRED_CREDENTIALS;
+  checkCredentials(requiredCredentials, options.env, findings);
 
-  const requiredSkills =
-    options.requiredSkills !== undefined
-      ? options.requiredSkills
-      : DEFAULT_REQUIRED_SKILLS;
-  const verifiedSkills = await checkSkills(
+  const requiredSkills = options.requiredSkills ?? DEFAULT_REQUIRED_SKILLS;
+  const verifiedSkills = checkSkills(
     requiredSkills,
-    options.skillProbe,
+    resolveSkillSearchDirs(options),
     findings,
   );
 
-  const worktreeParentValid = await checkWorktreeParent(
+  const worktreeParentValid = checkWorktreeParent(
     options.worktreeParentDir,
-    options.worktreeParentProbe,
+    options.trustedWorktreeParents,
     findings,
   );
 

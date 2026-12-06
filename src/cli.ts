@@ -2,7 +2,6 @@ import { handleAuditDigest } from "./cli/audit-digest-cli.ts";
 import { handleCheckpoint } from "./cli/checkpoint-cli.ts";
 import {
   type CliIo,
-  type CliPreflightDeps,
   type CliResult,
   type CommandHandler,
   HELP_TOKENS,
@@ -15,7 +14,7 @@ import { handlePreflight } from "./cli/preflight-cli.ts";
 import { handleRetro } from "./cli/retro-cli.ts";
 import { handleSetup, handleSyncHosts } from "./cli/setup-cli.ts";
 
-export type { CliIo, CliPreflightDeps, CliResult };
+export type { CliIo, CliResult };
 export { formatCliHelp };
 
 const DEFAULT_CLI_IO: CliIo = {

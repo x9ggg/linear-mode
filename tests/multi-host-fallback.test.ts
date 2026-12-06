@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   HostSyncValidationError,
+  normalizeTargetHosts,
   renderHostAdapterFiles,
   SUPPORTED_HOSTS,
   syncHostAdapters,
@@ -13,7 +14,7 @@ import {
   buildAuditDigest,
   formatAuditDigestMarkdown,
 } from "../src/audit/digest.ts";
-import { DEFAULT_RED_LINE_POLICY } from "../src/config/setup.ts";
+import { DEFAULT_RED_LINE_POLICY } from "../src/config/config.ts";
 import {
   buildStartupGatePrompt,
   freezeRunSnapshot,
@@ -201,6 +202,10 @@ function withTempDir(fn: (dir: string) => void): void {
 describe("Multi-host rule & config sync (claude-code, cursor, agent-skills)", () => {
   it("generates deterministic host-specific rules and role configs for all supported hosts", () => {
     assert.deepEqual(SUPPORTED_HOSTS, ["claude-code", "cursor", "agent-skills"]);
+    assert.deepEqual(
+      normalizeTargetHosts(["Agent-Skills", "CLAUDE-CODE", "cursor", "cursor"]),
+      ["claude-code", "cursor", "agent-skills"],
+    );
 
     const config = makeSampleConfig();
     const filesA = renderHostAdapterFiles({

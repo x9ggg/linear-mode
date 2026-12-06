@@ -1,12 +1,16 @@
 import { createLocalCliProbe } from "../adapters/cli-probe.ts";
-import { syncHostAdapters } from "../adapters/host-sync.ts";
 import {
-  loadConfigFile,
+  HostSyncValidationError,
+  normalizeTargetHosts,
+  syncHostAdapters,
+} from "../adapters/host-sync.ts";
+import { loadConfigFile } from "../config/config.ts";
+import {
   runSetupLinearMode,
   type RunSetupOptions,
 } from "../config/setup.ts";
 import { isNonEmptyString } from "../domain/guards.ts";
-import { SUPPORTED_HOSTS, type SupportedHost } from "../domain/types.ts";
+import type { SupportedHost } from "../domain/types.ts";
 import {
   type CliIo,
   type CliResult,
@@ -28,32 +32,23 @@ function loadOptionalOverride(
   return readJsonArgFile(overridePath, io);
 }
 
-const SUPPORTED_HOST_MAP: ReadonlyMap<string, SupportedHost> = new Map(
-  SUPPORTED_HOSTS.map((host) => [host, host]),
-);
-
-function parseSupportedHostsFlag(
+function parseHostsFlag(
   hostsRaw: string,
-  emptyError: string,
+  fieldLabel: string,
 ):
   | { readonly ok: true; readonly hosts: readonly SupportedHost[] }
   | { readonly ok: false; readonly error: string } {
-  const rawHosts = parseCsvList(hostsRaw);
-  if (rawHosts.length === 0) {
-    return { ok: false, error: emptyError };
-  }
-  const hosts: SupportedHost[] = [];
-  for (const rawHost of rawHosts) {
-    const matched = SUPPORTED_HOST_MAP.get(rawHost.toLowerCase());
-    if (matched === undefined) {
-      return {
-        ok: false,
-        error: `Invalid --hosts target "${rawHost}". Supported hosts: ${SUPPORTED_HOSTS.join(", ")}`,
-      };
+  try {
+    return {
+      ok: true,
+      hosts: normalizeTargetHosts(parseCsvList(hostsRaw), fieldLabel),
+    };
+  } catch (error) {
+    if (error instanceof HostSyncValidationError) {
+      return { ok: false, error: error.message };
     }
-    hosts.push(matched);
+    throw error;
   }
-  return { ok: true, hosts };
 }
 
 function resolveSetupHostSyncFlags(flags: ParsedFlags):
@@ -81,10 +76,7 @@ function resolveSetupHostSyncFlags(flags: ParsedFlags):
         "setup --hosts must list at least one host and --repo-root must be non-empty",
     };
   }
-  const hostsRes = parseSupportedHostsFlag(
-    hostsRaw,
-    "setup --hosts must list at least one host and --repo-root must be non-empty",
-  );
+  const hostsRes = parseHostsFlag(hostsRaw, "setup --hosts");
   if (!hostsRes.ok) {
     return hostsRes;
   }
@@ -201,10 +193,7 @@ function parseSyncHostsArgs(flags: ParsedFlags):
         "Missing required flags for sync-hosts: --config, --repo-root, and --hosts are required",
     };
   }
-  const hostsRes = parseSupportedHostsFlag(
-    hostsRaw,
-    `sync-hosts --hosts must list at least one supported host (${SUPPORTED_HOSTS.join(", ")})`,
-  );
+  const hostsRes = parseHostsFlag(hostsRaw, "sync-hosts --hosts");
   if (!hostsRes.ok) {
     return { ok: false, error: `Host sync failed: ${hostsRes.error}` };
   }

@@ -1,23 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import type { BranchProtectionPort } from "../src/adapters/github.ts";
 import { runCli } from "../src/cli.ts";
-import { DEFAULT_RED_LINE_POLICY } from "../src/config/setup.ts";
+import { DEFAULT_RED_LINE_POLICY, resolveModelTier } from "../src/config/config.ts";
 import type { LinearModeConfig } from "../src/domain/types.ts";
 import {
-  createEnvCredentialProbe,
-  createFsSkillProbe,
-  createFsWorktreeParentProbe,
-  createGitPreflightRepoProbe,
   DEFAULT_REQUIRED_SKILLS,
-  type PreflightBranchProtectionProbe,
-  type PreflightSkillProbe,
-  type PreflightWorktreeParentProbe,
-  resolveProbeCliArgs,
   runPreflight,
+  type RunPreflightOptions,
 } from "../src/preflight/probe.ts";
 import {
   buildCapabilityMatrix,
@@ -44,7 +38,7 @@ import {
   createTempGitRepo,
 } from "./helpers/fakes.ts";
 
-const UNPROTECTED_BRANCH_PROBE: PreflightBranchProtectionProbe = {
+const UNPROTECTED_BRANCH_PROBE: BranchProtectionPort = {
   getBranchProtection: () => ({
     status: "unprotected",
     policy: { requiredApprovals: 0, allowSquashMerge: true },
@@ -165,24 +159,102 @@ function makeValidConfig(): LinearModeConfig {
   };
 }
 
-function makeAllSkillsPresentProbe(): PreflightSkillProbe {
+function writeSkillFile(
+  skillsRoot: string,
+  skillName: string,
+  content: string,
+): string {
+  const dir = join(skillsRoot, skillName);
+  mkdirSync(dir, { recursive: true });
+  const filePath = join(dir, "SKILL.md");
+  writeFileSync(filePath, content, "utf8");
+  return filePath;
+}
+
+function populateRequiredSkills(
+  skillsRoot: string,
+  skills: readonly string[] = DEFAULT_REQUIRED_SKILLS,
+  versionPrefix = "1.0.0",
+): void {
+  for (const skill of skills) {
+    writeSkillFile(
+      skillsRoot,
+      skill,
+      `---\nname: ${skill}\nversion: ${versionPrefix}-${skill}\n---\n# ${skill}\n`,
+    );
+  }
+}
+
+interface PreflightFixture {
+  readonly repo: ReturnType<typeof createTempGitRepo>;
+  readonly baseDir: string;
+  readonly worktreeParentDir: string;
+  readonly skillsDir: string;
+  readonly emptyHome: string;
+  readonly defaultEnv: Readonly<Record<string, string | undefined>>;
+  options(overrides?: Partial<RunPreflightOptions>): RunPreflightOptions;
+  cleanup(): void;
+}
+
+function createPreflightFixture(
+  options: { readonly emptyRepo?: boolean } = {},
+): PreflightFixture {
+  const repo = createTempGitRepo({
+    defaultBranch: "main",
+    ...(options.emptyRepo !== undefined ? { empty: options.emptyRepo } : {}),
+  });
+  const baseDir = mkdtempSync(join(tmpdir(), "linear-mode-preflight-fx-"));
+  const worktreeParentDir = join(baseDir, "worktrees");
+  const skillsDir = join(baseDir, "skills");
+  const emptyHome = join(baseDir, "home");
+  mkdirSync(worktreeParentDir, { recursive: true });
+  mkdirSync(skillsDir, { recursive: true });
+  mkdirSync(emptyHome, { recursive: true });
+  populateRequiredSkills(skillsDir);
+  const defaultEnv: Readonly<Record<string, string | undefined>> = {
+    GH_TOKEN: "ghp_redacted_test",
+    HOME: emptyHome,
+  };
   return {
-    check(skillName) {
+    repo,
+    baseDir,
+    worktreeParentDir,
+    skillsDir,
+    emptyHome,
+    defaultEnv,
+    options(overrides: Partial<RunPreflightOptions> = {}): RunPreflightOptions {
       return {
-        found: true,
-        version: `1.0.0-${skillName}`,
-        path: `/skills/${skillName}/SKILL.md`,
+        repoId: "x9ggg/linear-mode",
+        repoDir: repo.workDir,
+        baseBranch: "main",
+        config: makeValidConfig(),
+        worktreeParentDir,
+        trustedWorktreeParents: [worktreeParentDir],
+        extraSkillDirs: [skillsDir],
+        env: defaultEnv,
+        timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
+        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
+        transport: makeReadyPreflightTransport(),
+        ...overrides,
       };
+    },
+    cleanup() {
+      repo.cleanup();
+      rmSync(baseDir, { recursive: true, force: true });
     },
   };
 }
 
-function makeHealthyWorktreeParentProbe(): PreflightWorktreeParentProbe {
-  return {
-    inspect() {
-      return { status: "trusted" };
-    },
-  };
+async function withPreflightFixture<T>(
+  fn: (fx: PreflightFixture) => Promise<T>,
+  options: { readonly emptyRepo?: boolean } = {},
+): Promise<T> {
+  const fx = createPreflightFixture(options);
+  try {
+    return await fn(fx);
+  } finally {
+    fx.cleanup();
+  }
 }
 
 function replyToPreflightPing(ctx: InMemoryAgentMessageContext): void {
@@ -211,11 +283,10 @@ function readGitRefsSnapshot(bareRepoDir: string): string {
 
 describe("Preflight probe — repository baseline, branch protection, and zero remote writes", () => {
   it("passes on a non-empty git repo with valid base SHA and compatible branch protection while executing zero remote writes", async () => {
-    const repo = createTempGitRepo({ defaultBranch: "main" });
-    try {
-      const expectedSha = repo.headSha();
+    await withPreflightFixture(async (fx) => {
+      const expectedSha = fx.repo.headSha();
       assert.ok(expectedSha !== null);
-      const refsBefore = readGitRefsSnapshot(repo.originDir);
+      const refsBefore = readGitRefsSnapshot(fx.repo.originDir);
 
       const gh = createFakeGh();
       gh.setBranchProtection("main", {
@@ -225,19 +296,12 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         requiredChecks: ["ci/test"],
       });
 
-      const report = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: createGitPreflightRepoProbe(repo.workDir),
-        branchProtectionProbe: gh.remote,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_redacted_test" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+      const report = await runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+          branchProtectionProbe: gh.remote,
+        }),
+      );
 
       assert.equal(report.status, "ready");
       assert.equal(report.baseSha, expectedSha);
@@ -249,65 +313,48 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
       assert.equal(report.verifiedSkills.length, DEFAULT_REQUIRED_SKILLS.length);
       assert.equal(
         report.verifiedSkills[0]?.path,
-        "/skills/grill-with-docs/SKILL.md",
+        join(fx.skillsDir, "grill-with-docs", "SKILL.md"),
       );
-      assert.equal(readGitRefsSnapshot(repo.originDir), refsBefore);
+      assert.equal(readGitRefsSnapshot(fx.repo.originDir), refsBefore);
       assert.equal(gh.listIssues({ state: "all" }).length, 0);
       assert.equal(gh.viewPr(1), undefined);
-    } finally {
-      repo.cleanup();
-    }
+    });
   });
 
   it("blocks on an empty remote repository without creating commits or remote refs", async () => {
-    const repo = createTempGitRepo({ defaultBranch: "main", empty: true });
-    try {
-      const report = await runPreflight({
-        repoId: "x9ggg/empty-repo",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: createGitPreflightRepoProbe(repo.workDir),
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+    await withPreflightFixture(
+      async (fx) => {
+        const report = await runPreflight(
+          fx.options({
+            repoId: "x9ggg/empty-repo",
+            timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+          }),
+        );
 
-      assert.equal(report.status, "blocked");
-      assert.equal(report.baseSha, undefined);
-      assert.equal(report.remoteWritesExecuted, 0);
-      assert.equal(report.canRunFullAuto, false);
-      assert.equal(report.canRunCandidatePrOnly, false);
-      const finding = report.findings.find((f) => f.code === "empty_repository");
-      assert.ok(finding !== undefined);
-      assert.equal(finding.severity, "blocking");
-      assert.equal(finding.degradableToCandidatePrOnly, false);
-      assert.ok(finding.remediation.length > 0);
-      assert.equal(repo.headSha(), null);
-    } finally {
-      repo.cleanup();
-    }
+        assert.equal(report.status, "blocked");
+        assert.equal(report.baseSha, undefined);
+        assert.equal(report.remoteWritesExecuted, 0);
+        assert.equal(report.canRunFullAuto, false);
+        assert.equal(report.canRunCandidatePrOnly, false);
+        const finding = report.findings.find((f) => f.code === "empty_repository");
+        assert.ok(finding !== undefined);
+        assert.equal(finding.severity, "blocking");
+        assert.equal(finding.degradableToCandidatePrOnly, false);
+        assert.ok(finding.remediation.length > 0);
+        assert.equal(fx.repo.headSha(), null);
+      },
+      { emptyRepo: true },
+    );
   });
 
   it("blocks when target base branch is missing or remote is unreachable or SHA is invalid", async () => {
-    const repo = createTempGitRepo({ defaultBranch: "main" });
-    try {
-      const missingBranchReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "release",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: createGitPreflightRepoProbe(repo.workDir),
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+    await withPreflightFixture(async (fx) => {
+      const missingBranchReport = await runPreflight(
+        fx.options({
+          baseBranch: "release",
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        }),
+      );
 
       assert.equal(missingBranchReport.status, "blocked");
       assert.equal(missingBranchReport.canRunCandidatePrOnly, false);
@@ -315,58 +362,61 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         missingBranchReport.findings.some((f) => f.code === "missing_base_branch"),
       );
 
-      const unreachableReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: {
-          inspectRemote: () => ({ ok: false, error: "remote origin unreachable" }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+      const unreachableReport = await runPreflight(
+        fx.options({
+          remoteName: "nonexistent-remote",
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        }),
+      );
 
       assert.equal(unreachableReport.status, "blocked");
       assert.ok(
         unreachableReport.findings.some((f) => f.code === "remote_unreachable"),
       );
 
-      const badShaReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "not-a-valid-sha",
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+      const sha256Base = mkdtempSync(join(tmpdir(), "linear-mode-sha256-"));
+      try {
+        const sha256Origin = join(sha256Base, "origin.git");
+        const sha256Work = join(sha256Base, "work");
+        execFileSync("git", ["init", "--bare", "--object-format=sha256", sha256Origin], {
+          stdio: "pipe",
+        });
+        execFileSync("git", ["init", "--object-format=sha256", "-b", "main", sha256Work], {
+          stdio: "pipe",
+        });
+        execFileSync("git", ["-C", sha256Work, "config", "user.email", "test@linear-mode.local"], {
+          stdio: "pipe",
+        });
+        execFileSync("git", ["-C", sha256Work, "config", "user.name", "Test"], {
+          stdio: "pipe",
+        });
+        execFileSync("git", ["-C", sha256Work, "commit", "--allow-empty", "-m", "init"], {
+          stdio: "pipe",
+        });
+        execFileSync("git", ["-C", sha256Work, "remote", "add", "origin", sha256Origin], {
+          stdio: "pipe",
+        });
+        execFileSync("git", ["-C", sha256Work, "push", "origin", "main"], {
+          stdio: "pipe",
+        });
 
-      assert.equal(badShaReport.status, "blocked");
-      assert.ok(badShaReport.findings.some((f) => f.code === "invalid_base_sha"));
-    } finally {
-      repo.cleanup();
-    }
+        const badShaReport = await runPreflight(
+          fx.options({
+            repoDir: sha256Work,
+            timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+          }),
+        );
+
+        assert.equal(badShaReport.status, "blocked");
+        assert.ok(badShaReport.findings.some((f) => f.code === "invalid_base_sha"));
+      } finally {
+        rmSync(sha256Base, { recursive: true, force: true });
+      }
+    });
   });
 
   it("reports actionable blocking findings when branch protection requires external human approvals or disables squash merge", async () => {
-    const repo = createTempGitRepo({ defaultBranch: "main" });
-    try {
+    await withPreflightFixture(async (fx) => {
       const gh = createFakeGh();
       gh.setBranchProtection("main", {
         requiredApprovals: 1,
@@ -375,19 +425,13 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
         requiredChecks: ["ci/test"],
       });
 
-      const report = await runPreflight({
-        repoId: "x9ggg/protected-repo",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: createGitPreflightRepoProbe(repo.workDir),
-        branchProtectionProbe: gh.remote,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+      const report = await runPreflight(
+        fx.options({
+          repoId: "x9ggg/protected-repo",
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+          branchProtectionProbe: gh.remote,
+        }),
+      );
 
       assert.equal(report.status, "degraded");
       assert.equal(report.canRunFullAuto, false);
@@ -408,142 +452,96 @@ describe("Preflight probe — repository baseline, branch protection, and zero r
       assert.equal(squashFinding.degradableToCandidatePrOnly, true);
 
       // Single degradable finding (findings.length === 1) still transitions status to "degraded"
-      const singleDegraded = await runPreflight({
-        repoId: "x9ggg/protected-repo",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: createGitPreflightRepoProbe(repo.workDir),
-        branchProtectionProbe: {
-          getBranchProtection: () => ({
-            status: "protected",
-            policy: {
-              requiredApprovals: 0,
-              allowSquashMerge: false,
-            },
-          }),
-        },
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+      const singleDegraded = await runPreflight(
+        fx.options({
+          repoId: "x9ggg/protected-repo",
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+          branchProtectionProbe: {
+            getBranchProtection: () => ({
+              status: "protected",
+              policy: {
+                requiredApprovals: 0,
+                allowSquashMerge: false,
+              },
+            }),
+          },
+        }),
+      );
       assert.equal(singleDegraded.findings.length, 1);
       assert.equal(singleDegraded.status, "degraded");
       assert.equal(singleDegraded.canRunFullAuto, false);
       assert.equal(singleDegraded.canRunCandidatePrOnly, true);
-    } finally {
-      repo.cleanup();
-    }
+    });
   });
 
   it("allows required approvals when a dedicated approval bot is configured", async () => {
-    const repo = createTempGitRepo({ defaultBranch: "main" });
-    try {
-      const report = await runPreflight({
-        repoId: "x9ggg/bot-approved-repo",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: createGitPreflightRepoProbe(repo.workDir),
-        branchProtectionProbe: {
-          getBranchProtection: () => ({
-            status: "protected",
-            policy: {
-              requiredApprovals: 1,
-              allowSquashMerge: true,
-              hasDedicatedApprovalBot: true,
-            },
-          }),
-        },
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_test" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+    await withPreflightFixture(async (fx) => {
+      const report = await runPreflight(
+        fx.options({
+          repoId: "x9ggg/bot-approved-repo",
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+          branchProtectionProbe: {
+            getBranchProtection: () => ({
+              status: "protected",
+              policy: {
+                requiredApprovals: 1,
+                allowSquashMerge: true,
+                hasDedicatedApprovalBot: true,
+              },
+            }),
+          },
+        }),
+      );
 
       assert.equal(report.status, "ready");
       assert.equal(report.canRunFullAuto, true);
       assert.equal(report.findings.length, 0);
-    } finally {
-      repo.cleanup();
-    }
+    });
   });
 });
 
 describe("Preflight probe — credentials, composed skills, and pre-trusted worktree parent", () => {
   it("blocks when required credentials are missing and never leaks present secret values", async () => {
-    const secretValue = "ghp_super_secret_token_999";
-    const report = await runPreflight({
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-      requiredCredentials: ["GH_TOKEN", "OPENAI_API_KEY"],
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true,
-          isEmpty: false,
-          branches: ["main"],
-          baseBranchSha: "a".repeat(40),
+    await withPreflightFixture(async (fx) => {
+      const secretValue = "ghp_super_secret_token_999";
+      const report = await runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+          requiredCredentials: ["GH_TOKEN", "OPENAI_API_KEY"],
+          env: {
+            GH_TOKEN: secretValue,
+            OPENAI_API_KEY: "   ",
+            HOME: fx.emptyHome,
+          },
         }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({
-        GH_TOKEN: secretValue,
-        OPENAI_API_KEY: "   ",
-      }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport: makeReadyPreflightTransport(),
-    });
+      );
 
-    assert.equal(report.status, "blocked");
-    assert.equal(report.canRunCandidatePrOnly, false);
-    const credFindings = report.findings.filter(
-      (f) => f.code === "missing_credential",
-    );
-    assert.equal(credFindings.length, 1);
-    assert.equal(credFindings[0]?.subject, "OPENAI_API_KEY");
-    assert.equal(JSON.stringify(report).includes(secretValue), false);
+      assert.equal(report.status, "blocked");
+      assert.equal(report.canRunCandidatePrOnly, false);
+      const credFindings = report.findings.filter(
+        (f) => f.code === "missing_credential",
+      );
+      assert.equal(credFindings.length, 1);
+      assert.equal(credFindings[0]?.subject, "OPENAI_API_KEY");
+      assert.equal(JSON.stringify(report).includes(secretValue), false);
+    });
   });
 
-  it("blocks when any required composed skill is missing and discovers skills via filesystem probe", async () => {
-    const tempSkillsDir = mkdtempSync(join(tmpdir(), "linear-mode-skills-"));
-    try {
-      for (const skill of ["grill-with-docs", "to-spec", "tdd", "ub-mode", "handoff"]) {
-        const dir = join(tempSkillsDir, skill);
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(
-          join(dir, "SKILL.md"),
-          `---\nname: ${skill}\nversion: 2.1.0\n---\n# ${skill}\n`,
-          "utf8",
-        );
-      }
+  it("blocks when any required composed skill is missing and discovers skills across extraSkillDirs, env, repoDir, HOME, and EACCES/EISDIR", async () => {
+    await withPreflightFixture(async (fx) => {
+      const partialSkillsDir = join(fx.baseDir, "partial-skills");
+      populateRequiredSkills(
+        partialSkillsDir,
+        ["grill-with-docs", "to-spec", "tdd", "ub-mode", "handoff"],
+        "2.1.0",
+      );
 
-      const missingReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "b".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: createFsSkillProbe([tempSkillsDir]),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+      const missingReport = await runPreflight(
+        fx.options({
+          extraSkillDirs: [partialSkillsDir],
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        }),
+      );
 
       assert.equal(missingReport.status, "blocked");
       const missingSkillFinding = missingReport.findings.find(
@@ -552,151 +550,150 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
       assert.ok(missingSkillFinding !== undefined);
       assert.equal(missingSkillFinding.subject, "pat-mat");
       assert.equal(missingReport.verifiedSkills.length, 5);
-      assert.equal(missingReport.verifiedSkills[0]?.version, "2.1.0");
+      assert.equal(missingReport.verifiedSkills[0]?.version, "2.1.0-grill-with-docs");
 
-      const customSkillReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        requiredSkills: ["tdd", "ub-mode"],
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "b".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: createFsSkillProbe([tempSkillsDir]),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport: makeReadyPreflightTransport(),
-      });
+      const customSkillReport = await runPreflight(
+        fx.options({
+          extraSkillDirs: [partialSkillsDir],
+          requiredSkills: ["tdd", "ub-mode"],
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        }),
+      );
 
       assert.equal(customSkillReport.status, "ready");
       assert.deepEqual(
         customSkillReport.verifiedSkills.map((s) => s.name),
         ["tdd", "ub-mode"],
       );
-    } finally {
-      rmSync(tempSkillsDir, { recursive: true, force: true });
-    }
+
+      // Search order: env.LINEAR_MODE_SKILLS_DIRS + repoDir/skills + env.HOME (.agents, .gemini, .claude)
+      const homeScoped = join(fx.baseDir, "home-scoped");
+      const envDir = join(fx.baseDir, "env-skills");
+      writeSkillFile(envDir, "grill-with-docs", "---\nversion: env-1.0\n---\n");
+      writeSkillFile(join(fx.repo.workDir, "skills"), "to-spec", "---\nversion: repo-1.0\n---\n");
+      writeSkillFile(join(homeScoped, ".agents", "skills"), "tdd", "---\nversion: agents-1.0\n---\n");
+      writeSkillFile(join(homeScoped, ".gemini", "config", "skills"), "ub-mode", "---\nversion: gemini-1.0\n---\n");
+      writeSkillFile(join(homeScoped, ".claude", "skills"), "handoff", "---\nversion: claude-1.0\n---\n");
+      writeSkillFile(envDir, "pat-mat", "# un-frontmattered skill\n");
+
+      const multiSearchReport = await runPreflight(
+        fx.options({
+          extraSkillDirs: [],
+          env: {
+            GH_TOKEN: "ghp_ok",
+            HOME: homeScoped,
+            LINEAR_MODE_SKILLS_DIRS: envDir,
+          },
+        }),
+      );
+      assert.equal(multiSearchReport.status, "ready");
+      const patMat = multiSearchReport.verifiedSkills.find((s) => s.name === "pat-mat");
+      assert.match(patMat?.version ?? "", /^sha256:[0-9a-f]{12}$/);
+      assert.equal(patMat?.path, join(envDir, "pat-mat", "SKILL.md"));
+
+      // EACCES tolerance skips unreadable earlier dir and resolves from fallback dir; EISDIR propagates
+      const unreadableDir = join(fx.baseDir, "unreadable-skills");
+      const unreadableFile = writeSkillFile(
+        unreadableDir,
+        "tdd",
+        "---\nversion: unreadable\n---\n",
+      );
+      if (typeof process.getuid === "function" && process.getuid() !== 0) {
+        chmodSync(unreadableFile, 0o000);
+        try {
+          const fallbackReport = await runPreflight(
+            fx.options({
+              extraSkillDirs: [unreadableDir, fx.skillsDir],
+              requiredSkills: ["tdd"],
+            }),
+          );
+          assert.equal(fallbackReport.status, "ready");
+          assert.equal(fallbackReport.verifiedSkills[0]?.version, "1.0.0-tdd");
+        } finally {
+          chmodSync(unreadableFile, 0o600);
+        }
+      }
+
+      const eisdirDir = join(fx.baseDir, "eisdir-skills");
+      mkdirSync(join(eisdirDir, "tdd", "SKILL.md"), { recursive: true });
+      await assert.rejects(
+        () =>
+          runPreflight(
+            fx.options({
+              extraSkillDirs: [eisdirDir],
+              requiredSkills: ["tdd"],
+            }),
+          ),
+        (err: unknown) =>
+          typeof err === "object" &&
+          err !== null &&
+          "code" in err &&
+          err.code === "EISDIR",
+      );
+    });
   });
 
   it("blocks on invalid, missing, file, root, or untrusted worktree parent directories without expanding trust", async () => {
-    const tempBase = mkdtempSync(join(tmpdir(), "linear-mode-wt-"));
-    const trustedDir = join(tempBase, "trusted");
-    const untrustedDir = join(tempBase, "untrusted");
-    const filePath = join(tempBase, "not-a-dir");
-    mkdirSync(trustedDir, { recursive: true });
-    mkdirSync(untrustedDir, { recursive: true });
-    writeFileSync(filePath, "hello", "utf8");
+    await withPreflightFixture(async (fx) => {
+      const trustedDir = join(fx.baseDir, "trusted");
+      const untrustedDir = join(fx.baseDir, "untrusted");
+      const filePath = join(fx.baseDir, "not-a-dir");
+      mkdirSync(trustedDir, { recursive: true });
+      mkdirSync(untrustedDir, { recursive: true });
+      writeFileSync(filePath, "hello", "utf8");
 
-    try {
-      const fsProbe = createFsWorktreeParentProbe([trustedDir]);
       const { transport: countingTransport, control: countingControl } =
         createInMemoryTransport({
           agentHandler: replyToPreflightPing,
         });
 
-      const relativeReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "relative/worktrees",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "c".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: fsProbe,
-        transport: countingTransport,
-      });
+      const relativeReport = await runPreflight(
+        fx.options({
+          worktreeParentDir: "relative/worktrees",
+          trustedWorktreeParents: [trustedDir],
+          transport: countingTransport,
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        }),
+      );
       assert.equal(relativeReport.status, "blocked");
       assert.ok(
         relativeReport.findings.some((f) => f.code === "worktree_parent_invalid"),
       );
 
-      const rootReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/",
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "c".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: fsProbe,
-        transport: countingTransport,
-      });
+      const rootReport = await runPreflight(
+        fx.options({
+          worktreeParentDir: "/",
+          trustedWorktreeParents: [trustedDir],
+          transport: countingTransport,
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        }),
+      );
       assert.equal(rootReport.status, "blocked");
       assert.ok(
         rootReport.findings.some((f) => f.code === "worktree_parent_invalid"),
       );
 
-      const fileReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: filePath,
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "c".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: fsProbe,
-        transport: countingTransport,
-      });
+      const fileReport = await runPreflight(
+        fx.options({
+          worktreeParentDir: filePath,
+          trustedWorktreeParents: [trustedDir],
+          transport: countingTransport,
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        }),
+      );
       assert.equal(fileReport.status, "blocked");
       assert.ok(
         fileReport.findings.some((f) => f.code === "worktree_parent_invalid"),
       );
 
-      const untrustedReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: untrustedDir,
-        timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "c".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: fsProbe,
-        transport: countingTransport,
-      });
+      const untrustedReport = await runPreflight(
+        fx.options({
+          worktreeParentDir: untrustedDir,
+          trustedWorktreeParents: [trustedDir],
+          transport: countingTransport,
+          timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 1000 },
+        }),
+      );
       assert.equal(untrustedReport.status, "blocked");
       assert.equal(untrustedReport.trustScopeExpanded, false);
       assert.ok(
@@ -706,440 +703,375 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
       );
       assert.equal(countingControl.getSpawnedRequests().length, 0);
 
-      const trustedReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: trustedDir,
-        timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 100 },
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "c".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: fsProbe,
-        transport: makeReadyPreflightTransport(),
-      });
+      const trustedReport = await runPreflight(
+        fx.options({
+          worktreeParentDir: trustedDir,
+          trustedWorktreeParents: [trustedDir],
+          timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 100 },
+        }),
+      );
       assert.equal(trustedReport.status, "ready");
-    } finally {
-      rmSync(tempBase, { recursive: true, force: true });
-    }
+    });
   });
 });
 
 describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and timeouts", () => {
   it("rejects zero, negative, or non-finite wait timeout bounds without spawning any probes", async () => {
-    const { transport, control } = createInMemoryTransport({
-      agentHandler: replyToPreflightPing,
-    });
-
-    for (const badTimeouts of [
-      { ackTimeoutMs: 0, replyTimeoutMs: 1000 },
-      { ackTimeoutMs: -50, replyTimeoutMs: 1000 },
-      { ackTimeoutMs: Number.NaN, replyTimeoutMs: 1000 },
-      { ackTimeoutMs: 500, replyTimeoutMs: Number.POSITIVE_INFINITY },
-      { ackTimeoutMs: 500, replyTimeoutMs: 0 },
-    ]) {
-      const report = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: makeValidConfig(),
-        worktreeParentDir: "/trusted/worktrees",
-        timeouts: badTimeouts,
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "d".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: makeAllSkillsPresentProbe(),
-        worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-        transport,
+    await withPreflightFixture(async (fx) => {
+      const { transport, control } = createInMemoryTransport({
+        agentHandler: replyToPreflightPing,
       });
 
-      assert.equal(report.status, "blocked");
-      assert.equal(report.canRunFullAuto, false);
-      assert.equal(report.canRunCandidatePrOnly, false);
-      assert.ok(report.findings.some((f) => f.code === "invalid_timeout"));
-    }
+      for (const badTimeouts of [
+        { ackTimeoutMs: 0, replyTimeoutMs: 1000 },
+        { ackTimeoutMs: -50, replyTimeoutMs: 1000 },
+        { ackTimeoutMs: Number.NaN, replyTimeoutMs: 1000 },
+        { ackTimeoutMs: 500, replyTimeoutMs: Number.POSITIVE_INFINITY },
+        { ackTimeoutMs: 500, replyTimeoutMs: 0 },
+      ]) {
+        const report = await runPreflight(
+          fx.options({
+            timeouts: badTimeouts,
+            transport,
+          }),
+        );
 
-    assert.equal(control.getSpawnedRequests().length, 0);
+        assert.equal(report.status, "blocked");
+        assert.equal(report.canRunFullAuto, false);
+        assert.equal(report.canRunCandidatePrOnly, false);
+        assert.ok(report.findings.some((f) => f.code === "invalid_timeout"));
+      }
+
+      assert.equal(control.getSpawnedRequests().length, 0);
+    });
   });
 
   it("executes bounded spawn->ACK->reply per enabled CLI/tier via createInMemoryTransport() and cleans up probe agents", async () => {
-    const { transport: baseTransport, control } = createInMemoryTransport({
-      agentHandler: replyToPreflightPing,
-    });
-    const observedTimeouts: number[] = [];
-    const transport: HerdrPatmatTransport = {
-      ...baseTransport,
-      withAgent(req, run, opts) {
-        return baseTransport.withAgent(
-          req,
-          (session) =>
-            run({
-              ...session,
-              wait(waitOpts) {
-                observedTimeouts.push(waitOpts.timeoutMs);
-                return session.wait(waitOpts);
-              },
-            }),
-          opts,
-        );
-      },
-    };
+    await withPreflightFixture(async (fx) => {
+      const { transport: baseTransport, control } = createInMemoryTransport({
+        agentHandler: replyToPreflightPing,
+      });
+      const observedTimeouts: number[] = [];
+      const transport: HerdrPatmatTransport = {
+        ...baseTransport,
+        withAgent(req, run, opts) {
+          return baseTransport.withAgent(
+            req,
+            (session) =>
+              run({
+                ...session,
+                wait(waitOpts) {
+                  observedTimeouts.push(waitOpts.timeoutMs);
+                  return session.wait(waitOpts);
+                },
+              }),
+            opts,
+          );
+        },
+      };
 
-    const report = await runPreflight({
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 400, replyTimeoutMs: 800 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true,
-          isEmpty: false,
-          branches: ["main"],
-          baseBranchSha: "e".repeat(40),
+      const report = await runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 400, replyTimeoutMs: 800 },
+          transport,
         }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport,
-    });
+      );
 
-    assert.equal(report.status, "ready");
-    assert.equal(report.cliProbes.length, 5);
-    assert.ok(report.cliProbes.every((p) => p.status === "ready"));
-    assert.ok(report.cliProbes.every((p) => p.trustScopeExpanded === false));
-    const claudeProbe = report.cliProbes.find((p) => p.cli === "claude");
-    assert.ok(
-      claudeProbe?.usedBy.some(
-        (b) => b.role === "Coordinator" && b.seatId === undefined,
-      ),
-    );
-    assert.ok(
-      claudeProbe?.usedBy.some(
-        (b) => b.role === "Reviewer" && b.seatId === "reviewer-1",
-      ),
-    );
-    const spawned = control.getSpawnedRequests();
-    assert.equal(spawned.length, 5);
-    assert.ok(spawned.every((req) => req.cwd === "/trusted/worktrees"));
-    assert.ok(observedTimeouts.every((ms) => ms > 0));
-    assert.equal(report.unaffectedRoles.length, 6);
-    assert.equal(report.degradedRoles.length, 0);
-    assert.equal(report.blockedRoles.length, 0);
-    assert.equal(control.getRoster().length, 0);
-    assert.equal(control.getOpenPanes().length, 0);
+      assert.equal(report.status, "ready");
+      assert.equal(report.cliProbes.length, 5);
+      assert.ok(report.cliProbes.every((p) => p.status === "ready"));
+      assert.ok(report.cliProbes.every((p) => p.trustScopeExpanded === false));
+      const claudeProbe = report.cliProbes.find((p) => p.cli === "claude");
+      assert.ok(
+        claudeProbe?.usedBy.some(
+          (b) => b.role === "Coordinator" && b.seatId === undefined,
+        ),
+      );
+      assert.ok(
+        claudeProbe?.usedBy.some(
+          (b) => b.role === "Reviewer" && b.seatId === "reviewer-1",
+        ),
+      );
+      const spawned = control.getSpawnedRequests();
+      assert.equal(spawned.length, 5);
+      assert.ok(spawned.every((req) => req.cwd === fx.worktreeParentDir));
+      assert.ok(observedTimeouts.every((ms) => ms > 0));
+      assert.equal(report.unaffectedRoles.length, 6);
+      assert.equal(report.degradedRoles.length, 0);
+      assert.equal(report.blockedRoles.length, 0);
+      assert.equal(control.getRoster().length, 0);
+      assert.equal(control.getOpenPanes().length, 0);
+    });
   });
 
   it("detects trust confirmation popup blocks on a single CLI without expanding trust or falsely reporting ready, and cleanly separates unaffected and degraded paths", async () => {
-    const { transport, control } = createInMemoryTransport({
-      onSpawn(ctx) {
-        if (ctx.request.cli === "codex") {
-          ctx.setState("blocked");
-          ctx.appendOutput(
-            "Do you trust the authors of the files in this folder? [y/N]",
-          );
-        }
-      },
-      agentHandler(ctx) {
-        if (ctx.request.cli === "codex") {
-          return;
-        }
-        replyToPreflightPing(ctx);
-      },
-    });
+    await withPreflightFixture(async (fx) => {
+      const { transport, control } = createInMemoryTransport({
+        onSpawn(ctx) {
+          if (ctx.request.cli === "codex") {
+            ctx.setState("blocked");
+            ctx.appendOutput(
+              "Do you trust the authors of the files in this folder? [y/N]",
+            );
+          }
+        },
+        agentHandler(ctx) {
+          if (ctx.request.cli === "codex") {
+            return;
+          }
+          replyToPreflightPing(ctx);
+        },
+      });
 
-    const report = await runPreflight({
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true,
-          isEmpty: false,
-          branches: ["main"],
-          baseBranchSha: "f".repeat(40),
+      const report = await runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
+          transport,
         }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport,
+      );
+
+      assert.equal(report.status, "degraded");
+      assert.notEqual(report.status, "ready");
+      assert.equal(report.canRunFullAuto, false);
+      assert.equal(report.canRunCandidatePrOnly, true);
+      assert.equal(report.trustScopeExpanded, false);
+      assert.equal(report.remoteWritesExecuted, 0);
+
+      assert.equal(report.blockedCapabilities.length, 2);
+      assert.ok(report.blockedCapabilities.every((p) => p.cli === "codex"));
+      assert.equal(report.blockedCapabilities[0]?.status, "blocked_trust_prompt");
+      assert.equal(report.blockedCapabilities[0]?.trustScopeExpanded, false);
+      const cliBlockedFinding = report.findings.find(
+        (f) => f.code === "cli_capability_blocked",
+      );
+      assert.equal(cliBlockedFinding?.degradableToCandidatePrOnly, true);
+
+      const cliDegradedPrompt = buildStartupGatePrompt({
+        repoId: "x9ggg/linear-mode",
+        baseBranch: "main",
+        specId: "#1",
+        specContent: "# Spec\n",
+        globalConfig: makeValidConfig(),
+        preflight: report,
+        budgets: makeDefaultBudgets(),
+      });
+      assert.equal(cliDegradedPrompt.blockingReasons.length, 0);
+      assert.equal(cliDegradedPrompt.degradedReasons.length, 2);
+
+      // Reviewer[reviewer-1] uses claude + grok, so it is completely unaffected!
+      assert.equal(report.unaffectedRoles.length, 1);
+      assert.equal(report.unaffectedRoles[0]?.role, "Reviewer");
+      assert.equal(report.unaffectedRoles[0]?.seatId, "reviewer-1");
+
+      // Coordinator & Implementer keep Primary (claude); Researcher, Reviewer[reviewer-2], Verifier[verifier-1] degrade to Secondary (grok)
+      assert.equal(report.degradedRoles.length, 5);
+      const researcher = report.degradedRoles.find((r) => r.role === "Researcher");
+      assert.equal(researcher?.activeTier, "secondary");
+      const coordinator = report.degradedRoles.find(
+        (r) => r.role === "Coordinator",
+      );
+      assert.equal(coordinator?.activeTier, "primary");
+      assert.equal(report.blockedRoles.length, 0);
+      assert.equal(control.getRoster().length, 0);
     });
-
-    assert.equal(report.status, "degraded");
-    assert.notEqual(report.status, "ready");
-    assert.equal(report.canRunFullAuto, false);
-    assert.equal(report.canRunCandidatePrOnly, true);
-    assert.equal(report.trustScopeExpanded, false);
-    assert.equal(report.remoteWritesExecuted, 0);
-
-    assert.equal(report.blockedCapabilities.length, 2);
-    assert.ok(report.blockedCapabilities.every((p) => p.cli === "codex"));
-    assert.equal(report.blockedCapabilities[0]?.status, "blocked_trust_prompt");
-    assert.equal(report.blockedCapabilities[0]?.trustScopeExpanded, false);
-    const cliBlockedFinding = report.findings.find(
-      (f) => f.code === "cli_capability_blocked",
-    );
-    assert.equal(cliBlockedFinding?.degradableToCandidatePrOnly, true);
-
-    const cliDegradedPrompt = buildStartupGatePrompt({
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      specId: "#1",
-      specContent: "# Spec\n",
-      globalConfig: makeValidConfig(),
-      preflight: report,
-      budgets: makeDefaultBudgets(),
-    });
-    assert.equal(cliDegradedPrompt.blockingReasons.length, 0);
-    assert.equal(cliDegradedPrompt.degradedReasons.length, 2);
-
-    // Reviewer[reviewer-1] uses claude + grok, so it is completely unaffected!
-    assert.equal(report.unaffectedRoles.length, 1);
-    assert.equal(report.unaffectedRoles[0]?.role, "Reviewer");
-    assert.equal(report.unaffectedRoles[0]?.seatId, "reviewer-1");
-
-    // Coordinator & Implementer keep Primary (claude); Researcher, Reviewer[reviewer-2], Verifier[verifier-1] degrade to Secondary (grok)
-    assert.equal(report.degradedRoles.length, 5);
-    const researcher = report.degradedRoles.find((r) => r.role === "Researcher");
-    assert.equal(researcher?.activeTier, "secondary");
-    const coordinator = report.degradedRoles.find(
-      (r) => r.role === "Coordinator",
-    );
-    assert.equal(coordinator?.activeTier, "primary");
-    assert.equal(report.blockedRoles.length, 0);
-    assert.equal(control.getRoster().length, 0);
   });
 
   it("detects ACK and reply wait timeouts within bounded deadlines and blocks when a Role loses both tiers", async () => {
-    const cleanedUp: string[] = [];
-    const startedAt = Date.now();
-    const { transport: baseTransport, control } = createInMemoryTransport({
-      agentHandler(ctx) {
-        if (ctx.request.cli === "claude") {
-          return;
-        }
-        if (ctx.request.cli === "codex") {
-          ctx.setState("working");
-          return;
-        }
-        ctx.setReply("wrong-token");
-        ctx.setState("done");
-      },
-    });
-    const transport: HerdrPatmatTransport = {
-      ...baseTransport,
-      withAgent(req, run, opts) {
-        return baseTransport.withAgent(req, run, {
-          ...opts,
-          onReclaim: async (result) => {
-            cleanedUp.push(req.fullName);
-            await opts?.onReclaim?.(result);
-          },
-        });
-      },
-    };
+    await withPreflightFixture(async (fx) => {
+      const cleanedUp: string[] = [];
+      const startedAt = Date.now();
+      const { transport: baseTransport, control } = createInMemoryTransport({
+        agentHandler(ctx) {
+          if (ctx.request.cli === "claude") {
+            return;
+          }
+          if (ctx.request.cli === "codex") {
+            ctx.setState("working");
+            return;
+          }
+          ctx.setReply("wrong-token");
+          ctx.setState("done");
+        },
+      });
+      const transport: HerdrPatmatTransport = {
+        ...baseTransport,
+        withAgent(req, run, opts) {
+          return baseTransport.withAgent(req, run, {
+            ...opts,
+            onReclaim: async (result) => {
+              cleanedUp.push(req.fullName);
+              await opts?.onReclaim?.(result);
+            },
+          });
+        },
+      };
 
-    const report = await runPreflight({
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 30, replyTimeoutMs: 40 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true,
-          isEmpty: false,
-          branches: ["main"],
-          baseBranchSha: "1".repeat(40),
+      const report = await runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 30, replyTimeoutMs: 40 },
+          transport,
         }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport,
+      );
+
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(elapsedMs < 2000, `Expected bounded completion, took ${elapsedMs}ms`);
+      assert.equal(report.status, "blocked");
+      assert.equal(report.canRunFullAuto, false);
+      assert.equal(report.canRunCandidatePrOnly, false);
+
+      const claudeProbe = report.cliProbes.find((p) => p.cli === "claude");
+      const codexProbe = report.cliProbes.find((p) => p.cli === "codex");
+      const grokProbe = report.cliProbes.find((p) => p.cli === "grok");
+      assert.equal(claudeProbe?.status, "timeout_ack");
+      assert.equal(codexProbe?.status, "timeout_reply");
+      assert.equal(grokProbe?.status, "invalid_reply");
+
+      assert.equal(report.blockedRoles.length, 6);
+      const roleBlockedFindings = report.findings.filter(
+        (f) => f.code === "role_has_no_healthy_tier",
+      );
+      assert.equal(roleBlockedFindings.length, 6);
+      assert.ok(roleBlockedFindings.some((f) => f.subject === "Coordinator"));
+      assert.ok(
+        roleBlockedFindings.some((f) => f.subject === "Reviewer[reviewer-1]"),
+      );
+      assert.ok(
+        roleBlockedFindings.every((f) => f.degradableToCandidatePrOnly === false),
+      );
+      assert.equal(cleanedUp.length, 5);
+      assert.equal(control.getRoster().length, 0);
     });
-
-    const elapsedMs = Date.now() - startedAt;
-    assert.ok(elapsedMs < 2000, `Expected bounded completion, took ${elapsedMs}ms`);
-    assert.equal(report.status, "blocked");
-    assert.equal(report.canRunFullAuto, false);
-    assert.equal(report.canRunCandidatePrOnly, false);
-
-    const claudeProbe = report.cliProbes.find((p) => p.cli === "claude");
-    const codexProbe = report.cliProbes.find((p) => p.cli === "codex");
-    const grokProbe = report.cliProbes.find((p) => p.cli === "grok");
-    assert.equal(claudeProbe?.status, "timeout_ack");
-    assert.equal(codexProbe?.status, "timeout_reply");
-    assert.equal(grokProbe?.status, "invalid_reply");
-
-    assert.equal(report.blockedRoles.length, 6);
-    const roleBlockedFindings = report.findings.filter(
-      (f) => f.code === "role_has_no_healthy_tier",
-    );
-    assert.equal(roleBlockedFindings.length, 6);
-    assert.ok(roleBlockedFindings.some((f) => f.subject === "Coordinator"));
-    assert.ok(
-      roleBlockedFindings.some((f) => f.subject === "Reviewer[reviewer-1]"),
-    );
-    assert.ok(
-      roleBlockedFindings.every((f) => f.degradableToCandidatePrOnly === false),
-    );
-    assert.equal(cleanedUp.length, 5);
-    assert.equal(control.getRoster().length, 0);
   });
 
-  it("propagates resolved 'auto', 'inherit-parent', explicit afkArgs, and reasoningBudget flags into Preflight CLI probes", async () => {
-    const config = makeValidConfig();
-    const customConfig: LinearModeConfig = {
-      ...config,
-      roles: {
-        ...config.roles,
-        Coordinator: {
-          primary: {
-            cli: "inherit-parent",
-            model: "inherit-parent",
-            reasoningBudget: "inherit-parent",
-            afkArgs: "inherit-parent",
+  it("propagates resolved 'auto', cliDefaultModels, modelAliases, 'inherit-parent', explicit afkArgs, and reasoningBudget identically to resolveModelTier and StartupGate", async () => {
+    await withPreflightFixture(async (fx) => {
+      const config = makeValidConfig();
+      const customConfig: LinearModeConfig = {
+        ...config,
+        cliDefaultModels: { gemini: "gemini-alias" },
+        modelAliases: { "gemini-alias": "gemini-2.5-pro-custom" },
+        roles: {
+          ...config.roles,
+          Coordinator: {
+            primary: {
+              cli: "inherit-parent",
+              model: "inherit-parent",
+              reasoningBudget: "inherit-parent",
+              afkArgs: "inherit-parent",
+            },
+            secondary: {
+              cli: "gemini",
+              model: "auto",
+              reasoningBudget: "medium",
+              afkArgs: "auto",
+            },
           },
-          secondary: {
-            cli: "gemini",
-            model: "gemini-2.5-pro",
-            reasoningBudget: "medium",
-            afkArgs: "auto",
+          Researcher: {
+            primary: {
+              cli: "codex",
+              model: "gpt-5.4",
+              reasoningBudget: "auto",
+              afkArgs: ["--custom-afk"],
+            },
+            secondary: {
+              cli: "claude",
+              model: "claude-opus-4-6",
+              reasoningBudget: "high",
+              afkArgs: "auto",
+            },
           },
         },
-        Researcher: {
-          primary: {
-            cli: "codex",
-            model: "gpt-5.4",
-            reasoningBudget: "auto",
-            afkArgs: ["--custom-afk"],
-          },
-          secondary: {
-            cli: "claude",
-            model: "claude-opus-4-6",
-            reasoningBudget: "high",
-            afkArgs: "auto",
-          },
-        },
-      },
-    };
+      };
 
-    const { transport, control } = createInMemoryTransport({
-      agentHandler: replyToPreflightPing,
-    });
-
-    const report = await runPreflight({
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: customConfig,
-      parentSession: {
+      const { transport, control } = createInMemoryTransport({
+        agentHandler: replyToPreflightPing,
+      });
+      const parentSession = {
         cli: "codex",
         model: "gpt-5.4",
         afkArgs: ["--parent-auto"],
-        reasoningBudget: "xhigh",
-      },
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true,
-          isEmpty: false,
-          branches: ["main"],
-          baseBranchSha: "a".repeat(40),
-        }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport,
-    });
+        reasoningBudget: "xhigh" as const,
+      };
 
-    assert.equal(report.status, "ready");
-    const probeRequests = control.getSpawnedRequests();
-    assert.ok(
-      probeRequests.some(
-        (req) =>
-          req.cli === "codex" &&
-          JSON.stringify(req.args) ===
-            JSON.stringify(["--parent-auto", "--reasoning-effort", "xhigh"]),
-      ),
-    );
-    assert.ok(
-      probeRequests.some(
-        (req) =>
-          req.cli === "gemini" &&
-          JSON.stringify(req.args) ===
-            JSON.stringify(["--yolo", "--thinking-budget", "medium"]),
-      ),
-    );
-    assert.ok(
-      probeRequests.some(
-        (req) =>
-          req.cli === "codex" &&
-          JSON.stringify(req.args) === JSON.stringify(["--custom-afk"]),
-      ),
-    );
-    assert.ok(
-      probeRequests.some(
-        (req) =>
-          req.cli === "claude" &&
-          JSON.stringify(req.args) ===
-            JSON.stringify(["--dangerously-skip-permissions", "--effort", "high"]),
-      ),
-    );
-    assert.deepEqual(
-      resolveProbeCliArgs(
+      const report = await runPreflight(
+        fx.options({
+          config: customConfig,
+          parentSession,
+          transport,
+        }),
+      );
+
+      assert.equal(report.status, "ready");
+      const probeRequests = control.getSpawnedRequests();
+      const expectedCoordPrimary = resolveModelTier(
+        customConfig.roles.Coordinator.primary,
+        customConfig,
+        { parentSession },
+      );
+      const expectedCoordSecondary = resolveModelTier(
         customConfig.roles.Coordinator.secondary,
-        "gemini",
-        undefined,
-      ),
-      ["--yolo", "--thinking-budget", "medium"],
-    );
+        customConfig,
+        { parentSession },
+      );
+      assert.ok(
+        probeRequests.some(
+          (req) =>
+            req.cli === expectedCoordPrimary.cli &&
+            req.model === expectedCoordPrimary.model &&
+            JSON.stringify(req.args) === JSON.stringify(expectedCoordPrimary.cliArgs),
+        ),
+      );
+      assert.ok(
+        probeRequests.some(
+          (req) =>
+            req.cli === expectedCoordSecondary.cli &&
+            req.model === expectedCoordSecondary.model &&
+            req.model === "gemini-2.5-pro-custom" &&
+            JSON.stringify(req.args) ===
+              JSON.stringify(["--yolo", "--thinking-budget", "medium"]),
+        ),
+      );
+      assert.ok(
+        probeRequests.some(
+          (req) =>
+            req.cli === "codex" &&
+            JSON.stringify(req.args) === JSON.stringify(["--custom-afk"]),
+        ),
+      );
+      assert.ok(
+        probeRequests.some(
+          (req) =>
+            req.cli === "claude" &&
+            JSON.stringify(req.args) ===
+              JSON.stringify(["--dangerously-skip-permissions", "--effort", "high"]),
+        ),
+      );
+
+      // StartupGate freezes the matching resolved snapshot
+      const gatePrompt = buildStartupGatePrompt({
+        repoId: "x9ggg/linear-mode",
+        baseBranch: "main",
+        specId: "#1",
+        specContent: "# Spec\n",
+        globalConfig: customConfig,
+        preflight: report,
+        budgets: makeDefaultBudgets(),
+        parentSession,
+      });
+      const coordSnapshot = gatePrompt.modelSnapshot.find(
+        (m) => m.role === "Coordinator",
+      );
+      assert.equal(coordSnapshot?.primary.cli, expectedCoordPrimary.cli);
+      assert.equal(coordSnapshot?.primary.model, expectedCoordPrimary.model);
+      assert.equal(coordSnapshot?.primary.probeStatus, "ready");
+      assert.equal(coordSnapshot?.secondary.cli, expectedCoordSecondary.cli);
+      assert.equal(coordSnapshot?.secondary.model, "gemini-2.5-pro-custom");
+      assert.equal(coordSnapshot?.secondary.probeStatus, "ready");
+    });
   });
 
   it("isolates single-CLI throws, rejections, and timeouts across spawn, ask, wait, and reclaim so sibling CLIs still complete", async () => {
-    const basePreflightInputs = {
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 30, replyTimeoutMs: 60 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true as const,
-          isEmpty: false as const,
-          branches: ["main"],
-          baseBranchSha: "a".repeat(40),
-        }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-    };
+    await withPreflightFixture(async (fx) => {
 
     type ProbeFault =
       | "spawn_throw"
@@ -1357,10 +1289,12 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     for (const testCase of faultCases) {
       const cleanedUp: string[] = [];
       const startedAt = Date.now();
-      const report = await runPreflight({
-        ...basePreflightInputs,
-        transport: makeFaultyClaudeTransport(testCase.fault, cleanedUp),
-      });
+      const report = await runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 30, replyTimeoutMs: 60 },
+          transport: makeFaultyClaudeTransport(testCase.fault, cleanedUp),
+        }),
+      );
       const elapsedMs = Date.now() - startedAt;
 
       assert.ok(
@@ -1440,28 +1374,11 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         });
       }
     }
+    });
   });
 
   it("cleans up a late-resolved spawn agent in the background after ackTimeoutMs expires without unhandled rejections", async () => {
-    const basePreflightInputs = {
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 30, replyTimeoutMs: 60 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true as const,
-          isEmpty: false as const,
-          branches: ["main"],
-          baseBranchSha: "a".repeat(40),
-        }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-    };
+    await withPreflightFixture(async (fx) => {
 
     const unhandledRejections: unknown[] = [];
     const onUnhandledRejection = (reason: unknown): void => {
@@ -1540,10 +1457,12 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         },
       };
 
-      const report = await runPreflight({
-        ...basePreflightInputs,
-        transport,
-      });
+      const report = await runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 30, replyTimeoutMs: 60 },
+          transport,
+        }),
+      );
       assert.ok(resolveLateSpawn !== undefined);
       return { report, control, reclaimedTargets, onLateReclaim, resolveLateSpawn };
     }
@@ -1602,14 +1521,12 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
     } finally {
       process.off("unhandledRejection", onUnhandledRejection);
     }
+    });
   });
 
   it("forwards --ack-timeout-ms as defaultTimeoutMs to the default live preflight transport runner", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "linear-mode-preflight-cli-"));
-    try {
-      const worktreeParentDir = join(tempDir, "worktrees");
-      mkdirSync(worktreeParentDir, { recursive: true });
-      const configPath = join(tempDir, "config.json");
+    await withPreflightFixture(async (fx) => {
+      const configPath = join(fx.baseDir, "config.json");
       writeFileSync(configPath, JSON.stringify(makeValidConfig(), null, 2), "utf8");
 
       const recordedCalls: {
@@ -1626,14 +1543,18 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       const cliResult = await runCli(
         [
           "preflight",
+          "--repo-dir",
+          fx.repo.workDir,
           "--repo-id",
           "x9ggg/linear-mode",
           "--config",
           configPath,
           "--worktree-parent",
-          worktreeParentDir,
+          fx.worktreeParentDir,
           "--trusted-parent",
-          worktreeParentDir,
+          fx.worktreeParentDir,
+          "--skills-dir",
+          fx.skillsDir,
           "--ack-timeout-ms",
           "1234",
           "--reply-timeout-ms",
@@ -1641,25 +1562,17 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
           "--json",
         ],
         {
-          cwd: tempDir,
-          env: { GH_TOKEN: "ghp_cli_timeout_test", HERDR_ENV: "1" },
+          cwd: fx.baseDir,
+          env: {
+            GH_TOKEN: "ghp_cli_timeout_test",
+            HERDR_ENV: "1",
+            HOME: fx.emptyHome,
+          },
           stdout: (chunk) => {
             stdout += chunk;
           },
           stderr: (chunk) => {
             stderr += chunk;
-          },
-          preflightDeps: {
-            repoProbe: {
-              inspectRemote: () => ({
-                ok: true,
-                isEmpty: false,
-                branches: ["main"],
-                baseBranchSha: "a".repeat(40),
-              }),
-            },
-            branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-            skillProbe: makeAllSkillsPresentProbe(),
           },
           liveCommandRunner: (command, args, options) => {
             recordedCalls.push({
@@ -1675,6 +1588,18 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
               stderr: "",
               timedOut: false,
             });
+            if (command === "gh" && args[0] === "api") {
+              if (args[1] === "repos/x9ggg/linear-mode") {
+                return ok(JSON.stringify({ allow_squash_merge: true }));
+              }
+              return {
+                ok: false,
+                exitCode: 1,
+                stdout: "",
+                stderr: "gh: Branch not protected (HTTP 404)",
+                timedOut: false,
+              };
+            }
             if (command === "herdr" && args[0] === "status") {
               return ok("running\n");
             }
@@ -1747,9 +1672,7 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         );
         assert.equal(call.herdrEnv, "1");
       }
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
+    });
   });
 });
 
@@ -1763,26 +1686,7 @@ function makeDefaultBudgets(): RunBudgetCaps {
 }
 
 async function makeHealthyPreflightReport() {
-  return runPreflight({
-    repoId: "x9ggg/linear-mode",
-    baseBranch: "main",
-    config: makeValidConfig(),
-    worktreeParentDir: "/trusted/worktrees",
-    timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
-    repoProbe: {
-      inspectRemote: () => ({
-        ok: true,
-        isEmpty: false,
-        branches: ["main"],
-        baseBranchSha: "a".repeat(40),
-      }),
-    },
-    branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-    credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-    skillProbe: makeAllSkillsPresentProbe(),
-    worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-    transport: makeReadyPreflightTransport(),
-  });
+  return withPreflightFixture((fx) => runPreflight(fx.options()));
 }
 
 describe("Startup Gate — prompt builder, explicit write authorization, Red Line relaxation, and snapshot freezing", () => {
@@ -1815,7 +1719,8 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
 
     assert.equal(prompt.repoId, "x9ggg/linear-mode");
     assert.equal(prompt.baseBranch, "main");
-    assert.equal(prompt.baseSha, "a".repeat(40));
+    assert.match(preflight.baseSha ?? "", /^[0-9a-f]{40}$/i);
+    assert.equal(prompt.baseSha, preflight.baseSha);
     assert.equal(prompt.specSnapshotHash, expectedSpecHash);
     assert.equal(prompt.specApprovalImpliesWriteAuth, false);
     assert.deepEqual(prompt.authorizedWrites, [
@@ -1836,7 +1741,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
     );
     assert.ok(prompt.summaryMarkdown.includes(expectedSpecHash));
     assert.ok(prompt.summaryMarkdown.includes("x9ggg/linear-mode"));
-    assert.ok(prompt.summaryMarkdown.includes("a".repeat(40)));
+    assert.ok(prompt.summaryMarkdown.includes(preflight.baseSha ?? ""));
     assert.ok(prompt.summaryMarkdown.includes("create_issue, create_pr, merge_pr, push_branch"));
     assert.equal(prompt.summaryMarkdown.includes("RED LINE RELAXATION"), false);
 
@@ -2151,21 +2056,15 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
   });
 
   it("refuses to freeze when blocking Preflight checks failed, and only allows degraded candidate-PR-only mode when supported and explicitly opted in", async () => {
-    const blockedPreflight = await runPreflight({
-      repoId: "x9ggg/empty-repo",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
-      repoProbe: {
-        inspectRemote: () => ({ ok: true, isEmpty: true, branches: [] }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport: makeReadyPreflightTransport(),
-    });
+    const blockedPreflight = await withPreflightFixture(
+      (fx) =>
+        runPreflight(
+          fx.options({
+            repoId: "x9ggg/empty-repo",
+          }),
+        ),
+      { emptyRepo: true },
+    );
 
     const blockedFreeze = freezeRunSnapshot({
       repoId: "x9ggg/empty-repo",
@@ -2188,27 +2087,17 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
     assert.ok((blockedFreeze.blockingFindings?.length ?? 0) > 0);
 
     // Blocked preflight that still resolved a valid baseSha (e.g. missing credential) must also be refused
-    const missingCredPreflight = await runPreflight({
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true,
-          isEmpty: false,
-          branches: ["main"],
-          baseBranchSha: "a".repeat(40),
-        }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({}),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport: makeReadyPreflightTransport(),
-    });
-    assert.equal(missingCredPreflight.baseSha, "a".repeat(40));
+    const { report: missingCredPreflight, expectedBaseSha } = await withPreflightFixture(
+      async (fx) => ({
+        report: await runPreflight(
+          fx.options({
+            env: { HOME: fx.emptyHome },
+          }),
+        ),
+        expectedBaseSha: fx.repo.headSha(),
+      }),
+    );
+    assert.equal(missingCredPreflight.baseSha, expectedBaseSha);
     const missingCredFreeze = freezeRunSnapshot({
       repoId: "x9ggg/linear-mode",
       baseBranch: "main",
@@ -2227,34 +2116,22 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
     assert.equal(missingCredFreeze.reason, "preflight_blocked");
 
     // Branch protection incompatible -> full_auto refused, candidate_pr_only requires explicit opt-in & acknowledgement
-    const degradedPreflight = await runPreflight({
-      repoId: "x9ggg/protected-repo",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true,
-          isEmpty: false,
-          branches: ["main"],
-          baseBranchSha: "b".repeat(40),
-        }),
-      },
-      branchProtectionProbe: {
-        getBranchProtection: () => ({
-          status: "protected",
-          policy: {
-            requiredApprovals: 1,
-            allowSquashMerge: false,
+    const degradedPreflight = await withPreflightFixture((fx) =>
+      runPreflight(
+        fx.options({
+          repoId: "x9ggg/protected-repo",
+          branchProtectionProbe: {
+            getBranchProtection: () => ({
+              status: "protected",
+              policy: {
+                requiredApprovals: 1,
+                allowSquashMerge: false,
+              },
+            }),
           },
         }),
-      },
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport: makeReadyPreflightTransport(),
-    });
+      ),
+    );
 
     const refusedFullAuto = freezeRunSnapshot({
       repoId: "x9ggg/protected-repo",
@@ -2336,121 +2213,109 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
     assert.equal(degradedPrompt.degradedReasons.length, 2);
   });
 
-  it("handles git probe errors, unversioned skills, missing worktree dir, inherit-parent afkArgs, spawn failures, and reply-phase trust prompts", async () => {
-    const tempBase = mkdtempSync(join(tmpdir(), "linear-mode-edge-"));
-    const skillDir = join(tempBase, "skills");
-    mkdirSync(join(skillDir, "tdd"), { recursive: true });
-    writeFileSync(
-      join(skillDir, "tdd", "SKILL.md"),
-      "---\nname: tdd\ndescription: test first\n---\n# TDD\nversion: 9.9.9\n",
-      "utf8",
-    );
-    mkdirSync(join(skillDir, "ub-mode"), { recursive: true });
-    writeFileSync(
-      join(skillDir, "ub-mode", "SKILL.md"),
-      "# ub-mode without frontmatter\n",
-      "utf8",
-    );
-    const missingDir = join(tempBase, "does-not-exist");
+  it("handles git probe errors, skills without frontmatter, missing worktree dir, inherit-parent afkArgs, spawn failures, and reply-phase trust prompts", async () => {
+    await withPreflightFixture(async (fx) => {
+      const skillDir = join(fx.baseDir, "custom-skills");
+      writeSkillFile(
+        skillDir,
+        "tdd",
+        "---\nname: tdd\ndescription: test first\n---\n# TDD\nversion: 9.9.9\n",
+      );
+      writeSkillFile(skillDir, "ub-mode", "# ub-mode without frontmatter\n");
+      const minimalSkillPath = writeSkillFile(
+        skillDir,
+        "minimal-skill",
+        "Minimal skill instructions without YAML frontmatter.\n",
+      );
+      const missingDir = join(fx.baseDir, "does-not-exist");
 
-    try {
-      const repo = createTempGitRepo({ defaultBranch: "main" });
-      try {
-        const badRemoteReport = await runPreflight({
-          repoId: "x9ggg/linear-mode",
-          baseBranch: "main",
-          config: makeValidConfig(),
+      const badRemoteReport = await runPreflight(
+        fx.options({
           worktreeParentDir: missingDir,
-          timeouts: { ackTimeoutMs: 250, replyTimeoutMs: 500 },
+          trustedWorktreeParents: [fx.baseDir],
           requiredSkills: ["tdd", "ub-mode"],
-          repoProbe: createGitPreflightRepoProbe(repo.workDir, "nonexistent-remote"),
-          branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-          credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-          skillProbe: createFsSkillProbe([skillDir]),
-          worktreeParentProbe: createFsWorktreeParentProbe([tempBase]),
-          transport: makeReadyPreflightTransport(),
-        });
+          extraSkillDirs: [skillDir],
+          remoteName: "nonexistent-remote",
+        }),
+      );
 
-        assert.equal(badRemoteReport.status, "blocked");
-        assert.ok(
-          badRemoteReport.findings.some((f) => f.code === "remote_unreachable"),
-        );
-        assert.ok(
-          badRemoteReport.findings.some((f) => f.code === "worktree_parent_invalid"),
-        );
-        assert.match(badRemoteReport.verifiedSkills[0]?.version ?? "", /^sha256:[0-9a-f]{12}$/);
-        assert.match(badRemoteReport.verifiedSkills[1]?.version ?? "", /^sha256:[0-9a-f]{12}$/);
+      assert.equal(badRemoteReport.status, "blocked");
+      assert.ok(
+        badRemoteReport.findings.some((f) => f.code === "remote_unreachable"),
+      );
+      assert.ok(
+        badRemoteReport.findings.some((f) => f.code === "worktree_parent_invalid"),
+      );
+      assert.match(badRemoteReport.verifiedSkills[0]?.version ?? "", /^sha256:[0-9a-f]{12}$/);
+      assert.match(badRemoteReport.verifiedSkills[1]?.version ?? "", /^sha256:[0-9a-f]{12}$/);
 
-        const inheritWarningConfig: LinearModeConfig = {
-          ...makeValidConfig(),
-          roles: {
-            ...makeValidConfig().roles,
-            Reviewer: [
-              {
-                seatId: "reviewer-1",
-                primary: {
-                  cli: "inherit-parent",
-                  model: "inherit-parent",
-                  reasoningBudget: "high",
-                  afkArgs: "auto",
-                },
-                secondary: {
-                  cli: "grok",
-                  model: "grok-4",
-                  reasoningBudget: "high",
-                  afkArgs: "auto",
-                },
+      const inheritWarningConfig: LinearModeConfig = {
+        ...makeValidConfig(),
+        roles: {
+          ...makeValidConfig().roles,
+          Reviewer: [
+            {
+              seatId: "reviewer-1",
+              primary: {
+                cli: "inherit-parent",
+                model: "inherit-parent",
+                reasoningBudget: "high",
+                afkArgs: "auto",
               },
-              {
-                seatId: "reviewer-2",
-                primary: {
-                  cli: "claude",
-                  model: "claude-opus-4-6",
-                  reasoningBudget: "high",
-                  afkArgs: "auto",
-                },
-                secondary: {
-                  cli: "codex",
-                  model: "gpt-5.4",
-                  reasoningBudget: "high",
-                  afkArgs: "auto",
-                },
+              secondary: {
+                cli: "grok",
+                model: "grok-4",
+                reasoningBudget: "high",
+                afkArgs: "auto",
               },
-            ],
-          },
-        };
+            },
+            {
+              seatId: "reviewer-2",
+              primary: {
+                cli: "claude",
+                model: "claude-opus-4-6",
+                reasoningBudget: "high",
+                afkArgs: "auto",
+              },
+              secondary: {
+                cli: "codex",
+                model: "gpt-5.4",
+                reasoningBudget: "high",
+                afkArgs: "auto",
+              },
+            },
+          ],
+        },
+      };
 
-        const promptOnBlocked = buildStartupGatePrompt({
-          repoId: "x9ggg/linear-mode",
-          baseBranch: "main",
-          specId: "#1",
-          specContent: "# Spec\n",
-          globalConfig: inheritWarningConfig,
-          preflight: badRemoteReport,
-          budgets: makeDefaultBudgets(),
-          integrationBranchMode: "spec_integration_branch",
-          parentSession: { cli: "claude", model: "claude-opus-4-6" },
-          detectedClis: [{ cli: "claude", path: "/bin/claude", version: "2.0.1" }],
-        });
-        assert.equal(promptOnBlocked.baseSha, undefined);
-        assert.equal(promptOnBlocked.integrationBranchMode, "spec_integration_branch");
-        assert.ok(promptOnBlocked.blockingReasons.length >= 2);
-        assert.equal(promptOnBlocked.degradedReasons.length, 0);
-        assert.equal(promptOnBlocked.modelSnapshot[0]?.primary.probeStatus, "not_probed");
-        assert.ok(promptOnBlocked.summaryMarkdown.includes("unresolved"));
-        assert.ok(
-          promptOnBlocked.configWarnings.some(
-            (w) => w.code === "reviewer_fake_heterogeneity",
-          ),
-        );
-        assert.ok(
-          promptOnBlocked.configWarnings.some(
-            (w) => w.code === "cli_not_installed",
-          ),
-        );
-      } finally {
-        repo.cleanup();
-      }
+      const promptOnBlocked = buildStartupGatePrompt({
+        repoId: "x9ggg/linear-mode",
+        baseBranch: "main",
+        specId: "#1",
+        specContent: "# Spec\n",
+        globalConfig: inheritWarningConfig,
+        preflight: badRemoteReport,
+        budgets: makeDefaultBudgets(),
+        integrationBranchMode: "spec_integration_branch",
+        parentSession: { cli: "claude", model: "claude-opus-4-6" },
+        detectedClis: [{ cli: "claude", path: "/bin/claude", version: "2.0.1" }],
+      });
+      assert.equal(promptOnBlocked.baseSha, undefined);
+      assert.equal(promptOnBlocked.integrationBranchMode, "spec_integration_branch");
+      assert.ok(promptOnBlocked.blockingReasons.length >= 2);
+      assert.equal(promptOnBlocked.degradedReasons.length, 0);
+      assert.equal(promptOnBlocked.modelSnapshot[0]?.primary.probeStatus, "not_probed");
+      assert.ok(promptOnBlocked.summaryMarkdown.includes("unresolved"));
+      assert.ok(
+        promptOnBlocked.configWarnings.some(
+          (w) => w.code === "reviewer_fake_heterogeneity",
+        ),
+      );
+      assert.ok(
+        promptOnBlocked.configWarnings.some(
+          (w) => w.code === "cli_not_installed",
+        ),
+      );
 
       const inheritConfig: LinearModeConfig = {
         ...makeValidConfig(),
@@ -2494,31 +2359,19 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
           : { mode: "ok" },
       );
 
-      const edgeReport = await runPreflight({
-        repoId: "x9ggg/linear-mode",
-        baseBranch: "main",
-        config: inheritConfig,
-        parentSession: { cli: "agy", model: "gemini-2.5-pro" },
-        worktreeParentDir: tempBase,
-        timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 100 },
-        requiredSkills: ["minimal-skill"],
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: "2".repeat(40),
-          }),
-        },
-        branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-        skillProbe: { check: () => ({ found: true }) },
-        worktreeParentProbe: createFsWorktreeParentProbe([tempBase]),
-        transport: edgeTransport,
-      });
+      const edgeReport = await runPreflight(
+        fx.options({
+          config: inheritConfig,
+          parentSession: { cli: "agy", model: "gemini-2.5-pro" },
+          timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 100 },
+          requiredSkills: ["minimal-skill"],
+          extraSkillDirs: [skillDir],
+          transport: edgeTransport,
+        }),
+      );
 
-      assert.equal(edgeReport.verifiedSkills[0]?.version, "unversioned");
-      assert.equal(edgeReport.verifiedSkills[0]?.path, undefined);
+      assert.match(edgeReport.verifiedSkills[0]?.version ?? "", /^sha256:[0-9a-f]{12}$/);
+      assert.equal(edgeReport.verifiedSkills[0]?.path, minimalSkillPath);
       const seenRequests = edgeControl.getSpawnedRequests();
       const agyReq = seenRequests.find((r) => r.cli === "agy");
       assert.ok(agyReq !== undefined);
@@ -2548,9 +2401,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
         edgeReport.cliProbes.find((p) => p.cli === "agy")?.status,
         "ready",
       );
-    } finally {
-      rmSync(tempBase, { recursive: true, force: true });
-    }
+    });
   });
 
   it("validates Startup Gate inputs, budgets, preflight target matching, and preserves baseline paths plus additionalProtectedPaths on confirmed relaxation", async () => {
@@ -3026,26 +2877,14 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       },
     };
 
-    const report = await runPreflight({
-      repoId: "x9ggg/linear-mode",
-      baseBranch: "main",
-      config: makeValidConfig(),
-      worktreeParentDir: "/trusted/worktrees",
-      timeouts: { ackTimeoutMs: 50, replyTimeoutMs: 50 },
-      repoProbe: {
-        inspectRemote: () => ({
-          ok: true,
-          isEmpty: false,
-          branches: ["main"],
-          baseBranchSha: "1".repeat(40),
+    const report = await withPreflightFixture((fx) =>
+      runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 50, replyTimeoutMs: 50 },
+          transport,
         }),
-      },
-      branchProtectionProbe: UNPROTECTED_BRANCH_PROBE,
-      credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "ghp_ok" }),
-      skillProbe: makeAllSkillsPresentProbe(),
-      worktreeParentProbe: makeHealthyWorktreeParentProbe(),
-      transport,
-    });
+      ),
+    );
 
     assert.equal(report.status, "degraded");
     const claudeProbe = report.cliProbes.find((p) => p.cli === "claude");

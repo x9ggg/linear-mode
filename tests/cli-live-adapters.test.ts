@@ -43,7 +43,7 @@ import {
   buildDefaultConfigFromClis,
   DEFAULT_RED_LINE_POLICY,
   saveConfigIdempotent,
-} from "../src/config/setup.ts";
+} from "../src/config/config.ts";
 import { isPlainRecord } from "../src/domain/guards.ts";
 import {
   executeMergeGate,
@@ -51,8 +51,7 @@ import {
 } from "../src/gate/merge-gate.ts";
 import { openReviewRound, recordSeatVerdict } from "../src/ledger/ledger.ts";
 import {
-  createEnvCredentialProbe,
-  createFsWorktreeParentProbe,
+  DEFAULT_REQUIRED_SKILLS,
   runPreflight,
 } from "../src/preflight/probe.ts";
 import { openRunControlPlane } from "../src/state/checkpoint.ts";
@@ -765,7 +764,12 @@ describe("Live stateless subprocess runner & adapters (runner.ts, gh-remote.ts, 
 
     // Behavioral mapping through runPreflight for all BranchProtectionQueryResult outcomes
     const worktreeDir = createTempDir("linear-bp-preflight-");
+    const repo = createTempGitRepo({ defaultBranch: "main" });
     try {
+      const skillsDir = join(worktreeDir, "skills");
+      for (const skill of DEFAULT_REQUIRED_SKILLS) {
+        writeSkillStub(skillsDir, skill, "1.0.0");
+      }
       const cfg = buildDefaultConfigFromClis([
         {
           cli: "codex",
@@ -785,21 +789,14 @@ describe("Live stateless subprocess runner & adapters (runner.ts, gh-remote.ts, 
         },
       });
       const basePreflightParams = {
+        repoDir: repo.workDir,
         baseBranch: "main",
         config: cfg,
         worktreeParentDir: worktreeDir,
+        trustedWorktreeParents: [worktreeDir],
+        extraSkillDirs: [skillsDir],
+        env: { GH_TOKEN: "tok", HOME: worktreeDir },
         timeouts: { ackTimeoutMs: 500, replyTimeoutMs: 500 },
-        repoProbe: {
-          inspectRemote: () => ({
-            ok: true as const,
-            isEmpty: false,
-            branches: ["main"],
-            baseBranchSha: SHA_BASE,
-          }),
-        },
-        credentialProbe: createEnvCredentialProbe({ GH_TOKEN: "tok" }),
-        skillProbe: { check: () => ({ found: true, version: "1.0" }) },
-        worktreeParentProbe: createFsWorktreeParentProbe([worktreeDir]),
         transport,
       };
 
@@ -864,6 +861,7 @@ describe("Live stateless subprocess runner & adapters (runner.ts, gh-remote.ts, 
       });
       assert.equal(botReadyReport.status, "ready");
     } finally {
+      repo.cleanup();
       rmSync(worktreeDir, { recursive: true, force: true });
     }
   });
@@ -1495,7 +1493,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       // 1. Ready path with zero injected preflightDeps
       const readyCap = createCapturedIo({
         cwd: tempDir,
-        env: { GH_TOKEN: "ghp_livepreflighttoken123456" },
+        env: { GH_TOKEN: "ghp_livepreflighttoken123456", HOME: tempDir },
         liveCommandRunner: fakeLiveRunner,
       });
       const readyRes = await runCli(
@@ -1524,7 +1522,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       bpMode = "unprotected_no_squash";
       const noSquashCap = createCapturedIo({
         cwd: tempDir,
-        env: { GH_TOKEN: "ghp_livepreflighttoken123456" },
+        env: { GH_TOKEN: "ghp_livepreflighttoken123456", HOME: tempDir },
         liveCommandRunner: fakeLiveRunner,
       });
       const noSquashRes = await runCli(
@@ -1559,7 +1557,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       bpMode = "approvals";
       const degCap = createCapturedIo({
         cwd: tempDir,
-        env: { GH_TOKEN: "ghp_livepreflighttoken123456" },
+        env: { GH_TOKEN: "ghp_livepreflighttoken123456", HOME: tempDir },
         liveCommandRunner: fakeLiveRunner,
       });
       const degRes = await runCli(
@@ -1596,7 +1594,7 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
       bpMode = "auth_error";
       const authCap = createCapturedIo({
         cwd: tempDir,
-        env: { GH_TOKEN: "ghp_expiredtoken123456789" },
+        env: { GH_TOKEN: "ghp_expiredtoken123456789", HOME: tempDir },
         liveCommandRunner: fakeLiveRunner,
       });
       const authRes = await runCli(
@@ -1654,8 +1652,12 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
         ]),
       );
 
+      const realGitRunner = createSpawnLiveRunner();
       let pingToken = "";
       const liveRunner: LiveCommandRunner = (cmd, args, opts) => {
+        if (cmd === "git") {
+          return realGitRunner(cmd, args, opts);
+        }
         if (cmd === "gh" && args[0] === "api") {
           if (args[1] === "repos/acme/app") {
             return okCmd(JSON.stringify({ allow_squash_merge: true }));
@@ -1862,25 +1864,6 @@ describe("CLI live upgrades, LINEAR_MODE_STATE_DIR fix & subcommands (src/cli.ts
           err !== null &&
           "code" in err &&
           err.code === "EISDIR",
-      );
-
-      // 6. Injected preflightDeps.skillProbe remains intact and bypasses FS search dirs
-      const injectedCap = createCapturedIo({
-        cwd: emptyCwd,
-        env: { GH_TOKEN: "ghp_skilltest1234567890", HOME: emptyHome },
-        liveCommandRunner: liveRunner,
-        preflightDeps: {
-          skillProbe: { check: () => ({ found: true, version: "injected-1.0" }) },
-        },
-      });
-      const injectedRes = await runCli(basePreflightArgs, injectedCap.io);
-      assert.equal(injectedRes.exitCode, 0);
-      const injectedReport = parseJsonRecord(injectedCap.getStdout());
-      assert.equal(getStringField(injectedReport, "status"), "ready");
-      assert.ok(
-        getRecordArrayField(injectedReport, "verifiedSkills").every(
-          (s) => getStringField(s, "version") === "injected-1.0",
-        ),
       );
     } finally {
       gitRepo.cleanup();

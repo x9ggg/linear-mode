@@ -9,7 +9,7 @@ import { type CliIo, runCli } from "../src/cli.ts";
 import {
   buildDefaultConfigFromClis,
   saveConfigIdempotent,
-} from "../src/config/setup.ts";
+} from "../src/config/config.ts";
 import { createTempGitRepo } from "./helpers/fakes.ts";
 
 function createCapturedIo(overrides: Partial<CliIo> = {}) {
@@ -162,6 +162,30 @@ describe("CLI entry boundary validation before I/O and external probes", () => {
       assert.equal(ioErrRes.exitCode, 1);
       assert.match(ioErrCap.getStderr(), /Host sync failed/);
       assert.doesNotMatch(ioErrCap.getStderr(), /Invalid --hosts/);
+
+      // Reordered/duplicate --hosts are canonicalized & deduplicated identically to syncHostAdapters
+      const hostRepoRoot = join(tempDir, "host-sync-repo");
+      const syncCap = createCapturedIo();
+      const syncRes = await runCli(
+        [
+          "sync-hosts",
+          "--config",
+          cfgPath,
+          "--repo-root",
+          hostRepoRoot,
+          "--hosts",
+          "CURSOR, claude-code, cursor",
+          "--json",
+        ],
+        syncCap.io,
+      );
+      assert.equal(syncRes.exitCode, 0);
+      const syncParsed: unknown = JSON.parse(syncCap.getStdout());
+      assert.ok(typeof syncParsed === "object" && syncParsed !== null);
+      assert.deepEqual(Reflect.get(syncParsed, "hosts"), [
+        "claude-code",
+        "cursor",
+      ]);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

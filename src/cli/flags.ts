@@ -7,24 +7,7 @@ import {
   isPlainRecord,
   isPositiveInteger,
 } from "../domain/guards.ts";
-import type {
-  PreflightBranchProtectionProbe,
-  PreflightCredentialProbe,
-  PreflightRepoProbe,
-  PreflightSkillProbe,
-  PreflightWorktreeParentProbe,
-} from "../preflight/probe.ts";
 import type { ModelTierLevel } from "../state/checkpoint.ts";
-import type { HerdrPatmatTransport } from "../transport/types.ts";
-
-export interface CliPreflightDeps {
-  readonly repoProbe?: PreflightRepoProbe;
-  readonly branchProtectionProbe?: PreflightBranchProtectionProbe;
-  readonly credentialProbe?: PreflightCredentialProbe;
-  readonly skillProbe?: PreflightSkillProbe;
-  readonly worktreeParentProbe?: PreflightWorktreeParentProbe;
-  readonly transport?: HerdrPatmatTransport;
-}
 
 export interface CliIo {
   readonly stdout: (text: string) => void;
@@ -32,7 +15,6 @@ export interface CliIo {
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly cliProbe?: CliProbe;
-  readonly preflightDeps?: CliPreflightDeps;
   readonly liveCommandRunner?: LiveCommandRunner;
   readonly mergeGateRemote?: MergeGateRemoteAdapter;
   readonly readTextFile?: (filePath: string) => string;

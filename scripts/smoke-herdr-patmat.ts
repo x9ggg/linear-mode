@@ -26,7 +26,7 @@ import {
 import {
   buildDefaultConfigFromClis,
   DEFAULT_RED_LINE_POLICY,
-} from "../src/config/setup.ts";
+} from "../src/config/config.ts";
 import {
   buildRoleEnv,
   GITHUB_WRITE_TOKEN_ENV_VARS,
@@ -59,10 +59,6 @@ import {
   type FrozenRunSnapshot,
 } from "../src/preflight/gate.ts";
 import {
-  createEnvCredentialProbe,
-  createFsSkillProbe,
-  createFsWorktreeParentProbe,
-  createGitPreflightRepoProbe,
   DEFAULT_REQUIRED_SKILLS,
   type PreflightReport,
   runPreflight,
@@ -995,11 +991,17 @@ async function runPreflightStage(
   const smokeTransport = createSmokeHerdrPreflightRunner();
   const preflightReport = await runPreflight({
     repoId: "local/linear-mode-smoke",
+    repoDir: workDir,
     baseBranch: "main",
     config,
     worktreeParentDir,
+    trustedWorktreeParents: [worktreeParentDir],
+    env: {
+      GH_TOKEN: "ghp_smoketesttoken1234567890",
+      HOME: baseTempDir,
+    },
+    extraSkillDirs: [skillsDir],
     timeouts: { ackTimeoutMs: 2000, replyTimeoutMs: 4000 },
-    repoProbe: createGitPreflightRepoProbe(workDir),
     branchProtectionProbe: {
       getBranchProtection: () => ({
         status: "unprotected",
@@ -1009,11 +1011,6 @@ async function runPreflightStage(
         },
       }),
     },
-    credentialProbe: createEnvCredentialProbe({
-      GH_TOKEN: "ghp_smoketesttoken1234567890",
-    }),
-    skillProbe: createFsSkillProbe([skillsDir]),
-    worktreeParentProbe: createFsWorktreeParentProbe([worktreeParentDir]),
     transport: createHerdrTransportWithRunner({}, smokeTransport.runner),
   });
   const ok =
@@ -2341,7 +2338,7 @@ export function formatSmokeReportMarkdown(
       "",
       "- Real `runSingleTicketLoop` orchestrator: `routeTicketPlaybook`, `dispatchSubagent`, `buildRoleSpawnSpec` / `buildRoleEnv` (verifying stripped `GH_TOKEN`/`GITHUB_TOKEN` on non-Coordinator roles and Reviewer read-only args), local Run Ledger blind Review, clean detached checkout Node execution of `greet('Linear Mode')`, `executeMergeGate`, `reconcileRemoteMerge`, and `runSafePostMergeCleanup`.",
       "- Real Git repository operations: bare origin init, clone, feature worktree branch/commit/push, detached clean-checkout verification, squash merge to `main`, remote branch deletion, and post-merge worktree cleanup.",
-      "- Real Preflight filesystem/git/env probes (`createGitPreflightRepoProbe`, `createFsSkillProbe`, `createFsWorktreeParentProbe`, `createEnvCredentialProbe`), `buildAuditDigest` + `parseAuditDigest` + `deliverAuditDigestAndNotify`, and `/linear-retro` context/Ratchet ADR supersede execution.",
+      "- Real Preflight filesystem/git/env checks (via `runPreflight` with `gitLsRemoteHeads`, skill discovery, trusted worktree parent, and env credentials), `buildAuditDigest` + `parseAuditDigest` + `deliverAuditDigestAndNotify`, and `/linear-retro` context/Ratchet ADR supersede execution.",
       `- ${formatCliExerciseLine(report.cliExercise)}`,
       `- Real Herdr & \`patmat\` CLI probes: \`herdr --version\`, \`herdr status\`, \`patmat who --json\`, \`patmat doctor\` (herdrAvailable=${String(report.herdrProbe.available)}, patmatAvailable=${String(report.patmatProbe.available)}, doctorOk=${String(report.patmatProbe.doctorOk ?? false)}).`,
       `- Live Herdr tab/pane round-trip: ${formatLiveTabLine(report.herdrProbe.liveTabExercise)}.`,
