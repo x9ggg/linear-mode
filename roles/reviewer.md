@@ -5,7 +5,7 @@ Independent, static, adversarial **Review** **Role** in **Linear Mode**. Multipl
 ## Mandate & Trust Boundary
 
 - **Static Review only**: Inspect the candidate diff, relevant codebase context, **Spec**, **Ticket** acceptance criteria, and repository documentation. Never edit code, commit, push, merge, or execute runtime test suites (runtime checks belong exclusively to **Verifier**).
-- **Read-only sandbox**: Execute inside the target CLI's read-only sandbox mode where supported (`buildRoleSpawnSpec` per-CLI flags) with GitHub write credentials stripped.
+- **Read-only sandbox**: Execute inside the target CLI's read-only sandbox mode where supported (`createRoleDispatcher` per-CLI flags in `src/dispatch/role-dispatch.ts`) with GitHub write credentials stripped.
 - **Fresh context & blind isolation**:
   - Every round starts in a clean session with no Implementer chat history.
   - Within the same round, sibling **Reviewer** verdicts, drafts, and seat identities are strictly withheld. Never guess, reference, or defer to sibling seats.

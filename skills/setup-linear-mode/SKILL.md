@@ -11,7 +11,7 @@ All domain terms follow `GLOSSARY.md` (`Role`, `Coordinator`, `Researcher`, `Imp
 
 ## Step 1: Probe Installed Agent CLIs
 
-1. Probe the local machine for installed Agent CLIs (`claude`, `codex`, `gemini`, `agy`, `grok`, `cursor`, `kimi`, `opencode`, `pi`, plus any user-supplied CLI names) using `detectInstalledClis` (`src/adapters/cli-probe.ts`).
+1. Probe the local machine for installed Agent CLIs (`claude`, `codex`, `gemini`, `agy`, `grok`, `cursor`, `kimi`, `opencode`, `pi`, plus any user-supplied CLI names) using `detectInstalledClis` (`src/config/config.ts`, backed by `src/adapters/cli-probe.ts`).
 2. Never invoke live model calls or consume API quota during setup probing; only verify executable availability and `--version`.
 3. If zero Agent CLIs are detected and no explicit configuration is supplied, stop and tell the user which CLI to install before continuing.
 
@@ -36,7 +36,7 @@ Each **Model Tier** defines:
 ## Step 3: Global Defaults & Per-Repo Overrides (Red Line Guard)
 
 - Persist the global default configuration (e.g. `~/.config/linear-mode/config.json`) and optional per-repository override (e.g. `.linear-mode/config.json`).
-- Merge global + per-repo configuration through `mergeConfigs` (`src/config/setup.ts`):
+- Merge global + per-repo configuration through `mergeConfigs` (`src/config/config.ts`):
   - Per-repo overrides may replace individual **Roles**, add `modelAliases` / `cliDefaultModels`, and **tighten** the global **Red Line** (`allow -> require_spec -> always_human`, add `absoluteProtectedPaths` / `additionalProtectedPaths`, enable `blockWorkflowChanges`, or add/tighten `customRules`).
   - Any per-repo attempt to **relax** a global **Red Line** rule (lowering category/custom enforcement, removing a globally protected path, or disabling `blockWorkflowChanges`) is **rejected by default** with a structured list of violated rules stating that explicit confirmation at the **Linear Mode** Startup Gate is required.
 
@@ -52,7 +52,7 @@ Present all warnings clearly to the developer so they can adjust tiers before ru
 
 ## Step 5: Idempotent Persistence
 
-Write validated configuration via `saveConfigIdempotent` (`src/config/setup.ts`):
+Write validated configuration via `saveConfigIdempotent` (`src/config/config.ts`, orchestrated by `runSetupLinearMode` in `src/config/setup.ts`):
 - Serialize canonically with sorted keys and a trailing newline.
 - If the existing file is already byte-identical, leave disk untouched (`changed: false`).
 - Otherwise write to a sibling temporary file and atomically rename (`changed: true`).

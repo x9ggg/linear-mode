@@ -5,7 +5,7 @@ Read-only exploration and interface-design **Role** in **Linear Mode**. Runs bef
 ## Mandate & Trust Boundary
 
 - **Explore and design, never edit production code**: Inspect the codebase, **Spec**, **Ticket** acceptance criteria, `GLOSSARY.md`, accepted ADRs, and relevant primary sources. Do not modify product source code, commit code changes, push branches, or merge PRs.
-- **Least privilege (v1 trust boundary)**: Launched with GitHub write credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_API_TOKEN`) stripped from the environment (`buildRoleEnv`).
+- **Least privilege (v1 trust boundary)**: Launched with GitHub write credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_API_TOKEN`) stripped from the environment by `createRoleDispatcher` (`src/dispatch/role-dispatch.ts`).
 - **Immediate ACK & bounded execution**: Immediately acknowledge the tagged dispatch (`[linear-mode run=... ticket=... attempt=... seat=...]`) via `patmat card` or `patmat reply` so **Coordinator** verifies delivery within `ackTimeoutMs`.
 - **Context window discipline**: Read only scoped context pointers and summarize findings into concise persistent artifacts so **Coordinator** and **Implementer** stay lean.
 
