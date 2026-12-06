@@ -14,10 +14,9 @@ import {
   type RunPreflightOptions,
 } from "../src/preflight/probe.ts";
 import {
-  buildCapabilityMatrix,
-  detectTransportMode,
-  NativeFallbackValidationError,
-} from "../src/dispatch/native-fallback.ts";
+  DispatchValidationError,
+  resolveCapabilityMatrixFromContext,
+} from "../src/dispatch/role-dispatch.ts";
 import {
   buildStartupGatePrompt,
   computeSpecSnapshotHash,
@@ -2785,8 +2784,8 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
     );
 
     // Explicit capabilityMatrix takes precedence over transportContext
-    const explicitHerdr = buildCapabilityMatrix({
-      transport: detectTransportMode({ env: { HERDR_ENV: "1" } }),
+    const explicitHerdr = resolveCapabilityMatrixFromContext({
+      env: { HERDR_ENV: "1" },
     });
     const explicitWins = freezeRunSnapshot({
       repoId: "x9ggg/linear-mode",
@@ -2821,7 +2820,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
           budgets: makeDefaultBudgets(),
           transportContext: { env: {}, forcedMode: "herdr-patmat" },
         }),
-      NativeFallbackValidationError,
+      DispatchValidationError,
     );
     const invalidTransportFrozen = freezeRunSnapshot({
       repoId: "x9ggg/linear-mode",

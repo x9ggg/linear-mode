@@ -9,8 +9,8 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type AuditDigest,
-  parseAuditDigest,
-  redactAuditDigest,
+  getAuditDigestPath,
+  loadAuditDigestFile,
 } from "../audit/digest.ts";
 import {
   isNonEmptyString,
@@ -274,109 +274,6 @@ export type ApplyRatchetResult =
 export type RatchetApplicabilitySnapshot = Pick<FrozenRunSnapshot, "frozenAt"> & {
   readonly pinnedRatchetVersions?: readonly string[];
 };
-
-export function getAuditDigestPath(paths: RunStatePaths): string {
-  return paths.auditDigestFile;
-}
-
-export function saveAuditDigest(
-  paths: RunStatePaths,
-  digest: AuditDigest,
-): string {
-  return openRunControlPlane({
-    runId: paths.runId,
-    stateRoot: paths.stateRoot,
-  }).lifecycle.writeAuditDigestOffline(redactAuditDigest(digest));
-}
-
-function readAuditDigestText(
-  filePath: string,
-):
-  | { readonly ok: true; readonly content: string }
-  | {
-      readonly ok: false;
-      readonly code: "run_not_found" | "io_error";
-      readonly message: string;
-      readonly errorCode?: string;
-    } {
-  try {
-    return { ok: true, content: readFileSync(filePath, "utf8") };
-  } catch (error) {
-    const errorCode =
-      isPlainRecord(error) && isNonEmptyString(error.code)
-        ? error.code
-        : undefined;
-    if (errorCode === "ENOENT") {
-      return {
-        ok: false,
-        code: "run_not_found",
-        message: `Audit Digest file not found at "${filePath}"`,
-      };
-    }
-    const detail = error instanceof Error ? error.message : String(error);
-    const codeTag = errorCode !== undefined ? ` (${errorCode})` : "";
-    return {
-      ok: false,
-      code: "io_error",
-      message: `Failed to read Audit Digest file at "${filePath}"${codeTag}: ${detail}`,
-      ...(errorCode !== undefined ? { errorCode } : {}),
-    };
-  }
-}
-
-function parseAuditDigestJson(
-  content: string,
-  filePath: string,
-):
-  | { readonly ok: true; readonly value: unknown }
-  | {
-      readonly ok: false;
-      readonly code: "invalid_digest";
-      readonly message: string;
-    } {
-  try {
-    const value: unknown = JSON.parse(content);
-    return { ok: true, value };
-  } catch (error) {
-    if (error instanceof SyntaxError) {
-      return {
-        ok: false,
-        code: "invalid_digest",
-        message: `Audit Digest file at "${filePath}" contains invalid JSON`,
-      };
-    }
-    throw error;
-  }
-}
-
-export function loadAuditDigestFile(
-  filePath: string,
-):
-  | { readonly ok: true; readonly digest: AuditDigest }
-  | {
-      readonly ok: false;
-      readonly code: "run_not_found" | "invalid_digest" | "io_error";
-      readonly message: string;
-      readonly errorCode?: string;
-    } {
-  const raw = readAuditDigestText(filePath);
-  if (!raw.ok) {
-    return raw;
-  }
-  const parsed = parseAuditDigestJson(raw.content, filePath);
-  if (!parsed.ok) {
-    return parsed;
-  }
-  const validated = parseAuditDigest(parsed.value);
-  if (!validated.ok) {
-    return {
-      ok: false,
-      code: "invalid_digest",
-      message: `Audit Digest file at "${filePath}" does not match schemaVersion 1: ${validated.message}`,
-    };
-  }
-  return { ok: true, digest: redactAuditDigest(validated.value) };
-}
 
 type ResolvedDigestCandidate =
   | {

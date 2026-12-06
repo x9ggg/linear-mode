@@ -6,20 +6,10 @@ import {
   type LiveCommandRunner,
 } from "../adapters/live/runner.ts";
 import { isNonEmptyString, isPositiveInteger } from "../domain/guards.ts";
-import type {
-  ModelTierConfig,
-  ReasoningBudget,
-  RoleName,
-} from "../domain/types.ts";
-import {
-  buildRoleSpawnSpec,
-  type DispatchSubagentResult,
-  type DispatchTimeouts,
-  dispatchSubagent,
-} from "../dispatch/herdr-patmat.ts";
+import type { RoleName } from "../domain/types.ts";
 import type {
   AgentHandle,
-  HerdrPatmatTransport,
+  AgentReclaimPort,
   ReclaimResult,
 } from "../transport/types.ts";
 import { redactJsonValue } from "../ledger/redaction.ts";
@@ -218,7 +208,7 @@ export type SubagentFallbackMode =
       readonly runner?: LiveCommandRunner | undefined;
     };
 
-export interface ExecuteSubagentTierFallbackOptions {
+export interface PrepareSubagentTierFallbackOptions {
   readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly runId: string;
@@ -226,9 +216,6 @@ export interface ExecuteSubagentTierFallbackOptions {
   readonly role: RoleName;
   readonly seat: string;
   readonly attempt: number;
-  readonly secondaryTier: ModelTierConfig;
-  readonly parentAfkArgs?: readonly string[] | undefined;
-  readonly parentReasoningBudget?: ReasoningBudget | undefined;
   readonly workspaceDir: string;
   readonly baseRef?: string | undefined;
   readonly creatorPaneId: string;
@@ -237,20 +224,18 @@ export interface ExecuteSubagentTierFallbackOptions {
     readonly paneId?: string | undefined;
     readonly priorReclaim?: ReclaimResult | undefined;
   } | undefined;
-  readonly baseEnv: Readonly<Record<string, string | undefined>>;
-  readonly timeouts: DispatchTimeouts;
-  readonly transport: HerdrPatmatTransport;
+  readonly reclaimPort: AgentReclaimPort;
   readonly nowMs: number;
   readonly mode: SubagentFallbackMode;
 }
 
-export type SubagentFallbackResult =
+export type PrepareSubagentTierFallbackResult =
   | {
       readonly ok: true;
       readonly mode: "soft" | "hard_takeover";
       readonly handoff: HandoffPackage;
       readonly checkpoint: RunCheckpoint;
-      readonly dispatch: Extract<DispatchSubagentResult, { readonly ok: true }>;
+      readonly handoffPrompt: string;
       readonly workspaceDir: string;
       readonly codeFixRoundsPreserved: number;
     }
@@ -273,14 +258,6 @@ export type SubagentFallbackResult =
       readonly reason: string;
       readonly handoff?: HandoffPackage;
       readonly checkpoint: RunCheckpoint;
-    }
-  | {
-      readonly ok: false;
-      readonly status: "secondary_dispatch_failed";
-      readonly handoff: HandoffPackage;
-      readonly checkpoint: RunCheckpoint;
-      readonly dispatch: Extract<DispatchSubagentResult, { readonly ok: false }>;
-      readonly reason: string;
     };
 
 export interface ExecuteCoordinatorSoftHandoffOptions {
@@ -860,7 +837,7 @@ type PreparedFallback =
     };
 
 function buildFallbackTarget(
-  options: ExecuteSubagentTierFallbackOptions,
+  options: PrepareSubagentTierFallbackOptions,
 ): OrphanedWriterTarget {
   const orphaned = options.orphanedWriter;
   const fullName =
@@ -876,7 +853,7 @@ function buildFallbackTarget(
 }
 
 async function prepareFallbackHandoff(
-  options: ExecuteSubagentTierFallbackOptions,
+  options: PrepareSubagentTierFallbackOptions,
 ): Promise<PreparedFallback> {
   if (options.mode.track === "soft") {
     if (options.mode.dismissPrevious !== undefined) {
@@ -892,7 +869,7 @@ async function prepareFallbackHandoff(
   const isolation = await isolateOrphanedWriter({
     target: buildFallbackTarget(options),
     callerPaneId: options.creatorPaneId,
-    reclaimPort: options.transport,
+    reclaimPort: options.reclaimPort,
     isolateAndAllocateWorktree: options.mode.isolateAndAllocateWorktree,
     priorReclaim: options.orphanedWriter?.priorReclaim,
     now: options.controlPlane.inspect.now,
@@ -924,10 +901,10 @@ async function prepareFallbackHandoff(
 }
 
 function buildRunNotRunningFailure(
-  options: ExecuteSubagentTierFallbackOptions,
+  options: PrepareSubagentTierFallbackOptions,
   runStatus: Exclude<RunStatus, "running">,
   checkpoint: RunCheckpoint,
-): Extract<SubagentFallbackResult, { readonly status: "run_not_running" }> {
+): Extract<PrepareSubagentTierFallbackResult, { readonly status: "run_not_running" }> {
   return {
     ok: false,
     status: "run_not_running",
@@ -938,7 +915,7 @@ function buildRunNotRunningFailure(
 }
 
 function recordTierSwitchInCheckpoint(
-  options: ExecuteSubagentTierFallbackOptions,
+  options: PrepareSubagentTierFallbackOptions,
   reason: string,
   handoff?: HandoffPackage,
 ):
@@ -949,7 +926,7 @@ function recordTierSwitchInCheckpoint(
     }
   | {
       readonly ok: false;
-      readonly failure: Extract<SubagentFallbackResult, { readonly ok: false }>;
+      readonly failure: Extract<PrepareSubagentTierFallbackResult, { readonly ok: false }>;
     } {
   const result = options.controlPlane
     .lease(options.expectedEpoch, `fallback-${options.role.toLowerCase()}`)
@@ -992,8 +969,8 @@ function recordTierSwitchInCheckpoint(
 }
 
 function precheckFallbackGate(
-  options: ExecuteSubagentTierFallbackOptions,
-): Extract<SubagentFallbackResult, { readonly ok: false }> | undefined {
+  options: PrepareSubagentTierFallbackOptions,
+): Extract<PrepareSubagentTierFallbackResult, { readonly ok: false }> | undefined {
   const precheck = options.controlPlane
     .lease(
       options.expectedEpoch,
@@ -1014,9 +991,9 @@ function precheckFallbackGate(
   return committed.ok ? undefined : committed.failure;
 }
 
-export async function executeSubagentTierFallback(
-  options: ExecuteSubagentTierFallbackOptions,
-): Promise<SubagentFallbackResult> {
+export async function prepareSubagentTierFallback(
+  options: PrepareSubagentTierFallbackOptions,
+): Promise<PrepareSubagentTierFallbackResult> {
   const precheckFailure = precheckFallbackGate(options);
   if (precheckFailure !== undefined) {
     return precheckFailure;
@@ -1040,55 +1017,12 @@ export async function executeSubagentTierFallback(
     return budgetUpdate.failure;
   }
 
-  const spawnSpec = buildRoleSpawnSpec({
-    role: options.role,
-    cli: options.secondaryTier.cli,
-    model: options.secondaryTier.model,
-    afkArgs: options.secondaryTier.afkArgs,
-    reasoningBudget: options.secondaryTier.reasoningBudget,
-    ...(options.parentAfkArgs !== undefined
-      ? { parentAfkArgs: options.parentAfkArgs }
-      : {}),
-    ...(options.parentReasoningBudget !== undefined
-      ? { parentReasoningBudget: options.parentReasoningBudget }
-      : {}),
-    cwd: prepared.workspaceDir,
-    creatorPaneId: options.creatorPaneId,
-    taskTag: {
-      runId: options.runId,
-      ticketId: options.ticketId,
-      attempt: options.attempt,
-      seat: options.seat,
-    },
-    baseEnv: options.baseEnv,
-  });
-
-  const dispatch = await dispatchSubagent({
-    spec: spawnSpec,
-    from: "Coordinator",
-    subject: `Secondary Tier Handoff (${prepared.handoff.mode})`,
-    prompt: formatHandoffPrompt(prepared.handoff),
-    timeouts: options.timeouts,
-    transport: options.transport,
-  });
-
-  if (!dispatch.ok) {
-    return {
-      ok: false,
-      status: "secondary_dispatch_failed",
-      handoff: prepared.handoff,
-      checkpoint: budgetUpdate.checkpoint,
-      dispatch,
-      reason: dispatch.reason,
-    };
-  }
-
   return {
     ok: true,
     mode: prepared.handoff.mode,
     handoff: prepared.handoff,
     checkpoint: budgetUpdate.checkpoint,
-    dispatch,
+    handoffPrompt: formatHandoffPrompt(prepared.handoff),
     workspaceDir: prepared.workspaceDir,
     codeFixRoundsPreserved: budgetUpdate.codeFixRoundsPreserved,
   };

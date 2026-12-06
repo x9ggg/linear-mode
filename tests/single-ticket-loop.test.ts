@@ -3,16 +3,19 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
-import type { LinearModeConfig } from "../src/domain/types.ts";
 import {
-  buildRoleEnv,
-  buildRoleSpawnSpec,
-  DispatchValidationError,
-  dispatchSubagent,
-  formatDispatchTaskTag,
-  GITHUB_WRITE_TOKEN_ENV_VARS,
-  resolveTierCliArgs,
-} from "../src/dispatch/herdr-patmat.ts";
+  type CreateRoleDispatcherOptions,
+  createRoleDispatcher,
+  type NativeSubagentRequest,
+  type NativeSubagentRunner,
+  type RoleDispatcher,
+  type RoleDispatcherFallbackPolicy,
+  type RoleDispatcherHealthObserver,
+} from "../src/dispatch/role-dispatch.ts";
+import type {
+  LinearModeConfig,
+  TransportCapabilityContext,
+} from "../src/domain/types.ts";
 import {
   createInMemoryTransport,
   DEFAULT_IN_MEMORY_DAEMON_ENV,
@@ -21,12 +24,6 @@ import {
   type InMemoryTransportControl,
   type SpawnAgentRequest,
 } from "../src/transport/index.ts";
-import {
-  buildCapabilityMatrix,
-  detectTransportMode,
-  type NativeSubagentRequest,
-  type NativeSubagentRunner,
-} from "../src/dispatch/native-fallback.ts";
 import { isPlainRecord } from "../src/domain/guards.ts";
 import {
   queryRedactedRetroLedgerSummaries,
@@ -287,522 +284,26 @@ function makeLoopTestTransport(options?: MakeLoopTestTransportOptions): {
   };
 }
 
-describe("Herdr + patmat subagent dispatch & v1 layered trust boundary", () => {
-  it("strips GitHub write credentials on non-Coordinator roles and preserves them only on Coordinator", () => {
-    const baseEnv = makeBaseEnv();
-
-    for (const role of [
-      "Implementer",
-      "Verifier",
-      "Reviewer",
-      "Researcher",
-    ] as const) {
-      const stripped = buildRoleEnv(role, baseEnv);
-      for (const tokenKey of GITHUB_WRITE_TOKEN_ENV_VARS) {
-        assert.equal(tokenKey in stripped, false, `${role} must strip ${tokenKey}`);
-      }
-      assert.equal(stripped.PATH, "/usr/bin:/bin");
-      assert.equal(stripped.LINEAR_MODE_LOG, "info");
-      assert.equal("EMPTY_UNSET" in stripped, false);
-    }
-
-    const coordinatorEnv = buildRoleEnv("Coordinator", baseEnv);
-    for (const tokenKey of GITHUB_WRITE_TOKEN_ENV_VARS) {
-      assert.equal(coordinatorEnv[tokenKey], baseEnv[tokenKey]);
-    }
-    assert.equal(baseEnv.GH_TOKEN, "ghp_secret_write_token_1234567890");
+function makeTestHerdrDispatcher(
+  opts: Omit<
+    CreateRoleDispatcherOptions,
+    "runId" | "baseEnv" | "creatorPaneId" | "transportContext" | "timeouts"
+  > & {
+    readonly runId?: string;
+    readonly timeouts?: CreateRoleDispatcherOptions["timeouts"];
+    readonly creatorPaneId?: string;
+    readonly baseEnv?: CreateRoleDispatcherOptions["baseEnv"];
+  },
+): RoleDispatcher {
+  return createRoleDispatcher({
+    ...opts,
+    runId: opts.runId ?? opts.controlPlane.inspect.paths.runId,
+    creatorPaneId: opts.creatorPaneId ?? "w1:p1",
+    baseEnv: opts.baseEnv ?? makeBaseEnv(),
+    timeouts: opts.timeouts ?? { ackTimeoutMs: 100, completionTimeoutMs: 500 },
+    transportContext: { env: { HERDR_ENV: "1" } },
   });
-
-  it("builds Reviewer spawn specs with per-CLI read-only sandbox flags and stripped write tokens, while non-Reviewers omit sandbox flags", () => {
-    const baseEnv = makeBaseEnv();
-    const tag = {
-      runId: "run-700",
-      ticketId: "ticket-7",
-      attempt: 1,
-      seat: "rev-1",
-    };
-
-    const codexReviewer = buildRoleSpawnSpec({
-      role: "Reviewer",
-      cli: "codex",
-      model: "gpt-5.4",
-      afkArgs: ["--full-auto"],
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: tag,
-      baseEnv,
-    });
-    assert.equal(codexReviewer.readOnlySandbox, true);
-    assert.equal(codexReviewer.gitHubWriteTokensStripped, true);
-    assert.deepEqual(codexReviewer.readOnlySandboxArgs, [
-      "--sandbox",
-      "read-only",
-    ]);
-    assert.deepEqual(codexReviewer.args, [
-      "--sandbox",
-      "read-only",
-    ]);
-    assert.equal("GH_TOKEN" in codexReviewer.env, false);
-    assert.equal(
-      codexReviewer.formattedTag,
-      "[linear-mode run=run-700 ticket=ticket-7 attempt=1 seat=rev-1]",
-    );
-
-    const claudeReviewer = buildRoleSpawnSpec({
-      role: "Reviewer",
-      cli: "claude",
-      model: "claude-opus-4-6",
-      afkArgs: "auto",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { ...tag, seat: "rev-2" },
-      baseEnv,
-    });
-    assert.deepEqual(claudeReviewer.readOnlySandboxArgs, [
-      "--permission-mode",
-      "plan",
-    ]);
-    assert.deepEqual(claudeReviewer.args, [
-      "--permission-mode",
-      "plan",
-    ]);
-
-    const cursorReviewer = buildRoleSpawnSpec({
-      role: "Reviewer",
-      cli: "cursor",
-      model: "cursor-fast",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { ...tag, seat: "rev-3" },
-      baseEnv,
-    });
-    assert.deepEqual(cursorReviewer.readOnlySandboxArgs, [
-      "--mode",
-      "read-only",
-    ]);
-
-    const genericReviewer = buildRoleSpawnSpec({
-      role: "Reviewer",
-      cli: "grok",
-      model: "grok-4",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { ...tag, seat: "rev-4" },
-      baseEnv,
-    });
-    assert.deepEqual(genericReviewer.readOnlySandboxArgs, [
-      "--sandbox",
-      "read-only",
-    ]);
-
-    const implementer = buildRoleSpawnSpec({
-      role: "Implementer",
-      cli: "codex",
-      model: "gpt-5.4",
-      afkArgs: ["--full-auto"],
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { ...tag, seat: "implementer" },
-      baseEnv,
-    });
-    assert.equal(implementer.readOnlySandbox, false);
-    assert.equal(implementer.gitHubWriteTokensStripped, true);
-    assert.deepEqual(implementer.readOnlySandboxArgs, []);
-    assert.deepEqual(implementer.args, ["--full-auto"]);
-    assert.equal("GITHUB_TOKEN" in implementer.env, false);
-
-    const coordinator = buildRoleSpawnSpec({
-      role: "Coordinator",
-      cli: "codex",
-      model: "gpt-5.4",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { ...tag, seat: "coordinator" },
-      baseEnv,
-    });
-    assert.equal(coordinator.gitHubWriteTokensStripped, false);
-    assert.equal(coordinator.env.GH_TOKEN, baseEnv.GH_TOKEN);
-  });
-
-  it("resolves afkArgs ('auto', 'inherit-parent', explicit array) and CLI-aware reasoningBudget in resolveTierCliArgs and buildRoleSpawnSpec", () => {
-    // 1. "auto" resolves to per-CLI non-interactive flags + fallback
-    assert.deepEqual(resolveTierCliArgs({ cli: "codex", afkArgs: "auto" }), [
-      "--full-auto",
-    ]);
-    assert.deepEqual(resolveTierCliArgs({ cli: "claude", afkArgs: "auto" }), [
-      "--dangerously-skip-permissions",
-    ]);
-    assert.deepEqual(resolveTierCliArgs({ cli: "gemini", afkArgs: "auto" }), [
-      "--yolo",
-    ]);
-    assert.deepEqual(resolveTierCliArgs({ cli: "agy", afkArgs: "auto" }), [
-      "--non-interactive",
-    ]);
-    assert.deepEqual(resolveTierCliArgs({ cli: "grok", afkArgs: "auto" }), [
-      "--non-interactive",
-    ]);
-    assert.deepEqual(resolveTierCliArgs({ cli: "opencode", afkArgs: "auto" }), [
-      "--non-interactive",
-    ]);
-
-    // 2. "inherit-parent" forwards parentAfkArgs or falls back to []
-    assert.deepEqual(
-      resolveTierCliArgs(
-        { cli: "codex", afkArgs: "inherit-parent" },
-        { parentAfkArgs: ["--approval-mode", "full-auto"] },
-      ),
-      ["--approval-mode", "full-auto"],
-    );
-    assert.deepEqual(
-      resolveTierCliArgs({ cli: "codex", afkArgs: "inherit-parent" }),
-      [],
-    );
-
-    // 3. Explicit array passes flags verbatim
-    assert.deepEqual(
-      resolveTierCliArgs({ cli: "codex", afkArgs: ["--yes", "--quiet"] }),
-      ["--yes", "--quiet"],
-    );
-
-    // 4. reasoningBudget appends CLI-aware effort/budget flags when explicit, inherits parent, and skips 'auto'/undefined
-    assert.deepEqual(
-      resolveTierCliArgs({
-        cli: "codex",
-        afkArgs: "auto",
-        reasoningBudget: "high",
-      }),
-      ["--full-auto", "--reasoning-effort", "high"],
-    );
-    assert.deepEqual(
-      resolveTierCliArgs({
-        cli: "claude",
-        afkArgs: "auto",
-        reasoningBudget: "xhigh",
-      }),
-      ["--dangerously-skip-permissions", "--effort", "xhigh"],
-    );
-    assert.deepEqual(
-      resolveTierCliArgs({
-        cli: "gemini",
-        afkArgs: "auto",
-        reasoningBudget: "medium",
-      }),
-      ["--yolo", "--thinking-budget", "medium"],
-    );
-    assert.deepEqual(
-      resolveTierCliArgs({
-        cli: "agy",
-        afkArgs: "auto",
-        reasoningBudget: "low",
-      }),
-      ["--non-interactive", "--reasoning-budget", "low"],
-    );
-    assert.deepEqual(
-      resolveTierCliArgs({
-        cli: "opencode",
-        afkArgs: "auto",
-        reasoningBudget: "none",
-      }),
-      ["--non-interactive", "--reasoning-effort", "none"],
-    );
-    assert.deepEqual(
-      resolveTierCliArgs({
-        cli: "codex",
-        afkArgs: "auto",
-        reasoningBudget: "auto",
-      }),
-      ["--full-auto"],
-    );
-    assert.deepEqual(
-      resolveTierCliArgs(
-        {
-          cli: "codex",
-          afkArgs: "inherit-parent",
-          reasoningBudget: "inherit-parent",
-        },
-        {
-          parentAfkArgs: ["--parent-afk"],
-          parentReasoningBudget: "high",
-        },
-      ),
-      ["--parent-afk", "--reasoning-effort", "high"],
-    );
-    assert.deepEqual(
-      resolveTierCliArgs(
-        { cli: "codex", reasoningBudget: "inherit-parent" },
-        { parentReasoningBudget: "inherit-parent" },
-      ),
-      [],
-    );
-
-    // 5. buildRoleSpawnSpec propagates resolved afkArgs + reasoningBudget + Reviewer read-only sandbox flags
-    const reviewerWithBudget = buildRoleSpawnSpec({
-      role: "Reviewer",
-      cli: "codex",
-      model: "gpt-5.4",
-      afkArgs: "auto",
-      reasoningBudget: "high",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { runId: "run-700", ticketId: "ticket-7", attempt: 1, seat: "rev-1" },
-      baseEnv: makeBaseEnv(),
-    });
-    assert.deepEqual(reviewerWithBudget.args, [
-      "--reasoning-effort",
-      "high",
-      "--sandbox",
-      "read-only",
-    ]);
-
-    const inheritedImplementer = buildRoleSpawnSpec({
-      role: "Implementer",
-      cli: "claude",
-      model: "claude-opus-4-6",
-      afkArgs: "inherit-parent",
-      reasoningBudget: "inherit-parent",
-      parentAfkArgs: ["--dangerously-skip-permissions"],
-      parentReasoningBudget: "medium",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { runId: "run-700", ticketId: "ticket-7", attempt: 1, seat: "impl" },
-      baseEnv: makeBaseEnv(),
-    });
-    assert.deepEqual(inheritedImplementer.args, [
-      "--dangerously-skip-permissions",
-      "--effort",
-      "medium",
-    ]);
-  });
-
-  it("validates task tags and spawn spec fields at the boundary", () => {
-    assert.throws(
-      () =>
-        formatDispatchTaskTag({
-          runId: "",
-          ticketId: "t-7",
-          attempt: 1,
-          seat: "s-1",
-        }),
-      DispatchValidationError,
-    );
-    assert.throws(
-      () =>
-        formatDispatchTaskTag({
-          runId: "run-1",
-          ticketId: "t-7",
-          attempt: 0,
-          seat: "s-1",
-        }),
-      DispatchValidationError,
-    );
-    assert.throws(
-      () =>
-        buildRoleSpawnSpec({
-          role: "Implementer",
-          cli: " ",
-          model: "gpt-5.4",
-          cwd: "/tmp/wt",
-          creatorPaneId: "w1:p1",
-          taskTag: { runId: "r", ticketId: "t", attempt: 1, seat: "impl" },
-          baseEnv: {},
-        }),
-      DispatchValidationError,
-    );
-  });
-
-  it("rejects non-positive or infinite timeouts before spawning any subagent", async () => {
-    const fake = makeLoopTestTransport();
-    const spec = buildRoleSpawnSpec({
-      role: "Implementer",
-      cli: "codex",
-      model: "gpt-5.4",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { runId: "run-1", ticketId: "ticket-7", attempt: 1, seat: "impl" },
-      baseEnv: makeBaseEnv(),
-    });
-
-    for (const badTimeouts of [
-      { ackTimeoutMs: 0, completionTimeoutMs: 100 },
-      { ackTimeoutMs: -5, completionTimeoutMs: 100 },
-      { ackTimeoutMs: Number.POSITIVE_INFINITY, completionTimeoutMs: 100 },
-      { ackTimeoutMs: 50, completionTimeoutMs: 0 },
-      { ackTimeoutMs: 50, completionTimeoutMs: Number.NaN },
-    ]) {
-      const result = await dispatchSubagent({
-        spec,
-        from: "coordinator",
-        subject: "Implement slice",
-        prompt: "Do work",
-        timeouts: badTimeouts,
-        transport: fake.transport,
-      });
-      assert.equal(result.ok, false);
-      assert.equal(result.status, "invalid_timeout");
-    }
-    assert.equal(fake.control.getSpawnedRequests().length, 0);
-  });
-
-  it("tags dispatch, verifies immediate ACK via patmat card or reply, and cleans up handle", async () => {
-    const baseEnv = makeBaseEnv();
-    const spec = buildRoleSpawnSpec({
-      role: "Verifier",
-      cli: "codex",
-      model: "gpt-5.4",
-      cwd: "/tmp/wt/clean",
-      creatorPaneId: "w1:p1",
-      taskTag: { runId: "run-7", ticketId: "ticket-7", attempt: 2, seat: "ver-1" },
-      baseEnv,
-    });
-
-    const cardFake = makeLoopTestTransport({
-      ackMode: "card",
-      replyBody: '{"verdict":"PASS"}',
-    });
-    const cardRes = await dispatchSubagent({
-      spec,
-      from: "coordinator",
-      subject: "Verify ticket 7",
-      prompt: "Run tests on clean checkout",
-      timeouts: { ackTimeoutMs: 1, completionTimeoutMs: 1 },
-      transport: cardFake.transport,
-    });
-    assert.equal(cardRes.ok, true);
-    if (cardRes.ok) {
-      assert.equal(cardRes.ackSource, "patmat_card");
-      assert.equal(cardRes.replyBody, '{"verdict":"PASS"}');
-      assert.equal(cardRes.state, "done");
-      const firstTask = requireDefined(cardFake.control.getMessages()[0], "first task");
-      assert.equal(
-        (firstTask.subject ?? "").includes(spec.formattedTag),
-        true,
-      );
-      assert.equal(
-        firstTask.body.includes(spec.formattedTag),
-        true,
-      );
-      const paneEnv = cardFake.control.getPaneEnv(cardRes.handle.paneId);
-      assert.equal(paneEnv?.GH_TOKEN, undefined);
-      assert.equal(paneEnv?.PATH, DEFAULT_IN_MEMORY_DAEMON_ENV.PATH);
-    }
-    assert.equal(cardFake.control.getSpawnedRequests().length, 1);
-    assert.deepEqual(cardFake.control.getOpenPanes(), []);
-
-    const replyFake = makeLoopTestTransport({
-      ackMode: "reply",
-      replyBody: '{"ok":true}',
-    });
-    const replyRes = await dispatchSubagent({
-      spec,
-      from: "coordinator",
-      subject: "Verify ticket 7",
-      prompt: "Run tests",
-      timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
-      transport: replyFake.transport,
-    });
-    assert.equal(replyRes.ok, true);
-    if (replyRes.ok) {
-      assert.equal(replyRes.ackSource, "patmat_reply");
-      assert.equal(replyRes.replyBody, '{"ok":true}');
-    }
-    assert.deepEqual(replyFake.control.getOpenPanes(), []);
-  });
-
-  it("returns explicit delivery_unacked when ACK is missing, tag-mismatched, blocked, or exceeds bounded timeout", async () => {
-    const spec = buildRoleSpawnSpec({
-      role: "Implementer",
-      cli: "codex",
-      model: "gpt-5.4",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { runId: "run-7", ticketId: "ticket-7", attempt: 1, seat: "impl" },
-      baseEnv: makeBaseEnv(),
-    });
-
-    for (const ackMode of ["unacked", "wrong_tag", "blocked", "hang"] as const) {
-      const fake = makeLoopTestTransport({ ackMode });
-      const res = await dispatchSubagent({
-        spec,
-        from: "coordinator",
-        subject: "Implement",
-        prompt: "Build feature",
-        timeouts: { ackTimeoutMs: 25, completionTimeoutMs: 100 },
-        transport: fake.transport,
-      });
-      assert.equal(res.ok, false, `ackMode=${ackMode} must fail`);
-      assert.equal(res.status, "delivery_unacked", `ackMode=${ackMode}`);
-      if (!res.ok) {
-        const expectedSnippet =
-          ackMode === "hang"
-            ? "Timed out waiting for"
-            : ackMode === "blocked"
-              ? "blocked before ACK"
-              : "matching task tag";
-        assert.equal(
-          res.reason.includes(expectedSnippet),
-          true,
-          `ackMode=${ackMode} reason=${res.reason}`,
-        );
-      }
-      assert.equal(fake.control.getSpawnedRequests().length, 1);
-      assert.deepEqual(fake.control.getOpenPanes(), []);
-    }
-  });
-
-  it("reports spawn_failed, completion_timeout, and execution_failed explicitly within timeout bounds", async () => {
-    const spec = buildRoleSpawnSpec({
-      role: "Researcher",
-      cli: "codex",
-      model: "gpt-5.4",
-      cwd: "/tmp/wt/ticket-7",
-      creatorPaneId: "w1:p1",
-      taskTag: { runId: "run-7", ticketId: "ticket-7", attempt: 1, seat: "res" },
-      baseEnv: makeBaseEnv(),
-    });
-
-    const spawnFail = makeLoopTestTransport({ spawnError: "pane limit exceeded" });
-    const spawnRes = await dispatchSubagent({
-      spec,
-      from: "coordinator",
-      subject: "Research",
-      prompt: "Explore",
-      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
-      transport: spawnFail.transport,
-    });
-    assert.equal(spawnRes.ok, false);
-    assert.equal(spawnRes.status, "spawn_failed");
-    assert.deepEqual(spawnFail.control.getOpenPanes(), []);
-
-    const hangComp = makeLoopTestTransport({ completionMode: "hang" });
-    const hangRes = await dispatchSubagent({
-      spec,
-      from: "coordinator",
-      subject: "Research",
-      prompt: "Explore",
-      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 25 },
-      transport: hangComp.transport,
-    });
-    assert.equal(hangRes.ok, false);
-    assert.equal(hangRes.status, "completion_timeout");
-    assert.equal(hangComp.control.getSpawnedRequests().length, 1);
-    assert.deepEqual(hangComp.control.getOpenPanes(), []);
-
-    const execFail = makeLoopTestTransport({ completionMode: "failed" });
-    const failRes = await dispatchSubagent({
-      spec,
-      from: "coordinator",
-      subject: "Research",
-      prompt: "Explore",
-      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
-      transport: execFail.transport,
-    });
-    assert.equal(failRes.ok, false);
-    assert.equal(failRes.status, "execution_failed");
-    assert.equal(execFail.control.getSpawnedRequests().length, 1);
-    assert.deepEqual(execFail.control.getOpenPanes(), []);
-  });
-});
-
+}
 
 function createTestControlPlane(runId: string): {
   readonly stateRoot: string;
@@ -1486,8 +987,13 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         config,
         controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "w1:p1",
-        baseEnv: makeBaseEnv(),
+        dispatcher: makeTestHerdrDispatcher({
+          config,
+          controlPlane,
+          expectedEpoch: 1,
+          transport: loopTransport.transport,
+          nowMs: () => 2_000,
+        }),
         ticket: {
           ticketId,
           title: "Add feature answer constant",
@@ -1496,8 +1002,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           acceptanceCriteria: ["answer equals 42"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 500 },
-        transport: loopTransport.transport,
         remote,
         workspace,
         toolProbe: { isInstalled: (tool) => tool !== "mutator" },
@@ -1686,8 +1190,12 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
         config,
         controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "w1:p1",
-        baseEnv: makeBaseEnv(),
+        dispatcher: makeTestHerdrDispatcher({
+          config,
+          controlPlane,
+          expectedEpoch: 1,
+          transport: loopTransport.transport,
+        }),
         ticket: {
           ticketId,
           title: "Investigate cache eviction spikes",
@@ -1697,8 +1205,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           acceptanceCriteria: ["Measure baseline cache hit rate"],
         },
         ci: { mode: "none", noCiAccepted: true },
-        timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 500 },
-        transport: loopTransport.transport,
         remote,
         workspace,
         toolProbe: { isInstalled: () => false },
@@ -1776,8 +1282,13 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+            transport,
+          }),
           ticket: {
             ticketId: "t-rl",
             title: "Update helper",
@@ -1785,8 +1296,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             acceptanceCriteria: ["done"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
-          transport,
           remote,
           workspace: {
             repoDir: "/tmp/mock-rl-repo",
@@ -1928,8 +1437,13 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+            transport,
+          }),
           ticket: {
             ticketId: "t-maxfix",
             title: "Fix concurrency bug",
@@ -1938,8 +1452,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             acceptanceCriteria: ["no deadlock"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
-          transport,
           remote,
           workspace: {
             repoDir: "/tmp/mock-rl-repo",
@@ -2065,8 +1577,13 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+            transport,
+          }),
           ticket: {
             ticketId: "t-cand",
             title: "Add candidate PR",
@@ -2074,8 +1591,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
             acceptanceCriteria: ["works"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
-          transport,
           remote,
           workspace: {
             repoDir: "/tmp/mock-rl-repo",
@@ -2119,80 +1634,6 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
 
 
 describe("Boundary & failure-path enforcement across dispatch, router, and single-ticket loop", () => {
-  it("handles custom spawn names, non-Error spawn throws, dismissOnFinish=false, and default ack/completion metadata", async () => {
-    const spec = buildRoleSpawnSpec({
-      role: "Verifier",
-      cli: "codex",
-      model: "gpt-5.4",
-      name: "custom-ver",
-      cwd: "/tmp/wt/clean",
-      creatorPaneId: "w1:p1",
-      taskTag: { runId: "run-b1", ticketId: "t-1", attempt: 1, seat: "ver-1" },
-      baseEnv: makeBaseEnv(),
-    });
-    assert.equal(spec.name, "custom-ver");
-
-    // Non-Error throw from spawn
-    const nonErrorThrowTransport = makeLoopTestTransport({
-      spawnThrow: "raw-string-spawn-failure",
-    });
-    const nonErrorThrowRes = await dispatchSubagent({
-      spec,
-      from: "coordinator",
-      subject: "Verify",
-      prompt: "Run",
-      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
-      transport: nonErrorThrowTransport.transport,
-    });
-    assert.equal(nonErrorThrowRes.ok, false);
-    if (!nonErrorThrowRes.ok) {
-      assert.equal(nonErrorThrowRes.status, "spawn_failed");
-      assert.ok(nonErrorThrowRes.reason.includes("raw-string-spawn-failure"));
-    }
-
-    // dismissOnFinish: false skips reclaim; patmat_reply ACK; empty replyBody defaults to ""
-    const keepOpenTransport = makeLoopTestTransport({
-      ackMode: "reply",
-      replyBody: "",
-    });
-    const keepOpenRes = await dispatchSubagent({
-      spec,
-      from: "coordinator",
-      subject: "Verify",
-      prompt: "Run",
-      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
-      dismissOnFinish: false,
-      transport: keepOpenTransport.transport,
-    });
-    assert.equal(keepOpenRes.ok, true);
-    if (keepOpenRes.ok) {
-      assert.equal(keepOpenRes.ackSource, "patmat_reply");
-      assert.equal(keepOpenRes.replyBody, "");
-      assert.deepEqual(keepOpenTransport.control.getOpenPanes(), [
-        keepOpenRes.handle.paneId,
-      ]);
-    }
-
-    // Failed completion without explicit error string falls back to final state
-    const noErrorMsgTransport = makeLoopTestTransport({
-      completionMode: "failed",
-    });
-    const noErrorMsgFail = await dispatchSubagent({
-      spec,
-      from: "coordinator",
-      subject: "Verify",
-      prompt: "Run",
-      timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 100 },
-      transport: noErrorMsgTransport.transport,
-    });
-    assert.equal(noErrorMsgFail.ok, false);
-    if (!noErrorMsgFail.ok) {
-      assert.equal(noErrorMsgFail.status, "execution_failed");
-      assert.ok(noErrorMsgFail.reason.includes("blocked"));
-    }
-    assert.deepEqual(noErrorMsgTransport.control.getOpenPanes(), []);
-  });
-
   it("validates playbook router boundary errors, corrupt route files, optional mode edge inputs, and artifact validation", () => {
     const invalidPlaybook: Parameters<typeof getPlaybookChecklist>[0] =
       JSON.parse('"unknown-playbook"');
@@ -2656,8 +2097,13 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport,
+          }),
           ticket: {
             ticketId: "t-edge",
             title: "Edge ticket",
@@ -2666,8 +2112,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             ...overrides.ticket,
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
           remote: effectiveRemote,
           ...(overrides.circuitBreakers !== undefined
             ? { circuitBreakers: overrides.circuitBreakers }
@@ -2956,6 +2400,29 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         assert.equal(noWriteAuth.code, "write_not_authorized");
       }
 
+      // Missing "merge_pr" in authorizedWrites under executionMode: "full_auto" locks to candidate_pr_only via evaluateAutoMergeLockPolicy
+      const noMergeAuth = await runScenario("run-e-no-merge-auth", {
+        writeRelativeEvidence: true,
+        snapshot: {
+          executionMode: "full_auto",
+          authorizedWrites: ["push_branch", "create_pr"],
+        },
+      });
+      assert.equal(noMergeAuth.status, "candidate_pr_ready");
+      if (noMergeAuth.status === "candidate_pr_ready") {
+        assert.equal(noMergeAuth.prCreated, true);
+        assert.equal(noMergeAuth.routeToHumanQueue, true);
+        assert.equal(noMergeAuth.unlockDownstream, false);
+        assert.equal(
+          noMergeAuth.actionLog.some(
+            (entry) =>
+              entry.action === "stop_candidate_pr_only" &&
+              entry.reason.includes("merge_pr"),
+          ),
+          true,
+        );
+      }
+
       const budgetExceeded = await runScenario("run-e-budget", {
         budgetMaxSpawns: 1,
       });
@@ -3213,8 +2680,14 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport,
+            nowMs: () => 2_000,
+          }),
           ticket: {
             ticketId: "t-tf",
             title: "Tech failure vs fix rounds",
@@ -3222,8 +2695,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
           remote,
           workspace: {
             repoDir: "/tmp/mock-tf-repo",
@@ -3301,9 +2772,9 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
       async function runTierScenario(
         runId: string,
         opts: {
-          readonly activeTiers?: Parameters<typeof runSingleTicketLoop>[0]["activeTiers"];
-          readonly resolveActiveTier?: Parameters<typeof runSingleTicketLoop>[0]["resolveActiveTier"];
-          readonly tierFallback?: Parameters<typeof runSingleTicketLoop>[0]["tierFallback"];
+          readonly activeTiers?: CreateRoleDispatcherOptions["activeTiers"];
+          readonly resolveActiveTier?: CreateRoleDispatcherOptions["resolveActiveTier"];
+          readonly tierFallback?: RoleDispatcherFallbackPolicy;
           readonly failPrimaryImplementer?: boolean;
           readonly failSecondaryImplementer?: boolean;
           readonly failReviewerRound1?: boolean;
@@ -3467,8 +2938,21 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport: trackedTransport,
+            nowMs: () => 3_000,
+            ...(opts.activeTiers !== undefined ? { activeTiers: opts.activeTiers } : {}),
+            ...(opts.resolveActiveTier !== undefined
+              ? { resolveActiveTier: opts.resolveActiveTier }
+              : {}),
+            ...(opts.tierFallback !== undefined
+              ? { tierFallback: opts.tierFallback }
+              : {}),
+          }),
           ticket: {
             ticketId: "t-tier",
             title: "Tier resolution & fallback",
@@ -3476,8 +2960,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport: trackedTransport,
           remote,
           workspace: {
             repoDir: "/tmp/mock-tier-repo",
@@ -3504,13 +2986,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           },
           toolProbe: { isInstalled: () => true },
           nowMs: () => 3_000,
-          ...(opts.activeTiers !== undefined ? { activeTiers: opts.activeTiers } : {}),
-          ...(opts.resolveActiveTier !== undefined
-            ? { resolveActiveTier: opts.resolveActiveTier }
-            : {}),
-          ...(opts.tierFallback !== undefined
-            ? { tierFallback: opts.tierFallback }
-            : {}),
         });
 
         return {
@@ -3566,7 +3041,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
               ticketId: "t-tier",
               fromTier: "primary",
               toTier: "secondary",
-              reason: trigger.failure.reason,
+              reason: trigger.reason,
               progressSummary: "Handing off implementation to secondary",
               nextSteps: ["Complete implementation"],
               artifactPointers: [
@@ -3624,7 +3099,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
               ticketId: "t-tier",
               fromTier: "primary",
               toTier: "secondary",
-              reason: trigger.failure.reason,
+              reason: trigger.reason,
               progressSummary: "Handing off",
               nextSteps: ["Finish"],
               artifactPointers: [],
@@ -3654,11 +3129,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           worktreePath: oldWtDir,
           tierFallback: {
             buildMode: (trigger) => {
-              assert.ok(trigger.failure.handle?.paneId);
-              assert.equal(trigger.failure.reclaim?.ok, true);
+              assert.equal(trigger.failureStatus, "execution_failed");
               return {
                 track: "hard_takeover",
-                exhaustionReason: trigger.failure.reason,
+                exhaustionReason: trigger.reason,
                 isolateAndAllocateWorktree: () => {
                   throw new Error("should not run worktree fallback when priorReclaim succeeded");
                 },
@@ -3683,11 +3157,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           worktreePath: oldWtDir,
           tierFallback: {
             buildMode: (trigger) => {
-              assert.ok(trigger.failure.handle?.paneId);
-              assert.equal(trigger.failure.reclaim?.ok, false);
+              assert.equal(trigger.failureStatus, "execution_failed");
               return {
                 track: "hard_takeover",
-                exhaustionReason: trigger.failure.reason,
+                exhaustionReason: trigger.reason,
                 isolateAndAllocateWorktree: ({ oldWorkspaceDir }) => {
                   assert.equal(oldWorkspaceDir, oldWtDir);
                   return { ok: true, newWorkspaceDir: freshWtDir };
@@ -3713,11 +3186,10 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           tierFallback: {
             shouldFallback: (trigger) => trigger.role === "Implementer",
             buildMode: (trigger) => {
-              assert.equal(trigger.failure.handle, undefined);
-              assert.equal(trigger.failure.reclaim, undefined);
+              assert.equal(trigger.failureStatus, "spawn_failed");
               return {
                 track: "hard_takeover",
-                exhaustionReason: trigger.failure.reason,
+                exhaustionReason: trigger.reason,
                 isolateAndAllocateWorktree: () => ({
                   ok: true,
                   newWorkspaceDir: freshWtDir,
@@ -3808,8 +3280,13 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport,
+          }),
           ticket: {
             ticketId: "t-parse",
             title: "Parse guard check",
@@ -3817,8 +3294,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
           remote,
           workspace: {
             repoDir: "/tmp/mock-parse-repo",
@@ -4003,8 +3478,27 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         config,
         controlPlane: customRulePlane,
         expectedEpoch: 1,
-        creatorPaneId: "w1:p1",
-        baseEnv: makeBaseEnv(),
+        dispatcher: makeTestHerdrDispatcher({
+          config,
+          controlPlane: customRulePlane,
+          expectedEpoch: 1,
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport: makeLoopTestTransport({
+            onTask: (ctx) =>
+              ctx.handle.fullName.includes(":researcher:")
+                ? validResearcher
+                : JSON.stringify({
+                    ...baseImpl,
+                    changeset: [
+                      {
+                        status: "modified",
+                        path: "src/clean.ts",
+                        matchedCustomRules: ["secret_rule"],
+                      },
+                    ],
+                  }),
+          }).transport,
+        }),
         ticket: {
           ticketId: "t-custom-rl",
           title: "Custom rule red line",
@@ -4012,22 +3506,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           acceptanceCriteria: ["AC1"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        transport: makeLoopTestTransport({
-          onTask: (ctx) =>
-            ctx.handle.fullName.includes(":researcher:")
-              ? validResearcher
-              : JSON.stringify({
-                  ...baseImpl,
-                  changeset: [
-                    {
-                      status: "modified",
-                      path: "src/clean.ts",
-                      matchedCustomRules: ["secret_rule"],
-                    },
-                  ],
-                }),
-        }).transport,
         remote: customRuleRemote,
         workspace: {
           repoDir: "/tmp/mock-cr-repo",
@@ -4077,8 +3555,78 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         config,
         controlPlane: emptyActorsPlane,
         expectedEpoch: 1,
-        creatorPaneId: "w1:p1",
-        baseEnv: makeBaseEnv(),
+        dispatcher: makeTestHerdrDispatcher({
+          config,
+          controlPlane: emptyActorsPlane,
+          expectedEpoch: 1,
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport: makeLoopTestTransport({
+            onTask(ctx) {
+              if (ctx.handle.fullName.includes(":researcher:")) {
+                return validResearcher;
+              }
+              if (ctx.handle.fullName.includes(":implementer:")) {
+                const attempt = parseHandleAttempt(ctx.handle.fullName);
+                return JSON.stringify({
+                  ...baseImpl,
+                  ...(attempt === 4
+                    ? {
+                        premiseAttacks: [
+                          {
+                            gate: "spec_fit",
+                            premise: "same premise",
+                            premiseStatement: "Wrong premise",
+                            removalAction: "Removed",
+                            imbalanceActors: [],
+                            recordedAt: "2026-12-04T15:52:00.000Z",
+                          },
+                        ],
+                      }
+                    : {}),
+                });
+              }
+              const seatId = parseHandleSeat(ctx.handle.fullName);
+              const round = parseHandleAttempt(ctx.handle.fullName);
+              if (seatId.startsWith("ver-")) {
+                return JSON.stringify({
+                  runId: "run-p-empty-actors",
+                  ticketId: "t-ea",
+                  round,
+                  headSha: goodSha,
+                  seatId,
+                  role: "Verifier",
+                  verdict: "PASS",
+                  summary: "pass",
+                  defects: [],
+                  evidence: {
+                    checkoutSha: goodSha,
+                    cleanCheckout: true,
+                    commands: [{ command: "node --test", exitCode: 0, artifactRefs: [emptyActorsEvidence] }],
+                  },
+                });
+              }
+              return JSON.stringify({
+                runId: "run-p-empty-actors",
+                ticketId: "t-ea",
+                round,
+                headSha: goodSha,
+                seatId,
+                role: "Reviewer",
+                verdict: "FAIL",
+                summary: "repeated",
+                defects: [
+                  {
+                    id: `d-${round}`,
+                    gate: "spec_fit",
+                    premise: "same premise",
+                    severity: "blocking",
+                    summary: "broken",
+                  },
+                ],
+              });
+            },
+          }).transport,
+        }),
         ticket: {
           ticketId: "t-ea",
           title: "Empty actors check",
@@ -4086,73 +3634,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           acceptanceCriteria: ["AC1"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        transport: makeLoopTestTransport({
-          onTask(ctx) {
-            if (ctx.handle.fullName.includes(":researcher:")) {
-              return validResearcher;
-            }
-            if (ctx.handle.fullName.includes(":implementer:")) {
-              const attempt = parseHandleAttempt(ctx.handle.fullName);
-              return JSON.stringify({
-                ...baseImpl,
-                ...(attempt === 4
-                  ? {
-                      premiseAttacks: [
-                        {
-                          gate: "spec_fit",
-                          premise: "same premise",
-                          premiseStatement: "Wrong premise",
-                          removalAction: "Removed",
-                          imbalanceActors: [],
-                          recordedAt: "2026-12-04T15:52:00.000Z",
-                        },
-                      ],
-                    }
-                  : {}),
-              });
-            }
-            const seatId = parseHandleSeat(ctx.handle.fullName);
-            const round = parseHandleAttempt(ctx.handle.fullName);
-            if (seatId.startsWith("ver-")) {
-              return JSON.stringify({
-                runId: "run-p-empty-actors",
-                ticketId: "t-ea",
-                round,
-                headSha: goodSha,
-                seatId,
-                role: "Verifier",
-                verdict: "PASS",
-                summary: "pass",
-                defects: [],
-                evidence: {
-                  checkoutSha: goodSha,
-                  cleanCheckout: true,
-                  commands: [{ command: "node --test", exitCode: 0, artifactRefs: [emptyActorsEvidence] }],
-                },
-              });
-            }
-            return JSON.stringify({
-              runId: "run-p-empty-actors",
-              ticketId: "t-ea",
-              round,
-              headSha: goodSha,
-              seatId,
-              role: "Reviewer",
-              verdict: "FAIL",
-              summary: "repeated",
-              defects: [
-                {
-                  id: `d-${round}`,
-                  gate: "spec_fit",
-                  premise: "same premise",
-                  severity: "blocking",
-                  summary: "broken",
-                },
-              ],
-            });
-          },
-        }).transport,
         remote: emptyActorsRemote,
         workspace: {
           repoDir: "/tmp/mock-ea-repo",
@@ -4314,14 +3795,40 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         config,
         controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "w1:p1",
-        baseEnv: makeBaseEnv(),
-        parentSession: {
-          cli: "claude",
-          model: "claude-opus-4-6",
-          afkArgs: ["--dangerously-skip-permissions"],
-          reasoningBudget: "xhigh",
-        },
+        dispatcher: makeTestHerdrDispatcher({
+          config,
+          controlPlane,
+          expectedEpoch: 1,
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport: inheritTransport.transport,
+          parentSession: {
+            cli: "claude",
+            model: "claude-opus-4-6",
+            afkArgs: ["--dangerously-skip-permissions"],
+            reasoningBudget: "xhigh",
+          },
+          tierFallback: {
+            buildMode: ({ cwd }) => ({
+              track: "soft",
+              handoff: {
+                schemaVersion: 1,
+                mode: "soft",
+                pointerOnly: true,
+                runId: "run-inherit-parent",
+                role: "Implementer",
+                ticketId: "t-inherit",
+                fromTier: "primary",
+                toTier: "secondary",
+                reason: "primary exhausted",
+                progressSummary: "Hand off to secondary",
+                nextSteps: ["Finish implementation"],
+                artifactPointers: [],
+                resumeTarget: { kind: "workspace", workspaceRef: cwd },
+                createdAt: "2026-12-04T16:30:00.000Z",
+              },
+            }),
+          },
+        }),
         ticket: {
           ticketId: "t-inherit",
           title: "Inherit parent config",
@@ -4329,29 +3836,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           acceptanceCriteria: ["AC1"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        tierFallback: {
-          buildMode: ({ cwd }) => ({
-            track: "soft",
-            handoff: {
-              schemaVersion: 1,
-              mode: "soft",
-              pointerOnly: true,
-              runId: "run-inherit-parent",
-              role: "Implementer",
-              ticketId: "t-inherit",
-              fromTier: "primary",
-              toTier: "secondary",
-              reason: "primary exhausted",
-              progressSummary: "Hand off to secondary",
-              nextSteps: ["Finish implementation"],
-              artifactPointers: [],
-              resumeTarget: { kind: "workspace", workspaceRef: cwd },
-              createdAt: "2026-12-04T16:30:00.000Z",
-            },
-          }),
-        },
-        transport: inheritTransport.transport,
         remote,
         workspace: {
           repoDir: "/tmp/mock-inherit-repo",
@@ -4457,7 +3941,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
     }
   });
 
-  it("dispatches roles via dispatchNativeSubagent when nativeFallback is provided and enforces candidate_pr_only when auto-merge safeguards are missing", async () => {
+  it("dispatches roles via host-native RoleDispatcher and enforces candidate_pr_only when auto-merge safeguards are missing", async () => {
     const stateRoot = mkdtempSync(join(tmpdir(), "lm-single-native-"));
     try {
       const baseSha = "3".repeat(40);
@@ -4466,7 +3950,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
 
       const makeNativeHarness = (
         runId: string,
-        matrixOverrides?: Parameters<typeof buildCapabilityMatrix>[0]["overrides"],
+        capabilityOverrides?: TransportCapabilityContext["capabilityOverrides"],
         failResearch?: boolean,
       ) => {
         const controlPlane = openRunControlPlane({
@@ -4494,10 +3978,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         const evidencePath = join(paths.evidenceDir, "native-ver.log");
         writeFileSync(evidencePath, "PASS\n", "utf8");
         const requests: NativeSubagentRequest[] = [];
-        const matrix = buildCapabilityMatrix({
-          transport: detectTransportMode({ env: { CLAUDECODE: "1" } }),
-          ...(matrixOverrides !== undefined ? { overrides: matrixOverrides } : {}),
-        });
         const runner: NativeSubagentRunner = {
           invoke: (request) => {
             requests.push(request);
@@ -4565,6 +4045,20 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             };
           },
         };
+        const dispatcher = createRoleDispatcher({
+          runId,
+          config,
+          controlPlane,
+          expectedEpoch: 1,
+          baseEnv: makeBaseEnv(),
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transportContext: {
+            env: { CLAUDECODE: "1" },
+            ...(capabilityOverrides !== undefined ? { capabilityOverrides } : {}),
+          },
+          nativeRunner: runner,
+          nowMs: () => 2_000,
+        });
         const workspace: SingleTicketWorkspaceAdapter = {
           repoDir: "/tmp/mock-native-repo",
           prepareTicketWorktree: () => ({
@@ -4588,7 +4082,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
             removeWorktree: () => ({ ok: true }),
           },
         };
-        return { controlPlane, remote, matrix, runner, requests, workspace };
+        return { controlPlane, remote, dispatcher, requests, workspace };
       };
 
       // 1. Degraded native host with full_auto requested MUST lock to candidate_pr_only and never merge
@@ -4606,8 +4100,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         config,
         controlPlane: degraded.controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "native-host",
-        baseEnv: makeBaseEnv(),
+        dispatcher: degraded.dispatcher,
         ticket: {
           ticketId: "t-native",
           title: "Native fallback ticket",
@@ -4615,8 +4108,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           acceptanceCriteria: ["AC1"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        nativeFallback: { matrix: degraded.matrix, runner: degraded.runner },
         remote: guardedRemote,
         workspace: degraded.workspace,
         toolProbe: { isInstalled: () => true },
@@ -4637,7 +4128,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         degradedRes.actionLog.some(
           (entry) =>
             entry.action === "stop_candidate_pr_only" &&
-            entry.reason.includes("Unattended auto-merge refused"),
+            entry.reason.includes("candidate_pr_only"),
         ),
       );
 
@@ -4648,8 +4139,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         config,
         controlPlane: failing.controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "native-host",
-        baseEnv: makeBaseEnv(),
+        dispatcher: failing.dispatcher,
         ticket: {
           ticketId: "t-native",
           title: "Native failure",
@@ -4657,8 +4147,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           acceptanceCriteria: ["AC1"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        nativeFallback: { matrix: failing.matrix, runner: failing.runner },
         remote: failing.remote,
         workspace: failing.workspace,
         toolProbe: { isInstalled: () => true },
@@ -4685,8 +4173,7 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
         config,
         controlPlane: eligible.controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "native-host",
-        baseEnv: makeBaseEnv(),
+        dispatcher: eligible.dispatcher,
         ticket: {
           ticketId: "t-native",
           title: "Native eligible auto-merge",
@@ -4694,8 +4181,6 @@ describe("Boundary & failure-path enforcement across dispatch, router, and singl
           acceptanceCriteria: ["AC1"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        nativeFallback: { matrix: eligible.matrix, runner: eligible.runner },
         remote: eligible.remote,
         workspace: eligible.workspace,
         toolProbe: { isInstalled: () => true },
@@ -4804,8 +4289,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport: loopTransport.transport,
+          }),
           ticket: {
             ticketId: "t-pause-nobudget",
             title: "Pause without budget",
@@ -4813,8 +4303,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport: loopTransport.transport,
           remote,
           workspace: makeSimpleWorkspace(runId),
           toolProbe: { isInstalled: () => true },
@@ -4848,8 +4336,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport: loopTransport.transport,
+          }),
           ticket: {
             ticketId: `t-${terminalStatus}`,
             title: "Stopped run",
@@ -4857,8 +4350,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport: loopTransport.transport,
           remote,
           workspace: makeSimpleWorkspace(runId),
           toolProbe: { isInstalled: () => true },
@@ -4904,8 +4395,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
               config,
               controlPlane,
               expectedEpoch: 1,
-              creatorPaneId: "w1:p1",
-              baseEnv: makeBaseEnv(),
+              dispatcher: makeTestHerdrDispatcher({
+                config,
+                controlPlane,
+                expectedEpoch: 1,
+                timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+                transport: loopTransport.transport,
+              }),
               ticket: {
                 ticketId: "t-epoch-nobudget",
                 title: "Epoch without budget",
@@ -4913,8 +4409,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
                 acceptanceCriteria: ["AC1"],
               },
               ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-              timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-              transport: loopTransport.transport,
               remote,
               workspace: makeSimpleWorkspace(runId),
               toolProbe: { isInstalled: () => true },
@@ -4972,8 +4466,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             config,
             controlPlane,
             expectedEpoch: 1,
-            creatorPaneId: "w1:p1",
-            baseEnv: makeBaseEnv(),
+            dispatcher: makeTestHerdrDispatcher({
+              config,
+              controlPlane,
+              expectedEpoch: 1,
+              timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+              transport,
+            }),
             ticket: {
               ticketId: `t-inv-${mode}`,
               title: "Investigation ticket",
@@ -4983,8 +4482,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
               nonCodeInvestigation: true,
             },
             ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-            transport,
             remote,
             workspace: makeSimpleWorkspace(runId),
             toolProbe: { isInstalled: () => true },
@@ -5097,8 +4594,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             config,
             controlPlane,
             expectedEpoch: 1,
-            creatorPaneId: "w1:p1",
-            baseEnv: makeBaseEnv(),
+            dispatcher: makeTestHerdrDispatcher({
+              config,
+              controlPlane,
+              expectedEpoch: 1,
+              timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+              transport,
+            }),
             ticket: {
               ticketId: `t-upd-${mode}`,
               title: "Fenced PR head update",
@@ -5106,8 +4608,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
               acceptanceCriteria: ["AC1"],
             },
             ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-            transport,
             remote: guardedRemote,
             workspace: makeSimpleWorkspace(runId),
             toolProbe: { isInstalled: () => true },
@@ -5208,8 +4708,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport,
+          }),
           ticket: {
             ticketId: `t-${stage}`,
             title: `Fenced ${stage}`,
@@ -5217,8 +4722,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport,
           remote: guardedRemote,
           workspace: makeSimpleWorkspace(runId),
           toolProbe: { isInstalled: () => true },
@@ -5332,8 +4835,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         config,
         controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "w1:p1",
-        baseEnv: makeBaseEnv(),
+        dispatcher: makeTestHerdrDispatcher({
+          config,
+          controlPlane,
+          expectedEpoch: 1,
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+        }),
         ticket: {
           ticketId: "t-dyn",
           title: "Dynamic base ticket",
@@ -5341,8 +4849,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           acceptanceCriteria: ["AC1"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        transport,
         remote,
         workspace: {
           repoDir: "/tmp/mock-dyn-repo",
@@ -5464,8 +4970,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 500 },
+            transport,
+          }),
           ticket: {
             ticketId,
             title: `Ticket ${ticketId}`,
@@ -5473,8 +4984,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 500 },
-          transport,
           remote,
           verificationLock: sharedLock,
           workspace: {
@@ -5537,7 +5046,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             | "app_429_rate_limit_error"
             | "ordinary_error"
             | "delivery_unacked";
-          readonly observeHealth?: Parameters<typeof runSingleTicketLoop>[0]["observeSubagentHealth"];
+          readonly observeHealth?: RoleDispatcherHealthObserver;
           readonly enableFallback: boolean;
         },
       ) {
@@ -5653,8 +5162,55 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport: loopTransport.transport,
+            ...(opts.observeHealth !== undefined
+              ? { observeSubagentHealth: opts.observeHealth }
+              : {}),
+            ...(opts.enableFallback
+              ? {
+                  tierFallback: {
+                    buildMode: (trigger) => {
+                      observedTriggers.push({
+                        role: trigger.role,
+                        ...(trigger.health !== undefined
+                          ? {
+                              healthStatus: trigger.health.status,
+                              healthReason: trigger.health.reason,
+                            }
+                          : {}),
+                      });
+                      return {
+                        track: "soft",
+                        handoff: {
+                          schemaVersion: 1,
+                          mode: "soft",
+                          pointerOnly: true,
+                          runId,
+                          role: trigger.role,
+                          ticketId: "t-health",
+                          fromTier: "primary",
+                          toTier: "secondary",
+                          reason:
+                            trigger.health?.status === "hard_exhausted"
+                              ? trigger.health.message
+                              : trigger.reason,
+                          progressSummary: "Handing off after health classification",
+                          nextSteps: ["Finish implementation"],
+                          artifactPointers: [],
+                          resumeTarget: { kind: "workspace", workspaceRef: trigger.cwd },
+                          createdAt: "2026-12-05T06:25:00.000Z",
+                        },
+                      };
+                    },
+                  },
+                }
+              : {}),
+          }),
           ticket: {
             ticketId: "t-health",
             title: "Health classification wiring",
@@ -5662,51 +5218,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport: loopTransport.transport,
           remote,
-          ...(opts.observeHealth !== undefined
-            ? { observeSubagentHealth: opts.observeHealth }
-            : {}),
-          ...(opts.enableFallback
-            ? {
-                tierFallback: {
-                  buildMode: (trigger) => {
-                    observedTriggers.push({
-                      role: trigger.role,
-                      ...(trigger.health !== undefined
-                        ? {
-                            healthStatus: trigger.health.status,
-                            healthReason: trigger.health.reason,
-                          }
-                        : {}),
-                    });
-                    return {
-                      track: "soft",
-                      handoff: {
-                        schemaVersion: 1,
-                        mode: "soft",
-                        pointerOnly: true,
-                        runId,
-                        role: trigger.role,
-                        ticketId: "t-health",
-                        fromTier: "primary",
-                        toTier: "secondary",
-                        reason:
-                          trigger.health?.status === "hard_exhausted"
-                            ? trigger.health.message
-                            : trigger.failure.reason,
-                        progressSummary: "Handing off after health classification",
-                        nextSteps: ["Finish implementation"],
-                        artifactPointers: [],
-                        resumeTarget: { kind: "workspace", workspaceRef: trigger.cwd },
-                        createdAt: "2026-12-05T06:25:00.000Z",
-                      },
-                    };
-                  },
-                },
-              }
-            : {}),
           workspace: {
             repoDir: "/tmp/mock-health-repo",
             prepareTicketWorktree: () => ({
@@ -5850,7 +5362,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
     }
   });
 
-  it("auto-detects nativeFallback capability matrix via detectTransportMode + buildCapabilityMatrix when transportContext is provided without matrix", async () => {
+  it("auto-detects host-native capability matrix via resolveCapabilityMatrixFromContext when transportContext is provided without matrix", async () => {
     const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-wave2-tc-"));
     try {
       const baseSha = "0".repeat(40);
@@ -5859,7 +5371,7 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
 
       async function runAutoMatrix(
         runId: string,
-        transportContext: Parameters<typeof runSingleTicketLoop>[0]["transportContext"],
+        transportContext: TransportCapabilityContext | undefined,
       ) {
         const controlPlane = openRunControlPlane({
           runId,
@@ -5952,8 +5464,16 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "native-host",
-          baseEnv: makeBaseEnv(),
+          dispatcher: createRoleDispatcher({
+            runId,
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            baseEnv: makeBaseEnv(),
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            ...(transportContext !== undefined ? { transportContext } : {}),
+            nativeRunner: runner,
+          }),
           ticket: {
             ticketId: "t-tc",
             title: "Auto transport detection",
@@ -5961,9 +5481,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          ...(transportContext !== undefined ? { transportContext } : {}),
-          nativeFallback: { runner },
           remote,
           workspace: {
             repoDir: "/tmp/mock-tc-repo",
@@ -6155,8 +5672,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           config,
           controlPlane,
           expectedEpoch: 1,
-          creatorPaneId: "w1:p1",
-          baseEnv: makeBaseEnv(),
+          dispatcher: makeTestHerdrDispatcher({
+            config,
+            controlPlane,
+            expectedEpoch: 1,
+            timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+            transport: loopTransport.transport,
+          }),
           ticket: {
             ticketId: "t-cs",
             title: "Cumulative changeset integrity",
@@ -6164,8 +5686,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
             acceptanceCriteria: ["AC1"],
           },
           ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-          transport: loopTransport.transport,
           remote,
           ...(opts.resolveChangeset !== undefined
             ? { resolveChangeset: opts.resolveChangeset }
@@ -6356,8 +5876,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         config: emptyVerifierConfig,
         controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "w1:p1",
-        baseEnv: makeBaseEnv(),
+        dispatcher: makeTestHerdrDispatcher({
+          config: emptyVerifierConfig,
+          controlPlane,
+          expectedEpoch: 1,
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+        }),
         ticket: {
           ticketId: "t-nover",
           title: "Investigation without Verifier seats",
@@ -6367,8 +5892,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           nonCodeInvestigation: true,
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        transport,
         remote,
         workspace: {
           repoDir: "/tmp/mock-nover-repo",
@@ -6527,8 +6050,13 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
         config,
         controlPlane,
         expectedEpoch: 1,
-        creatorPaneId: "w1:p1",
-        baseEnv: makeBaseEnv(),
+        dispatcher: makeTestHerdrDispatcher({
+          config,
+          controlPlane,
+          expectedEpoch: 1,
+          timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
+          transport,
+        }),
         ticket: {
           ticketId: "t-sha",
           title: "Forward approvedHeadSha to landVerifiedPullRequest",
@@ -6536,8 +6064,6 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
           acceptanceCriteria: ["AC1"],
         },
         ci: { mode: "required_checks", requiredChecks: ["unit-tests"] },
-        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 200 },
-        transport,
         remote,
         workspace: {
           repoDir: "/tmp/mock-sha-repo",

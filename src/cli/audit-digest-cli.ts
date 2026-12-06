@@ -1,14 +1,12 @@
 import {
   buildAuditDigest,
   formatAuditDigestMarkdown,
-  parseBuildAuditDigestInput,
-} from "../audit/digest.ts";
-import { isNonEmptyString } from "../domain/guards.ts";
-import {
   getAuditDigestPath,
   loadAuditDigestFile,
+  parseBuildAuditDigestInput,
   saveAuditDigest,
-} from "../retro/retro.ts";
+} from "../audit/digest.ts";
+import { isNonEmptyString } from "../domain/guards.ts";
 import { resolveRunStatePaths } from "../state/paths.ts";
 import {
   type CliIo,

@@ -1,31 +1,73 @@
-import type {
-  DegradedAuditSection,
-  RoutedCandidatePrSummary,
-} from "../dispatch/native-fallback.ts";
+import { readFileSync } from "node:fs";
 import {
   isNonEmptyString,
   isNonNegativeInteger,
   isPlainRecord,
   isPositiveInteger,
 } from "../domain/guards.ts";
+import type { AutoMergeLockPolicyDecision } from "../domain/landing-policy.ts";
 import {
   AUTO_MERGE_REQUIRED_CAPABILITIES,
   type AutoMergeRequiredCapability,
   CAPABILITY_KEYS,
   type CapabilityKey,
+  type CapabilityMatrixDeclaration,
   type CircuitBreakerScope,
   NATIVE_HOST_KINDS,
   type NativeHostKind,
   REQUESTED_LANDING_MODES,
   type RequestedLandingMode,
   TRANSPORT_MODES,
+  type TransportCapabilityMatrix,
   type TransportMode,
 } from "../domain/types.ts";
-import { redactJsonValue, redactSensitiveText } from "../ledger/redaction.ts";
+import {
+  redactJsonValue,
+  redactSensitiveText,
+  redactStringList,
+} from "../ledger/redaction.ts";
+import {
+  openRunControlPlane,
+  type RunControlPlane,
+} from "../state/checkpoint.ts";
+import type { RunStatePaths } from "../state/paths.ts";
 import type {
   NotificationPayload,
   NotificationPort,
 } from "../transport/types.ts";
+
+export interface RoutedCandidatePrSummary {
+  readonly ticketId: string;
+  readonly prNumber: number;
+  readonly headSha: string;
+}
+
+export interface DegradedAuditSectionInput {
+  readonly matrix: CapabilityMatrixDeclaration;
+  readonly policy: Pick<
+    AutoMergeLockPolicyDecision,
+    | "effectiveLandingMode"
+    | "autoMergeLockedOut"
+    | "missingAutoMergePrerequisites"
+    | "reason"
+  >;
+  readonly candidatePrsRoutedToHumanQueue?: readonly RoutedCandidatePrSummary[];
+  readonly notes?: readonly string[];
+}
+
+export interface DegradedAuditSection {
+  readonly degraded: boolean;
+  readonly transportMode: TransportMode;
+  readonly host: "herdr" | NativeHostKind;
+  readonly effectiveLandingMode: RequestedLandingMode;
+  readonly autoMergeRefused: boolean;
+  readonly missingCapabilities: readonly CapabilityKey[];
+  readonly missingAutoMergePrerequisites: readonly AutoMergeRequiredCapability[];
+  readonly humanQueueRoutingReason: string;
+  readonly candidatePrsRouted: readonly RoutedCandidatePrSummary[];
+  readonly notes: readonly string[];
+  readonly markdown: string;
+}
 
 export type SpecLifecycleStatus =
   | "open_awaiting_human"
@@ -806,20 +848,79 @@ function sortHumanQueueByImpact(
   });
 }
 
-export function redactHumanQueueItem(item: HumanQueueItem): HumanQueueItem {
-  return redactJsonValue(item);
+function formatListOrNone(items: readonly string[]): string {
+  return items.length > 0 ? items.join(", ") : "none";
 }
 
-export function redactRoutedCandidatePr(pr: RoutedCandidatePrSummary): RoutedCandidatePrSummary {
-  return redactJsonValue(pr);
+function formatOptionalAuditSubsection(
+  heading: string,
+  items: readonly string[],
+): readonly string[] {
+  if (items.length === 0) {
+    return [];
+  }
+  return ["", `### ${heading}`, "", ...items.map((item) => `- ${item}`)];
 }
 
-export function redactDegradedAuditSection(section: DegradedAuditSection): DegradedAuditSection {
-  return redactJsonValue(section);
+function renderDegradedAuditMarkdown(
+  section: Omit<DegradedAuditSection, "markdown">,
+  capabilities: TransportCapabilityMatrix,
+): string {
+  const routedLines = section.candidatePrsRouted.map(
+    (pr) => `${pr.ticketId}: PR #${pr.prNumber} (\`${pr.headSha}\`) -> Human Queue`,
+  );
+
+  const lines: string[] = [
+    "## Transport Mode & Degradation Summary",
+    "",
+    `- Transport Mode: \`${section.transportMode}\` (host: \`${section.host}\`)`,
+    `- Degraded Mode: ${section.degraded ? "yes" : "no"}`,
+    `- Effective Landing Mode: \`${section.effectiveLandingMode}\` (auto-merge refused: ${section.autoMergeRefused ? "yes" : "no"})`,
+    `- Missing Capabilities: ${formatListOrNone(section.missingCapabilities)}`,
+    `- Missing Auto-Merge Prerequisites: ${formatListOrNone(section.missingAutoMergePrerequisites)}`,
+    `- Human Queue Routing Reason: ${section.humanQueueRoutingReason}`,
+    "",
+    "### Capability Matrix",
+    "",
+    ...CAPABILITY_KEYS.map(
+      (key) => `- \`${key}\`: ${capabilities[key] ? "supported" : "MISSING"}`,
+    ),
+    ...formatOptionalAuditSubsection(
+      "Candidate PRs Routed to Human Queue",
+      routedLines,
+    ),
+    ...formatOptionalAuditSubsection("Degradation Notes", section.notes),
+  ];
+
+  return redactSensitiveText(lines.join("\n"));
 }
 
-export function redactAuditDigest(digest: AuditDigest): AuditDigest {
-  return redactJsonValue(digest);
+export function buildDegradedAuditSection(
+  input: DegradedAuditSectionInput,
+): DegradedAuditSection {
+  const candidatePrsRouted =
+    input.candidatePrsRoutedToHumanQueue !== undefined
+      ? input.candidatePrsRoutedToHumanQueue.map((pr) => redactJsonValue(pr))
+      : [];
+  const notes =
+    input.notes !== undefined ? redactStringList(input.notes) : [];
+  const base: Omit<DegradedAuditSection, "markdown"> = {
+    degraded: input.matrix.degraded,
+    transportMode: input.matrix.transportMode,
+    host: input.matrix.host,
+    effectiveLandingMode: input.policy.effectiveLandingMode,
+    autoMergeRefused: input.policy.autoMergeLockedOut,
+    missingCapabilities: [...input.matrix.missingCapabilities],
+    missingAutoMergePrerequisites: [...input.policy.missingAutoMergePrerequisites],
+    humanQueueRoutingReason: redactSensitiveText(input.policy.reason),
+    candidatePrsRouted,
+    notes,
+  };
+
+  return {
+    ...base,
+    markdown: renderDegradedAuditMarkdown(base, input.matrix.capabilities),
+  };
 }
 
 export function buildAuditDigest(input: BuildAuditDigestInput): AuditDigest {
@@ -850,7 +951,122 @@ export function buildAuditDigest(input: BuildAuditDigestInput): AuditDigest {
       ? { degradation: input.degradation }
       : {}),
   };
-  return redactAuditDigest(rawDigest);
+  return redactJsonValue(rawDigest);
+}
+
+export function getAuditDigestPath(paths: RunStatePaths): string {
+  return paths.auditDigestFile;
+}
+
+export function saveAuditDigest(
+  paths: RunStatePaths,
+  digest: AuditDigest,
+): string {
+  return openRunControlPlane({
+    runId: paths.runId,
+    stateRoot: paths.stateRoot,
+  }).lifecycle.writeAuditDigestOffline(redactJsonValue(digest));
+}
+
+export function saveAuditDigestWithLease(
+  controlPlane: RunControlPlane,
+  expectedEpoch: number,
+  holderId: string,
+  digest: AuditDigest,
+): string | undefined {
+  const written = controlPlane
+    .lease(expectedEpoch, holderId)
+    .writeArtifact("audit_digest", redactJsonValue(digest));
+  return written.active ? written.filePath : undefined;
+}
+
+function readAuditDigestText(
+  filePath: string,
+):
+  | { readonly ok: true; readonly content: string }
+  | {
+      readonly ok: false;
+      readonly code: "run_not_found" | "io_error";
+      readonly message: string;
+      readonly errorCode?: string;
+    } {
+  try {
+    return { ok: true, content: readFileSync(filePath, "utf8") };
+  } catch (error) {
+    const errorCode =
+      isPlainRecord(error) && isNonEmptyString(error.code)
+        ? error.code
+        : undefined;
+    if (errorCode === "ENOENT") {
+      return {
+        ok: false,
+        code: "run_not_found",
+        message: `Audit Digest file not found at "${filePath}"`,
+      };
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    const codeTag = errorCode !== undefined ? ` (${errorCode})` : "";
+    return {
+      ok: false,
+      code: "io_error",
+      message: `Failed to read Audit Digest file at "${filePath}"${codeTag}: ${detail}`,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+    };
+  }
+}
+
+function parseAuditDigestJson(
+  content: string,
+  filePath: string,
+):
+  | { readonly ok: true; readonly value: unknown }
+  | {
+      readonly ok: false;
+      readonly code: "invalid_digest";
+      readonly message: string;
+    } {
+  try {
+    const value: unknown = JSON.parse(content);
+    return { ok: true, value };
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return {
+        ok: false,
+        code: "invalid_digest",
+        message: `Audit Digest file at "${filePath}" contains invalid JSON`,
+      };
+    }
+    throw error;
+  }
+}
+
+export function loadAuditDigestFile(
+  filePath: string,
+):
+  | { readonly ok: true; readonly digest: AuditDigest }
+  | {
+      readonly ok: false;
+      readonly code: "run_not_found" | "invalid_digest" | "io_error";
+      readonly message: string;
+      readonly errorCode?: string;
+    } {
+  const raw = readAuditDigestText(filePath);
+  if (!raw.ok) {
+    return raw;
+  }
+  const parsed = parseAuditDigestJson(raw.content, filePath);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  const validated = parseAuditDigest(parsed.value);
+  if (!validated.ok) {
+    return {
+      ok: false,
+      code: "invalid_digest",
+      message: `Audit Digest file at "${filePath}" does not match schemaVersion 1: ${validated.message}`,
+    };
+  }
+  return { ok: true, digest: redactJsonValue(validated.value) };
 }
 
 function formatBulletSection(

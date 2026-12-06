@@ -1,15 +1,12 @@
+import { resolveTierCliArgs } from "../../config/config.ts";
+import { isNonEmptyString, isPositiveInteger } from "../../domain/guards.ts";
 import {
-  resolveTierCliArgs,
-  type ResolveTierCliArgsOptions,
-  type TierCliArgsInput,
-} from "../config/config.ts";
-import { isNonEmptyString, isPositiveInteger } from "../domain/guards.ts";
-import type {
-  AfkArgs,
-  AgentLifecycleState,
-  ReasoningBudget,
-  RoleName,
-} from "../domain/types.ts";
+  type AfkArgs,
+  type AgentLifecycleState,
+  GITHUB_WRITE_TOKEN_ENV_VARS,
+  type ReasoningBudget,
+  type RoleName,
+} from "../../domain/types.ts";
 import type {
   AgentHandle,
   AgentSession,
@@ -18,15 +15,8 @@ import type {
   HerdrPatmatTransport,
   ReclaimResult,
   SpawnAgentRequest,
-  SpawnAgentResult,
-} from "../transport/types.ts";
-
-export const GITHUB_WRITE_TOKEN_ENV_VARS = [
-  "GH_TOKEN",
-  "GITHUB_TOKEN",
-  "GH_ENTERPRISE_TOKEN",
-  "GITHUB_API_TOKEN",
-] as const;
+} from "../../transport/types.ts";
+import { DispatchValidationError } from "./capability.ts";
 
 const STRIPPED_TOKEN_SET = new Set<string>(GITHUB_WRITE_TOKEN_ENV_VARS);
 
@@ -42,20 +32,6 @@ const DEFAULT_READ_ONLY_SANDBOX_FLAGS: readonly string[] = [
   "--sandbox",
   "read-only",
 ];
-
-export {
-  resolveTierCliArgs,
-  type ResolveTierCliArgsOptions,
-  type TierCliArgsInput,
-};
-
-export class DispatchValidationError extends Error {
-  override readonly name = "DispatchValidationError";
-
-  constructor(message: string) {
-    super(message);
-  }
-}
 
 export interface DispatchTaskTag {
   readonly runId: string;
@@ -109,7 +85,6 @@ export interface DispatchSubagentInput {
   readonly prompt: string;
   readonly timeouts: DispatchTimeouts;
   readonly transport: HerdrPatmatTransport;
-  readonly dismissOnFinish?: boolean;
 }
 
 export type DispatchFailureStatus =
@@ -158,7 +133,7 @@ export function formatDispatchTaskTag(tag: DispatchTaskTag): string {
   return `[linear-mode run=${tag.runId} ticket=${tag.ticketId} attempt=${tag.attempt} seat=${tag.seat}]`;
 }
 
-export function resolveReadOnlySandboxArgs(cli: string): readonly string[] {
+function resolveReadOnlySandboxArgs(cli: string): readonly string[] {
   const custom = CLI_READ_ONLY_SANDBOX_FLAGS[cli.trim().toLowerCase()];
   return custom !== undefined ? [...custom] : [...DEFAULT_READ_ONLY_SANDBOX_FLAGS];
 }
@@ -474,24 +449,7 @@ async function runSessionLifecycle(
   );
 }
 
-async function spawnSessionDirect(
-  transport: HerdrPatmatTransport,
-  request: SpawnAgentRequest,
-): Promise<
-  | { readonly ok: true; readonly session: AgentSession }
-  | { readonly ok: false; readonly message: string }
-> {
-  try {
-    const res = await transport.spawn(request);
-    return res.ok
-      ? { ok: true, session: res.session }
-      : { ok: false, message: res.message };
-  } catch (error) {
-    return { ok: false, message: formatDispatchError(error) };
-  }
-}
-
-export async function dispatchSubagent(
+export async function dispatchSubagentInternal(
   input: DispatchSubagentInput,
 ): Promise<DispatchSubagentResult> {
   if (
@@ -509,17 +467,6 @@ export async function dispatchSubagent(
     input.spec,
     input.timeouts.ackTimeoutMs,
   );
-  if (input.dismissOnFinish === false) {
-    const spawned = await spawnSessionDirect(input.transport, spawnRequest);
-    if (!spawned.ok) {
-      return buildFailureResult(
-        input.spec,
-        "spawn_failed",
-        `Failed to spawn subagent "${input.spec.fullName}": ${spawned.message}`,
-      );
-    }
-    return runSessionLifecycle(input, spawned.session);
-  }
 
   try {
     const withResult = await input.transport.withAgent(

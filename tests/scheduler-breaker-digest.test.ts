@@ -6,15 +6,13 @@ import { describe, it } from "node:test";
 import {
   buildAuditDigest,
   type BuildAuditDigestInput,
+  buildDegradedAuditSection,
   deliverAuditDigestAndNotify,
   formatAuditDigestMarkdown,
+  loadAuditDigestFile,
 } from "../src/audit/digest.ts";
-import {
-  buildCapabilityMatrix,
-  buildDegradedAuditSection,
-  detectTransportMode,
-  evaluateAutoMergeEligibility,
-} from "../src/dispatch/native-fallback.ts";
+import { resolveCapabilityMatrixFromContext } from "../src/dispatch/role-dispatch.ts";
+import { evaluateAutoMergeLockPolicy } from "../src/domain/landing-policy.ts";
 import { requestHumanPause } from "../src/orchestrator/pause-resume.ts";
 import {
   createInitialCircuitBreakerState,
@@ -40,7 +38,6 @@ import {
   validateSplitPlan,
   WONTFIX_LABEL,
 } from "../src/planner/splitter.ts";
-import { loadAuditDigestFile } from "../src/retro/retro.ts";
 import {
   openRunControlPlane,
   StaleLeaseEpochError,
@@ -3010,15 +3007,16 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
   });
 
   it("propagates optional degradation section from runMultiTicketScheduler into Audit Digest and Markdown", async () => {
-    const transport = detectTransportMode({ env: { CLAUDECODE: "1" } });
-    const matrix = buildCapabilityMatrix({ transport });
-    const eligibility = evaluateAutoMergeEligibility({
-      matrix,
+    const matrix = resolveCapabilityMatrixFromContext({
+      env: { CLAUDECODE: "1" },
+    });
+    const policy = evaluateAutoMergeLockPolicy({
       requestedMode: "full_auto",
+      capabilityMatrix: matrix,
     });
     const degradation = buildDegradedAuditSection({
       matrix,
-      eligibility,
+      policy,
       candidatePrsRoutedToHumanQueue: [
         { ticketId: "D1", prNumber: 55, headSha: "d".repeat(40) },
       ],
@@ -3045,7 +3043,7 @@ describe("Multi-Ticket Push-Right Scheduler, 3-Tier Circuit Breaker & Spec Close
       ],
       executeTicket: () => ({
         status: "routed_human",
-        reason: eligibility.reason,
+        reason: policy.reason,
         recoveryEntryPoint: "Merge PR #55 via Human Queue",
         prNumber: 55,
       }),

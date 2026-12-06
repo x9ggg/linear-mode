@@ -2,39 +2,21 @@ import type {
   MergeGateRemotePort,
   PullRequestLifecyclePort,
 } from "../adapters/github.ts";
-import {
-  buildRoleSpawnSpec,
-  type DispatchSubagentResult,
-  type DispatchTimeouts,
-  dispatchSubagent,
-} from "../dispatch/herdr-patmat.ts";
-import type { HerdrPatmatTransport } from "../transport/types.ts";
-import {
-  type CapabilityMatrixDeclaration,
-  dispatchNativeSubagent,
-  evaluateAutoMergeEligibility,
-  type NativeSubagentRunner,
-  resolveCapabilityMatrixFromContext,
-  type TransportCapabilityContext,
-} from "../dispatch/native-fallback.ts";
-import {
-  listRolePairs,
-  resolveModelTier,
-  type RolePairDescriptor,
-} from "../config/config.ts";
+import type {
+  DispatchRoleOutcome,
+  RoleDispatcher,
+} from "../dispatch/role-dispatch.ts";
 import {
   isNonEmptyString,
   isPlainRecord,
   isValidGitSha,
 } from "../domain/guards.ts";
+import { evaluateAutoMergeLockPolicy } from "../domain/landing-policy.ts";
 import type {
   LinearModeConfig,
-  ModelTierConfig,
-  ParentSessionContext,
   PlaybookKind,
   RedLineCategory,
   RoleName,
-  RoleTierPair,
 } from "../domain/types.ts";
 import {
   type CiGateConfig,
@@ -55,7 +37,6 @@ import {
   type AnonymizedRegressionItem,
   type PremiseAttackInput,
   recordRoundVerdictsAndFinalize,
-  type RequiredSeatSpec,
   type ReviewerDispatchSpec,
   type RoundDispatchPlan,
   startOrResumeReviewRound,
@@ -74,20 +55,10 @@ import {
   validateInvestigationClosure,
 } from "../playbook/router.ts";
 import type { FrozenRunSnapshot } from "../preflight/gate.ts";
-import {
-  executeSubagentTierFallback,
-  type SubagentFallbackMode,
-} from "../resilience/handoff.ts";
-import {
-  type AgentHealthClassification,
-  type AgentHealthObservation,
-  classifyAgentHealth,
-} from "../resilience/health.ts";
 import type { SerializedVerificationLock } from "./parallel.ts";
 import type {
   InactiveRunResult,
   InactiveRunStatus,
-  ModelTierLevel,
   RunCheckpoint,
   RunControlPlane,
   RunStatus,
@@ -239,75 +210,20 @@ export interface SingleTicketInput {
   readonly absoluteHumanRules?: readonly AbsoluteHumanRule[];
 }
 
-export type ActiveTierResolver = (input: {
-  readonly role: RoleName;
-  readonly seatId?: string;
-}) => ModelTierLevel;
-
-export interface SubagentHealthObservationContext {
-  readonly role: RoleName;
-  readonly seat: string;
-  readonly attempt: number;
-  readonly cwd: string;
-  readonly tier: ModelTierConfig;
-  readonly failure: Extract<DispatchSubagentResult, { readonly ok: false }>;
-}
-
-export type SubagentHealthObserver = (
-  context: SubagentHealthObservationContext,
-) =>
-  | AgentHealthObservation
-  | undefined
-  | Promise<AgentHealthObservation | undefined>;
-
-export interface SubagentTierFallbackTrigger {
-  readonly role: RoleName;
-  readonly seat: string;
-  readonly attempt: number;
-  readonly cwd: string;
-  readonly primaryTier: ModelTierConfig;
-  readonly secondaryTier: ModelTierConfig;
-  readonly failure: Extract<DispatchSubagentResult, { readonly ok: false }>;
-  readonly health?: AgentHealthClassification;
-}
-
-export interface SubagentTierFallbackHandler {
-  readonly shouldFallback?: (trigger: SubagentTierFallbackTrigger) => boolean;
-  readonly buildMode: (
-    trigger: SubagentTierFallbackTrigger,
-  ) => SubagentFallbackMode | Promise<SubagentFallbackMode>;
-}
-
-export type SingleTicketTransportContext = TransportCapabilityContext;
-
-export interface SingleTicketNativeFallbackOptions {
-  readonly matrix?: CapabilityMatrixDeclaration;
-  readonly transportContext?: SingleTicketTransportContext;
-  readonly runner: NativeSubagentRunner;
-}
-
-interface RunSingleTicketLoopBaseOptions {
+export interface RunSingleTicketLoopOptions {
   readonly snapshot: FrozenRunSnapshot;
   readonly config: LinearModeConfig;
   readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
-  readonly creatorPaneId: string;
-  readonly baseEnv: Readonly<Record<string, string | undefined>>;
+  readonly dispatcher: RoleDispatcher;
   readonly ticket: SingleTicketInput;
   readonly ci: CiGateConfig;
-  readonly timeouts: DispatchTimeouts;
   readonly remote: SingleTicketRemoteAdapter;
   readonly workspace: SingleTicketWorkspaceAdapter;
   readonly toolProbe: UbModeToolProbe;
   readonly repoExplicitStandards?: readonly string[];
   readonly circuitBreakers?: readonly CircuitBreakerSignal[];
-  readonly activeTiers?: Readonly<Partial<Record<RoleName, ModelTierLevel>>>;
-  readonly resolveActiveTier?: ActiveTierResolver;
-  readonly parentSession?: ParentSessionContext;
-  readonly tierFallback?: SubagentTierFallbackHandler;
-  readonly observeSubagentHealth?: SubagentHealthObserver;
   readonly verificationLock?: SerializedVerificationLock;
-  readonly transportContext?: SingleTicketTransportContext;
   readonly resolveChangeset?: (params: {
     readonly headSha: string;
     readonly round: number;
@@ -322,18 +238,6 @@ interface RunSingleTicketLoopBaseOptions {
   readonly reconcilePollIntervalMs?: number;
   readonly sleep?: (ms: number) => Promise<void>;
 }
-
-export type RunSingleTicketLoopOptions = RunSingleTicketLoopBaseOptions &
-  (
-    | {
-        readonly transport: HerdrPatmatTransport;
-        readonly nativeFallback?: undefined;
-      }
-    | {
-        readonly nativeFallback: SingleTicketNativeFallbackOptions;
-        readonly transport?: HerdrPatmatTransport;
-      }
-  );
 
 interface SingleTicketHaltedResultBase {
   readonly ticketId: string;
@@ -451,9 +355,7 @@ interface LoopContext {
   readonly policyVersion: string;
   readonly targetBaseBranch: string;
   readonly targetBaseSha: string;
-  readonly nativeMatrix?: CapabilityMatrixDeclaration;
   readonly actionLog: ActionLogEntry[];
-  readonly switchedTiers: Map<string, ModelTierLevel>;
   readonly log: (
     phase: string,
     actor: string,
@@ -497,33 +399,8 @@ export function buildUbModeDisciplineContext(options: {
   };
 }
 
-function resolveNativeCapabilityMatrix(
-  options: RunSingleTicketLoopOptions,
-): CapabilityMatrixDeclaration | undefined {
-  const nativeFallback = options.nativeFallback;
-  if (nativeFallback === undefined) {
-    return undefined;
-  }
-  if (nativeFallback.matrix !== undefined) {
-    return nativeFallback.matrix;
-  }
-  const transportContext =
-    nativeFallback.transportContext ?? options.transportContext;
-  if (
-    transportContext === undefined &&
-    options.snapshot.capabilityMatrix !== undefined
-  ) {
-    return options.snapshot.capabilityMatrix;
-  }
-  return resolveCapabilityMatrixFromContext(
-    transportContext ?? {},
-    options.baseEnv,
-  );
-}
-
 function createLoopContext(options: RunSingleTicketLoopOptions): LoopContext {
   const actionLog: ActionLogEntry[] = [];
-  const nativeMatrix = resolveNativeCapabilityMatrix(options);
   return {
     options,
     runId: options.controlPlane.inspect.paths.runId,
@@ -539,9 +416,7 @@ function createLoopContext(options: RunSingleTicketLoopOptions): LoopContext {
       options.targetBaseSha !== undefined
         ? options.targetBaseSha
         : options.snapshot.baseSha,
-    ...(nativeMatrix !== undefined ? { nativeMatrix } : {}),
     actionLog,
-    switchedTiers: new Map(),
     log(phase, actor, action, reason) {
       actionLog.push({
         timestamp: options.controlPlane.inspect.now(),
@@ -1103,31 +978,9 @@ function checkActiveRunFence(
   return { ok: true, hasBudget: check.checkpoint.budget !== undefined };
 }
 
-function checkDispatchFenceAndBudget(
-  ctx: LoopContext,
-): { readonly ok: true } | StepFailure {
-  const check = ctx.options.controlPlane
-    .lease(ctx.options.expectedEpoch, "single-ticket-orchestrator")
-    .reserveSpawn(ctx.options.ticket.ticketId, {
-      mode: "reserve",
-      nowMs: ctx.nowMs(),
-    });
-  if (!check.active) {
-    return describeNonRunningCheckpoint(check.checkpoint, "dispatch subagent");
-  }
-  if (check.allowed) {
-    return { ok: true };
-  }
-  return {
-    ok: false,
-    code: "budget_exceeded",
-    reason: `${check.code}: ${check.message}`,
-  };
-}
-
 function recordBudgetCounterIfEnabled(
   ctx: LoopContext,
-  counter: "techRetries" | "codeFixRounds",
+  counter: "codeFixRounds",
 ): void {
   ctx.options.controlPlane
     .lease(ctx.options.expectedEpoch, "single-ticket-orchestrator")
@@ -1138,33 +991,9 @@ function recordBudgetCounterIfEnabled(
     });
 }
 
-function buildTierKey(role: RoleName, seatId: string): string {
-  return `${role}:${seatId}`;
-}
-
-function resolveRoleTierLevel(
-  ctx: LoopContext,
-  role: RoleName,
-  seatId: string,
-): ModelTierLevel {
-  const switched = ctx.switchedTiers.get(buildTierKey(role, seatId));
-  if (switched !== undefined) {
-    return switched;
-  }
-  if (ctx.options.resolveActiveTier !== undefined) {
-    return ctx.options.resolveActiveTier({ role, seatId });
-  }
-  const configured = ctx.options.activeTiers?.[role];
-  if (configured !== undefined) {
-    return configured;
-  }
-  return "primary";
-}
-
 interface DispatchManagedRoleParams {
   readonly role: RoleName;
-  readonly pair: RoleTierPair;
-  readonly seat: string;
+  readonly seatId: string;
   readonly attempt: number;
   readonly cwd: string;
   readonly subject: string;
@@ -1175,334 +1004,61 @@ type ManagedRoleDispatchResult =
   | { readonly ok: true; readonly replyBody: string }
   | StepFailure;
 
-function buildSyntheticHealthObservation(
-  tier: ModelTierConfig,
-  failure: Extract<DispatchSubagentResult, { readonly ok: false }>,
-  turnTimeoutMs: number,
-): AgentHealthObservation | undefined {
-  const classifiable =
-    failure.status === "completion_timeout" ||
-    failure.status === "execution_failed" ||
-    failure.status === "spawn_failed";
-  if (!classifiable || !isNonEmptyString(tier.cli) || turnTimeoutMs <= 0) {
-    return undefined;
-  }
-  const timedOut = failure.status === "completion_timeout";
-  return {
-    cli: tier.cli,
-    state: timedOut ? "unknown" : "blocked",
-    paneOutput: failure.reason,
-    elapsedSinceLastProgressMs: timedOut ? turnTimeoutMs : 0,
-    turnTimeoutMs,
-  };
-}
-
-async function classifyFailedDispatchHealth(
+function mapDispatchOutcome(
   ctx: LoopContext,
   params: DispatchManagedRoleParams,
-  tier: ModelTierConfig,
-  failure: Extract<DispatchSubagentResult, { readonly ok: false }>,
-): Promise<AgentHealthClassification | undefined> {
-  if (ctx.options.observeSubagentHealth !== undefined) {
-    const observed = await ctx.options.observeSubagentHealth({
-      role: params.role,
-      seat: params.seat,
-      attempt: params.attempt,
-      cwd: params.cwd,
-      tier,
-      failure,
-    });
-    if (observed !== undefined) {
-      return classifyAgentHealth(observed);
+  outcome: DispatchRoleOutcome,
+): ManagedRoleDispatchResult {
+  if (outcome.status === "completed") {
+    if (outcome.downgraded) {
+      ctx.log(
+        "tier_fallback",
+        "Coordinator",
+        `switch_${params.role.toLowerCase()}_secondary`,
+        `Switched ${params.role} (${params.seatId}) from primary to secondary via ${outcome.fallbackMode ?? "soft"} handoff`,
+      );
     }
+    return { ok: true, replyBody: outcome.replyBody };
   }
-  const synthetic = buildSyntheticHealthObservation(
-    tier,
-    failure,
-    ctx.options.timeouts.completionTimeoutMs,
-  );
-  if (synthetic === undefined) {
-    return undefined;
-  }
-  return classifyAgentHealth(synthetic);
-}
-
-function shouldAttemptTierFallback(
-  handler: SubagentTierFallbackHandler,
-  trigger: SubagentTierFallbackTrigger,
-): boolean {
-  if (handler.shouldFallback !== undefined) {
-    return handler.shouldFallback(trigger);
-  }
-  return trigger.health?.status === "hard_exhausted";
-}
-
-function buildUnrecoveredDispatchFailure(
-  result: Extract<DispatchSubagentResult, { readonly ok: false }>,
-  health: AgentHealthClassification | undefined,
-): StepFailure {
-  if (health?.status === "hard_exhausted") {
-    return { ok: false, code: health.reason, reason: health.message };
-  }
-  return { ok: false, code: result.status, reason: result.reason };
-}
-
-function extractOrphanedWriterMeta(
-  failure: Extract<DispatchSubagentResult, { readonly ok: false }>,
-) {
-  const { handle, spawnSpec, reclaim } = failure;
-  if (handle === undefined) {
-    return {
-      fullName: spawnSpec.fullName,
-      ...(reclaim !== undefined ? { priorReclaim: reclaim } : {}),
-    };
-  }
-  return {
-    fullName: handle.fullName,
-    ...(isNonEmptyString(handle.paneId) ? { paneId: handle.paneId } : {}),
-    ...(reclaim !== undefined ? { priorReclaim: reclaim } : {}),
-  };
-}
-
-async function attemptSubagentTierFallback(
-  ctx: LoopContext,
-  params: DispatchManagedRoleParams,
-  primaryFailure: Extract<DispatchSubagentResult, { readonly ok: false }>,
-  transport: HerdrPatmatTransport,
-  health: AgentHealthClassification | undefined,
-): Promise<
-  | { readonly attempted: false }
-  | { readonly attempted: true; readonly outcome: ManagedRoleDispatchResult }
-> {
-  const handler = ctx.options.tierFallback;
-  if (handler === undefined) {
-    return { attempted: false };
-  }
-  const tierOptions = { parentSession: ctx.options.parentSession };
-  const resolvedSecondary = resolveModelTier(
-    params.pair.secondary,
-    ctx.options.config,
-    tierOptions,
-  );
-  const trigger: SubagentTierFallbackTrigger = {
-    role: params.role,
-    seat: params.seat,
-    attempt: params.attempt,
-    cwd: params.cwd,
-    primaryTier: resolveModelTier(
-      params.pair.primary,
-      ctx.options.config,
-      tierOptions,
-    ),
-    secondaryTier: resolvedSecondary,
-    failure: primaryFailure,
-    ...(health !== undefined ? { health } : {}),
-  };
-  if (!shouldAttemptTierFallback(handler, trigger)) {
-    return { attempted: false };
-  }
-  const mode = await handler.buildMode(trigger);
-  const fallbackResult = await executeSubagentTierFallback({
-    controlPlane: ctx.options.controlPlane,
-    expectedEpoch: ctx.options.expectedEpoch,
-    runId: ctx.runId,
-    ticketId: ctx.options.ticket.ticketId,
-    role: params.role,
-    seat: params.seat,
-    attempt: params.attempt,
-    secondaryTier: resolvedSecondary,
-    workspaceDir: params.cwd,
-    baseRef: ctx.targetBaseBranch,
-    creatorPaneId: ctx.options.creatorPaneId,
-    orphanedWriter: extractOrphanedWriterMeta(primaryFailure),
-    baseEnv: ctx.options.baseEnv,
-    timeouts: ctx.options.timeouts,
-    transport,
-    nowMs: ctx.nowMs(),
-    mode,
-  });
-  if (!fallbackResult.ok) {
-    if (fallbackResult.status === "run_not_running") {
-      return {
-        attempted: true,
-        outcome: {
-          ok: false,
-          halted: true,
-          runStatus: fallbackResult.runStatus,
-          code: fallbackResult.runStatus === "paused" ? "run_paused" : "run_not_running",
-          reason: fallbackResult.reason,
-        },
-      };
-    }
-    return {
-      attempted: true,
-      outcome: {
-        ok: false,
-        code: fallbackResult.status,
-        reason: fallbackResult.reason,
-      },
-    };
-  }
-  ctx.switchedTiers.set(buildTierKey(params.role, params.seat), "secondary");
-  ctx.log(
-    "tier_fallback",
-    "Coordinator",
-    `switch_${params.role.toLowerCase()}_secondary`,
-    `Switched ${params.role} (${params.seat}) from primary to secondary via ${fallbackResult.mode} handoff`,
-  );
-  return {
-    attempted: true,
-    outcome: { ok: true, replyBody: fallbackResult.dispatch.replyBody },
-  };
-}
-
-async function dispatchManagedRoleNative(
-  ctx: LoopContext,
-  params: DispatchManagedRoleParams,
-  tier: ModelTierConfig,
-  matrix: CapabilityMatrixDeclaration,
-  runner: NativeSubagentRunner,
-): Promise<ManagedRoleDispatchResult> {
-  const nativeResult = await dispatchNativeSubagent({
-    matrix,
-    role: params.role,
-    model: tier.model,
-    cwd: params.cwd,
-    prompt: params.prompt,
-    taskTag: {
-      runId: ctx.runId,
-      ticketId: ctx.options.ticket.ticketId,
-      attempt: params.attempt,
-      seat: params.seat,
-    },
-    baseEnv: ctx.options.baseEnv,
-    timeoutMs: ctx.options.timeouts.completionTimeoutMs,
-    runner,
-  });
-  if (!nativeResult.ok) {
-    recordBudgetCounterIfEnabled(ctx, "techRetries");
+  if (outcome.status === "lease_inactive") {
     return {
       ok: false,
-      code: nativeResult.status,
-      reason: nativeResult.reason,
+      halted: true,
+      runStatus: outcome.runStatus,
+      code: outcome.code,
+      reason: outcome.reason,
     };
   }
-  return { ok: true, replyBody: nativeResult.output };
-}
-
-async function handleHerdrDispatchFailure(
-  ctx: LoopContext,
-  params: DispatchManagedRoleParams,
-  tierLevel: ModelTierLevel,
-  tier: ModelTierConfig,
-  result: Extract<DispatchSubagentResult, { readonly ok: false }>,
-  transport: HerdrPatmatTransport,
-): Promise<ManagedRoleDispatchResult> {
-  recordBudgetCounterIfEnabled(ctx, "techRetries");
-  const classification = await classifyFailedDispatchHealth(
-    ctx,
-    params,
-    tier,
-    result,
-  );
-  if (classification?.status === "hard_exhausted") {
+  if (outcome.status === "budget_exhausted") {
+    return { ok: false, code: outcome.code, reason: outcome.reason };
+  }
+  if (outcome.classification?.status === "hard_exhausted") {
     ctx.log(
       "health",
       "Coordinator",
-      `health_${classification.reason}`,
-      classification.message,
+      `health_${outcome.classification.reason}`,
+      outcome.classification.message,
     );
   }
-  if (tierLevel === "primary") {
-    const fallback = await attemptSubagentTierFallback(
-      ctx,
-      params,
-      result,
-      transport,
-      classification,
-    );
-    if (fallback.attempted) {
-      return fallback.outcome;
-    }
-  }
-  return buildUnrecoveredDispatchFailure(result, classification);
-}
-
-function shouldDispatchViaNative(ctx: LoopContext): boolean {
-  if (ctx.options.nativeFallback === undefined || ctx.nativeMatrix === undefined) {
-    return false;
-  }
-  return (
-    ctx.nativeMatrix.transportMode === "host-native-subagent" ||
-    ctx.options.transport === undefined
-  );
+  return { ok: false, code: outcome.code, reason: outcome.reason };
 }
 
 async function dispatchManagedRole(
   ctx: LoopContext,
   params: DispatchManagedRoleParams,
 ): Promise<ManagedRoleDispatchResult> {
-  const fenceCheck = checkDispatchFenceAndBudget(ctx);
-  if (!fenceCheck.ok) {
-    return fenceCheck;
-  }
-  const tierLevel = resolveRoleTierLevel(ctx, params.role, params.seat);
-  const tier = resolveModelTier(params.pair[tierLevel], ctx.options.config, {
-    parentSession: ctx.options.parentSession,
-  });
-  if (
-    shouldDispatchViaNative(ctx) &&
-    ctx.options.nativeFallback !== undefined &&
-    ctx.nativeMatrix !== undefined
-  ) {
-    return dispatchManagedRoleNative(
-      ctx,
-      params,
-      tier,
-      ctx.nativeMatrix,
-      ctx.options.nativeFallback.runner,
-    );
-  }
-  const transport = ctx.options.transport;
-  assertInvariant(
-    transport !== undefined,
-    "Herdr transport must be provided when nativeFallback is not active",
-  );
-  const spec = buildRoleSpawnSpec({
+  const outcome = await ctx.options.dispatcher.dispatchRole({
+    ticketId: ctx.options.ticket.ticketId,
     role: params.role,
-    cli: tier.cli,
-    model: tier.model,
-    afkArgs: tier.afkArgs,
-    reasoningBudget: tier.reasoningBudget,
+    seatId: params.seatId,
+    attempt: params.attempt,
     cwd: params.cwd,
-    creatorPaneId: ctx.options.creatorPaneId,
-    taskTag: {
-      runId: ctx.runId,
-      ticketId: ctx.options.ticket.ticketId,
-      attempt: params.attempt,
-      seat: params.seat,
-    },
-    baseEnv: ctx.options.baseEnv,
-  });
-  const result = await dispatchSubagent({
-    spec,
-    from: "coordinator",
     subject: params.subject,
     prompt: params.prompt,
-    timeouts: ctx.options.timeouts,
-    transport,
+    fallbackBaseRef: ctx.targetBaseBranch,
+    nowMs: ctx.nowMs(),
   });
-  if (!result.ok) {
-    return handleHerdrDispatchFailure(
-      ctx,
-      params,
-      tierLevel,
-      tier,
-      result,
-      transport,
-    );
-  }
-  return { ok: true, replyBody: result.replyBody };
+  return mapDispatchOutcome(ctx, params, outcome);
 }
 
 async function runWithVerificationLock<T>(
@@ -1539,8 +1095,7 @@ async function runResearchPhase(
   });
   const dispatched = await dispatchManagedRole(ctx, {
     role: "Researcher",
-    pair: ctx.options.config.roles.Researcher,
-    seat: "researcher",
+    seatId: "researcher",
     attempt: 1,
     cwd: ctx.options.workspace.repoDir,
     subject: `Research ${ctx.options.ticket.ticketId}`,
@@ -1589,8 +1144,7 @@ async function runInvestigationClosurePhase(
   const dispatched = await runWithVerificationLock(ctx, () =>
     dispatchManagedRole(ctx, {
       role: "Verifier",
-      pair: verifierSeat,
-      seat: verifierSeat.seatId,
+      seatId: verifierSeat.seatId,
       attempt: 1,
       cwd: ctx.options.workspace.repoDir,
       subject: `Verify investigation ${ctx.options.ticket.ticketId}`,
@@ -1892,8 +1446,7 @@ async function runImplementerAttempt(
 > {
   const dispatched = await dispatchManagedRole(ctx, {
     role: "Implementer",
-    pair: ctx.options.config.roles.Implementer,
-    seat: "implementer",
+    seatId: "implementer",
     attempt: params.attempt,
     cwd: params.cwd,
     subject:
@@ -2041,60 +1594,6 @@ async function createPrIdempotent(
   return mapCreatePrWriteOutcome(ctx, submission, writeResult);
 }
 
-function buildRequiredSeats(ctx: LoopContext): readonly RequiredSeatSpec[] {
-  const { config, parentSession } = ctx.options;
-  const descriptors: readonly RolePairDescriptor[] = listRolePairs(
-    config.roles,
-  );
-  const seats: RequiredSeatSpec[] = [];
-  for (const descriptor of descriptors) {
-    if (
-      (descriptor.role !== "Reviewer" && descriptor.role !== "Verifier") ||
-      descriptor.seatId === undefined
-    ) {
-      continue;
-    }
-    const tierLevel = resolveRoleTierLevel(
-      ctx,
-      descriptor.role,
-      descriptor.seatId,
-    );
-    const active = resolveModelTier(descriptor.pair[tierLevel], config, {
-      parentSession,
-    });
-    seats.push({
-      seatId: descriptor.seatId,
-      role: descriptor.role,
-      model: active.model,
-      cli: active.cli,
-    });
-  }
-  return seats;
-}
-
-function findPanelPair(
-  config: LinearModeConfig,
-  role: "Reviewer" | "Verifier",
-  seatId: string,
-): RoleTierPair | undefined {
-  const panel = role === "Reviewer" ? config.roles.Reviewer : config.roles.Verifier;
-  return panel.find((entry) => entry.seatId === seatId);
-}
-
-function buildMissingPanelSeatOutcome(
-  role: "Reviewer" | "Verifier",
-  seatId: string,
-): SeatExecutionOutcome {
-  return {
-    kind: "dispatch_failed",
-    failure: {
-      ok: false,
-      code: "missing_panel_seat",
-      reason: `Configured ${role} seat "${seatId}" was not found in role config`,
-    },
-  };
-}
-
 type SeatExecutionOutcome =
   | { readonly kind: "verdict"; readonly payload: unknown }
   | { readonly kind: "checkout_rejected" }
@@ -2104,14 +1603,9 @@ async function executeReviewerSeat(
   ctx: LoopContext,
   spec: ReviewerDispatchSpec,
 ): Promise<SeatExecutionOutcome> {
-  const pair = findPanelPair(ctx.options.config, "Reviewer", spec.seatId);
-  if (pair === undefined) {
-    return buildMissingPanelSeatOutcome("Reviewer", spec.seatId);
-  }
   const dispatched = await dispatchManagedRole(ctx, {
     role: "Reviewer",
-    pair,
-    seat: spec.seatId,
+    seatId: spec.seatId,
     attempt: spec.round,
     cwd: ctx.options.workspace.repoDir,
     subject: `Review ${spec.ticketId} round ${spec.round}`,
@@ -2143,14 +1637,9 @@ async function executeVerifierSeat(
       ctx.log("verify", spec.seatId, "checkout_rejected", check.reason);
       return { kind: "checkout_rejected" };
     }
-    const pair = findPanelPair(ctx.options.config, "Verifier", spec.seatId);
-    if (pair === undefined) {
-      return buildMissingPanelSeatOutcome("Verifier", spec.seatId);
-    }
     const dispatched = await dispatchManagedRole(ctx, {
       role: "Verifier",
-      pair,
-      seat: spec.seatId,
+      seatId: spec.seatId,
       attempt: spec.round,
       cwd: checkout.cwd,
       subject: `Verify ${spec.ticketId} round ${spec.round}`,
@@ -2387,7 +1876,7 @@ async function executeFixRoundStep(
     runId: ctx.runId,
     ticketId: ctx.options.ticket.ticketId,
     headSha: fixResult.submission.headSha,
-    requiredSeats: buildRequiredSeats(ctx),
+    requiredSeats: ctx.options.dispatcher.resolveRequiredSeats(),
     policyVersion: ctx.policyVersion,
     maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
     mode: "open_fix_round",
@@ -2472,7 +1961,7 @@ function initializeConvergenceLoop(
     runId: ctx.runId,
     ticketId: ctx.options.ticket.ticketId,
     headSha: params.initialSubmission.headSha,
-    requiredSeats: buildRequiredSeats(ctx),
+    requiredSeats: ctx.options.dispatcher.resolveRequiredSeats(),
     policyVersion: ctx.policyVersion,
     maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
     mode: "start_or_resume",
@@ -2673,30 +2162,6 @@ function buildMergeBlockedResult(
   };
 }
 
-function resolveEffectiveLandingMode(
-  ctx: LoopContext,
-  prNumber: number,
-): {
-  readonly landingMode: "full_auto" | "candidate_pr_only";
-  readonly reason: string;
-} {
-  const requestedMode = ctx.options.snapshot.executionMode;
-  if (ctx.nativeMatrix !== undefined) {
-    const eligibility = evaluateAutoMergeEligibility({
-      matrix: ctx.nativeMatrix,
-      requestedMode,
-    });
-    return {
-      landingMode: eligibility.effectiveLandingMode,
-      reason: eligibility.reason,
-    };
-  }
-  return {
-    landingMode: requestedMode,
-    reason: `Verified PR #${prNumber} ready for Human Queue under candidate_pr_only mode`,
-  };
-}
-
 function buildCandidatePrReadyResult(
   ctx: LoopContext,
   params: MergePhaseParams,
@@ -2725,8 +2190,11 @@ async function runMergeReconcileCleanupPhase(
   ctx: LoopContext,
   params: MergePhaseParams,
 ): Promise<SingleTicketLoopResult> {
-  const landing = resolveEffectiveLandingMode(ctx, params.prNumber);
-  if (landing.landingMode === "candidate_pr_only") {
+  const landing = evaluateAutoMergeLockPolicy({
+    snapshot: ctx.options.snapshot,
+    capabilityMatrix: ctx.options.dispatcher.capabilityMatrix,
+  });
+  if (landing.effectiveLandingMode === "candidate_pr_only") {
     return buildCandidatePrReadyResult(ctx, params, landing.reason);
   }
 

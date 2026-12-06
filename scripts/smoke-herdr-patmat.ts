@@ -23,18 +23,18 @@ import {
   deliverAuditDigestAndNotify,
   type DeliverAuditDigestResult,
   parseAuditDigest,
+  saveAuditDigest,
 } from "../src/audit/digest.ts";
 import {
   buildDefaultConfigFromClis,
   DEFAULT_RED_LINE_POLICY,
 } from "../src/config/config.ts";
-import {
-  buildRoleEnv,
-  GITHUB_WRITE_TOKEN_ENV_VARS,
-  resolveReadOnlySandboxArgs,
-} from "../src/dispatch/herdr-patmat.ts";
+import { createRoleDispatcher } from "../src/dispatch/role-dispatch.ts";
 import { isNonEmptyString, isPlainRecord } from "../src/domain/guards.ts";
-import type { LinearModeConfig } from "../src/domain/types.ts";
+import {
+  GITHUB_WRITE_TOKEN_ENV_VARS,
+  type LinearModeConfig,
+} from "../src/domain/types.ts";
 import type { PullRequestSnapshot } from "../src/gate/merge-gate.ts";
 import type { ChangesetFile } from "../src/gate/redline.ts";
 import { queryRedactedRetroLedgerSummaries } from "../src/ledger/ledger.ts";
@@ -79,7 +79,6 @@ import {
   isRatchetApplicableToRun,
   loadRetroContext,
   type RetroOutputBundle,
-  saveAuditDigest,
 } from "../src/retro/retro.ts";
 import { createRunBudgetState } from "../src/state/budget.ts";
 import {
@@ -1334,13 +1333,26 @@ function buildVerifierCompletionPayload(params: {
   });
 }
 
+function expectedReviewerReadOnlyFlags(cli: string): readonly string[] {
+  switch (cli.trim().toLowerCase()) {
+    case "claude":
+      return ["--permission-mode", "plan"];
+    case "cursor":
+      return ["--mode", "read-only"];
+    case "codex":
+    default:
+      return ["--sandbox", "read-only"];
+  }
+}
+
 function isReviewerReadOnlyRequest(request: SpawnAgentRequest): boolean {
   const args = request.args ?? [];
-  const expectedReadOnly = resolveReadOnlySandboxArgs(request.cli);
+  const expectedReadOnly = expectedReviewerReadOnlyFlags(request.cli);
   return (
     expectedReadOnly.every((flag) => args.includes(flag)) &&
     !args.includes("--full-auto") &&
-    !args.includes("--dangerously-skip-permissions")
+    !args.includes("--dangerously-skip-permissions") &&
+    !args.includes("--yolo")
   );
 }
 
@@ -1667,7 +1679,11 @@ async function runOrchestratedTicketStage(params: {
     GITHUB_TOKEN: "github_pat_smoketesttoken1234567890",
     LINEAR_MODE_SMOKE: "1",
   };
-  const coordinatorEnv = buildRoleEnv("Coordinator", smokeBaseEnv);
+  const coordinatorEnv: Readonly<Record<string, string>> = Object.fromEntries(
+    Object.entries(smokeBaseEnv).filter(
+      (entry): entry is [string, string] => entry[1] !== undefined,
+    ),
+  );
   const workspace = createSmokeWorkspaceAdapter({
     runId: params.runId,
     workDir: params.workDir,
@@ -1694,6 +1710,18 @@ async function runOrchestratedTicketStage(params: {
     }),
   });
 
+  const dispatcher = createRoleDispatcher({
+    runId: params.runId,
+    config: params.config,
+    controlPlane,
+    expectedEpoch: 1,
+    creatorPaneId: "w1:p-smoke-coord",
+    baseEnv: smokeBaseEnv,
+    timeouts: { ackTimeoutMs: 2_000, completionTimeoutMs: 10_000 },
+    transport,
+    nowMs: () => 2_000,
+  });
+
   let loopResult: SingleTicketLoopResult;
   try {
     loopResult = await runSingleTicketLoop({
@@ -1701,8 +1729,7 @@ async function runOrchestratedTicketStage(params: {
       config: params.config,
       controlPlane,
       expectedEpoch: 1,
-      creatorPaneId: "w1:p-smoke-coord",
-      baseEnv: smokeBaseEnv,
+      dispatcher,
       ticket: {
         ticketId: "T-1",
         title: "Add greeting module",
@@ -1713,8 +1740,6 @@ async function runOrchestratedTicketStage(params: {
         ],
       },
       ci: { mode: "required_checks", requiredChecks: ["smoke-tests"] },
-      timeouts: { ackTimeoutMs: 2_000, completionTimeoutMs: 10_000 },
-      transport,
       remote,
       workspace,
       toolProbe: { isInstalled: () => false },
@@ -2333,7 +2358,7 @@ export function formatSmokeReportMarkdown(
       "",
       "## Real Live Actions Executed",
       "",
-      "- Real `runSingleTicketLoop` orchestrator: `routeTicketPlaybook`, `dispatchSubagent`, `buildRoleSpawnSpec` / `buildRoleEnv` (verifying stripped `GH_TOKEN`/`GITHUB_TOKEN` on non-Coordinator roles and Reviewer read-only args), local Run Ledger blind Review, clean detached checkout Node execution of `greet('Linear Mode')`, and `landVerifiedPullRequest`.",
+      "- Real `runSingleTicketLoop` orchestrator: `routeTicketPlaybook`, `createRoleDispatcher` (enforcing stripped `GH_TOKEN`/`GITHUB_TOKEN` on non-Coordinator roles and Reviewer read-only args), local Run Ledger blind Review, clean detached checkout Node execution of `greet('Linear Mode')`, and `landVerifiedPullRequest`.",
       "- Real Git repository operations: bare origin init, clone, feature worktree branch/commit/push, detached clean-checkout verification, squash merge to `main`, remote branch deletion, and post-merge worktree cleanup.",
       "- Real Preflight filesystem/git/env checks (via `runPreflight` with `gitLsRemoteHeads`, skill discovery, trusted worktree parent, and env credentials), `buildAuditDigest` + `parseAuditDigest` + `deliverAuditDigestAndNotify`, and `/linear-retro` context/Ratchet ADR supersede execution.",
       `- ${formatCliExerciseLine(report.cliExercise)}`,
