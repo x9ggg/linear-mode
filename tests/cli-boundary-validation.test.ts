@@ -15,6 +15,8 @@ import { createInMemoryTransport } from "../src/transport/index.ts";
 import { createFakeGh, createTempGitRepo } from "./helpers/fakes.ts";
 
 const ALL_SUBCOMMANDS = [
+  "install",
+  "upgrade",
   "setup",
   "sync-hosts",
   "preflight",

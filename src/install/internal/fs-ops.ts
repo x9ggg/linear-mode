@@ -1,0 +1,378 @@
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  type Stats,
+  symlinkSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import {
+  serializeCanonicalJson,
+  writeFileIdempotentAtomic,
+} from "../../config/config.ts";
+import { isNonEmptyString, isPlainRecord } from "../../domain/guards.ts";
+
+export type SkillInstallMode = "symlink" | "copy";
+
+export type SkillInstallStatus =
+  | "installed"
+  | "updated"
+  | "unchanged"
+  | "conflict";
+
+export interface ManagedSkillMarker {
+  readonly schemaVersion: 1;
+  readonly managedBy: "linear-mode";
+  readonly skillName: string;
+  readonly sourceDir: string;
+  readonly contentHash: string;
+}
+
+export interface InstallSingleSkillInput {
+  readonly skillName: string;
+  readonly sourceDir: string;
+  readonly destPath: string;
+  readonly mode: SkillInstallMode;
+  readonly force: boolean;
+  readonly managedByManifest: boolean;
+}
+
+export interface InstallSingleSkillOutcome {
+  readonly status: SkillInstallStatus;
+  readonly effectiveMode: SkillInstallMode;
+  readonly message?: string;
+}
+
+export interface CliShimResult {
+  readonly path: string;
+  readonly status: SkillInstallStatus;
+  readonly pathConfigured: boolean;
+  readonly message?: string;
+}
+
+const MANAGED_MARKER_FILE = ".linear-mode-managed.json";
+const SHIM_MARKER = "# linear-mode-managed-shim";
+
+function collectFilesRecursively(dir: string, prefix = ""): string[] {
+  const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+  const files: string[] = [];
+  for (const entry of entries) {
+    if (entry.name === MANAGED_MARKER_FILE) {
+      continue;
+    }
+    const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectFilesRecursively(full, rel));
+    } else if (entry.isFile()) {
+      files.push(rel);
+    }
+  }
+  return files;
+}
+
+function computeDirectoryHash(dirPath: string): string {
+  const hash = createHash("sha256");
+  const files = collectFilesRecursively(dirPath);
+  for (const relPath of files) {
+    hash.update(relPath);
+    hash.update("\0");
+    hash.update(readFileSync(join(dirPath, relPath)));
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+function readManagedMarker(destDir: string): ManagedSkillMarker | undefined {
+  const markerPath = join(destDir, MANAGED_MARKER_FILE);
+  if (!existsSync(markerPath)) {
+    return undefined;
+  }
+  try {
+    const raw: unknown = JSON.parse(readFileSync(markerPath, "utf8"));
+    if (
+      !isPlainRecord(raw) ||
+      raw.managedBy !== "linear-mode" ||
+      raw.schemaVersion !== 1 ||
+      !isNonEmptyString(raw.skillName) ||
+      !isNonEmptyString(raw.sourceDir) ||
+      !isNonEmptyString(raw.contentHash)
+    ) {
+      return undefined;
+    }
+    return {
+      schemaVersion: 1,
+      managedBy: "linear-mode",
+      skillName: raw.skillName,
+      sourceDir: raw.sourceDir,
+      contentHash: raw.contentHash,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function safeLstat(targetPath: string) {
+  try {
+    return lstatSync(targetPath);
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveSymlinkTarget(linkPath: string): string {
+  return resolve(dirname(linkPath), readlinkSync(linkPath));
+}
+
+function isManagedSymlinkTarget(
+  targetPath: string,
+  skillName: string,
+  managedByManifest: boolean,
+): boolean {
+  if (managedByManifest) {
+    return true;
+  }
+  const normalized = targetPath.replaceAll("\\", "/");
+  return normalized.endsWith(`/skills/${skillName}`);
+}
+
+function installAsSymlink(
+  input: InstallSingleSkillInput,
+): InstallSingleSkillOutcome {
+  const resolvedSource = resolve(input.sourceDir);
+  const existing = safeLstat(input.destPath);
+  if (existing === undefined) {
+    mkdirSync(dirname(input.destPath), { recursive: true });
+    symlinkSync(resolvedSource, input.destPath, "dir");
+    return { status: "installed", effectiveMode: "symlink" };
+  }
+  if (existing.isSymbolicLink()) {
+    const currentTarget = resolveSymlinkTarget(input.destPath);
+    if (currentTarget === resolvedSource) {
+      return { status: "unchanged", effectiveMode: "symlink" };
+    }
+    const canReplace =
+      input.force ||
+      isManagedSymlinkTarget(
+        currentTarget,
+        input.skillName,
+        input.managedByManifest,
+      );
+    if (!canReplace) {
+      return {
+        status: "conflict",
+        effectiveMode: "symlink",
+        message: `Existing symlink at "${input.destPath}" points to "${currentTarget}". Re-run with --force to replace.`,
+      };
+    }
+    rmSync(input.destPath, { force: true });
+    symlinkSync(resolvedSource, input.destPath, "dir");
+    return { status: "updated", effectiveMode: "symlink" };
+  }
+  const isManagedCopy =
+    existing.isDirectory() && readManagedMarker(input.destPath) !== undefined;
+  if (!input.force && !isManagedCopy) {
+    return {
+      status: "conflict",
+      effectiveMode: "symlink",
+      message: `Existing unmanaged path at "${input.destPath}". Re-run with --force to replace.`,
+    };
+  }
+  rmSync(input.destPath, { recursive: true, force: true });
+  symlinkSync(resolvedSource, input.destPath, "dir");
+  return { status: "updated", effectiveMode: "symlink" };
+}
+
+function writeManagedCopy(
+  skillName: string,
+  sourceDir: string,
+  destPath: string,
+  contentHash: string,
+): void {
+  mkdirSync(dirname(destPath), { recursive: true });
+  rmSync(destPath, { recursive: true, force: true });
+  cpSync(sourceDir, destPath, { recursive: true, force: true });
+  const marker: ManagedSkillMarker = {
+    schemaVersion: 1,
+    managedBy: "linear-mode",
+    skillName,
+    sourceDir: resolve(sourceDir),
+    contentHash,
+  };
+  writeFileIdempotentAtomic(
+    join(destPath, MANAGED_MARKER_FILE),
+    serializeCanonicalJson(marker),
+  );
+}
+
+function isReplaceableExistingSymlink(
+  input: InstallSingleSkillInput,
+): { readonly replaceable: true } | { readonly replaceable: false; readonly target: string } {
+  const currentTarget = resolveSymlinkTarget(input.destPath);
+  const canReplace =
+    input.force ||
+    isManagedSymlinkTarget(
+      currentTarget,
+      input.skillName,
+      input.managedByManifest,
+    );
+  return canReplace ? { replaceable: true } : { replaceable: false, target: currentTarget };
+}
+
+function checkExistingCopyDirectory(
+  input: InstallSingleSkillInput,
+  sourceHash: string,
+): "unchanged" | "replace" | string {
+  const marker = readManagedMarker(input.destPath);
+  if (marker === undefined) {
+    return input.force
+      ? "replace"
+      : `Existing unmanaged directory at "${input.destPath}". Re-run with --force to replace.`;
+  }
+  const unchanged =
+    marker.contentHash === sourceHash &&
+    computeDirectoryHash(input.destPath) === sourceHash;
+  return unchanged ? "unchanged" : "replace";
+}
+
+function checkExistingForCopy(
+  existing: Stats,
+  input: InstallSingleSkillInput,
+  sourceHash: string,
+): "unchanged" | "replace" | string {
+  if (existing.isDirectory()) {
+    return checkExistingCopyDirectory(input, sourceHash);
+  }
+  if (existing.isSymbolicLink()) {
+    const linkCheck = isReplaceableExistingSymlink(input);
+    return linkCheck.replaceable
+      ? "replace"
+      : `Existing unmanaged symlink at "${input.destPath}". Re-run with --force to replace.`;
+  }
+  return input.force
+    ? "replace"
+    : `Existing unmanaged file at "${input.destPath}". Re-run with --force to replace.`;
+}
+
+function installAsCopy(
+  input: InstallSingleSkillInput,
+): InstallSingleSkillOutcome {
+  const sourceHash = computeDirectoryHash(input.sourceDir);
+  const existing = safeLstat(input.destPath);
+  if (existing === undefined) {
+    writeManagedCopy(
+      input.skillName,
+      input.sourceDir,
+      input.destPath,
+      sourceHash,
+    );
+    return { status: "installed", effectiveMode: "copy" };
+  }
+  const decision = checkExistingForCopy(existing, input, sourceHash);
+  if (decision === "unchanged") {
+    return { status: "unchanged", effectiveMode: "copy" };
+  }
+  if (decision !== "replace") {
+    return { status: "conflict", effectiveMode: "copy", message: decision };
+  }
+  writeManagedCopy(
+    input.skillName,
+    input.sourceDir,
+    input.destPath,
+    sourceHash,
+  );
+  return { status: "updated", effectiveMode: "copy" };
+}
+
+export function installSingleSkillTarget(
+  input: InstallSingleSkillInput,
+): InstallSingleSkillOutcome {
+  return input.mode === "symlink"
+    ? installAsSymlink(input)
+    : installAsCopy(input);
+}
+
+function quotePosixShellArg(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function isDirInPath(binDir: string, rawPath: string | undefined): boolean {
+  if (rawPath === undefined || rawPath.trim() === "") {
+    return false;
+  }
+  const normalizedTarget = resolve(binDir);
+  return rawPath
+    .split(":")
+    .filter((entry) => entry.trim() !== "")
+    .some((entry) => resolve(entry) === normalizedTarget);
+}
+
+function inspectExistingShim(
+  shimPath: string,
+  expectedContent: string,
+  force: boolean,
+): "write" | "unchanged" | "conflict" {
+  const existing = safeLstat(shimPath);
+  if (existing === undefined) {
+    return "write";
+  }
+  const currentText = existing.isFile() ? readFileSync(shimPath, "utf8") : "";
+  const isManaged = existing.isFile() && currentText.includes(SHIM_MARKER);
+  if (!isManaged && !force) {
+    return "conflict";
+  }
+  if (isManaged && currentText === expectedContent) {
+    chmodSync(shimPath, 0o755);
+    return "unchanged";
+  }
+  if (!existing.isFile()) {
+    rmSync(shimPath, { recursive: true, force: true });
+  }
+  return "write";
+}
+
+export function installCliShim(options: {
+  readonly repoRoot: string;
+  readonly binDir: string;
+  readonly force: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): CliShimResult {
+  const shimPath = join(options.binDir, "linear-mode");
+  const entryScript = resolve(options.repoRoot, "bin/linear-mode.ts");
+  const expectedContent = [
+    "#!/usr/bin/env sh",
+    SHIM_MARKER,
+    `exec node ${quotePosixShellArg(entryScript)} "$@"`,
+    "",
+  ].join("\n");
+  const pathConfigured = isDirInPath(options.binDir, options.env?.PATH);
+  const existedBefore = safeLstat(shimPath) !== undefined;
+  const action = inspectExistingShim(shimPath, expectedContent, options.force);
+  if (action === "conflict") {
+    return {
+      path: shimPath,
+      status: "conflict",
+      pathConfigured,
+      message: `Existing non-managed file at "${shimPath}". Re-run with --force to overwrite.`,
+    };
+  }
+  if (action === "unchanged") {
+    return { path: shimPath, status: "unchanged", pathConfigured };
+  }
+  const written = writeFileIdempotentAtomic(shimPath, expectedContent);
+  chmodSync(shimPath, 0o755);
+  return {
+    path: written.path,
+    status: existedBefore ? "updated" : "installed",
+    pathConfigured,
+  };
+}

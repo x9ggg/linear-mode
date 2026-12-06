@@ -17,6 +17,12 @@ import {
 } from "./cli/flags.ts";
 import { handleHealth, HEALTH_COMMAND_SPEC } from "./cli/health-cli.ts";
 import {
+  handleInstall,
+  handleUpgrade,
+  INSTALL_COMMAND_SPEC,
+  UPGRADE_COMMAND_SPEC,
+} from "./cli/install-cli.ts";
+import {
   handleMergeGate,
   MERGE_GATE_COMMAND_SPEC,
 } from "./cli/merge-gate-cli.ts";
@@ -49,6 +55,8 @@ const DEFAULT_CLI_IO: CliIo = {
 };
 
 const COMMAND_ENTRIES: readonly CommandEntry[] = [
+  { spec: INSTALL_COMMAND_SPEC, handler: handleInstall },
+  { spec: UPGRADE_COMMAND_SPEC, handler: handleUpgrade },
   { spec: SETUP_COMMAND_SPEC, handler: handleSetup },
   { spec: SYNC_HOSTS_COMMAND_SPEC, handler: handleSyncHosts },
   { spec: PREFLIGHT_COMMAND_SPEC, handler: handlePreflight },
