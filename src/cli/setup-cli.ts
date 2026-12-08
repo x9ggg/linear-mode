@@ -4,12 +4,12 @@ import {
   normalizeTargetHosts,
   syncHostAdapters,
 } from "../adapters/host-sync.ts";
-import { loadConfigFile } from "../config/config.ts";
+import { formatDetectedCliLabel, loadConfigFile } from "../config/config.ts";
 import {
   runSetupLinearMode,
   type RunSetupOptions,
 } from "../config/setup.ts";
-import type { SupportedHost } from "../domain/types.ts";
+import type { DetectedCli, SupportedHost } from "../domain/types.ts";
 import {
   type CliIo,
   type CliResult,
@@ -139,7 +139,7 @@ function resolveSetupHostSyncFlags(args: ParsedCommandArgs):
 }
 
 function formatSetupTextOutput(
-  detectedClis: readonly { readonly cli: string }[],
+  detectedClis: readonly DetectedCli[],
   warningCount: number,
   hostSync:
     | {
@@ -150,7 +150,7 @@ function formatSetupTextOutput(
     | undefined,
 ): string {
   const lines = [
-    `Detected CLIs: ${detectedClis.map((entry) => entry.cli).join(", ")}`,
+    `Detected CLIs: ${detectedClis.map(formatDetectedCliLabel).join(", ")}`,
     `Warnings: ${warningCount}`,
   ];
   if (hostSync !== undefined) {

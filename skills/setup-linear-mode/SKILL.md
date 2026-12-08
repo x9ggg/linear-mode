@@ -11,9 +11,12 @@ All domain terms follow `GLOSSARY.md` (`Role`, `Coordinator`, `Researcher`, `Imp
 
 ## Step 1: Probe Installed Agent CLIs
 
-1. Probe the local machine for installed Agent CLIs (`claude`, `codex`, `gemini`, `agy`, `grok`, `cursor`, `kimi`, `opencode`, `pi`, plus any user-supplied CLI names) using `detectInstalledClis` (`src/config/config.ts`, backed by `src/adapters/cli-probe.ts`).
+1. Probe the local machine for installed Agent CLI executables (`claude` = Claude Code, `codex` = Codex CLI, `gemini` = standalone Gemini CLI, `agy` = Antigravity CLI, `grok` = Grok CLI, `cursor` = Cursor, `kimi` = Kimi CLI, `opencode` = OpenCode, `pi` = Pi, plus any user-supplied CLI names) using `detectInstalledClis` (`src/config/config.ts`, backed by `src/adapters/cli-probe.ts`).
 2. Never invoke live model calls or consume API quota during setup probing; only verify executable availability and `--version`.
-3. If zero Agent CLIs are detected and no explicit configuration is supplied, stop and tell the user which CLI to install before continuing.
+3. When reporting probe results to the user, always include each CLI's `displayName` and clearly distinguish **CLI executables** from **models**:
+   - Multi-model CLIs (`multiModel: true`, such as `agy` / Antigravity CLI, `cursor`, `opencode`, `pi`) can route across multiple model families (for example, `agy` can run both Gemini and Claude models).
+   - Never report a missing standalone CLI like `gemini` (Gemini CLI) as if Gemini models were unavailable when a multi-model CLI such as `agy` (Antigravity CLI) is installed; explicitly clarify that `gemini` refers to the standalone Gemini CLI binary, while Gemini models remain configurable via `agy` (or another installed multi-model CLI).
+4. If zero Agent CLIs are detected and no explicit configuration is supplied, stop and tell the user which CLI to install before continuing.
 
 ## Step 2: Configure the 5 Roles & Dual Model Tiers
 
@@ -26,7 +29,7 @@ Configure all 5 **Roles**, each with both a **Primary Tier** and a **Secondary T
 - `Verifier`: array of 1+ `PanelSeatConfig` seats executing clean-environment runtime **Verification**
 
 Each **Model Tier** defines:
-- `cli`: concrete CLI identifier (e.g. `claude`, `codex`, `agy`, `grok`), `"auto"`, or `"inherit-parent"`
+- `cli`: concrete Agent CLI executable identifier (e.g. `claude`, `codex`, `agy`, `gemini`, `grok`), `"auto"`, or `"inherit-parent"` (to run Gemini models through Antigravity, set `cli: "agy"` with a Gemini `model` ID rather than `cli: "gemini"`)
 - `model`: concrete model identifier, `"auto"`, or `"inherit-parent"`
 - `reasoningBudget`: `"none" | "low" | "medium" | "high" | "xhigh" | "auto" | "inherit-parent"`
 - `afkArgs`: `"auto"`, `"inherit-parent"`, or an explicit `string[]` of non-interactive AFK CLI flags
@@ -46,7 +49,7 @@ Before writing configuration to disk, run `evaluateConfigWarnings`:
 
 1. **Reviewer Fake Heterogeneity (`reviewer_fake_heterogeneity`)**: resolve `inherit-parent`, `auto` CLI default models, and `modelAliases` (including cross-CLI identical models). Warn whenever 2+ `Reviewer` seats map to the same effective model on either `primary` or `secondary` tiers.
 2. **Same Vendor or Quota Pool (`same_vendor_or_quota_pool`)**: warn whenever a **Role** (or panel seat) configures its Primary and Secondary **Model Tiers** on the same vendor (explicit or inferred) or the same `quotaPool`.
-3. **Missing Installed CLI (`cli_not_installed`)**: warn whenever a concrete configured CLI was not detected locally during probing.
+3. **Missing Installed CLI (`cli_not_installed`)**: warn whenever a concrete configured CLI executable was not detected locally during probing (including its `displayName` when known).
 
 Present all warnings clearly to the developer so they can adjust tiers before running `/linear-mode`.
 
