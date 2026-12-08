@@ -57,6 +57,30 @@ export interface CliShimResult {
   readonly message?: string;
 }
 
+export type RemoveStatus =
+  | "removed"
+  | "would_remove"
+  | "absent"
+  | "skipped_unmanaged";
+
+export interface RemoveSkillTargetInput {
+  readonly skillName: string;
+  readonly destPath: string;
+  readonly managedByManifest: boolean;
+  readonly dryRun: boolean;
+}
+
+export interface RemoveOutcome {
+  readonly status: RemoveStatus;
+  readonly message?: string;
+}
+
+export interface RemoveCliShimResult extends RemoveOutcome {
+  readonly path: string;
+}
+
+type ManagedClass = "absent" | "managed" | "unmanaged";
+
 const MANAGED_MARKER_FILE = ".linear-mode-managed.json";
 const SHIM_MARKER = "# linear-mode-managed-shim";
 
@@ -375,4 +399,92 @@ export function installCliShim(options: {
     status: existedBefore ? "updated" : "installed",
     pathConfigured,
   };
+}
+
+
+function classifyManagedSkillPath(
+  destPath: string,
+  skillName: string,
+  managedByManifest: boolean,
+): ManagedClass {
+  const existing = safeLstat(destPath);
+  if (existing === undefined) {
+    return "absent";
+  }
+  const managed = existing.isSymbolicLink()
+    ? isManagedSymlinkTarget(
+        resolveSymlinkTarget(destPath),
+        skillName,
+        managedByManifest,
+      )
+    : existing.isDirectory() && readManagedMarker(destPath) !== undefined;
+  return managed ? "managed" : "unmanaged";
+}
+
+function classifyManagedShimPath(shimPath: string): ManagedClass {
+  const existing = safeLstat(shimPath);
+  if (existing === undefined) {
+    return "absent";
+  }
+  const managed =
+    existing.isFile() && readFileSync(shimPath, "utf8").includes(SHIM_MARKER);
+  return managed ? "managed" : "unmanaged";
+}
+
+function removeWhenManaged(
+  targetPath: string,
+  classification: ManagedClass,
+  dryRun: boolean,
+): RemoveOutcome {
+  if (classification === "absent") {
+    return { status: "absent" };
+  }
+  if (classification === "unmanaged") {
+    return {
+      status: "skipped_unmanaged",
+      message: `Unmanaged path left untouched at "${targetPath}".`,
+    };
+  }
+  if (dryRun) {
+    return { status: "would_remove" };
+  }
+  rmSync(targetPath, { recursive: true, force: true });
+  return { status: "removed" };
+}
+
+export function removeManagedSkillTarget(
+  input: RemoveSkillTargetInput,
+): RemoveOutcome {
+  const classification = classifyManagedSkillPath(
+    input.destPath,
+    input.skillName,
+    input.managedByManifest,
+  );
+  return removeWhenManaged(input.destPath, classification, input.dryRun);
+}
+
+export function removeManagedCliShim(options: {
+  readonly binDir: string;
+  readonly dryRun: boolean;
+}): RemoveCliShimResult {
+  const shimPath = join(options.binDir, "linear-mode");
+  const outcome = removeWhenManaged(
+    shimPath,
+    classifyManagedShimPath(shimPath),
+    options.dryRun,
+  );
+  return { path: shimPath, ...outcome };
+}
+
+export function listManagedSkillNames(skillsDir: string): readonly string[] {
+  if (!existsSync(skillsDir)) {
+    return [];
+  }
+  return readdirSync(skillsDir)
+    .filter(
+      (name) =>
+        classifyManagedSkillPath(join(skillsDir, name), name, false) ===
+        "managed",
+    )
+    .sort();
 }

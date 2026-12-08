@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   gitRevParse,
@@ -16,6 +16,12 @@ import {
   type CliShimResult,
   installCliShim,
   installSingleSkillTarget,
+  listManagedSkillNames,
+  type RemoveCliShimResult,
+  type RemoveOutcome,
+  type RemoveStatus,
+  removeManagedCliShim,
+  removeManagedSkillTarget,
   type SkillInstallMode,
   type SkillInstallStatus,
 } from "./internal/fs-ops.ts";
@@ -858,5 +864,274 @@ export async function upgradeLinearMode(
     repoUpdated:
       gitRes !== undefined && gitRes.previousCommit !== gitRes.currentCommit,
     install: installRes,
+  };
+}
+
+export interface UninstallLinearModeOptions {
+  readonly scope?: "global" | "project";
+  readonly projectDir?: string;
+  readonly homeDir?: string;
+  readonly agents?: readonly AgentSkillTargetId[];
+  readonly skills?: readonly string[];
+  readonly binDir?: string;
+  readonly keepBin?: boolean;
+  readonly dryRun?: boolean;
+  readonly manifestPath?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly now?: () => Date;
+}
+
+export interface UninstalledSkillRecord {
+  readonly agent: AgentSkillTargetId;
+  readonly displayName: string;
+  readonly skill: string;
+  readonly destPath: string;
+  readonly status: RemoveStatus;
+  readonly message?: string;
+}
+
+export type UninstallLinearModeResult =
+  | {
+      readonly ok: true;
+      readonly scope: "global" | "project";
+      readonly dryRun: boolean;
+      readonly agents: readonly AgentSkillTargetId[];
+      readonly skills: readonly string[];
+      readonly records: readonly UninstalledSkillRecord[];
+      readonly shim?: RemoveCliShimResult;
+      readonly manifestPath?: string;
+      readonly manifestRemoved: boolean;
+      readonly manifestUpdated: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "no_agents_selected";
+      readonly message: string;
+    };
+
+function resolveUninstallSkills(
+  requested: readonly string[] | undefined,
+  manifest: InstallManifest | undefined,
+  targetDirs: readonly string[],
+): readonly string[] {
+  const explicit = (requested ?? []).map((name) => name.trim());
+  const names =
+    explicit.length > 0
+      ? explicit
+      : manifest !== undefined && manifest.skills.length > 0
+        ? manifest.skills
+        : targetDirs.flatMap((dir) => listManagedSkillNames(dir));
+  return [...new Set(names)];
+}
+
+function uninstallSkillsAcrossAgents(params: {
+  readonly agents: readonly AgentSkillTargetId[];
+  readonly skills: readonly string[];
+  readonly scope: "global" | "project";
+  readonly homeDir: string;
+  readonly projectDir: string;
+  readonly dryRun: boolean;
+  readonly previousManifest: InstallManifest | undefined;
+}): readonly UninstalledSkillRecord[] {
+  const records: UninstalledSkillRecord[] = [];
+  const processedPaths = new Map<string, RemoveOutcome>();
+  const prevAgents = new Set(params.previousManifest?.agents ?? []);
+  for (const agent of params.agents) {
+    const targetDir = resolveSkillsDirForTarget(
+      agent,
+      params.scope,
+      params.homeDir,
+      params.projectDir,
+    );
+    for (const skill of params.skills) {
+      const destPath = join(targetDir, skill);
+      const outcome =
+        processedPaths.get(destPath) ??
+        removeManagedSkillTarget({
+          skillName: skill,
+          destPath,
+          managedByManifest: prevAgents.has(agent),
+          dryRun: params.dryRun,
+        });
+      processedPaths.set(destPath, outcome);
+      records.push({
+        agent,
+        displayName: getAgentSkillTargetSpec(agent).displayName,
+        skill,
+        destPath,
+        status: outcome.status,
+        ...(outcome.message !== undefined ? { message: outcome.message } : {}),
+      });
+    }
+  }
+  return records;
+}
+
+function remainingManifestAgents(
+  manifest: InstallManifest,
+  records: readonly UninstalledSkillRecord[],
+): readonly AgentSkillTargetId[] {
+  const blocked = new Set(
+    records
+      .filter((record) => record.status === "skipped_unmanaged")
+      .map((record) => record.agent),
+  );
+  const touched = new Set(records.map((record) => record.agent));
+  return manifest.agents.filter(
+    (agent) => !touched.has(agent) || blocked.has(agent),
+  );
+}
+
+function persistUninstallManifest(params: {
+  readonly manifest: InstallManifest;
+  readonly manifestPath: string;
+  readonly remaining: readonly AgentSkillTargetId[];
+  readonly full: boolean;
+  readonly partial: boolean;
+  readonly now: () => Date;
+}): void {
+  if (params.full) {
+    rmSync(params.manifestPath, { force: true });
+  }
+  if (params.partial) {
+    writeFileIdempotentAtomic(
+      params.manifestPath,
+      serializeCanonicalJson({
+        ...params.manifest,
+        agents: params.remaining,
+        updatedAt: params.now().toISOString(),
+      }),
+    );
+  }
+}
+
+interface GlobalUninstallExtras {
+  readonly shim?: RemoveCliShimResult;
+  readonly manifestRemoved: boolean;
+  readonly manifestUpdated: boolean;
+}
+
+function finalizeGlobalUninstall(params: {
+  readonly manifest: InstallManifest;
+  readonly manifestPath: string;
+  readonly binDir: string;
+  readonly records: readonly UninstalledSkillRecord[];
+  readonly skillsSubset: boolean;
+  readonly keepBin: boolean;
+  readonly dryRun: boolean;
+  readonly now: () => Date;
+}): GlobalUninstallExtras {
+  const remaining = remainingManifestAgents(params.manifest, params.records);
+  const full = !params.skillsSubset && remaining.length === 0;
+  const partial =
+    !params.skillsSubset &&
+    remaining.length > 0 &&
+    remaining.length < params.manifest.agents.length;
+  const shim =
+    full && !params.keepBin
+      ? removeManagedCliShim({ binDir: params.binDir, dryRun: params.dryRun })
+      : undefined;
+  if (!params.dryRun) {
+    persistUninstallManifest({ ...params, remaining, full, partial });
+  }
+  return {
+    ...(shim !== undefined ? { shim } : {}),
+    manifestRemoved: !params.dryRun && full,
+    manifestUpdated: !params.dryRun && partial,
+  };
+}
+
+function resolveUninstallAgents(
+  requested: readonly AgentSkillTargetId[] | undefined,
+  manifest: InstallManifest | undefined,
+): readonly AgentSkillTargetId[] {
+  return requested !== undefined && requested.length > 0
+    ? requested
+    : (manifest?.agents ?? []);
+}
+
+interface UninstallContext {
+  readonly scope: "global" | "project";
+  readonly homeDir: string;
+  readonly projectDir: string;
+  readonly manifestPath: string;
+  readonly manifest: InstallManifest | undefined;
+  readonly dryRun: boolean;
+}
+
+function loadUninstallContext(
+  options: UninstallLinearModeOptions,
+): UninstallContext {
+  const scope = options.scope ?? "global";
+  const homeDir = options.homeDir ?? resolveHomeDir(options.env);
+  const manifestPath =
+    options.manifestPath ?? resolveDefaultManifestPath(homeDir, options.env);
+  return {
+    scope,
+    homeDir,
+    manifestPath,
+    projectDir: resolve(options.projectDir ?? process.cwd()),
+    manifest: scope === "global" ? loadInstallManifest(manifestPath) : undefined,
+    dryRun: options.dryRun ?? false,
+  };
+}
+
+function finalizeUninstallExtras(
+  options: UninstallLinearModeOptions,
+  ctx: UninstallContext,
+  records: readonly UninstalledSkillRecord[],
+): GlobalUninstallExtras {
+  if (ctx.manifest === undefined) {
+    return { manifestRemoved: false, manifestUpdated: false };
+  }
+  return finalizeGlobalUninstall({
+    manifest: ctx.manifest,
+    manifestPath: ctx.manifestPath,
+    binDir: resolveUpgradeBinDir(options, ctx.manifest, ctx.homeDir),
+    records,
+    skillsSubset: (options.skills?.length ?? 0) > 0,
+    keepBin: options.keepBin ?? false,
+    dryRun: ctx.dryRun,
+    now: options.now ?? (() => new Date()),
+  });
+}
+
+export function uninstallLinearMode(
+  options: UninstallLinearModeOptions = {},
+): UninstallLinearModeResult {
+  const ctx = loadUninstallContext(options);
+  const agents = resolveUninstallAgents(options.agents, ctx.manifest);
+  if (agents.length === 0) {
+    return {
+      ok: false,
+      reason: "no_agents_selected",
+      message: "At least one target Agent must be selected for uninstall.",
+    };
+  }
+  const targetDirs = agents.map((agent) =>
+    resolveSkillsDirForTarget(agent, ctx.scope, ctx.homeDir, ctx.projectDir),
+  );
+  const skills = resolveUninstallSkills(options.skills, ctx.manifest, targetDirs);
+  const records = uninstallSkillsAcrossAgents({
+    agents,
+    skills,
+    scope: ctx.scope,
+    homeDir: ctx.homeDir,
+    projectDir: ctx.projectDir,
+    dryRun: ctx.dryRun,
+    previousManifest: ctx.manifest,
+  });
+  const extras = finalizeUninstallExtras(options, ctx, records);
+  return {
+    ok: true,
+    scope: ctx.scope,
+    dryRun: ctx.dryRun,
+    agents: [...agents],
+    skills,
+    records,
+    ...(extras.shim !== undefined ? { shim: extras.shim } : {}),
+    ...(ctx.manifest !== undefined ? { manifestPath: ctx.manifestPath } : {}),
+    manifestRemoved: extras.manifestRemoved,
+    manifestUpdated: extras.manifestUpdated,
   };
 }
