@@ -37,6 +37,7 @@ import {
 } from "./internal/capability.ts";
 import {
   buildRoleSpawnSpec,
+  type CompletionReadinessContext,
   type DispatchSubagentResult,
   type DispatchTimeouts,
   dispatchSubagentInternal,
@@ -49,6 +50,7 @@ import {
 } from "./internal/native-exec.ts";
 
 export {
+  type CompletionReadinessContext,
   DispatchValidationError,
   type DispatchTimeouts,
   type NativeSubagentRequest,
@@ -134,6 +136,10 @@ export interface DispatchRoleRequest {
   readonly prompt: string;
   readonly parentSession?: ParentSessionContext;
   readonly fallbackBaseRef?: string;
+  readonly targetArtifactPath?: string;
+  readonly isCompletionReady?: (
+    context: CompletionReadinessContext,
+  ) => boolean | Promise<boolean>;
   readonly nowMs?: number;
 }
 
@@ -199,6 +205,10 @@ interface ExecuteSubagentTierFallbackOptions {
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
   readonly timeouts: DispatchTimeouts;
   readonly transport: HerdrPatmatTransport;
+  readonly targetArtifactPath?: string | undefined;
+  readonly isCompletionReady?:
+    | ((context: CompletionReadinessContext) => boolean | Promise<boolean>)
+    | undefined;
   readonly nowMs: number;
   readonly mode: SubagentFallbackMode;
 }
@@ -241,6 +251,22 @@ type SubagentFallbackResult =
       readonly checkpoint: RunCheckpoint;
       readonly reason: string;
     };
+
+function buildCompletionGateFields(source: {
+  readonly targetArtifactPath?: string | undefined;
+  readonly isCompletionReady?:
+    | ((context: CompletionReadinessContext) => boolean | Promise<boolean>)
+    | undefined;
+}) {
+  return {
+    ...(source.targetArtifactPath !== undefined
+      ? { targetArtifactPath: source.targetArtifactPath }
+      : {}),
+    ...(source.isCompletionReady !== undefined
+      ? { isCompletionReady: source.isCompletionReady }
+      : {}),
+  };
+}
 
 async function executeSubagentTierFallback(
   options: ExecuteSubagentTierFallbackOptions,
@@ -297,6 +323,7 @@ async function executeSubagentTierFallback(
     prompt: prepared.handoffPrompt,
     timeouts: options.timeouts,
     transport: options.transport,
+    ...buildCompletionGateFields(options),
   });
 
   if (!dispatch.ok) {
@@ -590,6 +617,7 @@ function buildExecuteFallbackOptions(params: {
     baseEnv: options.baseEnv,
     timeouts: options.timeouts,
     transport: params.transport,
+    ...buildCompletionGateFields(request),
     nowMs: params.nowMs,
     mode: params.mode,
   };
@@ -752,6 +780,7 @@ async function executeHerdrRoleDispatch(params: {
     prompt: request.prompt,
     timeouts: options.timeouts,
     transport,
+    ...buildCompletionGateFields(request),
   });
   if (dispatchRes.ok) {
     return {

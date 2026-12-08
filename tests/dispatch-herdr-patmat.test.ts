@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import type { LiveCommandResult } from "../src/adapters/live/runner.ts";
 import {
   DEFAULT_RED_LINE_POLICY,
   resolveTierCliArgs,
 } from "../src/config/config.ts";
 import {
+  type CompletionReadinessContext,
   createRoleDispatcher,
   DispatchValidationError,
 } from "../src/dispatch/role-dispatch.ts";
@@ -20,6 +22,7 @@ import { createRunBudgetState } from "../src/state/budget.ts";
 import { openRunControlPlane } from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs } from "../src/state/paths.ts";
 import {
+  createHerdrPatmatTransport,
   createInMemoryTransport,
   DEFAULT_IN_MEMORY_DAEMON_ENV,
 } from "../src/transport/index.ts";
@@ -1029,6 +1032,662 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
       }
     } finally {
       blockedAckCp.cleanup();
+    }
+  });
+
+  it("falls back to herdr pane close when patmat dismiss rejects herdr-spawned panes (both with and without explicit paneId)", async () => {
+    const commands: string[] = [];
+    const ok = (stdout: string): LiveCommandResult => ({
+      ok: true,
+      exitCode: 0,
+      stdout,
+      stderr: "",
+      timedOut: false,
+    });
+    const fail = (stderr: string): LiveCommandResult => ({
+      ok: false,
+      exitCode: 1,
+      stdout: "",
+      stderr,
+      timedOut: false,
+    });
+
+    const spawnedFullName = "run-reclaim-herdr:t-9:impl-1:a1";
+    const externalFullName = "herdr-pane-spawn-worker";
+    const tag = "[linear-mode run=run-reclaim-herdr ticket=t-9 attempt=1 seat=impl-1]";
+    let waitCalls = 0;
+
+    const transport = createHerdrPatmatTransport({
+      defaultTimeoutMs: 2_000,
+      runner: (cmd, args) => {
+        commands.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "herdr" && args[0] === "status") {
+          return ok("ok");
+        }
+        if (cmd === "patmat" && args[0] === "who") {
+          return ok(
+            JSON.stringify([
+              {
+                name: spawnedFullName,
+                pane_id: "w4:p11",
+                agent_status: "working",
+                tokens: {
+                  short: "implementer-impl-1",
+                  name: spawnedFullName,
+                  role: "Implementer",
+                  doing: `ACK ${tag}`,
+                },
+              },
+              {
+                name: externalFullName,
+                pane_id: "w4:p22",
+                agent_status: "idle",
+                tokens: {
+                  short: "herdr-spawned",
+                  name: externalFullName,
+                  role: "Verifier",
+                },
+              },
+            ]),
+          );
+        }
+        if (cmd === "herdr" && args[0] === "tab" && args[1] === "create") {
+          return ok(
+            JSON.stringify({
+              id: "cli:tab:create",
+              result: {
+                tab: { tab_id: "w4:t11" },
+                root_pane: { pane_id: "w4:p11" },
+              },
+            }),
+          );
+        }
+        if (cmd === "herdr" && args[0] === "agent" && args[1] === "start") {
+          return ok(
+            JSON.stringify({
+              id: "cli:agent:start",
+              result: {
+                agent: {
+                  agent: "codex",
+                  agent_status: "idle",
+                  name: spawnedFullName,
+                  pane_id: "w4:p11",
+                },
+              },
+            }),
+          );
+        }
+        if (cmd === "patmat" && args[0] === "ask") {
+          return ok("ask-herdr-1");
+        }
+        if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+          waitCalls += 1;
+          if (waitCalls === 1) {
+            return ok(
+              JSON.stringify({
+                id: "cli:agent:wait",
+                result: {
+                  agent: {
+                    agent_status: "working",
+                    name: spawnedFullName,
+                    pane_id: "w4:p11",
+                  },
+                },
+              }),
+            );
+          }
+          return ok(
+            JSON.stringify({
+              id: "cli:agent:wait",
+              result: {
+                agent: {
+                  agent_status: "done",
+                  name: spawnedFullName,
+                  pane_id: "w4:p11",
+                  reply: '{"ok":true}',
+                },
+              },
+            }),
+          );
+        }
+        if (cmd === "patmat" && args[0] === "dismiss") {
+          return fail(
+            `patmat: cannot dismiss "${args[1] ?? ""}" (pane was not spawned via patmat spawn)`,
+          );
+        }
+        if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+          return ok("closed");
+        }
+        return fail(`Unexpected command: ${cmd} ${args.join(" ")}`);
+      },
+    });
+
+    const cp = makeControlPlane("run-reclaim-herdr");
+    try {
+      const dispatcher = createRoleDispatcher({
+        runId: "run-reclaim-herdr",
+        config: makeDispatcherConfig(),
+        controlPlane: cp.controlPlane,
+        expectedEpoch: 1,
+        baseEnv: makeBaseEnv(),
+        timeouts: { ackTimeoutMs: 100, completionTimeoutMs: 200 },
+        transportContext: { env: { HERDR_ENV: "1" } },
+        transport,
+        creatorPaneId: "w4:p1",
+      });
+
+      const dispatched = await dispatcher.dispatchRole({
+        ticketId: "t-9",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 1,
+        cwd: "/tmp/wt/t-9",
+        subject: "Implement slice",
+        prompt: "Implement feature",
+      });
+      assert.equal(dispatched.status, "completed");
+      assert.ok(
+        commands.includes(`patmat dismiss ${spawnedFullName}`),
+        "must try patmat dismiss first",
+      );
+      assert.ok(
+        commands.includes("herdr pane close w4:p11"),
+        "must fall back to herdr pane close for Path B herdr-spawned pane",
+      );
+
+      // Direct reclaim by fullName only (pane spawned externally via `herdr pane spawn`) resolves paneId from roster
+      const externalReclaim = await transport.reclaim({
+        fullName: externalFullName,
+      });
+      assert.equal(externalReclaim.ok, true);
+      if (externalReclaim.ok) {
+        assert.equal(externalReclaim.method, "herdr_pane_close");
+        assert.match(externalReclaim.dismissError ?? "", /not spawned via patmat/);
+      }
+      assert.ok(
+        commands.includes("herdr pane close w4:p22"),
+        "must resolve paneId from roster and close via herdr pane close",
+      );
+    } finally {
+      cp.cleanup();
+    }
+  });
+
+  it("keeps multi-turn workers alive across transient idle events until fresh patmat reply completes", async () => {
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      });
+    const cp = makeControlPlane("run-multiturn-reply");
+    try {
+      let paneOpenDuringTransientIdle = false;
+      const { transport, control } = createInMemoryTransport({
+        agentHandler: async (ctx) => {
+          const tag = /\[linear-mode[^\]]+\]/.exec(ctx.body)?.[0] ?? "";
+          ctx.setState("working");
+          ctx.setCard({ doing: `ACK ${tag}` });
+          await sleep(10);
+          // Turn 1 ends while background check runs -> transient idle without reply
+          ctx.setState("idle");
+          await sleep(30);
+          paneOpenDuringTransientIdle = control
+            .getOpenPanes()
+            .includes(ctx.handle.paneId);
+          // Turn 2 resumes after background check and emits final patmat reply
+          ctx.setState("working");
+          await sleep(10);
+          ctx.setReply('{"verdict":"PASS","turn":2}');
+          ctx.setState("idle");
+        },
+      });
+
+      const dispatcher = createRoleDispatcher({
+        runId: "run-multiturn-reply",
+        config: makeDispatcherConfig(),
+        controlPlane: cp.controlPlane,
+        expectedEpoch: 1,
+        baseEnv: makeBaseEnv(),
+        timeouts: {
+          ackTimeoutMs: 100,
+          completionTimeoutMs: 400,
+          completionPollIntervalMs: 15,
+        },
+        transportContext: { env: { HERDR_ENV: "1" } },
+        transport,
+        creatorPaneId: "w1:p1",
+      });
+
+      const cardAckOutcome = await dispatcher.dispatchRole({
+        ticketId: "t-mt-1",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 1,
+        cwd: "/tmp/wt/t-mt-1",
+        subject: "Implement multi-turn",
+        prompt: "Run checks in background then reply",
+      });
+      assert.equal(cardAckOutcome.status, "completed");
+      if (cardAckOutcome.status === "completed") {
+        assert.equal(cardAckOutcome.replyBody, '{"verdict":"PASS","turn":2}');
+      }
+      assert.equal(
+        paneOpenDuringTransientIdle,
+        true,
+        "worker pane must NOT be reclaimed on first transient idle",
+      );
+      assert.deepEqual(control.getOpenPanes(), []);
+
+      // Stale ACK reply carried over into transient idle must NOT satisfy completion prematurely
+      let staleAckPaneStillOpen = false;
+      control.setAgentHandler(async (ctx) => {
+        const tag = /\[linear-mode[^\]]+\]/.exec(ctx.body)?.[0] ?? "";
+        ctx.setState("working");
+        ctx.setReply(`ACK ${tag}`);
+        await sleep(10);
+        ctx.setState("idle");
+        await sleep(25);
+        staleAckPaneStillOpen = control
+          .getOpenPanes()
+          .includes(ctx.handle.paneId);
+        ctx.setReply('{"verdict":"PASS","fresh":true}');
+        ctx.setState("done");
+      });
+
+      const replyAckOutcome = await dispatcher.dispatchRole({
+        ticketId: "t-mt-2",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 1,
+        cwd: "/tmp/wt/t-mt-2",
+        subject: "Implement reply-ack multi-turn",
+        prompt: "Run checks then send fresh reply",
+      });
+      assert.equal(replyAckOutcome.status, "completed");
+      if (replyAckOutcome.status === "completed") {
+        assert.equal(
+          replyAckOutcome.replyBody,
+          '{"verdict":"PASS","fresh":true}',
+        );
+      }
+      assert.equal(staleAckPaneStillOpen, true);
+      assert.deepEqual(control.getOpenPanes(), []);
+    } finally {
+      cp.cleanup();
+    }
+  });
+
+  it("gates completion on non-empty targetArtifactPath or custom isCompletionReady with honest timer polling", async () => {
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      });
+    const cp = makeControlPlane("run-multiturn-artifact");
+    const artifactDir = mkdtempSync(join(tmpdir(), "lm-artifact-gate-"));
+    try {
+      const artifactPath = join(artifactDir, "verifier-evidence.json");
+      let paneOpenBeforeArtifact = false;
+
+      const { transport, control } = createInMemoryTransport({
+        agentHandler: async (ctx) => {
+          const tag = /\[linear-mode[^\]]+\]/.exec(ctx.body)?.[0] ?? "";
+          ctx.setState("working");
+          ctx.setCard({ doing: `ACK ${tag}` });
+          await sleep(10);
+          // Background check starts -> transient idle + 0-byte placeholder file must NOT complete yet
+          writeFileSync(artifactPath, "", "utf8");
+          ctx.setState("idle");
+          await sleep(30);
+          paneOpenBeforeArtifact = control
+            .getOpenPanes()
+            .includes(ctx.handle.paneId);
+          ctx.appendOutput("evidence written\n");
+          writeFileSync(
+            artifactPath,
+            JSON.stringify({ evidence: { checkoutSha: "abc123", cleanCheckout: true } }),
+            "utf8",
+          );
+        },
+      });
+
+      const dispatcher = createRoleDispatcher({
+        runId: "run-multiturn-artifact",
+        config: makeDispatcherConfig(),
+        controlPlane: cp.controlPlane,
+        expectedEpoch: 1,
+        baseEnv: makeBaseEnv(),
+        timeouts: {
+          ackTimeoutMs: 100,
+          completionTimeoutMs: 400,
+          completionPollIntervalMs: 15,
+        },
+        transportContext: { env: { HERDR_ENV: "1" } },
+        transport,
+        creatorPaneId: "w1:p1",
+      });
+
+      const artifactOutcome = await dispatcher.dispatchRole({
+        ticketId: "t-art-1",
+        role: "Verifier",
+        seatId: "ver-gemini",
+        attempt: 1,
+        cwd: "/tmp/wt/t-art-1",
+        subject: "Verify artifact",
+        prompt: "Write verifier evidence artifact",
+        targetArtifactPath: artifactPath,
+      });
+      assert.equal(artifactOutcome.status, "completed");
+      assert.equal(paneOpenBeforeArtifact, true);
+      assert.deepEqual(control.getOpenPanes(), []);
+
+      // Custom isCompletionReady rejects empty transient idle and alternate schema key ("verification") before closing pane
+      const seenContexts: CompletionReadinessContext[] = [];
+      const unusedSchemaArtifactPath = join(artifactDir, "unused-schema-artifact.json");
+      control.setAgentHandler(async (ctx) => {
+        const tag = /\[linear-mode[^\]]+\]/.exec(ctx.body)?.[0] ?? "";
+        ctx.setState("working");
+        ctx.setCard({ doing: `ACK ${tag}` });
+        await sleep(10);
+        ctx.setState("idle");
+        await sleep(25);
+        ctx.setReply('{"verification":{"ok":true}}');
+        ctx.setState("done");
+        await sleep(25);
+        ctx.setReply('{"evidence":{"checkoutSha":"def456"}}');
+        ctx.setState("working");
+        await sleep(10);
+        ctx.setState("done");
+      });
+
+      const schemaOutcome = await dispatcher.dispatchRole({
+        ticketId: "t-art-2",
+        role: "Verifier",
+        seatId: "ver-gemini",
+        attempt: 1,
+        cwd: "/tmp/wt/t-art-2",
+        subject: "Verify schema",
+        prompt: "Emit top-level evidence key",
+        targetArtifactPath: unusedSchemaArtifactPath,
+        isCompletionReady: (readiness) => {
+          seenContexts.push(readiness);
+          return (readiness.reply ?? "").includes('"evidence"');
+        },
+      });
+      assert.equal(schemaOutcome.status, "completed");
+      if (schemaOutcome.status === "completed") {
+        assert.match(schemaOutcome.replyBody, /"evidence"/);
+      }
+      assert.ok(seenContexts.some((entry) => entry.reply === undefined));
+      assert.ok(
+        seenContexts.some(
+          (entry) => entry.targetArtifactPath === unusedSchemaArtifactPath,
+        ),
+      );
+      assert.deepEqual(control.getOpenPanes(), []);
+
+      // Synchronous Herdr runner returning immediate timeout on resume-wait still backs off via real setTimeout
+      const syncArtifactPath = join(artifactDir, "sync-herdr-artifact.json");
+      const fullName = "run-multiturn-artifact:t-art-3:ver-gemini:a1";
+      const tag = "[linear-mode run=run-multiturn-artifact ticket=t-art-3 attempt=1 seat=ver-gemini]";
+      let resumePollCount = 0;
+      const syncOk = (stdout: string): LiveCommandResult => ({
+        ok: true,
+        exitCode: 0,
+        stdout,
+        stderr: "",
+        timedOut: false,
+      });
+      const syncTransport = createHerdrPatmatTransport({
+        defaultTimeoutMs: 2_000,
+        runner: (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "status") return syncOk("ok");
+          if (cmd === "patmat" && args[0] === "who") {
+            return syncOk(
+              JSON.stringify([
+                {
+                  name: fullName,
+                  pane_id: "w5:p5",
+                  tokens: { name: fullName, doing: `ACK ${tag}` },
+                },
+              ]),
+            );
+          }
+          if (cmd === "herdr" && args[0] === "tab") {
+            return syncOk(
+              JSON.stringify({
+                result: { tab: { tab_id: "w5:t5" }, root_pane: { pane_id: "w5:p5" } },
+              }),
+            );
+          }
+          if (cmd === "herdr" && args[0] === "agent" && args[1] === "start") {
+            return syncOk(
+              JSON.stringify({
+                result: { agent: { agent_status: "idle", name: fullName, pane_id: "w5:p5" } },
+              }),
+            );
+          }
+          if (cmd === "patmat" && args[0] === "ask") return syncOk("ask-sync-1");
+          if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+            const wantsIdle = args.includes("idle");
+            if (!wantsIdle && resumePollCount === 0) {
+              resumePollCount += 1;
+              return syncOk(
+                JSON.stringify({
+                  result: { agent: { agent_status: "working", name: fullName, pane_id: "w5:p5" } },
+                }),
+              );
+            }
+            if (!wantsIdle) {
+              resumePollCount += 1;
+              return {
+                ok: false,
+                exitCode: 124,
+                stdout: "",
+                stderr: "timed out",
+                timedOut: true,
+              };
+            }
+            return syncOk(
+              JSON.stringify({
+                result: { agent: { agent_status: "idle", name: fullName, pane_id: "w5:p5" } },
+              }),
+            );
+          }
+          if (cmd === "herdr" && args[0] === "pane") return syncOk("ok");
+          if (cmd === "patmat" && args[0] === "dismiss") return syncOk("ok");
+          return syncOk("");
+        },
+      });
+      const timer = setTimeout(() => {
+        writeFileSync(syncArtifactPath, '{"evidence":{"ok":true}}', "utf8");
+      }, 35);
+      try {
+        const syncDispatcher = createRoleDispatcher({
+          runId: "run-multiturn-artifact",
+          config: makeDispatcherConfig(),
+          controlPlane: cp.controlPlane,
+          expectedEpoch: 1,
+          baseEnv: makeBaseEnv(),
+          timeouts: {
+            ackTimeoutMs: 100,
+            completionTimeoutMs: 300,
+            completionPollIntervalMs: 15,
+          },
+          transportContext: { env: { HERDR_ENV: "1" } },
+          transport: syncTransport,
+          creatorPaneId: "w5:p1",
+        });
+        const syncStart = performance.now();
+        const syncOutcome = await syncDispatcher.dispatchRole({
+          ticketId: "t-art-3",
+          role: "Verifier",
+          seatId: "ver-gemini",
+          attempt: 1,
+          cwd: "/tmp/wt/t-art-3",
+          subject: "Verify sync runner backoff",
+          prompt: "Wait for async artifact",
+          targetArtifactPath: syncArtifactPath,
+        });
+        const syncElapsed = performance.now() - syncStart;
+        assert.equal(syncOutcome.status, "completed");
+        assert.ok(syncElapsed >= 25, `expected timer backoff >= 25ms (got ${syncElapsed.toFixed(1)}ms)`);
+        assert.ok(
+          resumePollCount <= 10,
+          `expected honest timer backoff without busy spin (polls=${resumePollCount})`,
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      rmSync(artifactDir, { recursive: true, force: true });
+      cp.cleanup();
+    }
+  });
+
+  it("times out transient idle cleanly within completionTimeoutMs, surfaces blocked-on-resume, and rejects invalid completionPollIntervalMs", async () => {
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      });
+    const cp = makeControlPlane("run-multiturn-timeout");
+    try {
+      const { transport, control } = createInMemoryTransport({
+        agentHandler: async (ctx) => {
+          const tag = /\[linear-mode[^\]]+\]/.exec(ctx.body)?.[0] ?? "";
+          ctx.setState("working");
+          ctx.setCard({ doing: `ACK ${tag}` });
+          await sleep(10);
+          // Permanently stalls in transient idle with no reply or artifact
+          ctx.setState("idle");
+        },
+      });
+
+      const observedFailures: string[] = [];
+      const dispatcher = createRoleDispatcher({
+        runId: "run-multiturn-timeout",
+        config: makeDispatcherConfig(),
+        controlPlane: cp.controlPlane,
+        expectedEpoch: 1,
+        baseEnv: makeBaseEnv(),
+        timeouts: {
+          ackTimeoutMs: 100,
+          completionTimeoutMs: 80,
+          completionPollIntervalMs: 15,
+        },
+        transportContext: { env: { HERDR_ENV: "1" } },
+        transport,
+        creatorPaneId: "w1:p1",
+        observeSubagentHealth: (ctx) => {
+          observedFailures.push(ctx.failureStatus);
+          return undefined;
+        },
+      });
+
+      const timeoutStart = performance.now();
+      const timedOut = await dispatcher.dispatchRole({
+        ticketId: "t-to-1",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 1,
+        cwd: "/tmp/wt/t-to-1",
+        subject: "Stall in transient idle",
+        prompt: "Never reply",
+      });
+      const elapsed = performance.now() - timeoutStart;
+      assert.equal(timedOut.status, "failed");
+      if (timedOut.status === "failed") {
+        assert.equal(timedOut.code, "stalled_turn_timeout");
+        assert.equal(timedOut.classification?.status, "hard_exhausted");
+      }
+      assert.deepEqual(observedFailures, ["completion_timeout"]);
+      assert.ok(elapsed >= 60, `expected bounded wait >= 60ms (got ${elapsed.toFixed(1)}ms)`);
+      assert.deepEqual(control.getOpenPanes(), []);
+
+      // Becoming blocked while waiting through transient idle fails as execution_failed (never completed)
+      control.setAgentHandler(async (ctx) => {
+        const tag = /\[linear-mode[^\]]+\]/.exec(ctx.body)?.[0] ?? "";
+        ctx.setState("working");
+        ctx.setCard({ doing: `ACK ${tag}` });
+        await sleep(10);
+        ctx.setState("idle");
+        await sleep(20);
+        ctx.setReply("Stopped at confirmation prompt");
+        ctx.setState("blocked");
+      });
+
+      const blockedResume = await dispatcher.dispatchRole({
+        ticketId: "t-to-2",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 1,
+        cwd: "/tmp/wt/t-to-2",
+        subject: "Block after idle",
+        prompt: "Hit blocked state",
+      });
+      assert.equal(blockedResume.status, "failed");
+      if (blockedResume.status === "failed") {
+        assert.equal(blockedResume.code, "execution_failed");
+        assert.match(blockedResume.reason, /final state "blocked"/);
+      }
+      assert.deepEqual(control.getOpenPanes(), []);
+
+      // External pane close while waiting through transient idle surfaces execution_failed immediately
+      control.setAgentHandler(async (ctx) => {
+        const tag = /\[linear-mode[^\]]+\]/.exec(ctx.body)?.[0] ?? "";
+        ctx.setState("working");
+        ctx.setCard({ doing: `ACK ${tag}` });
+        await sleep(10);
+        ctx.setState("idle");
+        await sleep(15);
+        await transport.reclaim({ paneId: ctx.handle.paneId });
+      });
+
+      const closedWhileIdle = await dispatcher.dispatchRole({
+        ticketId: "t-to-closed",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 1,
+        cwd: "/tmp/wt/t-to-closed",
+        subject: "Closed while idle",
+        prompt: "Pane closes mid-wait",
+      });
+      assert.equal(closedWhileIdle.status, "failed");
+      if (closedWhileIdle.status === "failed") {
+        assert.equal(closedWhileIdle.code, "execution_failed");
+      }
+      assert.deepEqual(control.getOpenPanes(), []);
+
+      // Invalid completionPollIntervalMs rejected before spawning
+      const beforeSpawns = control.getSpawnedRequests().length;
+      const invalidPoll = await createRoleDispatcher({
+        runId: "run-multiturn-timeout",
+        config: makeDispatcherConfig(),
+        controlPlane: cp.controlPlane,
+        expectedEpoch: 1,
+        baseEnv: makeBaseEnv(),
+        timeouts: {
+          ackTimeoutMs: 50,
+          completionTimeoutMs: 100,
+          completionPollIntervalMs: 0,
+        },
+        transportContext: { env: { HERDR_ENV: "1" } },
+        transport,
+        creatorPaneId: "w1:p1",
+      }).dispatchRole({
+        ticketId: "t-to-3",
+        role: "Implementer",
+        seatId: "impl-1",
+        attempt: 1,
+        cwd: "/tmp/wt/t-to-3",
+        subject: "Invalid poll",
+        prompt: "Should fail fast",
+      });
+      assert.equal(invalidPoll.status, "failed");
+      if (invalidPoll.status === "failed") {
+        assert.equal(invalidPoll.code, "invalid_timeout");
+      }
+      assert.equal(control.getSpawnedRequests().length, beforeSpawns);
+    } finally {
+      cp.cleanup();
     }
   });
 });
