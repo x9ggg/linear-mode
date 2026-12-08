@@ -699,6 +699,7 @@ describe("Skill installer (symlink, copy, conflicts, project dedup, CLI shim)", 
 
 type InstalledFixtureCtx = {
   readonly home: string;
+  readonly repo: string;
   readonly binDir: string;
   readonly manifestPath: string;
 };
@@ -724,6 +725,7 @@ function setupInstalledFixture(
   assert.equal(installed.ok, true);
   return {
     home,
+    repo,
     binDir,
     manifestPath: resolveDefaultManifestPath(home, { HOME: home }),
   };
@@ -946,19 +948,26 @@ describe("Managed-only uninstall engine", () => {
     });
   });
 
-  it("preserves foreign symlinks even when the manifest exists, and removes dangling managed ones", () => {
+  it("preserves foreign and unknown-origin dangling symlinks, and removes manifest-matched dangling ones", () => {
     withInstalledFixture("symlink", ["claude"], (ctx) => {
       const skillsDir = join(ctx.home, ".claude/skills");
-      const foreign = join(ctx.home, "foreign");
-      mkdirSync(foreign);
+      const foreignSkill = join(ctx.home, "other-repo/skills/linear-retro");
+      mkdirSync(foreignSkill, { recursive: true });
+      writeFileSync(join(foreignSkill, "SKILL.md"), "# foreign skill\n");
       rmSync(join(skillsDir, "linear-retro"));
-      symlinkSync(foreign, join(skillsDir, "linear-retro"), "dir");
-      rmSync(join(skillsDir, "setup-linear-mode"));
+      symlinkSync(foreignSkill, join(skillsDir, "linear-retro"), "dir");
+
+      // Manifest-matched dangling symlink: remove the installed repo skill target itself.
+      rmSync(join(ctx.repo, "skills/setup-linear-mode"), { recursive: true });
+
+      // Unknown-origin dangling symlink with /skills/<name> suffix must fail closed.
+      rmSync(join(skillsDir, "linear-mode"));
       symlinkSync(
-        join(ctx.home, "gone/skills/setup-linear-mode"),
-        join(skillsDir, "setup-linear-mode"),
+        join(ctx.home, "gone/skills/linear-mode"),
+        join(skillsDir, "linear-mode"),
         "dir",
       );
+
       const result = uninstallLinearMode({
         homeDir: ctx.home,
         env: { HOME: ctx.home },
@@ -970,13 +979,234 @@ describe("Managed-only uninstall engine", () => {
       const byName = Object.fromEntries(
         result.records.map((rec) => [rec.skill, rec.status]),
       );
-      assert.equal(byName["linear-retro"], "skipped_unmanaged");
-      assert.equal(byName["setup-linear-mode"], "removed");
+      assert.deepEqual(byName, {
+        "linear-mode": "skipped_unmanaged",
+        "linear-retro": "skipped_unmanaged",
+        "setup-linear-mode": "removed",
+      });
       assert.ok(lstatSync(join(skillsDir, "linear-retro")).isSymbolicLink());
+      assert.ok(lstatSync(join(skillsDir, "linear-mode")).isSymbolicLink());
+      assert.equal(existsSync(join(skillsDir, "setup-linear-mode")), false);
       assert.equal(result.manifestRemoved, true);
       assert.equal(result.shim?.status, "removed");
       assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
     });
+  });
+
+  it("verifies Linear Mode checkout provenance and rejects foreign repos with matching /skills/<name> suffix", () => {
+    const root = makeTempDir("lm-prov-repo-");
+    try {
+      const home = join(root, "home");
+      const skillsDir = join(home, ".claude/skills");
+      mkdirSync(skillsDir, { recursive: true });
+
+      const validRepo = join(root, "valid-lm");
+      createFixtureSkillRepo(validRepo);
+      writeFileSync(
+        join(validRepo, "package.json"),
+        JSON.stringify({ name: "linear-mode" }),
+      );
+      symlinkSync(
+        join(validRepo, "skills/linear-mode"),
+        join(skillsDir, "linear-mode"),
+        "dir",
+      );
+      // Renamed symlink pointing to a different skill inside a valid checkout must fail closed.
+      symlinkSync(
+        join(validRepo, "skills/linear-mode"),
+        join(skillsDir, "renamed-skill"),
+        "dir",
+      );
+
+      const otherRepo = join(root, "other-repo");
+      mkdirSync(join(otherRepo, "skills/other-skill"), { recursive: true });
+      writeFileSync(join(otherRepo, "skills/other-skill/SKILL.md"), "# foreign\n");
+      symlinkSync(
+        join(otherRepo, "skills/other-skill"),
+        join(skillsDir, "other-skill"),
+        "dir",
+      );
+
+      const wrongPkgRepo = join(root, "wrong-pkg");
+      createFixtureSkillRepo(wrongPkgRepo, ["wrong-pkg-skill"]);
+      writeFileSync(
+        join(wrongPkgRepo, "package.json"),
+        JSON.stringify({ name: "other-tool" }),
+      );
+      symlinkSync(
+        join(wrongPkgRepo, "skills/wrong-pkg-skill"),
+        join(skillsDir, "wrong-pkg-skill"),
+        "dir",
+      );
+
+      const badPkgRepo = join(root, "bad-pkg");
+      createFixtureSkillRepo(badPkgRepo, ["bad-pkg-skill"]);
+      writeFileSync(join(badPkgRepo, "package.json"), "{not-valid-json");
+      symlinkSync(
+        join(badPkgRepo, "skills/bad-pkg-skill"),
+        join(skillsDir, "bad-pkg-skill"),
+        "dir",
+      );
+
+      symlinkSync(
+        "/nonexistent-linear-mode-origin/skills/unknown-root-dangling",
+        join(skillsDir, "unknown-root-dangling"),
+        "dir",
+      );
+
+      const result = uninstallLinearMode({
+        homeDir: home,
+        env: { HOME: home },
+        agents: ["claude"],
+        skills: [
+          "linear-mode",
+          "renamed-skill",
+          "other-skill",
+          "wrong-pkg-skill",
+          "bad-pkg-skill",
+          "unknown-root-dangling",
+        ],
+      });
+      assert.equal(result.ok, true);
+      if (!result.ok) {
+        return;
+      }
+      const byName = Object.fromEntries(
+        result.records.map((rec) => [rec.skill, rec.status]),
+      );
+      assert.deepEqual(byName, {
+        "linear-mode": "removed",
+        "renamed-skill": "skipped_unmanaged",
+        "other-skill": "skipped_unmanaged",
+        "wrong-pkg-skill": "skipped_unmanaged",
+        "bad-pkg-skill": "skipped_unmanaged",
+        "unknown-root-dangling": "skipped_unmanaged",
+      });
+      assert.equal(existsSync(join(skillsDir, "linear-mode")), false);
+      for (const kept of [
+        "renamed-skill",
+        "other-skill",
+        "wrong-pkg-skill",
+        "bad-pkg-skill",
+        "unknown-root-dangling",
+      ]) {
+        assert.ok(lstatSync(join(skillsDir, kept)).isSymbolicLink(), kept);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes dangling symlinks matching managed install homes across symlinked roots and ignores foreign sibling skills", () => {
+    const root = makeTempDir("lm-prov-homes-");
+    try {
+      const realBase = join(root, "real-base");
+      const aliasBase = join(root, "alias-base");
+      mkdirSync(realBase, { recursive: true });
+      symlinkSync(realBase, aliasBase, "dir");
+
+      const home = join(realBase, "home");
+      const binDir = join(home, ".local/bin");
+      const claudeSkills = join(home, ".claude/skills");
+      const agySkills = join(home, ".gemini/config/skills");
+      const foreignDir = join(realBase, "other-repo/skills/foreign-skill");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(claudeSkills, { recursive: true });
+      mkdirSync(agySkills, { recursive: true });
+      mkdirSync(foreignDir, { recursive: true });
+      writeFileSync(join(foreignDir, "SKILL.md"), "# foreign\n");
+      writeFileSync(
+        join(binDir, "linear-mode"),
+        "#!/usr/bin/env sh\n# linear-mode-managed-shim\nexec node /tmp/x\n",
+      );
+
+      // Configured LINEAR_MODE_INSTALL_HOME via aliasBase while symlink targets realBase (canonicalization check).
+      const installHomeAlias = join(aliasBase, "custom-install-home");
+      const installHomeReal = join(realBase, "custom-install-home");
+      const lmHome = join(realBase, "lm-home");
+      const xdgData = join(realBase, "xdg-data");
+
+      symlinkSync(
+        join(installHomeReal, "skills/linear-mode"),
+        join(claudeSkills, "linear-mode"),
+        "dir",
+      );
+      symlinkSync(
+        join(lmHome, "skills/setup-linear-mode"),
+        join(claudeSkills, "setup-linear-mode"),
+        "dir",
+      );
+      symlinkSync(
+        join(xdgData, "linear-mode/skills/linear-retro"),
+        join(claudeSkills, "linear-retro"),
+        "dir",
+      );
+      symlinkSync(
+        join(home, ".local/share/linear-mode/skills/default-home-skill"),
+        join(claudeSkills, "default-home-skill"),
+        "dir",
+      );
+      symlinkSync(foreignDir, join(claudeSkills, "foreign-skill"), "dir");
+      symlinkSync(
+        join(home, "gone/skills/unknown-dangling"),
+        join(claudeSkills, "unknown-dangling"),
+        "dir",
+      );
+      // Sibling agent holds only a foreign symlink -> must NOT block shim removal.
+      symlinkSync(foreignDir, join(agySkills, "foreign-skill"), "dir");
+
+      const env = {
+        HOME: home,
+        LINEAR_MODE_INSTALL_HOME: installHomeAlias,
+        LINEAR_MODE_HOME: lmHome,
+        XDG_DATA_HOME: xdgData,
+      };
+      const result = uninstallLinearMode({
+        homeDir: home,
+        env,
+        agents: ["claude"],
+      });
+      assert.equal(result.ok, true);
+      if (!result.ok) {
+        return;
+      }
+      assert.deepEqual(
+        result.records.map((rec) => [rec.skill, rec.status]),
+        [
+          ["default-home-skill", "removed"],
+          ["linear-mode", "removed"],
+          ["linear-retro", "removed"],
+          ["setup-linear-mode", "removed"],
+        ],
+      );
+      assert.ok(lstatSync(join(claudeSkills, "foreign-skill")).isSymbolicLink());
+      assert.ok(lstatSync(join(claudeSkills, "unknown-dangling")).isSymbolicLink());
+      assert.equal(result.shim?.status, "removed");
+      assert.equal(existsSync(join(binDir, "linear-mode")), false);
+
+      // Explicitly targeting the remaining foreign & unknown-dangling links fails closed.
+      const explicit = uninstallLinearMode({
+        homeDir: home,
+        env,
+        agents: ["claude"],
+        skills: ["foreign-skill", "unknown-dangling"],
+      });
+      assert.equal(explicit.ok, true);
+      if (!explicit.ok) {
+        return;
+      }
+      assert.deepEqual(
+        explicit.records.map((rec) => [rec.skill, rec.status]),
+        [
+          ["foreign-skill", "skipped_unmanaged"],
+          ["unknown-dangling", "skipped_unmanaged"],
+        ],
+      );
+      assert.ok(lstatSync(join(claudeSkills, "foreign-skill")).isSymbolicLink());
+      assert.ok(lstatSync(join(claudeSkills, "unknown-dangling")).isSymbolicLink());
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects invalid skill names before any disk mutation", () => {
