@@ -1019,12 +1019,12 @@ function uninstallSkillsAcrossAgents(params: {
 
 function remainingManifestAgents(
   manifest: InstallManifest,
-  records: readonly UninstalledSkillRecord[],
+  agents: readonly AgentSkillTargetId[],
 ): readonly AgentSkillTargetId[] {
   // skipped_unmanaged paths are user-owned, not managed installs, so a
-  // touched agent has no remaining managed content.
-  const touched = new Set(records.map((record) => record.agent));
-  return manifest.agents.filter((agent) => !touched.has(agent));
+  // targeted agent has no remaining managed content.
+  const targeted = new Set(agents);
+  return manifest.agents.filter((agent) => !targeted.has(agent));
 }
 
 function persistUninstallManifest(params: {
@@ -1059,12 +1059,12 @@ interface GlobalUninstallExtras {
 function finalizeGlobalUninstall(params: {
   readonly manifest: InstallManifest;
   readonly manifestPath: string;
-  readonly records: readonly UninstalledSkillRecord[];
+  readonly agents: readonly AgentSkillTargetId[];
   readonly skillsSubset: boolean;
   readonly dryRun: boolean;
   readonly now: () => Date;
 }): GlobalUninstallExtras & { readonly full: boolean } {
-  const remaining = remainingManifestAgents(params.manifest, params.records);
+  const remaining = remainingManifestAgents(params.manifest, params.agents);
   const full = !params.skillsSubset && remaining.length === 0;
   const partial =
     !params.skillsSubset &&
@@ -1107,7 +1107,7 @@ function shouldRemoveGlobalShim(
   if ((options.skills?.length ?? 0) > 0) {
     return false;
   }
-  return manifestFull ?? !otherGlobalAgentsHoldManagedSkills(ctx, agents);
+  return (manifestFull ?? true) && !otherGlobalAgentsHoldManagedSkills(ctx, agents);
 }
 
 function resolveUninstallAgents(
@@ -1156,14 +1156,14 @@ function loadUninstallContext(
 function finalizeManifestPart(
   options: UninstallLinearModeOptions,
   ctx: UninstallContext,
-  records: readonly UninstalledSkillRecord[],
+  agents: readonly AgentSkillTargetId[],
 ): (GlobalUninstallExtras & { readonly full: boolean }) | undefined {
   return ctx.manifest === undefined
     ? undefined
     : finalizeGlobalUninstall({
         manifest: ctx.manifest,
         manifestPath: ctx.manifestPath,
-        records,
+        agents,
         skillsSubset: (options.skills?.length ?? 0) > 0,
         dryRun: ctx.dryRun,
         now: options.now ?? (() => new Date()),
@@ -1174,9 +1174,8 @@ function finalizeUninstallExtras(
   options: UninstallLinearModeOptions,
   ctx: UninstallContext,
   agents: readonly AgentSkillTargetId[],
-  records: readonly UninstalledSkillRecord[],
 ): GlobalUninstallExtras {
-  const manifestPart = finalizeManifestPart(options, ctx, records);
+  const manifestPart = finalizeManifestPart(options, ctx, agents);
   const shim = shouldRemoveGlobalShim(options, ctx, agents, manifestPart?.full)
     ? removeManagedCliShim({
         binDir: resolveManagedBinDir(options, ctx.manifest, ctx.homeDir),
@@ -1228,7 +1227,7 @@ export function uninstallLinearMode(
     dryRun: ctx.dryRun,
     managedInstallHomes: ctx.managedInstallHomes,
   });
-  const extras = finalizeUninstallExtras(options, ctx, agents, records);
+  const extras = finalizeUninstallExtras(options, ctx, agents);
   return {
     ok: true,
     scope: ctx.scope,
