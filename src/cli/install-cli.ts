@@ -678,14 +678,47 @@ function formatUninstallSuccessText(result: UninstallSuccess): string {
   return `${lines.join("\n")}\n`;
 }
 
+type UninstallFailureReason =
+  | Extract<UninstallLinearModeResult, { readonly ok: false }>["reason"]
+  | "invalid_agents";
+
+function emitUninstallFailure(
+  reason: UninstallFailureReason,
+  message: string,
+  io: CliIo,
+): CliResult {
+  io.stderr(`Uninstall failed (${reason}): ${message}\n`);
+  return { exitCode: 1, command: "uninstall" };
+}
+
+function validateUninstallPreconditions(
+  args: ParsedCommandArgs,
+):
+  | { readonly reason: UninstallFailureReason; readonly message: string }
+  | undefined {
+  const preError = validateExclusiveAgentsFlag(args, "--all");
+  if (preError !== undefined) {
+    return { reason: "invalid_agents", message: preError };
+  }
+  const invalidSkill = findInvalidSkillName(
+    args.hasCsvFlag("--skills") ? args.getCsv("--skills") : undefined,
+  );
+  if (invalidSkill !== undefined) {
+    return {
+      reason: "invalid_skill",
+      message: `Invalid skill name ${JSON.stringify(invalidSkill)}: must be a single path segment.`,
+    };
+  }
+  return undefined;
+}
+
 function emitUninstallOutcome(
   result: UninstallLinearModeResult,
   asJson: boolean,
   io: CliIo,
 ): CliResult {
   if (!result.ok) {
-    io.stderr(`Uninstall failed (${result.reason}): ${result.message}\n`);
-    return { exitCode: 1, command: "uninstall" };
+    return emitUninstallFailure(result.reason, result.message, io);
   }
   io.stdout(
     asJson
@@ -757,19 +790,9 @@ export async function handleUninstall(
   args: ParsedCommandArgs,
   io: CliIo,
 ): Promise<CliResult> {
-  const preError = validateExclusiveAgentsFlag(args, "--all");
-  if (preError !== undefined) {
-    io.stderr(`Uninstall failed: ${preError}\n`);
-    return { exitCode: 1, command: "uninstall" };
-  }
-  const invalidSkill = findInvalidSkillName(
-    args.hasCsvFlag("--skills") ? args.getCsv("--skills") : undefined,
-  );
-  if (invalidSkill !== undefined) {
-    io.stderr(
-      `Uninstall failed (invalid_skill): Invalid skill name ${JSON.stringify(invalidSkill)}: must be a single path segment.\n`,
-    );
-    return { exitCode: 1, command: "uninstall" };
+  const preFailure = validateUninstallPreconditions(args);
+  if (preFailure !== undefined) {
+    return emitUninstallFailure(preFailure.reason, preFailure.message, io);
   }
   const env = resolveEnv(io);
   const homeDir = resolveHomeDir(env);
@@ -781,8 +804,11 @@ export async function handleUninstall(
     io,
   });
   if (!chosen.ok) {
-    io.stderr(`Uninstall failed: ${chosen.error ?? "invalid agent selection"}\n`);
-    return { exitCode: 1, command: "uninstall" };
+    return emitUninstallFailure(
+      "invalid_agents",
+      chosen.error ?? "invalid agent selection",
+      io,
+    );
   }
   const result = uninstallLinearMode(
     buildUninstallOptionsFromArgs({
