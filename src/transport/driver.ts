@@ -443,6 +443,37 @@ async function reclaimViaPaneClose(
   };
 }
 
+function matchesRosterEntryByFullName(
+  entry: RosterEntry,
+  fullName: string,
+): boolean {
+  if (!isNonEmptyString(entry.paneId)) {
+    return false;
+  }
+  const names = [entry.tokens?.name, entry.fullName, entry.name, entry.agentId];
+  return names.some((candidate) => candidate === fullName);
+}
+
+async function resolveFallbackPaneId(
+  driver: TransportDriver,
+  request: ReclaimRequest,
+): Promise<string | undefined> {
+  if (isNonEmptyString(request.paneId)) {
+    return request.paneId;
+  }
+  const fullName = request.fullName;
+  if (!isNonEmptyString(fullName)) {
+    return undefined;
+  }
+  const roster = await driver.listRoster();
+  if (!roster.ok) {
+    return undefined;
+  }
+  return roster.entries.find((entry) =>
+    matchesRosterEntryByFullName(entry, fullName),
+  )?.paneId;
+}
+
 async function executeThreeTierReclaim(
   driver: TransportDriver,
   request: ReclaimRequest,
@@ -460,8 +491,9 @@ async function executeThreeTierReclaim(
     dismissTimedOut = dismissed.timedOut;
   }
 
-  if (isNonEmptyString(request.paneId)) {
-    return reclaimViaPaneClose(driver, request.paneId, timeoutMs, dismissError);
+  const fallbackPaneId = await resolveFallbackPaneId(driver, request);
+  if (fallbackPaneId !== undefined) {
+    return reclaimViaPaneClose(driver, fallbackPaneId, timeoutMs, dismissError);
   }
 
   return {

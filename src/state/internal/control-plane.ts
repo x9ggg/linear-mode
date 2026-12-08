@@ -52,9 +52,12 @@ import {
   type HumanPauseLifecycle,
 } from "./human-pause.ts";
 import { parseAndNormalizeCheckpoint } from "./normalization.ts";
-import type { StatePersistencePort } from "./persistence.ts";
+import type {
+  PosixLockRetryOptions,
+  StatePersistencePort,
+} from "./persistence.ts";
 
-export interface OpenRunControlPlaneOptions {
+export interface OpenRunControlPlaneOptions extends PosixLockRetryOptions {
   readonly runId: string;
   readonly stateRoot?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;

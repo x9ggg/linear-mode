@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { resolveTierCliArgs } from "../../config/config.ts";
 import { isNonEmptyString, isPositiveInteger } from "../../domain/guards.ts";
 import {
@@ -32,6 +33,16 @@ const CLI_READ_ONLY_SANDBOX_FLAGS: Readonly<
 const DEFAULT_READ_ONLY_SANDBOX_FLAGS: readonly string[] = [
   "--sandbox",
   "read-only",
+];
+const DEFAULT_COMPLETION_POLL_INTERVAL_MS = 500;
+const RESUME_FROM_IDLE_STATES: readonly AgentLifecycleState[] = [
+  "working",
+  "done",
+  "blocked",
+];
+const RESUME_FROM_DONE_STATES: readonly AgentLifecycleState[] = [
+  "working",
+  "blocked",
 ];
 
 export interface DispatchTaskTag {
@@ -77,6 +88,14 @@ export interface RoleSpawnSpec {
 export interface DispatchTimeouts {
   readonly ackTimeoutMs: number;
   readonly completionTimeoutMs: number;
+  readonly completionPollIntervalMs?: number;
+}
+
+export interface CompletionReadinessContext {
+  readonly state: AgentLifecycleState;
+  readonly reply?: string;
+  readonly paneOutput?: string;
+  readonly targetArtifactPath?: string;
 }
 
 export interface DispatchSubagentInput {
@@ -86,6 +105,10 @@ export interface DispatchSubagentInput {
   readonly prompt: string;
   readonly timeouts: DispatchTimeouts;
   readonly transport: HerdrPatmatTransport;
+  readonly targetArtifactPath?: string;
+  readonly isCompletionReady?: (
+    context: CompletionReadinessContext,
+  ) => boolean | Promise<boolean>;
 }
 
 export type DispatchFailureStatus =
@@ -218,6 +241,258 @@ export function buildRoleSpawnSpec(
 
 function isValidTimeoutMs(value: number): boolean {
   return Number.isFinite(value) && value > 0;
+}
+
+function hasValidDispatchTimeouts(timeouts: DispatchTimeouts): boolean {
+  if (
+    !isValidTimeoutMs(timeouts.ackTimeoutMs) ||
+    !isValidTimeoutMs(timeouts.completionTimeoutMs)
+  ) {
+    return false;
+  }
+  return (
+    timeouts.completionPollIntervalMs === undefined ||
+    isValidTimeoutMs(timeouts.completionPollIntervalMs)
+  );
+}
+
+function sleepAsync(delayMs: number): Promise<void> {
+  if (delayMs <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, delayMs);
+  });
+}
+
+function isTargetArtifactReady(artifactPath: string | undefined): boolean {
+  if (!isNonEmptyString(artifactPath)) {
+    return false;
+  }
+  try {
+    const stats = statSync(artifactPath);
+    return stats.isFile() && stats.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function hasFreshCompletionReply(
+  reply: string | undefined,
+  ackReply: string | undefined,
+): boolean {
+  return isNonEmptyString(reply) && reply !== ackReply;
+}
+
+type SuccessfulWaitResult = Extract<AgentWaitResult, { readonly ok: true }>;
+
+type ResumeWaitStep =
+  | { readonly kind: "return"; readonly result: AgentWaitResult }
+  | { readonly kind: "reevaluate"; readonly waitResult: SuccessfulWaitResult }
+  | { readonly kind: "poll" };
+
+interface CompletionGateConfig {
+  readonly targetArtifactPath?: string;
+  readonly isCompletionReady?: (
+    context: CompletionReadinessContext,
+  ) => boolean | Promise<boolean>;
+}
+
+function buildCompletionReadinessContext(
+  doneWait: SuccessfulWaitResult,
+  paneOutput: string | undefined,
+  targetArtifactPath: string | undefined,
+): CompletionReadinessContext {
+  const ctx: {
+    state: AgentLifecycleState;
+    reply?: string;
+    paneOutput?: string;
+    targetArtifactPath?: string;
+  } = { state: doneWait.state };
+  if (doneWait.reply !== undefined) {
+    ctx.reply = doneWait.reply;
+  }
+  if (paneOutput !== undefined) {
+    ctx.paneOutput = paneOutput;
+  }
+  if (targetArtifactPath !== undefined) {
+    ctx.targetArtifactPath = targetArtifactPath;
+  }
+  return ctx;
+}
+
+async function evaluateCustomReadiness(
+  session: AgentSession,
+  doneWait: SuccessfulWaitResult,
+  check: (context: CompletionReadinessContext) => boolean | Promise<boolean>,
+  targetArtifactPath: string | undefined,
+): Promise<boolean> {
+  const outputRes = await session.readOutput();
+  const paneOutput = outputRes.ok ? outputRes.text : undefined;
+  const ready = await check(
+    buildCompletionReadinessContext(doneWait, paneOutput, targetArtifactPath),
+  );
+  return ready === true;
+}
+
+async function isWorkerCompletionReady(
+  session: AgentSession,
+  doneWait: SuccessfulWaitResult,
+  ackReply: string | undefined,
+  gate: CompletionGateConfig,
+): Promise<boolean> {
+  if (gate.isCompletionReady !== undefined) {
+    return (
+      isTargetArtifactReady(gate.targetArtifactPath) ||
+      (await evaluateCustomReadiness(
+        session,
+        doneWait,
+        gate.isCompletionReady,
+        gate.targetArtifactPath,
+      ))
+    );
+  }
+  if (isNonEmptyString(gate.targetArtifactPath)) {
+    return (
+      isTargetArtifactReady(gate.targetArtifactPath) ||
+      hasFreshCompletionReply(doneWait.reply, ackReply)
+    );
+  }
+  return (
+    doneWait.state === "done" ||
+    hasFreshCompletionReply(doneWait.reply, ackReply)
+  );
+}
+
+function buildCompletionTimeoutResult(
+  fullName: string,
+  completionTimeoutMs: number,
+): AgentWaitResult {
+  return {
+    ok: false,
+    state: "unknown",
+    satisfied: false,
+    blocked: false,
+    timedOut: true,
+    message: `Subagent "${fullName}" did not produce completion reply or target artifact within ${completionTimeoutMs}ms`,
+  };
+}
+
+async function classifyResumeWaitResult(
+  resumeWait: AgentWaitResult,
+  sliceStartedMs: number,
+  sliceMs: number,
+  deadlineMs: number,
+): Promise<ResumeWaitStep> {
+  if (!resumeWait.ok) {
+    if (!resumeWait.timedOut) {
+      return { kind: "return", result: resumeWait };
+    }
+    const elapsedMs = Date.now() - sliceStartedMs;
+    const sleepRemainingMs = Math.min(
+      sliceMs - elapsedMs,
+      deadlineMs - Date.now(),
+    );
+    await sleepAsync(sleepRemainingMs);
+    return { kind: "poll" };
+  }
+  if (resumeWait.state === "blocked") {
+    return { kind: "return", result: { ...resumeWait, satisfied: false } };
+  }
+  if (resumeWait.state === "done") {
+    return { kind: "reevaluate", waitResult: resumeWait };
+  }
+  return { kind: "poll" };
+}
+
+async function waitForResumeOrBackoff(
+  session: AgentSession,
+  currentState: AgentLifecycleState,
+  deadlineMs: number,
+  pollIntervalMs: number,
+): Promise<ResumeWaitStep> {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    return { kind: "poll" };
+  }
+  const sliceMs = Math.max(1, Math.min(pollIntervalMs, remainingMs));
+  const resumeStates =
+    currentState === "done"
+      ? RESUME_FROM_DONE_STATES
+      : RESUME_FROM_IDLE_STATES;
+  const sliceStartedMs = Date.now();
+  const resumeWait = await session.wait({
+    until: resumeStates,
+    timeoutMs: sliceMs,
+  });
+  return classifyResumeWaitResult(
+    resumeWait,
+    sliceStartedMs,
+    sliceMs,
+    deadlineMs,
+  );
+}
+
+function shouldContinueCompletionWait(
+  pendingWait: SuccessfulWaitResult | undefined,
+  deadlineMs: number,
+): boolean {
+  return pendingWait !== undefined || Date.now() < deadlineMs;
+}
+
+async function resolveNextSettledWait(
+  session: AgentSession,
+  pendingWait: SuccessfulWaitResult | undefined,
+  remainingMs: number,
+): Promise<AgentWaitResult> {
+  if (pendingWait !== undefined) {
+    return pendingWait;
+  }
+  return session.wait({ until: "settled", timeoutMs: remainingMs });
+}
+
+async function waitForWorkerCompletion(
+  session: AgentSession,
+  ackReply: string | undefined,
+  timeouts: DispatchTimeouts,
+  gate: CompletionGateConfig,
+): Promise<AgentWaitResult> {
+  const deadlineMs = Date.now() + timeouts.completionTimeoutMs;
+  const pollIntervalMs =
+    timeouts.completionPollIntervalMs ?? DEFAULT_COMPLETION_POLL_INTERVAL_MS;
+  let pendingWait: SuccessfulWaitResult | undefined;
+
+  while (shouldContinueCompletionWait(pendingWait, deadlineMs)) {
+    const remainingMs = Math.max(1, deadlineMs - Date.now());
+    const doneWait = await resolveNextSettledWait(
+      session,
+      pendingWait,
+      remainingMs,
+    );
+    pendingWait = undefined;
+
+    if (!doneWait.ok || !doneWait.satisfied) {
+      return doneWait;
+    }
+    if (await isWorkerCompletionReady(session, doneWait, ackReply, gate)) {
+      return doneWait;
+    }
+    const step = await waitForResumeOrBackoff(
+      session,
+      doneWait.state,
+      deadlineMs,
+      pollIntervalMs,
+    );
+    if (step.kind === "return") {
+      return step.result;
+    }
+    pendingWait = step.kind === "reevaluate" ? step.waitResult : undefined;
+  }
+
+  return buildCompletionTimeoutResult(
+    session.handle.fullName,
+    timeouts.completionTimeoutMs,
+  );
 }
 
 function formatDispatchError(error: unknown): string {
@@ -436,10 +711,12 @@ async function runSessionLifecycle(
     });
   }
 
-  const doneWait = await session.wait({
-    until: "settled",
-    timeoutMs: timeouts.completionTimeoutMs,
-  });
+  const doneWait = await waitForWorkerCompletion(
+    session,
+    ackWait.reply,
+    timeouts,
+    input,
+  );
   return buildCompletionOutcome(
     spec,
     session,
@@ -453,14 +730,11 @@ async function runSessionLifecycle(
 export async function dispatchSubagentInternal(
   input: DispatchSubagentInput,
 ): Promise<DispatchSubagentResult> {
-  if (
-    !isValidTimeoutMs(input.timeouts.ackTimeoutMs) ||
-    !isValidTimeoutMs(input.timeouts.completionTimeoutMs)
-  ) {
+  if (!hasValidDispatchTimeouts(input.timeouts)) {
     return buildFailureResult(
       input.spec,
       "invalid_timeout",
-      "ackTimeoutMs and completionTimeoutMs must be strictly positive finite numbers",
+      "ackTimeoutMs, completionTimeoutMs, and optional completionPollIntervalMs must be strictly positive finite numbers",
     );
   }
 
