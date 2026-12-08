@@ -10,6 +10,7 @@ import {
   readlinkSync,
   rmSync,
   type Stats,
+  statSync,
   symlinkSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -66,7 +67,8 @@ export type RemoveStatus =
 export interface RemoveSkillTargetInput {
   readonly skillName: string;
   readonly destPath: string;
-  readonly managedByManifest: boolean;
+  /** Exact symlink target recorded by the install manifest, if the agent+skill are manifest-managed. */
+  readonly manifestSkillPath?: string;
   readonly dryRun: boolean;
 }
 
@@ -402,23 +404,40 @@ export function installCliShim(options: {
 }
 
 
+function isManagedRemovalSymlink(
+  destPath: string,
+  skillName: string,
+  manifestSkillPath: string | undefined,
+): boolean {
+  const target = resolveSymlinkTarget(destPath);
+  return (
+    isManagedSymlinkTarget(target, skillName, false) ||
+    (manifestSkillPath !== undefined && target === resolve(manifestSkillPath))
+  );
+}
+
 function classifyManagedSkillPath(
   destPath: string,
   skillName: string,
-  managedByManifest: boolean,
+  manifestSkillPath: string | undefined,
 ): ManagedClass {
   const existing = safeLstat(destPath);
   if (existing === undefined) {
     return "absent";
   }
   const managed = existing.isSymbolicLink()
-    ? isManagedSymlinkTarget(
-        resolveSymlinkTarget(destPath),
-        skillName,
-        managedByManifest,
-      )
-    : existing.isDirectory() && readManagedMarker(destPath) !== undefined;
+    ? isManagedRemovalSymlink(destPath, skillName, manifestSkillPath)
+    : existing.isDirectory() &&
+      readManagedMarker(destPath)?.skillName === skillName;
   return managed ? "managed" : "unmanaged";
+}
+
+function isManagedShimFile(shimPath: string): boolean {
+  try {
+    return readFileSync(shimPath, "utf8").includes(SHIM_MARKER);
+  } catch {
+    return false;
+  }
 }
 
 function classifyManagedShimPath(shimPath: string): ManagedClass {
@@ -426,8 +445,7 @@ function classifyManagedShimPath(shimPath: string): ManagedClass {
   if (existing === undefined) {
     return "absent";
   }
-  const managed =
-    existing.isFile() && readFileSync(shimPath, "utf8").includes(SHIM_MARKER);
+  const managed = existing.isFile() && isManagedShimFile(shimPath);
   return managed ? "managed" : "unmanaged";
 }
 
@@ -458,7 +476,7 @@ export function removeManagedSkillTarget(
   const classification = classifyManagedSkillPath(
     input.destPath,
     input.skillName,
-    input.managedByManifest,
+    input.manifestSkillPath,
   );
   return removeWhenManaged(input.destPath, classification, input.dryRun);
 }
@@ -477,13 +495,13 @@ export function removeManagedCliShim(options: {
 }
 
 export function listManagedSkillNames(skillsDir: string): readonly string[] {
-  if (!existsSync(skillsDir)) {
+  if (!existsSync(skillsDir) || !statSync(skillsDir).isDirectory()) {
     return [];
   }
   return readdirSync(skillsDir)
     .filter(
       (name) =>
-        classifyManagedSkillPath(join(skillsDir, name), name, false) ===
+        classifyManagedSkillPath(join(skillsDir, name), name, undefined) ===
         "managed",
     )
     .sort();

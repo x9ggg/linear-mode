@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -770,7 +771,7 @@ describe("Managed-only uninstall engine", () => {
     });
   });
 
-  it("removes managed copies, keeps the shim with keepBin, and skips unmanaged paths", () => {
+  it("removes managed copies, keeps the shim with keepBin, skips unmanaged paths, and cleans the manifest", () => {
     withInstalledFixture("copy", ["claude"], (ctx) => {
       const env = { HOME: ctx.home };
       const skillsDir = join(ctx.home, ".claude/skills");
@@ -798,8 +799,8 @@ describe("Managed-only uninstall engine", () => {
         "setup-linear-mode": "skipped_unmanaged",
       });
       assert.equal(result.shim, undefined);
-      assert.equal(result.manifestRemoved, false);
-      assert.ok(existsSync(ctx.manifestPath));
+      assert.equal(result.manifestRemoved, true);
+      assert.equal(existsSync(ctx.manifestPath), false);
       assert.ok(existsSync(join(skillsDir, "linear-retro/mine.txt")));
       assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
     });
@@ -917,6 +918,165 @@ describe("Managed-only uninstall engine", () => {
       assert.equal(result.shim, undefined);
       assert.equal(result.manifestRemoved, false);
       assert.equal(existsSync(join(project, ".agents/skills/linear-mode")), false);
+      assert.ok(existsSync(ctx.manifestPath));
+      assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
+    });
+  });
+
+  it("preserves foreign symlinks even when the manifest exists, and removes dangling managed ones", () => {
+    withInstalledFixture("symlink", ["claude"], (ctx) => {
+      const skillsDir = join(ctx.home, ".claude/skills");
+      const foreign = join(ctx.home, "foreign");
+      mkdirSync(foreign);
+      rmSync(join(skillsDir, "linear-retro"));
+      symlinkSync(foreign, join(skillsDir, "linear-retro"), "dir");
+      rmSync(join(skillsDir, "setup-linear-mode"));
+      symlinkSync(
+        join(ctx.home, "gone/skills/setup-linear-mode"),
+        join(skillsDir, "setup-linear-mode"),
+        "dir",
+      );
+      const result = uninstallLinearMode({
+        homeDir: ctx.home,
+        env: { HOME: ctx.home },
+      });
+      assert.equal(result.ok, true);
+      if (!result.ok) {
+        return;
+      }
+      const byName = Object.fromEntries(
+        result.records.map((rec) => [rec.skill, rec.status]),
+      );
+      assert.equal(byName["linear-retro"], "skipped_unmanaged");
+      assert.equal(byName["setup-linear-mode"], "removed");
+      assert.ok(lstatSync(join(skillsDir, "linear-retro")).isSymbolicLink());
+      assert.equal(result.manifestRemoved, true);
+      assert.equal(result.shim?.status, "removed");
+      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
+    });
+  });
+
+  it("rejects invalid skill names before any disk mutation", () => {
+    withInstalledFixture("symlink", ["claude"], (ctx) => {
+      for (const bad of ["", "   ", ".", "..", "../evil", "a/b", "a\\b"]) {
+        const result = uninstallLinearMode({
+          homeDir: ctx.home,
+          env: { HOME: ctx.home },
+          skills: ["linear-mode", bad],
+        });
+        assert.equal(result.ok, false);
+        assert.equal(!result.ok && result.reason, "invalid_skill");
+      }
+      assert.ok(existsSync(ctx.manifestPath));
+      assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
+      assert.ok(
+        lstatSync(join(ctx.home, ".claude/skills/linear-mode")).isSymbolicLink(),
+      );
+    });
+  });
+
+  it("ignores unsafe skill names recorded in the manifest", () => {
+    withInstalledFixture("symlink", ["claude"], (ctx) => {
+      const manifest = JSON.parse(readFileSync(ctx.manifestPath, "utf8"));
+      manifest.skills = ["../evil", "linear-mode"];
+      writeFileSync(ctx.manifestPath, JSON.stringify(manifest));
+      assert.deepEqual(loadInstallManifest(ctx.manifestPath)?.skills, [
+        "linear-mode",
+      ]);
+    });
+  });
+
+  it("removes the managed shim on manifest-less global uninstall but keeps unmanaged binaries", () => {
+    withInstalledFixture("symlink", ["claude"], (ctx) => {
+      rmSync(ctx.manifestPath);
+      const result = uninstallLinearMode({
+        homeDir: ctx.home,
+        env: { HOME: ctx.home },
+        agents: ["claude"],
+      });
+      assert.equal(result.ok && result.shim?.status, "removed");
+      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
+    });
+    withInstalledFixture("symlink", ["claude"], (ctx) => {
+      rmSync(ctx.manifestPath);
+      writeFileSync(join(ctx.binDir, "linear-mode"), "#!/bin/sh\necho mine\n");
+      const result = uninstallLinearMode({
+        homeDir: ctx.home,
+        env: { HOME: ctx.home },
+        agents: ["claude"],
+      });
+      assert.equal(result.ok && result.shim?.status, "skipped_unmanaged");
+      assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
+    });
+  });
+
+  it("keeps the shim on manifest-less uninstall while another agent still holds managed skills", () => {
+    withInstalledFixture("symlink", ["claude", "agy"], (ctx) => {
+      rmSync(ctx.manifestPath);
+      const result = uninstallLinearMode({
+        homeDir: ctx.home,
+        env: { HOME: ctx.home },
+        agents: ["claude"],
+      });
+      assert.equal(result.ok && result.shim, undefined);
+      assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
+    });
+  });
+
+  it("preserves a renamed copy whose marker names a different skill", () => {
+    withInstalledFixture("copy", ["claude"], (ctx) => {
+      const skillsDir = join(ctx.home, ".claude/skills");
+      rmSync(join(skillsDir, "linear-retro"), { recursive: true });
+      cpSync(join(skillsDir, "linear-mode"), join(skillsDir, "linear-retro"), {
+        recursive: true,
+      });
+      const result = uninstallLinearMode({
+        homeDir: ctx.home,
+        env: { HOME: ctx.home },
+      });
+      const byName = Object.fromEntries(
+        (result.ok ? result.records : []).map((rec) => [rec.skill, rec.status]),
+      );
+      assert.equal(byName["linear-retro"], "skipped_unmanaged");
+      assert.ok(existsSync(join(skillsDir, "linear-retro")));
+    });
+  });
+
+  it("makes zero disk changes for project-scope dry-run", () => {
+    withInstalledFixture("copy", ["codex"], (ctx) => {
+      const project = join(ctx.home, "proj");
+      const repo = join(ctx.home, "repo2");
+      createFixtureSkillRepo(repo);
+      const installed = installLinearMode({
+        repoRoot: repo,
+        agents: ["codex"],
+        scope: "project",
+        projectDir: project,
+        mode: "copy",
+        homeDir: ctx.home,
+      });
+      assert.equal(installed.ok, true);
+      const before = readFileSync(
+        join(project, ".agents/skills/linear-mode/.linear-mode-managed.json"),
+        "utf8",
+      );
+      const result = uninstallLinearMode({
+        scope: "project",
+        projectDir: project,
+        homeDir: ctx.home,
+        agents: ["codex"],
+        dryRun: true,
+      });
+      assert.ok(
+        result.ok && result.records.every((r) => r.status === "would_remove"),
+      );
+      assert.equal(
+        readFileSync(
+          join(project, ".agents/skills/linear-mode/.linear-mode-managed.json"),
+          "utf8",
+        ),
+        before,
+      );
       assert.ok(existsSync(ctx.manifestPath));
       assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
     });
