@@ -74,7 +74,7 @@ linear-mode install --scope project --project-dir /path/to/repo --mode copy --ag
 linear-mode install --list-agents
 
 # Pin or upgrade to a specific branch or release tag
-linear-mode upgrade --ref main
+linear-mode upgrade --ref v0.2.0
 ```
 
 | Agent ID | Coding Agent | Global Skills Path | Project Skills Path |
@@ -165,3 +165,7 @@ npm run mutate              # Run mutation testing on src/
 - Architectural decisions: [ADR-0001](./docs/adr/0001-herdr-patmat-first-class-transport.md), [ADR-0002](./docs/adr/0002-per-ticket-pr-and-local-merge-gate.md)
 - Engineering standards & role prompts: [CODING_STANDARDS.md](./CODING_STANDARDS.md), [`roles/`](./roles/), [`playbooks/`](./playbooks/), [`adapters/`](./adapters/)
 - Verified Herdr + `patmat` runtime contract & smoke evidence: [docs/herdr-patmat-runtime.md](./docs/herdr-patmat-runtime.md), [docs/smoke-evidence.md](./docs/smoke-evidence.md)
+
+## License
+
+[MIT](./LICENSE)

@@ -3210,4 +3210,71 @@ describe("Multi-Ticket Push-Right Spec Orchestrator, 3-Tier Circuit Breaker & Sp
       rmSync(stateRoot, { recursive: true, force: true });
     }
   });
+
+  it("rejects blank or empty investigation artifact IDs as unlock proofs and batches disjoint conflictGroups concurrently", async () => {
+    const baseSha = "d".repeat(40);
+    const badArtifactsRun = await runSpecOrchestrator({
+      runId: "run-bad-investigation-proof",
+      snapshot: makeOrchestratorSnapshot({
+        specId: "spec-inv-proof",
+        baseSha,
+        maxParallelTickets: 2,
+      }),
+      specTitle: "Investigation Proof Guard",
+      acceptanceCriteria: [{ id: "AC-1", description: "requires real artifacts" }],
+      tickets: [
+        makePendingNode("INV-BLANK", {
+          title: "Blank artifact ID",
+          status: "completed",
+          deliveryProof: {
+            kind: "verified_investigation",
+            verifierApproved: true,
+            verifiedArtifactIds: ["   "],
+          },
+        }),
+        makePendingNode("INV-EMPTY", {
+          title: "Empty artifact IDs",
+          status: "completed",
+          deliveryProof: {
+            kind: "verified_investigation",
+            verifierApproved: true,
+            verifiedArtifactIds: [],
+          },
+        }),
+        makePendingNode("DOWN-BLANK", {
+          title: "Blocked by blank artifact proof",
+          blockedBy: ["INV-BLANK"],
+        }),
+        makePendingNode("DOWN-EMPTY", {
+          title: "Blocked by empty artifact proof",
+          blockedBy: ["INV-EMPTY"],
+        }),
+        makePendingNode("PAR-A", {
+          title: "Parallel group db",
+          conflictGroup: "db",
+          touchedAreas: ["src/db/**"],
+        }),
+        makePendingNode("PAR-B", {
+          title: "Parallel group ui",
+          conflictGroup: "ui",
+          touchedAreas: ["src/ui/**"],
+        }),
+      ],
+      allocateWorktree: allocateTmpWorktree,
+      executeTicket: (ticket, ctx) => {
+        const idx = ticket.ticketId === "PAR-A" ? 1 : 2;
+        return makeReadyToLandOutcome(ctx, idx, idx === 1 ? "e".repeat(40) : "f".repeat(40));
+      },
+      landTicket: (input) =>
+        makeMergedLandingOutcome(
+          input,
+          input.ticket.ticketId === "PAR-A" ? "e".repeat(40) : "f".repeat(40),
+        ),
+    });
+
+    assert.equal(badArtifactsRun.dispatchedTicketIds.includes("DOWN-BLANK"), false);
+    assert.equal(badArtifactsRun.dispatchedTicketIds.includes("DOWN-EMPTY"), false);
+    assert.equal(badArtifactsRun.batches.length, 1);
+    assert.deepEqual(badArtifactsRun.batches[0]?.ticketIds, ["PAR-A", "PAR-B"]);
+  });
 });
