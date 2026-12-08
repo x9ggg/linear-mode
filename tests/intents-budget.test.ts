@@ -1764,6 +1764,157 @@ describe("Durable pending_intent journal & idempotent external writes", () => {
       temp.cleanup();
     }
   });
+
+  it("synthesizes non-empty abort and indeterminate reasons when reconciler returns empty, whitespace, or missing reasons so persisted journals reload cleanly", async () => {
+    const temp = makeTempStateRoot();
+    try {
+      const runId = "run-reconcile-blank-reason";
+      const plane = openRunControlPlane({
+        runId,
+        stateRoot: temp.dir,
+        now: createSteppingClock("2026-12-08T10:00:"),
+      });
+      plane.lifecycle.init({ holderId: "coord-primary" });
+      const lease = plane.lease(1, "coord-primary");
+
+      const emptyPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-47",
+        ticketKey: "T-empty-reason",
+        title: "Empty abort reason",
+      };
+      const blankPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-47",
+        ticketKey: "T-blank-reason",
+        title: "Whitespace abort reason",
+      };
+      const missingPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-47",
+        ticketKey: "T-missing-reason",
+        title: "Missing abort reason",
+      };
+      const paddedPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-47",
+        ticketKey: "T-padded-reason",
+        title: "Padded abort reason",
+      };
+      const indetBlankPre: CreateIssuePrecondition = {
+        kind: "create_issue",
+        specId: "spec-47",
+        ticketKey: "T-indet-blank",
+        title: "Blank indeterminate reason",
+      };
+
+      for (const precondition of [
+        emptyPre,
+        blankPre,
+        missingPre,
+        paddedPre,
+        indetBlankPre,
+      ]) {
+        await assert.rejects(
+          () =>
+            lease.executeExternalWrite({
+              precondition,
+              executeRemote() {
+                throw new Error(`CRASH_${precondition.ticketKey}`);
+              },
+            }),
+          new RegExp(`CRASH_${precondition.ticketKey}`),
+        );
+      }
+
+      const emptyKey = buildIdempotencyKey(runId, emptyPre);
+      const blankKey = buildIdempotencyKey(runId, blankPre);
+      const missingKey = buildIdempotencyKey(runId, missingPre);
+      const paddedKey = buildIdempotencyKey(runId, paddedPre);
+      const indetBlankKey = buildIdempotencyKey(runId, indetBlankPre);
+
+      const summary = await plane.lifecycle.reconcilePendingIntents({
+        expectedEpoch: 1,
+        reconciler: {
+          probe(intent) {
+            if (intent.idempotencyKey === emptyKey) {
+              return { found: false, reason: "" };
+            }
+            if (intent.idempotencyKey === blankKey) {
+              return { found: false, reason: "   \t\n  " };
+            }
+            if (intent.idempotencyKey === missingKey) {
+              return JSON.parse('{"found":false}');
+            }
+            if (intent.idempotencyKey === paddedKey) {
+              return { found: false, reason: "  Confirmed absent remotely  " };
+            }
+            return { found: false, indeterminate: true, reason: "   " };
+          },
+        },
+      });
+
+      assert.equal(summary.reconciled.length, 0);
+      assert.equal(summary.aborted.length, 4);
+      assert.equal(summary.indeterminate.length, 1);
+      assert.equal(summary.unchangedCount, 1);
+
+      const abortedByKey = new Map(
+        summary.aborted.map((entry) => [entry.idempotencyKey, entry]),
+      );
+      for (const key of [emptyKey, blankKey, missingKey]) {
+        const entry = abortedByKey.get(key);
+        assert.ok(entry !== undefined, `expected aborted entry for ${key}`);
+        assert.ok(entry.abortReason.trim().length > 0);
+        assert.ok(entry.abortReason.includes(key));
+      }
+      assert.equal(
+        abortedByKey.get(paddedKey)?.abortReason,
+        "Confirmed absent remotely",
+      );
+
+      const indetEntry = summary.indeterminate[0];
+      assert.equal(indetEntry?.intent.idempotencyKey, indetBlankKey);
+      assert.ok((indetEntry?.reason.trim().length ?? 0) > 0);
+      assert.ok(indetEntry?.reason.includes(indetBlankKey));
+
+      // Fresh controlPlane reload calls loadIntentJournalFromPort and must succeed without IntentValidationError
+      const reloaded = openRunControlPlane({
+        runId,
+        stateRoot: temp.dir,
+        now: createSteppingClock("2026-12-08T10:05:"),
+      });
+      const reloadedJournal = reloaded.inspect.intents();
+      assert.equal(reloadedJournal.intents.length, 5);
+      for (const key of [emptyKey, blankKey, missingKey, paddedKey]) {
+        const entry = reloaded.inspect.intent(key);
+        assert.equal(entry?.status, "aborted");
+        if (entry?.status === "aborted") {
+          assert.equal(entry.abortReason, abortedByKey.get(key)?.abortReason);
+        }
+      }
+      assert.equal(reloaded.inspect.intent(indetBlankKey)?.status, "pending");
+
+      // Aborted intent with synthesized reason can be cleanly retried
+      const retry = await reloaded.lease(1, "coord-primary").executeExternalWrite({
+        precondition: emptyPre,
+        executeRemote() {
+          return {
+            kind: "committed" as const,
+            remoteRef: { kind: "create_issue" as const, issueNumber: 47 },
+          };
+        },
+      });
+      assert.equal(retry.active, true);
+      if (retry.active && retry.outcome === "executed") {
+        assert.equal(retry.remoteRef.issueNumber, 47);
+      } else {
+        assert.fail("expected clean retry after synthesized abortReason");
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
 });
 
 describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tier downgrade", () => {
