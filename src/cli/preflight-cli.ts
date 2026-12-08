@@ -135,6 +135,9 @@ function buildPreflightConfig(
       env,
     }),
     transport: resolvePreflightTransport(io, env, ackTimeoutMs),
+    ...(io.liveCommandRunner !== undefined
+      ? { commandRunner: io.liveCommandRunner }
+      : {}),
   };
 }
 
