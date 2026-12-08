@@ -136,8 +136,20 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
         cli: "codex",
         model: "gpt-5.4",
         reasoningBudget: "high" as const,
-        expectedArgs: ["--reasoning-effort", "high", "--sandbox", "read-only"],
-        forbidden: ["--full-auto"],
+        expectedArgs: [
+          "-c",
+          "model_reasoning_effort=high",
+          "-a",
+          "never",
+          "-s",
+          "read-only",
+        ],
+        forbidden: [
+          "--full-auto",
+          "--reasoning-effort",
+          "workspace-write",
+          "--dangerously-bypass-approvals-and-sandbox",
+        ],
       },
       {
         cli: "claude",
@@ -160,6 +172,20 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
         reasoningBudget: "low" as const,
         expectedArgs: ["--effort", "low", "--mode", "plan"],
         forbidden: [
+          "--full-auto",
+          "--yolo",
+          "--dangerously-skip-permissions",
+          "--sandbox",
+        ],
+      },
+      {
+        cli: "agy",
+        model: "gemini-2.5-pro",
+        reasoningBudget: "none" as const,
+        expectedArgs: ["--mode", "plan"],
+        forbidden: [
+          "--effort",
+          "none",
           "--full-auto",
           "--yolo",
           "--dangerously-skip-permissions",
@@ -274,7 +300,14 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
       });
       assert.equal(implRes.status, "completed");
       const implSpawn = control.getSpawnedRequests()[cases.length];
-      assert.deepEqual(implSpawn?.args, ["--full-auto", "--reasoning-effort", "high"]);
+      assert.deepEqual(implSpawn?.args, [
+        "-a",
+        "never",
+        "-s",
+        "workspace-write",
+        "-c",
+        "model_reasoning_effort=high",
+      ]);
       assert.equal(observedPaneEnvs[cases.length]?.env?.GH_TOKEN, undefined);
 
       // Coordinator preserves write tokens in pane env
@@ -399,9 +432,11 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
       assert.equal(explicitRes.status, "completed");
       assert.deepEqual(control.getSpawnedRequests()[0]?.args, [
         "--quiet",
-        "--reasoning-effort",
-        "medium",
-        "--sandbox",
+        "-c",
+        "model_reasoning_effort=medium",
+        "-a",
+        "never",
+        "-s",
         "read-only",
       ]);
 
@@ -434,7 +469,7 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
         { cli: "codex", afkArgs: "auto", reasoningBudget: "high" },
         { readOnlySandbox: true },
       ),
-      ["--reasoning-effort", "high"],
+      ["-c", "model_reasoning_effort=high"],
     );
     assert.deepEqual(
       resolveTierCliArgs(
@@ -455,7 +490,14 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
     );
     assert.deepEqual(
       resolveTierCliArgs({ cli: "codex", afkArgs: "auto", reasoningBudget: "high" }),
-      ["--full-auto", "--reasoning-effort", "high"],
+      [
+        "-a",
+        "never",
+        "-s",
+        "workspace-write",
+        "-c",
+        "model_reasoning_effort=high",
+      ],
     );
     assert.deepEqual(
       resolveTierCliArgs({ cli: "gemini", afkArgs: "auto" }),
@@ -467,6 +509,17 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
         { readOnlySandbox: true },
       ),
       ["--effort", "low"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs(
+        { cli: "agy", afkArgs: "auto", reasoningBudget: "none" },
+        { readOnlySandbox: true },
+      ),
+      [],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs({ cli: "agy", afkArgs: "auto", reasoningBudget: "none" }),
+      ["--dangerously-skip-permissions"],
     );
     assert.deepEqual(
       resolveTierCliArgs({ cli: "agy", afkArgs: "auto", reasoningBudget: "high" }),

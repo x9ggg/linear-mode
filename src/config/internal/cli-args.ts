@@ -1,7 +1,7 @@
 import type { AfkArgs, ReasoningBudget } from "../../domain/types.ts";
 
 const CLI_AUTO_AFK_FLAGS: Readonly<Record<string, readonly string[]>> = {
-  codex: ["--full-auto"],
+  codex: ["-a", "never", "-s", "workspace-write"],
   claude: ["--dangerously-skip-permissions"],
   gemini: ["--yolo"],
   agy: ["--dangerously-skip-permissions"],
@@ -32,15 +32,25 @@ const UNSAFE_READ_ONLY_VALUE_FLAGS = new Set<string>([
   "--mode",
 ]);
 
-const CLI_REASONING_BUDGET_FLAGS: Readonly<Record<string, string>> = {
-  codex: "--reasoning-effort",
-  claude: "--effort",
-  gemini: "--thinking-budget",
-  agy: "--effort",
-  grok: "--reasoning-effort",
+interface CliReasoningBudgetSpec {
+  readonly flag: string;
+  readonly valuePrefix?: string;
+  readonly unsupportedLevels?: ReadonlySet<string>;
+}
+
+const CLI_REASONING_BUDGET_SPECS: Readonly<
+  Record<string, CliReasoningBudgetSpec>
+> = {
+  codex: { flag: "-c", valuePrefix: "model_reasoning_effort=" },
+  claude: { flag: "--effort" },
+  gemini: { flag: "--thinking-budget" },
+  agy: { flag: "--effort", unsupportedLevels: new Set<string>(["none"]) },
+  grok: { flag: "--reasoning-effort" },
 };
 
-const DEFAULT_REASONING_BUDGET_FLAG = "--reasoning-effort";
+const DEFAULT_REASONING_BUDGET_SPEC: CliReasoningBudgetSpec = {
+  flag: "--reasoning-effort",
+};
 
 const EXPLICIT_REASONING_BUDGETS = new Set<string>([
   "none",
@@ -150,6 +160,21 @@ function resolveAfkArgs(
     : resolved;
 }
 
+function formatReasoningBudgetArgs(
+  cli: string,
+  level: string,
+): readonly string[] {
+  const spec =
+    CLI_REASONING_BUDGET_SPECS[cli.trim().toLowerCase()] ??
+    DEFAULT_REASONING_BUDGET_SPEC;
+  if (spec.unsupportedLevels?.has(level) === true) {
+    return [];
+  }
+  const value =
+    spec.valuePrefix !== undefined ? `${spec.valuePrefix}${level}` : level;
+  return [spec.flag, value];
+}
+
 function resolveReasoningBudgetArgs(
   cli: string,
   reasoningBudget: ReasoningBudget | undefined,
@@ -162,10 +187,7 @@ function resolveReasoningBudgetArgs(
   if (effective === undefined || !EXPLICIT_REASONING_BUDGETS.has(effective)) {
     return [];
   }
-  const customFlag = CLI_REASONING_BUDGET_FLAGS[cli.trim().toLowerCase()];
-  const flag =
-    customFlag !== undefined ? customFlag : DEFAULT_REASONING_BUDGET_FLAG;
-  return [flag, effective];
+  return formatReasoningBudgetArgs(cli, effective);
 }
 
 export function resolveTierCliArgs(
