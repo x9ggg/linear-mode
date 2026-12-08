@@ -122,6 +122,21 @@ export interface ClosePullRequestInput {
   readonly deleteBranch?: boolean;
 }
 
+export interface CreateIssueInput {
+  readonly specId: string;
+  readonly ticketKey: string;
+  readonly title: string;
+  readonly body: string;
+  readonly labels: readonly string[];
+  readonly blockedByIssueNumbers: readonly number[];
+  readonly idempotencyKey: string;
+}
+
+export interface CreateIssueResult {
+  readonly issueNumber: number;
+  readonly url?: string;
+}
+
 export interface BranchProtectionPort {
   getBranchProtection(
     repoId: string,
@@ -150,6 +165,13 @@ export interface PullRequestLifecyclePort {
   ): Promise<void> | void;
   commentPullRequest(prNumber: number, body: string): Promise<void> | void;
   closePullRequest(input: ClosePullRequestInput): Promise<void> | void;
+}
+
+export interface IssueLifecyclePort {
+  createIssue(
+    input: CreateIssueInput,
+  ): Promise<CreateIssueResult> | CreateIssueResult;
+  ensureLabels?(labels: readonly string[]): Promise<void> | void;
 }
 
 export type GitHubRemotePort = BranchProtectionPort &

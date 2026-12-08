@@ -287,16 +287,16 @@ export function settlePendingIntentFromPort<TKind extends ExternalWriteKind>(
   );
 }
 
-function resolvePendingEntry(
+function normalizeReconcileReason(reason: unknown, fallback: string): string {
+  return isNonEmptyString(reason) ? reason.trim() : fallback;
+}
+
+function buildSettledIntentBase(
   entry: PendingIntent,
-  probeResult: RemoteReconcileProbeResult,
   expectedEpoch: number,
   now: string,
-): ReconciledIntent | AbortedIntent | PendingIntent {
-  if (!probeResult.found && probeResult.indeterminate === true) {
-    return entry;
-  }
-  const base = {
+) {
+  return {
     idempotencyKey: entry.idempotencyKey,
     runId: entry.runId,
     kind: entry.kind,
@@ -304,18 +304,6 @@ function resolvePendingEntry(
     precondition: entry.precondition,
     createdAt: entry.createdAt,
     updatedAt: now,
-  };
-  if (probeResult.found) {
-    return {
-      ...base,
-      status: "reconciled",
-      remoteRef: probeResult.remoteRef,
-    };
-  }
-  return {
-    ...base,
-    status: "aborted",
-    abortReason: probeResult.reason,
   };
 }
 
@@ -343,19 +331,36 @@ function recordResolvedPendingEntry(
   now: string,
   buckets: PendingResolutionBuckets,
 ): PendingIntentRecord {
-  const resolved = resolvePendingEntry(entry, probeResult, expectedEpoch, now);
-  if (resolved.status === "reconciled") {
-    buckets.reconciled.push(resolved);
-  } else if (resolved.status === "aborted") {
-    buckets.aborted.push(resolved);
-  } else {
+  if (probeResult.found) {
+    const reconciled: ReconciledIntent = {
+      ...buildSettledIntentBase(entry, expectedEpoch, now),
+      status: "reconciled",
+      remoteRef: probeResult.remoteRef,
+    };
+    buckets.reconciled.push(reconciled);
+    return reconciled;
+  }
+  if (probeResult.indeterminate === true) {
     buckets.indeterminate.push({
-      intent: resolved,
-      reason: probeResult.found ? "" : probeResult.reason,
+      intent: entry,
+      reason: normalizeReconcileReason(
+        probeResult.reason,
+        `Pending ${entry.kind} intent "${entry.idempotencyKey}" remained indeterminate during remote reconciliation`,
+      ),
     });
     buckets.unchangedCount += 1;
+    return entry;
   }
-  return resolved;
+  const aborted: AbortedIntent = {
+    ...buildSettledIntentBase(entry, expectedEpoch, now),
+    status: "aborted",
+    abortReason: normalizeReconcileReason(
+      probeResult.reason,
+      `Pending ${entry.kind} intent "${entry.idempotencyKey}" aborted during remote reconciliation (remote artifact not found)`,
+    ),
+  };
+  buckets.aborted.push(aborted);
+  return aborted;
 }
 
 function applyPendingResolutions(
