@@ -25,6 +25,7 @@ const CLI_READ_ONLY_SANDBOX_FLAGS: Readonly<
 > = {
   codex: ["--sandbox", "read-only"],
   claude: ["--permission-mode", "plan"],
+  agy: ["--mode", "plan"],
   cursor: ["--mode", "read-only"],
 };
 

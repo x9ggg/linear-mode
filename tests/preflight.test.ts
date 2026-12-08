@@ -2378,7 +2378,7 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
       assert.deepEqual(agyReq.args, [
         "--yes",
         "--non-interactive",
-        "--reasoning-budget",
+        "--effort",
         "high",
       ]);
       const codexReq = seenRequests.find((r) => r.cli === "codex");

@@ -158,14 +158,13 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
         cli: "agy",
         model: "gemini-2.5-pro",
         reasoningBudget: "low" as const,
-        expectedArgs: [
-          "--non-interactive",
-          "--reasoning-budget",
-          "low",
+        expectedArgs: ["--effort", "low", "--mode", "plan"],
+        forbidden: [
+          "--full-auto",
+          "--yolo",
+          "--dangerously-skip-permissions",
           "--sandbox",
-          "read-only",
         ],
-        forbidden: ["--full-auto", "--yolo", "--dangerously-skip-permissions"],
       },
       {
         cli: "grok",
@@ -461,6 +460,17 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
     assert.deepEqual(
       resolveTierCliArgs({ cli: "gemini", afkArgs: "auto" }),
       ["--yolo"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs(
+        { cli: "agy", afkArgs: "auto", reasoningBudget: "low" },
+        { readOnlySandbox: true },
+      ),
+      ["--effort", "low"],
+    );
+    assert.deepEqual(
+      resolveTierCliArgs({ cli: "agy", afkArgs: "auto", reasoningBudget: "high" }),
+      ["--dangerously-skip-permissions", "--effort", "high"],
     );
   });
 

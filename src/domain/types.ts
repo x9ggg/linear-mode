@@ -106,6 +106,8 @@ export interface RepoConfigOverride {
 export interface DetectedCli {
   readonly cli: string;
   readonly path: string;
+  readonly displayName?: string;
+  readonly multiModel?: boolean;
   readonly version?: string;
   readonly vendor?: string;
   readonly defaultModel?: string;

@@ -4,7 +4,7 @@ const CLI_AUTO_AFK_FLAGS: Readonly<Record<string, readonly string[]>> = {
   codex: ["--full-auto"],
   claude: ["--dangerously-skip-permissions"],
   gemini: ["--yolo"],
-  agy: ["--non-interactive"],
+  agy: ["--dangerously-skip-permissions"],
   grok: ["--non-interactive"],
 };
 
@@ -36,7 +36,7 @@ const CLI_REASONING_BUDGET_FLAGS: Readonly<Record<string, string>> = {
   codex: "--reasoning-effort",
   claude: "--effort",
   gemini: "--thinking-budget",
-  agy: "--reasoning-budget",
+  agy: "--effort",
   grok: "--reasoning-effort",
 };
 

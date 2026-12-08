@@ -1720,7 +1720,27 @@ describe("CLI dispatcher (src/cli.ts)", () => {
       const textCap = createCapturedIo({ liveCommandRunner: probeRunner });
       const textRes = await runCli(["setup"], textCap.io);
       assert.equal(textRes.exitCode, 0);
-      assert.ok(textCap.getStdout().includes("Detected CLIs: claude, codex"));
+      assert.ok(
+        textCap
+          .getStdout()
+          .includes(
+            "Detected CLIs: claude (Claude Code), codex (Codex CLI)",
+          ),
+      );
+
+      // Text mode with multi-model CLI
+      const agyCap = createCapturedIo({
+        liveCommandRunner: makeSetupCliProbeRunner({
+          agy: { path: "/usr/local/bin/agy", version: "1.5.26" },
+        }),
+      });
+      const agyRes = await runCli(["setup"], agyCap.io);
+      assert.equal(agyRes.exitCode, 0);
+      assert.ok(
+        agyCap
+          .getStdout()
+          .includes("Detected CLIs: agy (Antigravity CLI, multi-model)"),
+      );
 
       // No CLIs detected -> exit 1
       const noCliCap = createCapturedIo({

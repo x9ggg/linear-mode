@@ -65,22 +65,64 @@ export {
 };
 
 export interface CliMetadata {
+  readonly displayName: string;
   readonly vendor: string;
   readonly defaultModel: string;
+  readonly multiModel?: boolean;
 }
 
 const KNOWN_AGENT_CLI_METADATA: Readonly<
   Record<KnownAgentCli, CliMetadata>
 > = {
-  claude: { vendor: "anthropic", defaultModel: "claude-opus-4-6" },
-  codex: { vendor: "openai", defaultModel: "gpt-5.4" },
-  gemini: { vendor: "google", defaultModel: "gemini-2.5-pro" },
-  agy: { vendor: "google", defaultModel: "gemini-2.5-pro" },
-  grok: { vendor: "xai", defaultModel: "grok-4" },
-  cursor: { vendor: "cursor", defaultModel: "auto" },
-  kimi: { vendor: "moonshot", defaultModel: "kimi-k2" },
-  opencode: { vendor: "opencode", defaultModel: "auto" },
-  pi: { vendor: "pi", defaultModel: "auto" },
+  claude: {
+    displayName: "Claude Code",
+    vendor: "anthropic",
+    defaultModel: "claude-opus-4-6",
+  },
+  codex: {
+    displayName: "Codex CLI",
+    vendor: "openai",
+    defaultModel: "gpt-5.4",
+  },
+  gemini: {
+    displayName: "Gemini CLI",
+    vendor: "google",
+    defaultModel: "gemini-2.5-pro",
+  },
+  agy: {
+    displayName: "Antigravity CLI",
+    vendor: "google",
+    defaultModel: "gemini-2.5-pro",
+    multiModel: true,
+  },
+  grok: {
+    displayName: "Grok CLI",
+    vendor: "xai",
+    defaultModel: "grok-4",
+  },
+  cursor: {
+    displayName: "Cursor",
+    vendor: "cursor",
+    defaultModel: "auto",
+    multiModel: true,
+  },
+  kimi: {
+    displayName: "Kimi CLI",
+    vendor: "moonshot",
+    defaultModel: "kimi-k2",
+  },
+  opencode: {
+    displayName: "OpenCode",
+    vendor: "opencode",
+    defaultModel: "auto",
+    multiModel: true,
+  },
+  pi: {
+    displayName: "Pi",
+    vendor: "pi",
+    defaultModel: "auto",
+    multiModel: true,
+  },
 };
 
 const KNOWN_AGENT_CLI_METADATA_MAP: ReadonlyMap<string, CliMetadata> = new Map(
@@ -136,6 +178,15 @@ export function inferVendorForCliOrModel(
   return getCliMetadata(cli)?.vendor;
 }
 
+export function formatDetectedCliLabel(entry: DetectedCli): string {
+  if (entry.displayName === undefined) {
+    return entry.cli;
+  }
+  return entry.multiModel === true
+    ? `${entry.cli} (${entry.displayName}, multi-model)`
+    : `${entry.cli} (${entry.displayName})`;
+}
+
 function buildDetectedCli(
   cli: string,
   result: CliCommandResult,
@@ -147,7 +198,12 @@ function buildDetectedCli(
     path,
     ...(result.version !== undefined ? { version: result.version } : {}),
     ...(metadata !== undefined
-      ? { vendor: metadata.vendor, defaultModel: metadata.defaultModel }
+      ? {
+          displayName: metadata.displayName,
+          vendor: metadata.vendor,
+          defaultModel: metadata.defaultModel,
+          ...(metadata.multiModel === true ? { multiModel: true } : {}),
+        }
       : {}),
   };
 }
@@ -563,6 +619,11 @@ function isMissingConcreteCli(
   );
 }
 
+function formatCliReference(cli: string): string {
+  const displayName = getCliMetadata(cli)?.displayName;
+  return displayName !== undefined ? `"${cli}" (${displayName})` : `"${cli}"`;
+}
+
 function detectMissingClis(
   entries: readonly RolePairDescriptor[],
   config: LinearModeConfig,
@@ -585,7 +646,7 @@ function detectMissingClis(
           ...(entry.seatId !== undefined ? { seatId: entry.seatId } : {}),
           tier,
           cli: resolved.cli,
-          message: `Configured CLI "${resolved.cli}" for ${entry.role} (${tier}) was not detected locally.`,
+          message: `Configured CLI ${formatCliReference(resolved.cli)} for ${entry.role} (${tier}) was not detected locally.`,
         });
       }
     }

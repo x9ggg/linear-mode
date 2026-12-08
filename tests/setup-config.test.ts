@@ -24,6 +24,7 @@ import {
   DEFAULT_RED_LINE_POLICY,
   detectInstalledClis,
   evaluateConfigWarnings,
+  formatDetectedCliLabel,
   inferVendorForCliOrModel,
   listRolePairs,
   loadConfigFile,
@@ -59,6 +60,7 @@ describe("CLI auto-detection adapter", () => {
     const fakeProbe = createFakeCliProbe({
       claude: { path: "/usr/local/bin/claude", version: "1.2.3" },
       codex: { path: "/usr/local/bin/codex", version: "0.9.0" },
+      agy: { path: "/usr/local/bin/agy", version: "1.5.26" },
       grok: { path: "/usr/local/bin/grok" },
     });
 
@@ -68,6 +70,8 @@ describe("CLI auto-detection adapter", () => {
       detected.map((d) => ({
         cli: d.cli,
         path: d.path,
+        displayName: d.displayName,
+        multiModel: d.multiModel,
         version: d.version,
         vendor: d.vendor,
         defaultModel: d.defaultModel,
@@ -76,6 +80,8 @@ describe("CLI auto-detection adapter", () => {
         {
           cli: "claude",
           path: "/usr/local/bin/claude",
+          displayName: "Claude Code",
+          multiModel: undefined,
           version: "1.2.3",
           vendor: "anthropic",
           defaultModel: "claude-opus-4-6",
@@ -83,18 +89,39 @@ describe("CLI auto-detection adapter", () => {
         {
           cli: "codex",
           path: "/usr/local/bin/codex",
+          displayName: "Codex CLI",
+          multiModel: undefined,
           version: "0.9.0",
           vendor: "openai",
           defaultModel: "gpt-5.4",
         },
         {
+          cli: "agy",
+          path: "/usr/local/bin/agy",
+          displayName: "Antigravity CLI",
+          multiModel: true,
+          version: "1.5.26",
+          vendor: "google",
+          defaultModel: "gemini-2.5-pro",
+        },
+        {
           cli: "grok",
           path: "/usr/local/bin/grok",
+          displayName: "Grok CLI",
+          multiModel: undefined,
           version: undefined,
           vendor: "xai",
           defaultModel: "grok-4",
         },
       ],
+    );
+    const [claudeCli, , agyCli] = detected;
+    assert.ok(claudeCli !== undefined);
+    assert.ok(agyCli !== undefined);
+    assert.equal(formatDetectedCliLabel(claudeCli), "claude (Claude Code)");
+    assert.equal(
+      formatDetectedCliLabel(agyCli),
+      "agy (Antigravity CLI, multi-model)",
     );
     assert.ok(fakeProbe.probedClis.includes("claude"));
     assert.ok(fakeProbe.probedClis.includes("gemini"));
@@ -116,9 +143,14 @@ describe("CLI auto-detection adapter", () => {
 
     assert.equal(detected.length, 2);
     assert.equal(detected[0]?.cli, "codex");
-    assert.equal(detected[1]?.cli, "my-custom-cli");
-    assert.equal(detected[1]?.vendor, undefined);
-    assert.equal(detected[1]?.defaultModel, undefined);
+    const customCli = detected[1];
+    assert.ok(customCli !== undefined);
+    assert.equal(customCli.cli, "my-custom-cli");
+    assert.equal(customCli.displayName, undefined);
+    assert.equal(customCli.multiModel, undefined);
+    assert.equal(customCli.vendor, undefined);
+    assert.equal(customCli.defaultModel, undefined);
+    assert.equal(formatDetectedCliLabel(customCli), "my-custom-cli");
     assert.deepEqual(fakeProbe.probedClis, [
       "codex",
       "my-custom-cli",
@@ -1090,8 +1122,8 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
           },
           {
             seatId: "r2",
-            primary: makeTier("grok", "grok-4"),
-            secondary: makeTier("agy", "gemini-2.5-pro"),
+            primary: makeTier("gemini", "gemini-2.5-pro"),
+            secondary: makeTier("custom-missing", "custom-model"),
           },
         ],
       },
@@ -1113,7 +1145,14 @@ describe("Static self-check warnings (fake heterogeneity & same vendor/quota poo
         (w) => w.role === "Reviewer" && w.seatId === "r1" && w.cli === "claude",
       ),
     );
-    assert.ok(missingCliWarnings.some((w) => w.cli === "grok"));
+    const geminiWarning = missingCliWarnings.find((w) => w.cli === "gemini");
+    assert.ok(geminiWarning !== undefined);
+    assert.ok(geminiWarning.message.includes('"gemini" (Gemini CLI)'));
+    const customWarning = missingCliWarnings.find(
+      (w) => w.cli === "custom-missing",
+    );
+    assert.ok(customWarning !== undefined);
+    assert.ok(customWarning.message.includes('"custom-missing" for'));
     assert.ok(!missingCliWarnings.some((w) => w.cli === "codex"));
   });
 
