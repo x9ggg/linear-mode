@@ -431,8 +431,9 @@ function isRegularFile(filePath: string): boolean {
 
 function hasValidLinearModePackageJson(repoRoot: string): boolean {
   const pkgPath = join(repoRoot, "package.json");
-  if (safeLstat(pkgPath) === undefined) {
-    return true;
+  const pkgStat = safeLstat(pkgPath);
+  if (pkgStat === undefined || !pkgStat.isFile()) {
+    return false;
   }
   try {
     const raw: unknown = JSON.parse(readFileSync(pkgPath, "utf8"));

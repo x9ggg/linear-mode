@@ -37,6 +37,7 @@ import {
 } from "./internal/capability.ts";
 import {
   buildRoleSpawnSpec,
+  type CompletionGateConfig,
   type CompletionReadinessContext,
   type DispatchSubagentResult,
   type DispatchTimeouts,
@@ -126,7 +127,7 @@ export interface CreateRoleDispatcherOptions {
   readonly fallbackBaseRef?: string;
 }
 
-export interface DispatchRoleRequest {
+export interface DispatchRoleRequest extends CompletionGateConfig {
   readonly ticketId: string;
   readonly role: RoleName;
   readonly seatId: string;
@@ -136,10 +137,6 @@ export interface DispatchRoleRequest {
   readonly prompt: string;
   readonly parentSession?: ParentSessionContext;
   readonly fallbackBaseRef?: string;
-  readonly targetArtifactPath?: string;
-  readonly isCompletionReady?: (
-    context: CompletionReadinessContext,
-  ) => boolean | Promise<boolean>;
   readonly nowMs?: number;
 }
 
@@ -183,7 +180,7 @@ export interface RoleDispatcher {
   ): readonly RequiredSeatSpec[];
 }
 
-interface ExecuteSubagentTierFallbackOptions {
+interface ExecuteSubagentTierFallbackOptions extends CompletionGateConfig {
   readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly runId: string;
@@ -205,10 +202,6 @@ interface ExecuteSubagentTierFallbackOptions {
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
   readonly timeouts: DispatchTimeouts;
   readonly transport: HerdrPatmatTransport;
-  readonly targetArtifactPath?: string | undefined;
-  readonly isCompletionReady?:
-    | ((context: CompletionReadinessContext) => boolean | Promise<boolean>)
-    | undefined;
   readonly nowMs: number;
   readonly mode: SubagentFallbackMode;
 }
@@ -252,19 +245,13 @@ type SubagentFallbackResult =
       readonly reason: string;
     };
 
-function buildCompletionGateFields(source: {
-  readonly targetArtifactPath?: string | undefined;
-  readonly isCompletionReady?:
-    | ((context: CompletionReadinessContext) => boolean | Promise<boolean>)
-    | undefined;
-}) {
+function buildCompletionGateFields({
+  targetArtifactPath,
+  isCompletionReady,
+}: CompletionGateConfig): CompletionGateConfig {
   return {
-    ...(source.targetArtifactPath !== undefined
-      ? { targetArtifactPath: source.targetArtifactPath }
-      : {}),
-    ...(source.isCompletionReady !== undefined
-      ? { isCompletionReady: source.isCompletionReady }
-      : {}),
+    ...(targetArtifactPath !== undefined ? { targetArtifactPath } : {}),
+    ...(isCompletionReady !== undefined ? { isCompletionReady } : {}),
   };
 }
 

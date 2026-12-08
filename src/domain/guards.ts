@@ -82,3 +82,17 @@ export function walkRecordPath(
   }
   return isPlainRecord(current) ? current : undefined;
 }
+
+export function dedupeTrimmedCaseInsensitive(
+  values: readonly string[],
+): readonly string[] {
+  const byLower = new Map<string, string>();
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed !== "" && !byLower.has(key)) {
+      byLower.set(key, trimmed);
+    }
+  }
+  return [...byLower.values()];
+}

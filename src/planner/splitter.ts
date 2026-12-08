@@ -1,4 +1,7 @@
-import { isNonEmptyString } from "../domain/guards.ts";
+import {
+  dedupeTrimmedCaseInsensitive,
+  isNonEmptyString,
+} from "../domain/guards.ts";
 import type { IntegrationBranchMode } from "../preflight/gate.ts";
 import type {
   ActiveLease,
@@ -765,19 +768,11 @@ function unwrapMaterializedIssueWrite(
 function collectManifestLabelsToEnsure(
   orderedTickets: readonly NormalizedSplitTicket[],
 ): readonly string[] {
-  const unique = new Map<string, string>();
-  for (const raw of [
+  return dedupeTrimmedCaseInsensitive([
     SPEC_TYPE_LABEL,
     TICKET_TYPE_LABEL,
     ...orderedTickets.flatMap((ticket) => ticket.labels),
-  ]) {
-    const label = raw.trim();
-    const lowered = label.toLowerCase();
-    if (label !== "" && !unique.has(lowered)) {
-      unique.set(lowered, label);
-    }
-  }
-  return [...unique.values()];
+  ]);
 }
 
 async function ensureManifestLabelsIfNeeded(

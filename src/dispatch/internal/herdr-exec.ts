@@ -98,17 +98,20 @@ export interface CompletionReadinessContext {
   readonly targetArtifactPath?: string;
 }
 
-export interface DispatchSubagentInput {
+export interface CompletionGateConfig {
+  readonly targetArtifactPath?: string;
+  readonly isCompletionReady?: (
+    context: CompletionReadinessContext,
+  ) => boolean | Promise<boolean>;
+}
+
+export interface DispatchSubagentInput extends CompletionGateConfig {
   readonly spec: RoleSpawnSpec;
   readonly from: string;
   readonly subject: string;
   readonly prompt: string;
   readonly timeouts: DispatchTimeouts;
   readonly transport: HerdrPatmatTransport;
-  readonly targetArtifactPath?: string;
-  readonly isCompletionReady?: (
-    context: CompletionReadinessContext,
-  ) => boolean | Promise<boolean>;
 }
 
 export type DispatchFailureStatus =
@@ -291,13 +294,6 @@ type ResumeWaitStep =
   | { readonly kind: "reevaluate"; readonly waitResult: SuccessfulWaitResult }
   | { readonly kind: "poll" };
 
-interface CompletionGateConfig {
-  readonly targetArtifactPath?: string;
-  readonly isCompletionReady?: (
-    context: CompletionReadinessContext,
-  ) => boolean | Promise<boolean>;
-}
-
 function buildCompletionReadinessContext(
   doneWait: SuccessfulWaitResult,
   paneOutput: string | undefined,
@@ -342,14 +338,11 @@ async function isWorkerCompletionReady(
   gate: CompletionGateConfig,
 ): Promise<boolean> {
   if (gate.isCompletionReady !== undefined) {
-    return (
-      isTargetArtifactReady(gate.targetArtifactPath) ||
-      (await evaluateCustomReadiness(
-        session,
-        doneWait,
-        gate.isCompletionReady,
-        gate.targetArtifactPath,
-      ))
+    return evaluateCustomReadiness(
+      session,
+      doneWait,
+      gate.isCompletionReady,
+      gate.targetArtifactPath,
     );
   }
   if (isNonEmptyString(gate.targetArtifactPath)) {
@@ -384,20 +377,20 @@ async function classifyResumeWaitResult(
   sliceMs: number,
   deadlineMs: number,
 ): Promise<ResumeWaitStep> {
-  if (!resumeWait.ok) {
-    if (!resumeWait.timedOut) {
-      return { kind: "return", result: resumeWait };
-    }
-    const elapsedMs = Date.now() - sliceStartedMs;
+  if (!resumeWait.ok && !resumeWait.timedOut) {
+    return { kind: "return", result: resumeWait };
+  }
+  if (resumeWait.ok && resumeWait.state === "blocked") {
+    return { kind: "return", result: { ...resumeWait, satisfied: false } };
+  }
+  if (!resumeWait.ok || !resumeWait.satisfied) {
+    const now = Date.now();
     const sleepRemainingMs = Math.min(
-      sliceMs - elapsedMs,
-      deadlineMs - Date.now(),
+      sliceMs - (now - sliceStartedMs),
+      deadlineMs - now,
     );
     await sleepAsync(sleepRemainingMs);
     return { kind: "poll" };
-  }
-  if (resumeWait.state === "blocked") {
-    return { kind: "return", result: { ...resumeWait, satisfied: false } };
   }
   if (resumeWait.state === "done") {
     return { kind: "reevaluate", waitResult: resumeWait };

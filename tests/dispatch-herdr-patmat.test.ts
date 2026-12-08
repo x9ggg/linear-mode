@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -1379,20 +1379,39 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
       assert.equal(paneOpenBeforeArtifact, true);
       assert.deepEqual(control.getOpenPanes(), []);
 
-      // Custom isCompletionReady rejects empty transient idle and alternate schema key ("verification") before closing pane
+      // Passing BOTH non-empty wrong-schema targetArtifactPath ("verification") AND isCompletionReady must keep pane alive until valid "evidence" JSON is written
       const seenContexts: CompletionReadinessContext[] = [];
-      const unusedSchemaArtifactPath = join(artifactDir, "unused-schema-artifact.json");
+      const schemaArtifactPath = join(artifactDir, "verifier-schema-artifact.json");
+      let paneOpenDuringWrongSchema = false;
+      let seenWrongSchemaArtifact = false;
       control.setAgentHandler(async (ctx) => {
         const tag = /\[linear-mode[^\]]+\]/.exec(ctx.body)?.[0] ?? "";
         ctx.setState("working");
         ctx.setCard({ doing: `ACK ${tag}` });
         await sleep(10);
+        // Write non-empty wrong-schema JSON before transient idle (no reply yet), then done with wrong-schema reply
+        writeFileSync(
+          schemaArtifactPath,
+          JSON.stringify({ verification: { ok: true } }),
+          "utf8",
+        );
         ctx.setState("idle");
         await sleep(25);
         ctx.setReply('{"verification":{"ok":true}}');
         ctx.setState("done");
         await sleep(25);
-        ctx.setReply('{"evidence":{"checkoutSha":"def456"}}');
+        paneOpenDuringWrongSchema = control
+          .getOpenPanes()
+          .includes(ctx.handle.paneId);
+        // Rewrite artifact with valid top-level "evidence" schema
+        writeFileSync(
+          schemaArtifactPath,
+          JSON.stringify({
+            evidence: { checkoutSha: "def456", cleanCheckout: true },
+          }),
+          "utf8",
+        );
+        ctx.setReply('{"evidence":{"checkoutSha":"def456","cleanCheckout":true}}');
         ctx.setState("working");
         await sleep(10);
         ctx.setState("done");
@@ -1406,29 +1425,54 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
         cwd: "/tmp/wt/t-art-2",
         subject: "Verify schema",
         prompt: "Emit top-level evidence key",
-        targetArtifactPath: unusedSchemaArtifactPath,
+        targetArtifactPath: schemaArtifactPath,
         isCompletionReady: (readiness) => {
           seenContexts.push(readiness);
-          return (readiness.reply ?? "").includes('"evidence"');
+          if (readiness.targetArtifactPath === undefined) {
+            return false;
+          }
+          try {
+            const parsed: unknown = JSON.parse(
+              readFileSync(readiness.targetArtifactPath, "utf8"),
+            );
+            if (typeof parsed === "object" && parsed !== null) {
+              if ("verification" in parsed && !("evidence" in parsed)) {
+                seenWrongSchemaArtifact = true;
+              }
+              return "evidence" in parsed;
+            }
+          } catch {
+            return false;
+          }
+          return false;
         },
       });
       assert.equal(schemaOutcome.status, "completed");
       if (schemaOutcome.status === "completed") {
         assert.match(schemaOutcome.replyBody, /"evidence"/);
       }
-      assert.ok(seenContexts.some((entry) => entry.reply === undefined));
+      assert.equal(
+        paneOpenDuringWrongSchema,
+        true,
+        "pane must stay open when non-empty targetArtifactPath fails custom isCompletionReady schema check",
+      );
+      assert.equal(
+        seenWrongSchemaArtifact,
+        true,
+        "isCompletionReady must evaluate the initial wrong-schema artifact rather than short-circuiting",
+      );
       assert.ok(
         seenContexts.some(
-          (entry) => entry.targetArtifactPath === unusedSchemaArtifactPath,
+          (entry) => entry.targetArtifactPath === schemaArtifactPath,
         ),
+      );
+      assert.equal(
+        "evidence" in JSON.parse(readFileSync(schemaArtifactPath, "utf8")),
+        true,
       );
       assert.deepEqual(control.getOpenPanes(), []);
 
-      // Synchronous Herdr runner returning immediate timeout on resume-wait still backs off via real setTimeout
-      const syncArtifactPath = join(artifactDir, "sync-herdr-artifact.json");
-      const fullName = "run-multiturn-artifact:t-art-3:ver-gemini:a1";
-      const tag = "[linear-mode run=run-multiturn-artifact ticket=t-art-3 attempt=1 seat=ver-gemini]";
-      let resumePollCount = 0;
+      // Synchronous Herdr runner returning immediate timeout OR { ok: true, state: "unknown", satisfied: false } on resume-wait still backs off via real setTimeout
       const syncOk = (stdout: string): LiveCommandResult => ({
         ok: true,
         exitCode: 0,
@@ -1436,106 +1480,154 @@ describe("Unified RoleDispatcher security & Herdr+patmat behavioral conformance"
         stderr: "",
         timedOut: false,
       });
-      const syncTransport = createHerdrPatmatTransport({
-        defaultTimeoutMs: 2_000,
-        runner: (cmd, args) => {
-          if (cmd === "herdr" && args[0] === "status") return syncOk("ok");
-          if (cmd === "patmat" && args[0] === "who") {
-            return syncOk(
-              JSON.stringify([
-                {
-                  name: fullName,
-                  pane_id: "w5:p5",
-                  tokens: { name: fullName, doing: `ACK ${tag}` },
-                },
-              ]),
-            );
-          }
-          if (cmd === "herdr" && args[0] === "tab") {
-            return syncOk(
-              JSON.stringify({
-                result: { tab: { tab_id: "w5:t5" }, root_pane: { pane_id: "w5:p5" } },
-              }),
-            );
-          }
-          if (cmd === "herdr" && args[0] === "agent" && args[1] === "start") {
-            return syncOk(
-              JSON.stringify({
-                result: { agent: { agent_status: "idle", name: fullName, pane_id: "w5:p5" } },
-              }),
-            );
-          }
-          if (cmd === "patmat" && args[0] === "ask") return syncOk("ask-sync-1");
-          if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
-            const wantsIdle = args.includes("idle");
-            if (!wantsIdle && resumePollCount === 0) {
-              resumePollCount += 1;
+      for (const resumeMode of ["timed_out", "unknown_unsatisfied"] as const) {
+        const ticketId =
+          resumeMode === "timed_out" ? "t-art-3" : "t-art-4";
+        const syncArtifactPath = join(
+          artifactDir,
+          `sync-herdr-${resumeMode}.json`,
+        );
+        const fullName = `run-multiturn-artifact:${ticketId}:ver-gemini:a1`;
+        const tag = `[linear-mode run=run-multiturn-artifact ticket=${ticketId} attempt=1 seat=ver-gemini]`;
+        let resumePollCount = 0;
+        const syncTransport = createHerdrPatmatTransport({
+          defaultTimeoutMs: 2_000,
+          runner: (cmd, args) => {
+            if (cmd === "herdr" && args[0] === "status") return syncOk("ok");
+            if (cmd === "patmat" && args[0] === "who") {
+              return syncOk(
+                JSON.stringify([
+                  {
+                    name: fullName,
+                    pane_id: "w5:p5",
+                    tokens: { name: fullName, doing: `ACK ${tag}` },
+                  },
+                ]),
+              );
+            }
+            if (cmd === "herdr" && args[0] === "tab") {
               return syncOk(
                 JSON.stringify({
-                  result: { agent: { agent_status: "working", name: fullName, pane_id: "w5:p5" } },
+                  result: {
+                    tab: { tab_id: "w5:t5" },
+                    root_pane: { pane_id: "w5:p5" },
+                  },
                 }),
               );
             }
-            if (!wantsIdle) {
-              resumePollCount += 1;
-              return {
-                ok: false,
-                exitCode: 124,
-                stdout: "",
-                stderr: "timed out",
-                timedOut: true,
-              };
+            if (cmd === "herdr" && args[0] === "agent" && args[1] === "start") {
+              return syncOk(
+                JSON.stringify({
+                  result: {
+                    agent: {
+                      agent_status: "idle",
+                      name: fullName,
+                      pane_id: "w5:p5",
+                    },
+                  },
+                }),
+              );
             }
-            return syncOk(
-              JSON.stringify({
-                result: { agent: { agent_status: "idle", name: fullName, pane_id: "w5:p5" } },
-              }),
-            );
-          }
-          if (cmd === "herdr" && args[0] === "pane") return syncOk("ok");
-          if (cmd === "patmat" && args[0] === "dismiss") return syncOk("ok");
-          return syncOk("");
-        },
-      });
-      const timer = setTimeout(() => {
-        writeFileSync(syncArtifactPath, '{"evidence":{"ok":true}}', "utf8");
-      }, 35);
-      try {
-        const syncDispatcher = createRoleDispatcher({
-          runId: "run-multiturn-artifact",
-          config: makeDispatcherConfig(),
-          controlPlane: cp.controlPlane,
-          expectedEpoch: 1,
-          baseEnv: makeBaseEnv(),
-          timeouts: {
-            ackTimeoutMs: 100,
-            completionTimeoutMs: 300,
-            completionPollIntervalMs: 15,
+            if (cmd === "patmat" && args[0] === "ask") return syncOk("ask-sync-1");
+            if (cmd === "herdr" && args[0] === "agent" && args[1] === "wait") {
+              const wantsIdle = args.includes("idle");
+              if (!wantsIdle && resumePollCount === 0) {
+                resumePollCount += 1;
+                return syncOk(
+                  JSON.stringify({
+                    result: {
+                      agent: {
+                        agent_status: "working",
+                        name: fullName,
+                        pane_id: "w5:p5",
+                      },
+                    },
+                  }),
+                );
+              }
+              if (!wantsIdle) {
+                resumePollCount += 1;
+                if (resumeMode === "unknown_unsatisfied") {
+                  return syncOk(
+                    JSON.stringify({
+                      result: {
+                        agent: {
+                          agent_status: "unknown",
+                          name: fullName,
+                          pane_id: "w5:p5",
+                        },
+                      },
+                    }),
+                  );
+                }
+                return {
+                  ok: false,
+                  exitCode: 124,
+                  stdout: "",
+                  stderr: "timed out",
+                  timedOut: true,
+                };
+              }
+              return syncOk(
+                JSON.stringify({
+                  result: {
+                    agent: {
+                      agent_status: "idle",
+                      name: fullName,
+                      pane_id: "w5:p5",
+                    },
+                  },
+                }),
+              );
+            }
+            if (cmd === "herdr" && args[0] === "pane") return syncOk("ok");
+            if (cmd === "patmat" && args[0] === "dismiss") return syncOk("ok");
+            return syncOk("");
           },
-          transportContext: { env: { HERDR_ENV: "1" } },
-          transport: syncTransport,
-          creatorPaneId: "w5:p1",
         });
-        const syncStart = performance.now();
-        const syncOutcome = await syncDispatcher.dispatchRole({
-          ticketId: "t-art-3",
-          role: "Verifier",
-          seatId: "ver-gemini",
-          attempt: 1,
-          cwd: "/tmp/wt/t-art-3",
-          subject: "Verify sync runner backoff",
-          prompt: "Wait for async artifact",
-          targetArtifactPath: syncArtifactPath,
-        });
-        const syncElapsed = performance.now() - syncStart;
-        assert.equal(syncOutcome.status, "completed");
-        assert.ok(syncElapsed >= 25, `expected timer backoff >= 25ms (got ${syncElapsed.toFixed(1)}ms)`);
-        assert.ok(
-          resumePollCount <= 10,
-          `expected honest timer backoff without busy spin (polls=${resumePollCount})`,
-        );
-      } finally {
-        clearTimeout(timer);
+        const timer = setTimeout(() => {
+          writeFileSync(syncArtifactPath, '{"evidence":{"ok":true}}', "utf8");
+        }, 35);
+        try {
+          const syncDispatcher = createRoleDispatcher({
+            runId: "run-multiturn-artifact",
+            config: makeDispatcherConfig(),
+            controlPlane: cp.controlPlane,
+            expectedEpoch: 1,
+            baseEnv: makeBaseEnv(),
+            timeouts: {
+              ackTimeoutMs: 100,
+              completionTimeoutMs: 300,
+              completionPollIntervalMs: 15,
+            },
+            transportContext: { env: { HERDR_ENV: "1" } },
+            transport: syncTransport,
+            creatorPaneId: "w5:p1",
+          });
+          const syncStart = performance.now();
+          const syncOutcome = await syncDispatcher.dispatchRole({
+            ticketId,
+            role: "Verifier",
+            seatId: "ver-gemini",
+            attempt: 1,
+            cwd: `/tmp/wt/${ticketId}`,
+            subject: `Verify sync runner backoff (${resumeMode})`,
+            prompt: "Wait for async artifact",
+            targetArtifactPath: syncArtifactPath,
+          });
+          const syncElapsed = performance.now() - syncStart;
+          assert.equal(syncOutcome.status, "completed", `mode=${resumeMode}`);
+          assert.ok(
+            syncElapsed >= 25,
+            `expected timer backoff >= 25ms for ${resumeMode} (got ${syncElapsed.toFixed(1)}ms)`,
+          );
+          assert.ok(
+            resumePollCount <= 10,
+            `expected honest timer backoff without busy spin for ${resumeMode} (polls=${resumePollCount})`,
+          );
+        } finally {
+          clearTimeout(timer);
+        }
       }
     } finally {
       rmSync(artifactDir, { recursive: true, force: true });
