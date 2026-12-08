@@ -7,6 +7,9 @@ import {
   loadInstallManifest,
   resolveDefaultManifestPath,
   type SkillInstallMode,
+  type UninstallLinearModeOptions,
+  type UninstallLinearModeResult,
+  uninstallLinearMode,
   upgradeLinearMode,
   type UpgradeLinearModeOptions,
   type UpgradeLinearModeResult,
@@ -182,6 +185,67 @@ export const UPGRADE_COMMAND_SPEC: CommandSpec = {
       kind: "boolean",
       flag: "--force",
       description: "Overwrite existing unmanaged skill folders or CLI shim",
+    },
+    {
+      kind: "boolean",
+      flag: "--json",
+      description: "Output JSON instead of summary text",
+    },
+  ],
+};
+
+export const UNINSTALL_COMMAND_SPEC: CommandSpec = {
+  name: "uninstall",
+  summary: "Remove managed Linear Mode skills and CLI shim from Agents",
+  options: [
+    {
+      kind: "csv",
+      flag: "--agents",
+      placeholder: "<csv>",
+      description:
+        "Target agents (claude,codex,cursor,agy,gemini,opencode,kimi,agents,detected,all)",
+      multi: true,
+    },
+    {
+      kind: "boolean",
+      flag: "--all",
+      description: "Uninstall skills from all supported Agents",
+    },
+    {
+      kind: "enum",
+      flag: "--scope",
+      values: INSTALL_SCOPES,
+      default: "global",
+      description: "Uninstall skills globally or from a single project",
+    },
+    {
+      kind: "string",
+      flag: "--project-dir",
+      placeholder: "<dir>",
+      description: "Project directory when --scope project is set",
+    },
+    {
+      kind: "csv",
+      flag: "--skills",
+      placeholder: "<csv>",
+      description: "Subset of skills to uninstall (default: all managed skills)",
+      multi: true,
+    },
+    {
+      kind: "string",
+      flag: "--bin-dir",
+      placeholder: "<dir>",
+      description: "Directory containing the global linear-mode CLI shim",
+    },
+    {
+      kind: "boolean",
+      flag: "--keep-bin",
+      description: "Keep the global linear-mode CLI shim",
+    },
+    {
+      kind: "boolean",
+      flag: "--dry-run",
+      description: "Preview uninstall actions without modifying disk",
     },
     {
       kind: "boolean",
@@ -575,4 +639,147 @@ export async function handleUpgrade(
     }),
   );
   return emitUpgradeOutcome(result, args.hasFlag("--json"), io);
+}
+
+type UninstallSuccess = Extract<
+  UninstallLinearModeResult,
+  { readonly ok: true }
+>;
+
+function formatUninstallManifestLine(
+  result: UninstallSuccess,
+): string | undefined {
+  if (result.manifestPath === undefined) {
+    return undefined;
+  }
+  if (result.dryRun) {
+    return `Manifest: [dry-run] ${result.manifestPath} left untouched`;
+  }
+  const status = result.manifestRemoved
+    ? "removed"
+    : result.manifestUpdated
+      ? "updated"
+      : "kept";
+  return `Manifest: [${status}] ${result.manifestPath}`;
+}
+
+function formatUninstallSuccessText(result: UninstallSuccess): string {
+  const badge = result.dryRun ? " [dry-run]" : "";
+  const lines = [
+    `Linear Mode uninstall (${result.scope})${badge}`,
+    `Agents: ${result.agents.join(", ")}`,
+  ];
+  for (const rec of result.records) {
+    const note = rec.message !== undefined ? ` (${rec.message})` : "";
+    lines.push(
+      `  [${rec.status}] ${rec.agent}/${rec.skill} -> ${rec.destPath}${note}`,
+    );
+  }
+  if (result.shim !== undefined) {
+    lines.push(`CLI shim: [${result.shim.status}] ${result.shim.path}`);
+  }
+  const manifestLine = formatUninstallManifestLine(result);
+  if (manifestLine !== undefined) {
+    lines.push(manifestLine);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function emitUninstallOutcome(
+  result: UninstallLinearModeResult,
+  asJson: boolean,
+  io: CliIo,
+): CliResult {
+  if (!result.ok) {
+    io.stderr(`Uninstall failed (${result.reason}): ${result.message}\n`);
+    return { exitCode: 1, command: "uninstall" };
+  }
+  io.stdout(
+    asJson
+      ? `${JSON.stringify(result, null, 2)}\n`
+      : formatUninstallSuccessText(result),
+  );
+  return { exitCode: 0, command: "uninstall" };
+}
+
+async function resolveUninstallAgentTargets(params: {
+  readonly args: ParsedCommandArgs;
+  readonly homeDir: string;
+  readonly projectDir: string;
+  readonly io: CliIo;
+}): Promise<AgentChoiceResult> {
+  const { args, io } = params;
+  if (args.hasFlag("--all")) {
+    return resolveExplicitAgents(["all"], []);
+  }
+  if (!args.hasCsvFlag("--agents")) {
+    return { ok: true, agents: [] };
+  }
+  const tokens = args.getCsv("--agents");
+  const detected = tokens.includes("detected")
+    ? await detectInstalledAgents({
+        homeDir: params.homeDir,
+        projectDir: params.projectDir,
+        ...(io.liveCommandRunner !== undefined
+          ? { runner: io.liveCommandRunner }
+          : {}),
+      })
+    : [];
+  return resolveExplicitAgents(tokens, detected);
+}
+
+function buildUninstallOptionsFromArgs(params: {
+  readonly args: ParsedCommandArgs;
+  readonly agents: readonly AgentSkillTargetId[];
+  readonly projectDir: string;
+  readonly homeDir: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): UninstallLinearModeOptions {
+  const { args } = params;
+  const binDir = args.getString("--bin-dir");
+  return {
+    scope: args.requireEnum("--scope", INSTALL_SCOPES),
+    projectDir: params.projectDir,
+    homeDir: params.homeDir,
+    env: params.env,
+    keepBin: args.hasFlag("--keep-bin"),
+    dryRun: args.hasFlag("--dry-run"),
+    ...(params.agents.length > 0 ? { agents: params.agents } : {}),
+    ...(args.hasCsvFlag("--skills") ? { skills: args.getCsv("--skills") } : {}),
+    ...(binDir !== undefined ? { binDir } : {}),
+  };
+}
+
+export async function handleUninstall(
+  args: ParsedCommandArgs,
+  io: CliIo,
+): Promise<CliResult> {
+  const preError = validateExclusiveAgentsFlag(args, "--all");
+  if (preError !== undefined) {
+    io.stderr(`Uninstall failed: ${preError}\n`);
+    return { exitCode: 1, command: "uninstall" };
+  }
+  const env = resolveEnv(io);
+  const homeDir = resolveHomeDir(env);
+  const projectDir = args.getString("--project-dir") ?? resolveCwd(io);
+  const chosen = await resolveUninstallAgentTargets({
+    args,
+    homeDir,
+    projectDir,
+    io,
+  });
+  if (!chosen.ok) {
+    io.stderr(`Uninstall failed: ${chosen.error ?? "invalid agent selection"}\n`);
+    return { exitCode: 1, command: "uninstall" };
+  }
+  const result = uninstallLinearMode(
+    buildUninstallOptionsFromArgs({
+      args,
+      agents: chosen.agents,
+      projectDir,
+      homeDir,
+      env,
+    }),
+  );
+  return emitUninstallOutcome(result, args.hasFlag("--json"), io);
 }

@@ -732,6 +732,41 @@ function withInstalledFixture(
   }
 }
 
+async function withInstalledFixtureAsync(
+  mode: "symlink" | "copy",
+  agents: readonly ("claude" | "agy" | "codex")[],
+  run: (ctx: {
+    readonly home: string;
+    readonly binDir: string;
+    readonly manifestPath: string;
+  }) => Promise<void>,
+): Promise<void> {
+  const root = makeTempDir("lm-uninst-");
+  const home = join(root, "home");
+  const repo = join(root, "repo");
+  const binDir = join(home, ".local/bin");
+  try {
+    mkdirSync(home, { recursive: true });
+    createFixtureSkillRepo(repo);
+    const installed = installLinearMode({
+      repoRoot: repo,
+      agents,
+      mode,
+      homeDir: home,
+      binDir,
+      env: { HOME: home },
+    });
+    assert.equal(installed.ok, true);
+    await run({
+      home,
+      binDir,
+      manifestPath: resolveDefaultManifestPath(home, { HOME: home }),
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 describe("Managed-only uninstall engine", () => {
   it("removes managed symlinks, shim, and manifest in global scope with zero writes on dry-run", () => {
     withInstalledFixture("symlink", ["claude", "agy"], (ctx) => {
@@ -1553,6 +1588,185 @@ describe("Upgrade engine, CLI commands, and install.sh end-to-end", () => {
       });
       assert.notEqual(dirtyRun.status, 0);
       assert.ok(dirtyRun.stderr.includes("uncommitted changes"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("uninstall subcommand end-to-end via runCli", () => {
+  async function runUninstall(
+    home: string,
+    args: readonly string[],
+    overrides: Partial<CliIo> = {},
+  ) {
+    const cap = createCapturedCliIo({ env: { HOME: home }, ...overrides });
+    const res = await runCli(["uninstall", ...args], cap.io);
+    return { res, cap };
+  }
+
+  it("uninstalls from the manifest, with zero mutations on --dry-run and a stable --json payload", async () => {
+    await withInstalledFixtureAsync("symlink", ["claude", "agy"], async (ctx) => {
+      const skillPath = join(ctx.home, ".claude/skills/linear-mode");
+
+      const dry = await runUninstall(ctx.home, ["--dry-run"]);
+      assert.equal(dry.res.exitCode, 0);
+      assert.equal(dry.res.command, "uninstall");
+      assert.match(dry.cap.getStdout(), /\[dry-run\]/);
+      assert.match(dry.cap.getStdout(), /\[would_remove\] claude\/linear-mode/);
+      assert.match(dry.cap.getStdout(), /CLI shim: \[would_remove\]/);
+      assert.ok(existsSync(ctx.manifestPath));
+      assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
+      assert.ok(lstatSync(skillPath).isSymbolicLink());
+
+      const json = await runUninstall(ctx.home, ["--json"]);
+      assert.equal(json.res.exitCode, 0);
+      const payload: {
+        ok: boolean;
+        scope: string;
+        dryRun: boolean;
+        agents: string[];
+        records: { status: string }[];
+        shim: { status: string };
+        manifestRemoved: boolean;
+      } = JSON.parse(json.cap.getStdout());
+      assert.equal(payload.ok, true);
+      assert.equal(payload.scope, "global");
+      assert.equal(payload.dryRun, false);
+      assert.deepEqual(payload.agents, ["claude", "agy"]);
+      assert.equal(payload.records.length, 6);
+      assert.ok(payload.records.every((rec) => rec.status === "removed"));
+      assert.equal(payload.shim.status, "removed");
+      assert.equal(payload.manifestRemoved, true);
+      assert.equal(existsSync(skillPath), false);
+      assert.equal(existsSync(ctx.manifestPath), false);
+      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
+    });
+  });
+
+  it("keeps the shim with --keep-bin and prints a human-readable summary", async () => {
+    await withInstalledFixtureAsync("copy", ["claude"], async (ctx) => {
+      const { res, cap } = await runUninstall(ctx.home, ["--keep-bin"]);
+      assert.equal(res.exitCode, 0);
+      assert.match(cap.getStdout(), /Linear Mode uninstall \(global\)/);
+      assert.match(cap.getStdout(), /Manifest: \[removed\]/);
+      assert.doesNotMatch(cap.getStdout(), /CLI shim:/);
+      assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
+      assert.equal(existsSync(join(ctx.home, ".claude/skills/linear-mode")), false);
+    });
+  });
+
+  it("supports --all, --agents, and --skills subsets without probing agents", async () => {
+    await withInstalledFixtureAsync("symlink", ["claude", "agy", "codex"], async (ctx) => {
+      let probeCalls = 0;
+      const liveCommandRunner: LiveCommandRunner = () => {
+        probeCalls += 1;
+        throw new Error("detection must not run for explicit agents");
+      };
+
+      const subset = await runUninstall(
+        ctx.home,
+        ["--agents", "codex", "--skills", "linear-retro"],
+        { liveCommandRunner },
+      );
+      assert.equal(subset.res.exitCode, 0);
+      assert.equal(existsSync(join(ctx.home, ".codex/skills/linear-retro")), false);
+      assert.ok(existsSync(join(ctx.home, ".codex/skills/linear-mode")));
+      assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
+
+      const agentsOnly = await runUninstall(ctx.home, ["--agents", "claude"], {
+        liveCommandRunner,
+      });
+      assert.equal(agentsOnly.res.exitCode, 0);
+      assert.equal(existsSync(join(ctx.home, ".claude/skills/linear-mode")), false);
+
+      const all = await runUninstall(ctx.home, ["--all"], { liveCommandRunner });
+      assert.equal(all.res.exitCode, 0);
+      assert.equal(existsSync(join(ctx.home, ".codex/skills/linear-mode")), false);
+      assert.equal(probeCalls, 0);
+    });
+  });
+
+  it("resolves --agents detected through the injected runner", async () => {
+    await withInstalledFixtureAsync("copy", ["claude"], async (ctx) => {
+      const { res } = await runUninstall(ctx.home, ["--agents", "detected"], {
+        liveCommandRunner: createFakeWhichRunner({}),
+      });
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(join(ctx.home, ".claude/skills/linear-mode")), false);
+    });
+  });
+
+  it("uninstalls project scope via --scope project --project-dir", async () => {
+    const root = makeTempDir("lm-uninst-proj-");
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    const project = join(root, "proj");
+    try {
+      mkdirSync(home, { recursive: true });
+      mkdirSync(project, { recursive: true });
+      createFixtureSkillRepo(repo);
+      const installed = installLinearMode({
+        repoRoot: repo,
+        agents: ["claude"],
+        scope: "project",
+        projectDir: project,
+        mode: "copy",
+        homeDir: home,
+        installBin: false,
+        env: { HOME: home },
+      });
+      assert.equal(installed.ok, true);
+      const target = join(project, ".claude/skills/linear-mode");
+      assert.ok(existsSync(target));
+
+      const missing = await runUninstall(home, ["--scope", "project", "--project-dir", project]);
+      assert.equal(missing.res.exitCode, 1);
+      assert.match(missing.cap.getStderr(), /Uninstall failed \(no_agents_selected\)/);
+
+      const { res } = await runUninstall(home, [
+        "--scope",
+        "project",
+        "--project-dir",
+        project,
+        "--agents",
+        "claude",
+      ]);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(target), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports skipped_unmanaged with exit 0 and leaves unmanaged files and a foreign shim intact", async () => {
+    await withInstalledFixtureAsync("copy", ["claude"], async (ctx) => {
+      const skillsDir = join(ctx.home, ".claude/skills");
+      rmSync(join(skillsDir, "linear-retro"), { recursive: true });
+      mkdirSync(join(skillsDir, "linear-retro"));
+      writeFileSync(join(skillsDir, "linear-retro/mine.txt"), "mine");
+      writeFileSync(join(ctx.binDir, "linear-mode"), "#!/bin/sh\necho foreign\n");
+
+      const { res, cap } = await runUninstall(ctx.home, []);
+      assert.equal(res.exitCode, 0);
+      assert.match(cap.getStdout(), /\[skipped_unmanaged\] claude\/linear-retro/);
+      assert.match(cap.getStdout(), /CLI shim: \[skipped_unmanaged\]/);
+      assert.equal(readFileSync(join(skillsDir, "linear-retro/mine.txt"), "utf8"), "mine");
+      assert.match(readFileSync(join(ctx.binDir, "linear-mode"), "utf8"), /foreign/);
+    });
+  });
+
+  it("returns exit 1 with no_agents_selected when nothing is installed and rejects unsafe skills", async () => {
+    const root = makeTempDir("lm-uninst-none-");
+    try {
+      const none = await runUninstall(root, []);
+      assert.equal(none.res.exitCode, 1);
+      assert.match(none.cap.getStderr(), /Uninstall failed \(no_agents_selected\)/);
+      assert.equal(none.cap.getStdout(), "");
+
+      const bad = await runUninstall(root, ["--skills", "../x", "--agents", "claude"]);
+      assert.equal(bad.res.exitCode, 1);
+      assert.match(bad.cap.getStderr(), /Uninstall failed \(invalid_skill\)/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -132,6 +132,7 @@ linear-mode upgrade --ref v0.2.0
 | --- | --- |
 | `install` | 检测本机已安装 Agent，交互式勾选目标并安装 Skill 与全局 CLI shim |
 | `upgrade` | 快进拉取托管仓库最新更新（可选 `--ref`），自动同步所有已选 Agent 的 Skill |
+| `uninstall` | 移除受管 Skill 与 CLI shim（支持 `--agents`、`--all`、`--scope`、`--skills`、`--keep-bin`、`--dry-run`），绝不触碰非受管文件 |
 | `setup` | 探测 Agent CLI，生成并校验 5-**Role** 双档 **Model Tier** 配置 |
 | `sync-hosts` | 幂等渲染宿主原生规则与角色配置（`claude-code`、`cursor`、`agent-skills`） |
 | `preflight` | 无副作用核验 Git 远端、分支保护、依赖 Skill、受信任 worktree 目录及 Herdr + `patmat` |
@@ -145,7 +146,7 @@ linear-mode upgrade --ref v0.2.0
 
 - **运行环境**：Node.js `>= 26.0.0`、Git，零外部运行期 npm 依赖（`package.json` 不含 `dependencies`）。
 - **全自动合并前提**：需要在已配置 `patmat` 与 `gh` 的 Herdr 环境（`HERDR_ENV=1`）中运行；脱离 Herdr 后会自动诚实降级为 `candidate_pr_only`。
-- **当前交付边界**：仓库已包含全部核心深模块、3 个可安装 Agent Skill 以及 10 个 CLI 子命令（`install`、`upgrade`、`setup`、`sync-hosts`、`preflight`、`merge-gate`、`checkpoint`、`health`、`audit-digest`、`retro`）。端到端编排由你的 **Coordinator** Agent 遵循 Skill 指南并调用确定性 CLI 门禁驱动。
+- **当前交付边界**：仓库已包含全部核心深模块、3 个可安装 Agent Skill 以及 11 个 CLI 子命令（`install`、`upgrade`、`uninstall`、`setup`、`sync-hosts`、`preflight`、`merge-gate`、`checkpoint`、`health`、`audit-digest`、`retro`）。端到端编排由你的 **Coordinator** Agent 遵循 Skill 指南并调用确定性 CLI 门禁驱动。
 
 ### 本地研发质量检查
 

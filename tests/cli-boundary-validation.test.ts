@@ -17,6 +17,7 @@ import { createFakeGh, createTempGitRepo } from "./helpers/fakes.ts";
 const ALL_SUBCOMMANDS = [
   "install",
   "upgrade",
+  "uninstall",
   "setup",
   "sync-hosts",
   "preflight",
@@ -717,7 +718,7 @@ describe("CLI entry boundary validation before I/O and external probes", () => {
     });
   });
 
-  it("rejects unknown --flags (including flags from sibling commands) across all 8 subcommands before any I/O", async () => {
+  it("rejects unknown --flags (including flags from sibling commands) across all 11 subcommands before any I/O", async () => {
     const guards = createThrowingSeamGuards();
 
     const unknownCases: readonly {
@@ -837,7 +838,49 @@ describe("CLI entry boundary validation before I/O and external probes", () => {
     });
   });
 
-  it("handles <command> --help / -h and help <command> with zero side effects across all 8 subcommands", async () => {
+  it("rejects invalid uninstall flags (--all + --agents, unknown agent, bad scope, unsafe skill, unknown flag) before any I/O", async () => {
+    const guards = createThrowingSeamGuards();
+    const cases: readonly {
+      readonly args: readonly string[];
+      readonly expectedErr: RegExp;
+    }[] = [
+      {
+        args: ["uninstall", "--all", "--agents", "claude"],
+        expectedErr: /Cannot combine --all with --agents/,
+      },
+      {
+        args: ["uninstall", "--agents", "claude,bogus-agent"],
+        expectedErr: /bogus-agent/,
+      },
+      {
+        args: ["uninstall", "--scope", "galaxy"],
+        expectedErr: /--scope/,
+      },
+      {
+        args: ["uninstall", "--agents", "claude", "--skills", "../escape"],
+        expectedErr: /Invalid skill name/,
+      },
+      {
+        args: ["uninstall", "--agents", "claude", "--force"],
+        expectedErr: /Unknown flag "--force" for command "uninstall"/,
+      },
+    ];
+    for (const testCase of cases) {
+      const cap = createCapturedIo({ ...guards.seams, env: {} });
+      const res = await runCli(testCase.args, cap.io);
+      assert.equal(res.exitCode, 1, testCase.args.join(" "));
+      assert.equal(res.command, "uninstall");
+      assert.match(cap.getStderr(), testCase.expectedErr);
+      assert.equal(cap.getStdout(), "");
+    }
+    assert.deepEqual(guards.getCallCounts(), {
+      runnerCalls: 0,
+      remoteCalls: 0,
+      transportCalls: 0,
+    });
+  });
+
+  it("handles <command> --help / -h and help <command> with zero side effects across all 11 subcommands", async () => {
     const guards = createThrowingSeamGuards();
 
     for (const topHelpArgs of [[], ["help"], ["--help"], ["-h"]]) {
