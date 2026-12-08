@@ -1740,7 +1740,14 @@ describe("Unified 5-Role enumeration, Model Tier resolution, and atomic idempote
     assert.equal(fromCliDefaults.model, "Custom-Aliased-Model");
     assert.equal(fromCliDefaults.effectiveModel, "custom-aliased-model");
     assert.equal(fromCliDefaults.vendor, "openai");
-    assert.deepEqual(fromCliDefaults.cliArgs, ["--full-auto", "--reasoning-effort", "high"]);
+    assert.deepEqual(fromCliDefaults.cliArgs, [
+      "-a",
+      "never",
+      "-s",
+      "workspace-write",
+      "-c",
+      "model_reasoning_effort=high",
+    ]);
     assert.equal(
       fromCliDefaults.capabilityKey,
       `codex::Custom-Aliased-Model::${fromCliDefaults.cliArgs.join("\0")}`,
@@ -1808,14 +1815,123 @@ describe("Unified 5-Role enumeration, Model Tier resolution, and atomic idempote
     assert.deepEqual(inherited.cliArgs, [
       "--full-auto",
       "--parent-flag",
-      "--reasoning-effort",
-      "xhigh",
+      "-c",
+      "model_reasoning_effort=xhigh",
     ]);
 
     // 3. Cycle guard terminates cleanly
     const cyclic = resolveModelTier(makeTier("claude", "loop-a"), baseCfg);
     assert.equal(cyclic.model, "loop-b");
     assert.equal(cyclic.effectiveModel, "loop-b");
+  });
+
+  it("maps codex 0.174+ AFK/config reasoning flags and omits unsupported agy --effort none", () => {
+    const emptyCfg = { cliDefaultModels: {}, modelAliases: {} };
+
+    // codex interactive mode: -a never -s workspace-write + -c model_reasoning_effort=<level>
+    for (const level of ["none", "low", "medium", "high", "xhigh"] as const) {
+      const resolved = resolveModelTier(
+        {
+          cli: "codex",
+          model: "gpt-5.4",
+          afkArgs: "auto",
+          reasoningBudget: level,
+        },
+        emptyCfg,
+      );
+      assert.deepEqual(resolved.cliArgs, [
+        "-a",
+        "never",
+        "-s",
+        "workspace-write",
+        "-c",
+        `model_reasoning_effort=${level}`,
+      ]);
+      assert.equal(resolved.cliArgs.includes("--full-auto"), false);
+      assert.equal(resolved.cliArgs.includes("--reasoning-effort"), false);
+    }
+
+    const codexAutoBudget = resolveModelTier(
+      {
+        cli: "codex",
+        model: "gpt-5.4",
+        afkArgs: "auto",
+        reasoningBudget: "auto",
+      },
+      emptyCfg,
+    );
+    assert.deepEqual(codexAutoBudget.cliArgs, [
+      "-a",
+      "never",
+      "-s",
+      "workspace-write",
+    ]);
+
+    // agy 1.5.26+: --effort accepts low|medium|high|xhigh|max, never "none"
+    const agyNoneDirect = resolveModelTier(
+      {
+        cli: "agy",
+        model: "gemini-2.5-pro",
+        afkArgs: "auto",
+        reasoningBudget: "none",
+      },
+      emptyCfg,
+    );
+    assert.deepEqual(agyNoneDirect.cliArgs, ["--dangerously-skip-permissions"]);
+    assert.equal(agyNoneDirect.cliArgs.includes("--effort"), false);
+
+    const agyNoneInherited = resolveModelTier(
+      {
+        cli: "agy",
+        model: "gemini-2.5-pro",
+        afkArgs: "auto",
+        reasoningBudget: "inherit-parent",
+      },
+      emptyCfg,
+      {
+        parentSession: {
+          cli: "agy",
+          model: "gemini-2.5-pro",
+          reasoningBudget: "none",
+        },
+      },
+    );
+    assert.deepEqual(agyNoneInherited.cliArgs, [
+      "--dangerously-skip-permissions",
+    ]);
+
+    for (const level of ["low", "medium", "high", "xhigh"] as const) {
+      const agyValid = resolveModelTier(
+        {
+          cli: "agy",
+          model: "gemini-2.5-pro",
+          afkArgs: "auto",
+          reasoningBudget: level,
+        },
+        emptyCfg,
+      );
+      assert.deepEqual(agyValid.cliArgs, [
+        "--dangerously-skip-permissions",
+        "--effort",
+        level,
+      ]);
+    }
+
+    // Unknown CLI keeps default fallback flags
+    const customCli = resolveModelTier(
+      {
+        cli: "custom-cli",
+        model: "custom-model",
+        afkArgs: "auto",
+        reasoningBudget: "medium",
+      },
+      emptyCfg,
+    );
+    assert.deepEqual(customCli.cliArgs, [
+      "--non-interactive",
+      "--reasoning-effort",
+      "medium",
+    ]);
   });
 
   it("writes config and host files via atomic rename with zero leftover .tmp-* files", () => {

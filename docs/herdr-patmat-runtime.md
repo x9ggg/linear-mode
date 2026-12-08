@@ -33,3 +33,8 @@ Herdr 0.9.5 may nest card metadata (`short`, `name`, `role`, `doing`, `parent`) 
 ## Sandbox & socket access
 
 Direct `herdr` and `patmat` CLI commands talk to the local host Herdr Unix socket and require unsandboxed host execution (or `patmat` MCP tools when exposed by the host).
+
+## Live CLI runtime flags (`codex` 0.174+ & `agy` 1.5+)
+
+- **`codex` (`codex-cli` 0.174+)**: Interactive mode does not accept `--full-auto` or `--reasoning-effort`. Non-Reviewer AFK dispatch passes `-a never -s workspace-write`, reasoning budgets pass `-c model_reasoning_effort=<level>`, and read-only `Reviewer` dispatch passes `-a never -s read-only` (omitting `-a never` defaults to `-a on-request` and stalls headless panes on approval prompts). For unattended MCP `patmat` tool calls inside Codex panes, pre-approve the `patmat` MCP server/tools in host Codex configuration (`~/.codex/config.toml`).
+- **`agy` (Antigravity CLI 1.5.26+)**: Non-Reviewer AFK dispatch passes `--dangerously-skip-permissions`, `--effort` accepts `low|medium|high|xhigh|max` (so `reasoningBudget: "none"` omits `--effort`), and read-only `Reviewer` dispatch passes `--mode plan` without `--dangerously-skip-permissions`.
