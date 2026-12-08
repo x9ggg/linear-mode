@@ -23,7 +23,7 @@ const STRIPPED_TOKEN_SET = new Set<string>(GITHUB_WRITE_TOKEN_ENV_VARS);
 const CLI_READ_ONLY_SANDBOX_FLAGS: Readonly<
   Record<string, readonly string[]>
 > = {
-  codex: ["--sandbox", "read-only"],
+  codex: ["-a", "never", "-s", "read-only"],
   claude: ["--permission-mode", "plan"],
   agy: ["--mode", "plan"],
   cursor: ["--mode", "read-only"],
