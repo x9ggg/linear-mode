@@ -697,36 +697,46 @@ describe("Skill installer (symlink, copy, conflicts, project dedup, CLI shim)", 
   });
 });
 
-function withInstalledFixture(
+type InstalledFixtureCtx = {
+  readonly home: string;
+  readonly binDir: string;
+  readonly manifestPath: string;
+};
+
+function setupInstalledFixture(
+  root: string,
   mode: "symlink" | "copy",
   agents: readonly ("claude" | "agy" | "codex")[],
-  run: (ctx: {
-    readonly home: string;
-    readonly binDir: string;
-    readonly manifestPath: string;
-  }) => void,
-): void {
-  const root = makeTempDir("lm-uninst-");
+): InstalledFixtureCtx {
   const home = join(root, "home");
   const repo = join(root, "repo");
   const binDir = join(home, ".local/bin");
+  mkdirSync(home, { recursive: true });
+  createFixtureSkillRepo(repo);
+  const installed = installLinearMode({
+    repoRoot: repo,
+    agents,
+    mode,
+    homeDir: home,
+    binDir,
+    env: { HOME: home },
+  });
+  assert.equal(installed.ok, true);
+  return {
+    home,
+    binDir,
+    manifestPath: resolveDefaultManifestPath(home, { HOME: home }),
+  };
+}
+
+function withInstalledFixture(
+  mode: "symlink" | "copy",
+  agents: readonly ("claude" | "agy" | "codex")[],
+  run: (ctx: InstalledFixtureCtx) => void,
+): void {
+  const root = makeTempDir("lm-uninst-");
   try {
-    mkdirSync(home, { recursive: true });
-    createFixtureSkillRepo(repo);
-    const installed = installLinearMode({
-      repoRoot: repo,
-      agents,
-      mode,
-      homeDir: home,
-      binDir,
-      env: { HOME: home },
-    });
-    assert.equal(installed.ok, true);
-    run({
-      home,
-      binDir,
-      manifestPath: resolveDefaultManifestPath(home, { HOME: home }),
-    });
+    run(setupInstalledFixture(root, mode, agents));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -735,33 +745,11 @@ function withInstalledFixture(
 async function withInstalledFixtureAsync(
   mode: "symlink" | "copy",
   agents: readonly ("claude" | "agy" | "codex")[],
-  run: (ctx: {
-    readonly home: string;
-    readonly binDir: string;
-    readonly manifestPath: string;
-  }) => Promise<void>,
+  run: (ctx: InstalledFixtureCtx) => Promise<void>,
 ): Promise<void> {
   const root = makeTempDir("lm-uninst-");
-  const home = join(root, "home");
-  const repo = join(root, "repo");
-  const binDir = join(home, ".local/bin");
   try {
-    mkdirSync(home, { recursive: true });
-    createFixtureSkillRepo(repo);
-    const installed = installLinearMode({
-      repoRoot: repo,
-      agents,
-      mode,
-      homeDir: home,
-      binDir,
-      env: { HOME: home },
-    });
-    assert.equal(installed.ok, true);
-    await run({
-      home,
-      binDir,
-      manifestPath: resolveDefaultManifestPath(home, { HOME: home }),
-    });
+    await run(setupInstalledFixture(root, mode, agents));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1694,6 +1682,36 @@ describe("uninstall subcommand end-to-end via runCli", () => {
       });
       assert.equal(res.exitCode, 0);
       assert.equal(existsSync(join(ctx.home, ".claude/skills/linear-mode")), false);
+    });
+  });
+
+  it("treats --agents DETECTED case-insensitively and runs detection", async () => {
+    await withInstalledFixtureAsync("copy", ["claude"], async (ctx) => {
+      let probeCalls = 0;
+      const inner = createFakeWhichRunner({});
+      const liveCommandRunner: LiveCommandRunner = (command, args, opts) => {
+        probeCalls += 1;
+        return inner(command, args, opts);
+      };
+      const { res } = await runUninstall(ctx.home, ["--agents", "DETECTED"], {
+        liveCommandRunner,
+      });
+      assert.equal(res.exitCode, 0);
+      assert.ok(probeCalls > 0);
+      assert.equal(existsSync(join(ctx.home, ".claude/skills/linear-mode")), false);
+    });
+  });
+
+  it("detects agents via CLI probe and honors --bin-dir override", async () => {
+    await withInstalledFixtureAsync("copy", ["codex"], async (ctx) => {
+      rmSync(join(ctx.home, ".codex"), { recursive: true, force: true });
+      const { res } = await runUninstall(
+        ctx.home,
+        ["--agents", "detected", "--bin-dir", ctx.binDir, "--json"],
+        { liveCommandRunner: createFakeWhichRunner({ codex: "/usr/local/bin/codex" }) },
+      );
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
     });
   });
 

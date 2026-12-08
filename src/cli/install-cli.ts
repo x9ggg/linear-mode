@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  findInvalidSkillName,
   installLinearMode,
   type InstallLinearModeOptions,
   type InstallLinearModeResult,
@@ -20,6 +21,7 @@ import {
   defaultTargetsFromDetected,
   type DetectedAgentTarget,
   detectInstalledAgents,
+  normalizeAgentTargetToken,
   resolveHomeDir,
   resolveTargetIds,
   validateAgentTargetTokens,
@@ -450,13 +452,7 @@ export async function handleInstall(
   const homeDir = resolveHomeDir(env);
   const scope = args.requireEnum("--scope", INSTALL_SCOPES);
   const projectDir = args.getString("--project-dir") ?? resolveCwd(io);
-  const detected = await detectInstalledAgents({
-    homeDir,
-    projectDir,
-    ...(io.liveCommandRunner !== undefined
-      ? { runner: io.liveCommandRunner }
-      : {}),
-  });
+  const detected = await detectAgentsForIo(io, { homeDir, projectDir });
 
   if (args.hasFlag("--list-agents")) {
     const text = args.hasFlag("--json")
@@ -530,11 +526,8 @@ async function resolveUpgradeSelectedAgents(params: {
   if (!hasAgents && !params.args.hasFlag("--reconfigure")) {
     return { ok: true };
   }
-  const detected = await detectInstalledAgents({
+  const detected = await detectAgentsForIo(params.io, {
     homeDir: params.homeDir,
-    ...(params.io.liveCommandRunner !== undefined
-      ? { runner: params.io.liveCommandRunner }
-      : {}),
   });
   if (hasAgents) {
     return resolveExplicitAgents(params.args.getCsv("--agents"), detected);
@@ -702,6 +695,17 @@ function emitUninstallOutcome(
   return { exitCode: 0, command: "uninstall" };
 }
 
+async function detectAgentsForIo(
+  io: CliIo,
+  params: { readonly homeDir: string; readonly projectDir?: string },
+): Promise<readonly DetectedAgentTarget[]> {
+  return detectInstalledAgents({
+    homeDir: params.homeDir,
+    ...(params.projectDir !== undefined ? { projectDir: params.projectDir } : {}),
+    ...(io.liveCommandRunner !== undefined ? { runner: io.liveCommandRunner } : {}),
+  });
+}
+
 async function resolveUninstallAgentTargets(params: {
   readonly args: ParsedCommandArgs;
   readonly homeDir: string;
@@ -716,13 +720,12 @@ async function resolveUninstallAgentTargets(params: {
     return { ok: true, agents: [] };
   }
   const tokens = args.getCsv("--agents");
-  const detected = tokens.includes("detected")
-    ? await detectInstalledAgents({
+  const detected = tokens.some(
+    (token) => normalizeAgentTargetToken(token) === "detected",
+  )
+    ? await detectAgentsForIo(io, {
         homeDir: params.homeDir,
         projectDir: params.projectDir,
-        ...(io.liveCommandRunner !== undefined
-          ? { runner: io.liveCommandRunner }
-          : {}),
       })
     : [];
   return resolveExplicitAgents(tokens, detected);
@@ -757,6 +760,15 @@ export async function handleUninstall(
   const preError = validateExclusiveAgentsFlag(args, "--all");
   if (preError !== undefined) {
     io.stderr(`Uninstall failed: ${preError}\n`);
+    return { exitCode: 1, command: "uninstall" };
+  }
+  const invalidSkill = findInvalidSkillName(
+    args.hasCsvFlag("--skills") ? args.getCsv("--skills") : undefined,
+  );
+  if (invalidSkill !== undefined) {
+    io.stderr(
+      `Uninstall failed (invalid_skill): Invalid skill name ${JSON.stringify(invalidSkill)}: must be a single path segment.\n`,
+    );
     return { exitCode: 1, command: "uninstall" };
   }
   const env = resolveEnv(io);

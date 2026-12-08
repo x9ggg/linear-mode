@@ -814,6 +814,21 @@ describe("CLI entry boundary validation before I/O and external probes", () => {
         ],
         badFlag: "--unknown-flag",
       },
+      {
+        command: "install",
+        args: ["install", "--agents", "claude", "--bogus-flag", "v"],
+        badFlag: "--bogus-flag",
+      },
+      {
+        command: "upgrade",
+        args: ["upgrade", "--bogus-flag", "v"],
+        badFlag: "--bogus-flag",
+      },
+      {
+        command: "uninstall",
+        args: ["uninstall", "--agents", "claude", "--bogus-flag", "v"],
+        badFlag: "--bogus-flag",
+      },
     ];
 
     for (const testCase of unknownCases) {
@@ -858,6 +873,10 @@ describe("CLI entry boundary validation before I/O and external probes", () => {
       },
       {
         args: ["uninstall", "--agents", "claude", "--skills", "../escape"],
+        expectedErr: /Invalid skill name/,
+      },
+      {
+        args: ["uninstall", "--agents", "detected", "--skills", "../escape"],
         expectedErr: /Invalid skill name/,
       },
       {
