@@ -1445,4 +1445,44 @@ describe("Startup Gate integration with non-Herdr Capability Matrix", () => {
     assert.deepEqual(frozenHerdr.snapshot.capabilityMatrix, herdrMatrix);
     assert.equal(Object.isFrozen(frozenHerdr.snapshot.capabilityMatrix), true);
   });
+
+  it("enforces evaluateAutoMergeLockPolicy write-scope boundaries when snapshot is omitted", () => {
+    const herdrMatrix = resolveCapabilityMatrixFromContext({
+      env: { HERDR_ENV: "1" },
+    });
+
+    // No snapshot and no authorizedWrites: capability-only evaluation permits full_auto
+    const capabilityOnly = evaluateAutoMergeLockPolicy({
+      requestedMode: "full_auto",
+      capabilityMatrix: herdrMatrix,
+    });
+    assert.equal(capabilityOnly.allowAutoMerge, true);
+    assert.equal(capabilityOnly.effectiveLandingMode, "full_auto");
+    assert.equal(capabilityOnly.missingMergeAuthorization, false);
+
+    // No snapshot, explicit authorizedWrites missing merge_pr: locks to candidate_pr_only
+    const missingMergeAuth = evaluateAutoMergeLockPolicy({
+      requestedMode: "full_auto",
+      capabilityMatrix: herdrMatrix,
+      authorizedWrites: ["push_branch", "create_pr"],
+    });
+    assert.equal(missingMergeAuth.allowAutoMerge, false);
+    assert.equal(missingMergeAuth.effectiveLandingMode, "candidate_pr_only");
+    assert.equal(missingMergeAuth.missingMergeAuthorization, true);
+
+    // No snapshot, explicit authorizedWrites containing merge_pr: permits full_auto
+    const explicitMergeAuth = evaluateAutoMergeLockPolicy({
+      requestedMode: "full_auto",
+      capabilityMatrix: herdrMatrix,
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+    });
+    assert.equal(explicitMergeAuth.allowAutoMerge, true);
+    assert.equal(explicitMergeAuth.missingMergeAuthorization, false);
+
+    // Omitting both requestedMode and snapshot defaults safely to candidate_pr_only without throwing
+    const emptyDefault = evaluateAutoMergeLockPolicy({});
+    assert.equal(emptyDefault.allowAutoMerge, false);
+    assert.equal(emptyDefault.effectiveLandingMode, "candidate_pr_only");
+    assert.equal(emptyDefault.missingMergeAuthorization, false);
+  });
 });

@@ -74,7 +74,7 @@ linear-mode install --scope project --project-dir /path/to/repo --mode copy --ag
 linear-mode install --list-agents
 
 # 升级或固定到指定分支 / 发布标签
-linear-mode upgrade --ref main
+linear-mode upgrade --ref v0.2.0
 ```
 
 | Agent ID | 编码 Agent | 全局 Skill 目录 | 项目级 Skill 目录 |
@@ -165,3 +165,7 @@ npm run mutate              # 对 src/ 执行变异测试
 - 架构决策记录：[ADR-0001](./docs/adr/0001-herdr-patmat-first-class-transport.md)、[ADR-0002](./docs/adr/0002-per-ticket-pr-and-local-merge-gate.md)
 - 工程规范与角色定义：[CODING_STANDARDS.md](./CODING_STANDARDS.md)、[`roles/`](./roles/)、[`playbooks/`](./playbooks/)、[`adapters/`](./adapters/)
 - 已验证的 Herdr + `patmat` 运行契约与实机冒烟证据：[docs/herdr-patmat-runtime.md](./docs/herdr-patmat-runtime.md)、[docs/smoke-evidence.md](./docs/smoke-evidence.md)
+
+## 开源协议
+
+[MIT](./LICENSE)
