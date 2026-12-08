@@ -926,7 +926,7 @@ export type UninstallLinearModeResult =
       readonly message: string;
     };
 
-function findInvalidSkillName(
+export function findInvalidSkillName(
   requested: readonly string[] | undefined,
 ): string | undefined {
   return (requested ?? []).find((name) => !isSafeSkillName(name.trim()));

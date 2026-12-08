@@ -132,6 +132,7 @@ Once the skills are installed in your agent, run three slash workflows in order:
 | --- | --- |
 | `install` | Detect installed agents, interactively select targets, install skills and global CLI shim |
 | `upgrade` | Fast-forward the managed clone (`--ref` optional) and re-sync all installed agent skills |
+| `uninstall` | Remove managed skills and the CLI shim (`--agents`, `--all`, `--scope`, `--skills`, `--keep-bin`, `--dry-run`); unmanaged files are never touched |
 | `setup` | Detect agent CLIs and generate/validate 5-**Role** dual **Model Tier** configuration |
 | `sync-hosts` | Render deterministic host-native rules & configs (`claude-code`, `cursor`, `agent-skills`) |
 | `preflight` | Run zero-side-effect checks across Git remote, branch protection, skills, worktree parent, and Herdr + `patmat` |
@@ -145,7 +146,7 @@ Once the skills are installed in your agent, run three slash workflows in order:
 
 - **Runtime**: Node.js `>= 26.0.0`, Git, zero external runtime npm dependencies (`package.json` has no `dependencies`).
 - **Unattended auto-merge**: Requires running inside Herdr (`HERDR_ENV=1`) with `patmat` and `gh` configured; outside Herdr, runs degrade honestly to `candidate_pr_only`.
-- **Current scope**: Linear Mode ships all core deep modules, 3 installable agent skills, and 10 CLI commands (`install`, `upgrade`, `setup`, `sync-hosts`, `preflight`, `merge-gate`, `checkpoint`, `health`, `audit-digest`, `retro`). Orchestration is driven by your **Coordinator** agent following the skills and calling the deterministic CLI gates.
+- **Current scope**: Linear Mode ships all core deep modules, 3 installable agent skills, and 11 CLI commands (`install`, `upgrade`, `uninstall`, `setup`, `sync-hosts`, `preflight`, `merge-gate`, `checkpoint`, `health`, `audit-digest`, `retro`). Orchestration is driven by your **Coordinator** agent following the skills and calling the deterministic CLI gates.
 
 ### Local development checks
 

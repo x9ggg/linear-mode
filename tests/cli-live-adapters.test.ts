@@ -4497,12 +4497,13 @@ describe("Slim CliIo external seams, declarative help parity, and relocated doma
     }
   });
 
-  it("keeps formatCliHelp() and formatCliHelp(command) in sync with CLI dispatch across all 10 commands", async () => {
+  it("keeps formatCliHelp() and formatCliHelp(command) in sync with CLI dispatch across all 11 commands", async () => {
     const globalHelp = formatCliHelp();
     assert.ok(globalHelp.includes("linear-mode CLI"));
     const commands = [
       "install",
       "upgrade",
+      "uninstall",
       "setup",
       "sync-hosts",
       "preflight",
