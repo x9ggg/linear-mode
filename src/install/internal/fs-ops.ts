@@ -10,6 +10,7 @@ import {
   readlinkSync,
   rmSync,
   type Stats,
+  statSync,
   symlinkSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -56,6 +57,31 @@ export interface CliShimResult {
   readonly pathConfigured: boolean;
   readonly message?: string;
 }
+
+export type RemoveStatus =
+  | "removed"
+  | "would_remove"
+  | "absent"
+  | "skipped_unmanaged";
+
+export interface RemoveSkillTargetInput {
+  readonly skillName: string;
+  readonly destPath: string;
+  /** Exact symlink target recorded by the install manifest, if the agent+skill are manifest-managed. */
+  readonly manifestSkillPath?: string;
+  readonly dryRun: boolean;
+}
+
+export interface RemoveOutcome {
+  readonly status: RemoveStatus;
+  readonly message?: string;
+}
+
+export interface RemoveCliShimResult extends RemoveOutcome {
+  readonly path: string;
+}
+
+type ManagedClass = "absent" | "managed" | "unmanaged";
 
 const MANAGED_MARKER_FILE = ".linear-mode-managed.json";
 const SHIM_MARKER = "# linear-mode-managed-shim";
@@ -375,4 +401,108 @@ export function installCliShim(options: {
     status: existedBefore ? "updated" : "installed",
     pathConfigured,
   };
+}
+
+
+function isManagedRemovalSymlink(
+  destPath: string,
+  skillName: string,
+  manifestSkillPath: string | undefined,
+): boolean {
+  const target = resolveSymlinkTarget(destPath);
+  return (
+    isManagedSymlinkTarget(target, skillName, false) ||
+    (manifestSkillPath !== undefined && target === resolve(manifestSkillPath))
+  );
+}
+
+function classifyManagedSkillPath(
+  destPath: string,
+  skillName: string,
+  manifestSkillPath: string | undefined,
+): ManagedClass {
+  const existing = safeLstat(destPath);
+  if (existing === undefined) {
+    return "absent";
+  }
+  const managed = existing.isSymbolicLink()
+    ? isManagedRemovalSymlink(destPath, skillName, manifestSkillPath)
+    : existing.isDirectory() &&
+      readManagedMarker(destPath)?.skillName === skillName;
+  return managed ? "managed" : "unmanaged";
+}
+
+function isManagedShimFile(shimPath: string): boolean {
+  try {
+    return readFileSync(shimPath, "utf8").includes(SHIM_MARKER);
+  } catch {
+    return false;
+  }
+}
+
+function classifyManagedShimPath(shimPath: string): ManagedClass {
+  const existing = safeLstat(shimPath);
+  if (existing === undefined) {
+    return "absent";
+  }
+  const managed = existing.isFile() && isManagedShimFile(shimPath);
+  return managed ? "managed" : "unmanaged";
+}
+
+function removeWhenManaged(
+  targetPath: string,
+  classification: ManagedClass,
+  dryRun: boolean,
+): RemoveOutcome {
+  if (classification === "absent") {
+    return { status: "absent" };
+  }
+  if (classification === "unmanaged") {
+    return {
+      status: "skipped_unmanaged",
+      message: `Unmanaged path left untouched at "${targetPath}".`,
+    };
+  }
+  if (dryRun) {
+    return { status: "would_remove" };
+  }
+  rmSync(targetPath, { recursive: true, force: true });
+  return { status: "removed" };
+}
+
+export function removeManagedSkillTarget(
+  input: RemoveSkillTargetInput,
+): RemoveOutcome {
+  const classification = classifyManagedSkillPath(
+    input.destPath,
+    input.skillName,
+    input.manifestSkillPath,
+  );
+  return removeWhenManaged(input.destPath, classification, input.dryRun);
+}
+
+export function removeManagedCliShim(options: {
+  readonly binDir: string;
+  readonly dryRun: boolean;
+}): RemoveCliShimResult {
+  const shimPath = join(options.binDir, "linear-mode");
+  const outcome = removeWhenManaged(
+    shimPath,
+    classifyManagedShimPath(shimPath),
+    options.dryRun,
+  );
+  return { path: shimPath, ...outcome };
+}
+
+export function listManagedSkillNames(skillsDir: string): readonly string[] {
+  if (!existsSync(skillsDir) || !statSync(skillsDir).isDirectory()) {
+    return [];
+  }
+  return readdirSync(skillsDir)
+    .filter(
+      (name) =>
+        classifyManagedSkillPath(join(skillsDir, name), name, undefined) ===
+        "managed",
+    )
+    .sort();
 }
