@@ -744,6 +744,10 @@ async function evaluateAckWait(
   if (ackWait.blocked) {
     return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
   }
+  const detail = ackWait.ok ? ackWait.reply : ackWait.message;
+  if (await isTrustBlockedError(session, detail, 40)) {
+    return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
+  }
   if (ackWait.timedOut || ackWait.ok) {
     return buildCliProbeResult(
       spec,
@@ -751,9 +755,6 @@ async function evaluateAckWait(
       `CLI "${target.cli}" (${target.model}) did not ACK probe within ${timeouts.ackTimeoutMs}ms.`,
       timeouts.ackTimeoutMs,
     );
-  }
-  if (await isTrustBlockedError(session, ackWait.message, 40)) {
-    return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
   }
   return buildCliProbeResult(
     spec,
@@ -777,6 +778,9 @@ async function evaluateFailedProbeStep(
   spec: ProbeTargetSpec,
   config: FailedProbeStepConfig,
 ): Promise<CliCapabilityProbeResult> {
+  if (await isTrustBlockedError(session, failure.message, config.outputLines)) {
+    return buildTrustBlockedResult(spec, config.timeoutBoundMs);
+  }
   if (failure.timedOut) {
     return buildCliProbeResult(
       spec,
@@ -784,9 +788,6 @@ async function evaluateFailedProbeStep(
       config.timeoutReason,
       config.timeoutBoundMs,
     );
-  }
-  if (await isTrustBlockedError(session, failure.message, config.outputLines)) {
-    return buildTrustBlockedResult(spec, config.timeoutBoundMs);
   }
   return buildCliProbeResult(
     spec,

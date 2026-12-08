@@ -1,4 +1,5 @@
 import {
+  dedupeTrimmedCaseInsensitive,
   firstStringField,
   isNonEmptyString,
   isNonNegativeInteger,
@@ -1056,18 +1057,6 @@ function createGhPullRequest(
   };
 }
 
-function normalizeUniqueLabels(labels: readonly string[]): readonly string[] {
-  const byLower = new Map<string, string>();
-  for (const raw of labels) {
-    const trimmed = raw.trim();
-    const key = trimmed.toLowerCase();
-    if (trimmed !== "" && !byLower.has(key)) {
-      byLower.set(key, trimmed);
-    }
-  }
-  return [...byLower.values()];
-}
-
 function buildLabelCreateArgs(
   label: string,
   repoId: string | undefined,
@@ -1077,7 +1066,6 @@ function buildLabelCreateArgs(
     "label",
     "create",
     label,
-    "--force",
     ...(metadata !== undefined
       ? ["--description", metadata.description, "--color", metadata.color]
       : []),
@@ -1096,7 +1084,7 @@ function ensureGhLabels(
   cmdOpts: LiveCommandOptions,
   repoId: string | undefined,
 ): void {
-  for (const label of normalizeUniqueLabels(labels)) {
+  for (const label of dedupeTrimmedCaseInsensitive(labels)) {
     const cacheKey = label.toLowerCase();
     if (ensuredLabels.has(cacheKey)) {
       continue;
@@ -1137,7 +1125,7 @@ function createGhIssue(
   cmdOpts: LiveCommandOptions,
   repoId: string | undefined,
 ): CreateIssueResult {
-  const labels = normalizeUniqueLabels(input.labels);
+  const labels = dedupeTrimmedCaseInsensitive(input.labels);
   const blockedBy = formatBlockedByArg(input.blockedByIssueNumbers);
   ensureGhLabels(labels, ensuredLabels, runner, cmdOpts, repoId);
   const created = runGhCreateArtifact({

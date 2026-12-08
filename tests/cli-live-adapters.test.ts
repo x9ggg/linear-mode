@@ -4455,11 +4455,15 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       (c) => c.args[0] === "label" && c.args[1] === "create",
     );
     assert.equal(firstLabelCalls.length, 3);
-    assert.deepEqual(firstLabelCalls[0]?.args.slice(0, 4), [
+    assert.equal(
+      firstLabelCalls.every((c) => !c.args.includes("--force")),
+      true,
+      "gh label create must NOT pass --force so existing custom label colors/descriptions are preserved",
+    );
+    assert.deepEqual(firstLabelCalls[0]?.args.slice(0, 3), [
       "label",
       "create",
       "linear-mode:spec",
-      "--force",
     ]);
     assert.ok(firstLabelCalls[0]?.args.includes("--description"));
     assert.ok(firstLabelCalls[0]?.args.includes("--color"));
@@ -4469,7 +4473,6 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       "label",
       "create",
       "custom-team-label",
-      "--force",
       "--repo",
       "acme/repo",
     ]);
@@ -4478,10 +4481,11 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
     await adapter.ensureLabels(["linear-mode:spec", "CUSTOM-TEAM-LABEL"]);
     assert.equal(calls.length, 3);
 
-    // "already exists" stderr is treated as idempotent success and cached
+    // "already exists" stderr is treated as idempotent success without --force and cached
     labelMode = "already_exists";
     await adapter.ensureLabels(["ready-for-agent"]);
     assert.equal(calls.length, 4);
+    assert.equal(calls[3]?.args.includes("--force"), false);
     await adapter.ensureLabels(["ready-for-agent"]);
     assert.equal(calls.length, 4);
 
@@ -4520,11 +4524,12 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
     const newCalls = calls.slice(beforeIssueCalls);
     // Only "new-area-label" needed gh label create; linear-mode:ticket & ready-for-agent were cached
     assert.equal(newCalls.length, 2);
-    assert.deepEqual(newCalls[0]?.args.slice(0, 4), [
+    assert.deepEqual(newCalls[0]?.args, [
       "label",
       "create",
       "new-area-label",
-      "--force",
+      "--repo",
+      "acme/repo",
     ]);
     assert.deepEqual(newCalls[1]?.args, [
       "issue",
@@ -4753,9 +4758,13 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       const issueCalls = calls.filter(
         (c) => c.args[0] === "issue" && c.args[1] === "create",
       );
-      // All 5 unique labels ensured upfront BEFORE the first issue create, with 0 duplicates
+      // All 5 unique labels ensured upfront BEFORE the first issue create, with 0 duplicates and no --force overwrite
       assert.equal(firstIssueIdx, 5);
       assert.equal(labelCalls.length, 5);
+      assert.equal(
+        labelCalls.every((c) => !c.args.includes("--force")),
+        true,
+      );
       assert.deepEqual(
         labelCalls.map((c) => c.args[2]),
         [

@@ -181,6 +181,10 @@ function createFixtureSkillRepo(dir: string, extraSkills: readonly string[] = []
     writeFileSync(join(dir, "skills", extra, "nested/ref.md"), "ref\n");
   }
   writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "linear-mode", private: true }),
+  );
+  writeFileSync(
     join(dir, "bin/linear-mode.ts"),
     `#!/usr/bin/env node\nimport { runCli } from ${JSON.stringify(join(REPO_ROOT, "src/cli.ts"))};\nconst r = await runCli(process.argv.slice(2));\nprocess.exitCode = r.exitCode;\n`,
   );
@@ -1048,6 +1052,27 @@ describe("Managed-only uninstall engine", () => {
         "dir",
       );
 
+      // Repo with bin/linear-mode.ts and skills/<name>/SKILL.md but missing package.json MUST fail closed.
+      const missingPkgRepo = join(root, "missing-pkg");
+      createFixtureSkillRepo(missingPkgRepo, ["missing-pkg-skill"]);
+      rmSync(join(missingPkgRepo, "package.json"));
+      symlinkSync(
+        join(missingPkgRepo, "skills/missing-pkg-skill"),
+        join(skillsDir, "missing-pkg-skill"),
+        "dir",
+      );
+
+      // Repo where package.json is a directory (not a regular file) MUST fail closed.
+      const dirPkgRepo = join(root, "dir-pkg");
+      createFixtureSkillRepo(dirPkgRepo, ["dir-pkg-skill"]);
+      rmSync(join(dirPkgRepo, "package.json"));
+      mkdirSync(join(dirPkgRepo, "package.json"));
+      symlinkSync(
+        join(dirPkgRepo, "skills/dir-pkg-skill"),
+        join(skillsDir, "dir-pkg-skill"),
+        "dir",
+      );
+
       symlinkSync(
         "/nonexistent-linear-mode-origin/skills/unknown-root-dangling",
         join(skillsDir, "unknown-root-dangling"),
@@ -1064,6 +1089,8 @@ describe("Managed-only uninstall engine", () => {
           "other-skill",
           "wrong-pkg-skill",
           "bad-pkg-skill",
+          "missing-pkg-skill",
+          "dir-pkg-skill",
           "unknown-root-dangling",
         ],
       });
@@ -1080,6 +1107,8 @@ describe("Managed-only uninstall engine", () => {
         "other-skill": "skipped_unmanaged",
         "wrong-pkg-skill": "skipped_unmanaged",
         "bad-pkg-skill": "skipped_unmanaged",
+        "missing-pkg-skill": "skipped_unmanaged",
+        "dir-pkg-skill": "skipped_unmanaged",
         "unknown-root-dangling": "skipped_unmanaged",
       });
       assert.equal(existsSync(join(skillsDir, "linear-mode")), false);
@@ -1088,6 +1117,8 @@ describe("Managed-only uninstall engine", () => {
         "other-skill",
         "wrong-pkg-skill",
         "bad-pkg-skill",
+        "missing-pkg-skill",
+        "dir-pkg-skill",
         "unknown-root-dangling",
       ]) {
         assert.ok(lstatSync(join(skillsDir, kept)).isSymbolicLink(), kept);

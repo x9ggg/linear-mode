@@ -1095,15 +1095,32 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         mode:
           | "ask_failed_prompt"
           | "ask_failed_pane_trust"
+          | "ask_timed_out_pane_trust"
+          | "ask_timed_out_error_trust"
+          | "ask_timed_out_generic"
           | "ask_throw_prompt"
           | "ack_wait_failed_prompt"
+          | "ack_wait_timed_out_pane_trust"
+          | "ack_wait_timed_out_error_trust"
+          | "ack_wait_unsatisfied_pane_trust"
+          | "ack_wait_timed_out_generic"
           | "reply_wait_failed_prompt"
+          | "reply_wait_timed_out_pane_trust"
+          | "reply_wait_timed_out_error_trust"
+          | "reply_wait_timed_out_generic"
           | "spawn_failed_prompt"
           | "ask_failed_generic",
       ) => {
         const { transport: base, control } = createInMemoryTransport({
           onSpawn(ctx) {
-            if (ctx.request.cli === "codex" && mode === "ask_failed_pane_trust") {
+            if (
+              ctx.request.cli === "codex" &&
+              (mode === "ask_failed_pane_trust" ||
+                mode === "ask_timed_out_pane_trust" ||
+                mode === "ack_wait_timed_out_pane_trust" ||
+                mode === "ack_wait_unsatisfied_pane_trust" ||
+                mode === "reply_wait_timed_out_pane_trust")
+            ) {
               ctx.appendOutput("Do you trust this folder? [y/N]");
             }
           },
@@ -1143,6 +1160,27 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
                         message: `patmat ask failed for "${req.fullName}": target blocked`,
                       });
                     }
+                    if (
+                      req.cli === "codex" &&
+                      (mode === "ask_timed_out_pane_trust" ||
+                        mode === "ask_timed_out_generic")
+                    ) {
+                      return Promise.resolve({
+                        ok: false,
+                        timedOut: true,
+                        message: `patmat ask timed out for "${req.fullName}" after 100ms`,
+                      });
+                    }
+                    if (
+                      req.cli === "codex" &&
+                      mode === "ask_timed_out_error_trust"
+                    ) {
+                      return Promise.resolve({
+                        ok: false,
+                        timedOut: true,
+                        message: `patmat ask timed out for "${req.fullName}": stopped at a confirmation prompt`,
+                      });
+                    }
                     if (req.cli === "codex" && mode === "ask_failed_generic") {
                       return Promise.resolve({
                         ok: false,
@@ -1162,30 +1200,63 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
                   wait(waitOpts) {
                     if (
                       req.cli === "codex" &&
-                      mode === "ack_wait_failed_prompt" &&
-                      waitOpts.until === "active"
+                      waitOpts.until === "active" &&
+                      (mode === "ack_wait_failed_prompt" ||
+                        mode === "ack_wait_timed_out_pane_trust" ||
+                        mode === "ack_wait_timed_out_error_trust" ||
+                        mode === "ack_wait_timed_out_generic")
                     ) {
+                      const timedOut = mode !== "ack_wait_failed_prompt";
+                      const message =
+                        mode === "ack_wait_failed_prompt"
+                          ? "stopped at a confirmation prompt (blocked)"
+                          : mode === "ack_wait_timed_out_error_trust"
+                            ? "herdr agent wait timed out at trust confirmation prompt"
+                            : "herdr agent wait timed out after 100ms";
                       return Promise.resolve({
                         ok: false,
                         state: "unknown",
                         satisfied: false,
                         blocked: false,
-                        timedOut: false,
-                        message: "stopped at a confirmation prompt (blocked)",
+                        timedOut,
+                        message,
                       });
                     }
                     if (
                       req.cli === "codex" &&
-                      mode === "reply_wait_failed_prompt" &&
-                      waitOpts.until === "settled"
+                      waitOpts.until === "active" &&
+                      mode === "ack_wait_unsatisfied_pane_trust"
                     ) {
+                      return Promise.resolve({
+                        ok: true,
+                        state: "idle",
+                        satisfied: false,
+                        blocked: false,
+                        timedOut: false,
+                      });
+                    }
+                    if (
+                      req.cli === "codex" &&
+                      waitOpts.until === "settled" &&
+                      (mode === "reply_wait_failed_prompt" ||
+                        mode === "reply_wait_timed_out_pane_trust" ||
+                        mode === "reply_wait_timed_out_error_trust" ||
+                        mode === "reply_wait_timed_out_generic")
+                    ) {
+                      const timedOut = mode !== "reply_wait_failed_prompt";
+                      const message =
+                        mode === "reply_wait_failed_prompt"
+                          ? "stopped at a question prompt (blocked)"
+                          : mode === "reply_wait_timed_out_error_trust"
+                            ? "herdr agent wait timed out at question prompt"
+                            : "herdr agent wait timed out after 200ms";
                       return Promise.resolve({
                         ok: false,
                         state: "unknown",
                         satisfied: false,
                         blocked: false,
-                        timedOut: false,
-                        message: "stopped at a question prompt (blocked)",
+                        timedOut,
+                        message,
                       });
                     }
                     return session.wait(waitOpts);
@@ -1201,9 +1272,16 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       for (const mode of [
         "ask_failed_prompt",
         "ask_failed_pane_trust",
+        "ask_timed_out_pane_trust",
+        "ask_timed_out_error_trust",
         "ask_throw_prompt",
         "ack_wait_failed_prompt",
+        "ack_wait_timed_out_pane_trust",
+        "ack_wait_timed_out_error_trust",
+        "ack_wait_unsatisfied_pane_trust",
         "reply_wait_failed_prompt",
+        "reply_wait_timed_out_pane_trust",
+        "reply_wait_timed_out_error_trust",
         "spawn_failed_prompt",
       ] as const) {
         const { transport, control } = makeWrappedTransport(mode);
@@ -1251,19 +1329,33 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         assert.equal(control.getRoster().length, 0, `mode=${mode}`);
       }
 
-      // Non-trust patmat ask failure still classifies as spawn_failed (no false positives)
-      const generic = makeWrappedTransport("ask_failed_generic");
-      const genericReport = await runPreflight(
-        fx.options({
-          timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 200 },
-          transport: generic.transport,
-        }),
-      );
-      const genericCodex = genericReport.cliProbes.filter((p) => p.cli === "codex");
-      assert.equal(genericCodex.length, 2);
-      assert.ok(genericCodex.every((p) => p.status === "spawn_failed"));
-      assert.match(genericCodex[0]?.reason ?? "", /target pane closed/);
-      assert.equal(generic.control.getRoster().length, 0);
+      // Non-trust failures and normal timeouts without trust text keep their original statuses (no false positives)
+      for (const [mode, expectedStatus] of [
+        ["ask_failed_generic", "spawn_failed"],
+        ["ask_timed_out_generic", "timeout_ack"],
+        ["ack_wait_timed_out_generic", "timeout_ack"],
+        ["reply_wait_timed_out_generic", "timeout_reply"],
+      ] as const) {
+        const generic = makeWrappedTransport(mode);
+        const genericReport = await runPreflight(
+          fx.options({
+            timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 200 },
+            transport: generic.transport,
+          }),
+        );
+        const genericCodex = genericReport.cliProbes.filter(
+          (p) => p.cli === "codex",
+        );
+        assert.equal(genericCodex.length, 2, `mode=${mode}`);
+        assert.ok(
+          genericCodex.every((p) => p.status === expectedStatus),
+          `Expected ${expectedStatus} for mode=${mode}, got ${genericCodex.map((p) => p.status).join(",")}`,
+        );
+        if (mode === "ask_failed_generic") {
+          assert.match(genericCodex[0]?.reason ?? "", /target pane closed/);
+        }
+        assert.equal(generic.control.getRoster().length, 0, `mode=${mode}`);
+      }
     });
   });
 
