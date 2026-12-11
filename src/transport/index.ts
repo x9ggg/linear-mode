@@ -19,6 +19,17 @@ export {
   type InMemoryTransportOptions,
 } from "./in-memory.ts";
 export {
+  computeFreshPaneDelta,
+  type FreshPaneDelta,
+} from "./internal/pane-delta.ts";
+export {
+  type AskEnvelopeScope,
+  extractAskEnvelopeScopes,
+  extractFramedPayloadBlock,
+  type FramedPayloadBlock,
+  stripPaneTuiChrome,
+} from "./internal/patmat-framing.ts";
+export {
   type AgentHandle,
   type AgentReclaimPort,
   type AgentSession,
