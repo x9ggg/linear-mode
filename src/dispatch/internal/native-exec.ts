@@ -5,11 +5,18 @@ import type {
   RoleName,
 } from "../../domain/types.ts";
 import { DispatchValidationError } from "./capability.ts";
+import { normalizeCompletionReplyText } from "./completion-reply.ts";
 import {
   buildRoleEnv,
   type DispatchTaskTag,
   formatDispatchTaskTag,
 } from "./herdr-exec.ts";
+import {
+  formatDispatchError,
+  type TargetArtifactGate,
+  tryCaptureTargetArtifactGate,
+  tryEvaluateTargetArtifactGate,
+} from "./target-artifact.ts";
 
 export interface NativeSubagentRequest {
   readonly host: NativeHostKind;
@@ -54,6 +61,7 @@ export interface DispatchNativeSubagentInput {
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
   readonly timeoutMs: number;
   readonly runner: NativeSubagentRunner;
+  readonly targetArtifactPath?: string;
 }
 
 export type DispatchNativeSubagentResult =
@@ -88,6 +96,53 @@ function assertNativeDispatchInput(
   return input.matrix.host;
 }
 
+function resolveNativeArtifactOutput(
+  gate: TargetArtifactGate | undefined,
+  nativeOutput: string,
+  formattedTag: string,
+): DispatchNativeSubagentResult {
+  const evaluated = tryEvaluateTargetArtifactGate(
+    gate,
+    "Host-native subagent",
+  );
+  if (!evaluated.ok) {
+    return {
+      ok: false,
+      status: "execution_failed",
+      reason: evaluated.reason,
+    };
+  }
+  return {
+    ok: true,
+    output: evaluated.outcome.ready
+      ? evaluated.outcome.replyBody
+      : normalizeCompletionReplyText(nativeOutput, formattedTag),
+  };
+}
+
+function buildNativeSubagentRequest(
+  host: NativeHostKind,
+  formattedTag: string,
+  input: DispatchNativeSubagentInput,
+): NativeSubagentRequest {
+  const readOnlyRequested = input.role === "Reviewer";
+  return {
+    host,
+    role: input.role,
+    model: input.model,
+    cwd: input.cwd,
+    prompt: `${formattedTag}\n${input.prompt}`,
+    taskTag: { ...input.taskTag },
+    formattedTag,
+    readOnlyRequested,
+    readOnlyEnforced:
+      readOnlyRequested && input.matrix.capabilities.readOnlySandbox,
+    gitHubWriteTokensStripped: input.role !== "Coordinator",
+    env: buildRoleEnv(input.role, input.baseEnv),
+    timeoutMs: input.timeoutMs,
+  };
+}
+
 async function invokeNativeRunnerWithDeadline(
   runner: NativeSubagentRunner,
   request: NativeSubagentRequest,
@@ -111,7 +166,7 @@ async function invokeNativeRunnerWithDeadline(
       (value) => ({ kind: "output" as const, value }),
       (error: unknown) => ({
         kind: "error" as const,
-        message: error instanceof Error ? error.message : String(error),
+        message: formatDispatchError(error),
       }),
     );
 
@@ -163,22 +218,19 @@ export async function dispatchNativeSubagentInternal(
     };
   }
 
-  const readOnlyRequested = input.role === "Reviewer";
-  const request: NativeSubagentRequest = {
-    host,
-    role: input.role,
-    model: input.model,
-    cwd: input.cwd,
-    prompt: `${formattedTag}\n${input.prompt}`,
-    taskTag: { ...input.taskTag },
-    formattedTag,
-    readOnlyRequested,
-    readOnlyEnforced:
-      readOnlyRequested && input.matrix.capabilities.readOnlySandbox,
-    gitHubWriteTokensStripped: input.role !== "Coordinator",
-    env: buildRoleEnv(input.role, input.baseEnv),
-    timeoutMs: input.timeoutMs,
-  };
+  const gateCapture = tryCaptureTargetArtifactGate(
+    input.targetArtifactPath,
+    "Host-native subagent",
+  );
+  if (!gateCapture.ok) {
+    return {
+      ok: false,
+      status: "execution_failed",
+      reason: gateCapture.reason,
+    };
+  }
+
+  const request = buildNativeSubagentRequest(host, formattedTag, input);
 
   const outcome = await invokeNativeRunnerWithDeadline(input.runner, request);
   if (outcome.kind === "error") {
@@ -188,5 +240,13 @@ export async function dispatchNativeSubagentInternal(
       reason: `Host-native subagent invocation failed: ${outcome.message}`,
     };
   }
-  return classifyNativeRunOutput(input, outcome.value);
+  const classified = classifyNativeRunOutput(input, outcome.value);
+  if (!classified.ok) {
+    return classified;
+  }
+  return resolveNativeArtifactOutput(
+    gateCapture.gate,
+    classified.output,
+    formattedTag,
+  );
 }

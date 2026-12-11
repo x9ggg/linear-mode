@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { BranchProtectionPort } from "../src/adapters/github.ts";
+import type {
+  LiveCommandResult,
+  LiveCommandRunner,
+} from "../src/adapters/live/runner.ts";
 import { runCli } from "../src/cli.ts";
 import { DEFAULT_RED_LINE_POLICY, resolveModelTier } from "../src/config/config.ts";
 import type { LinearModeConfig } from "../src/domain/types.ts";
@@ -526,6 +530,216 @@ describe("Preflight probe — credentials, composed skills, and pre-trusted work
     });
   });
 
+  it("satisfies GH_TOKEN via GITHUB_TOKEN env or read-only gh auth fallback without leaking raw tokens or mutating remote state", async () => {
+    await withPreflightFixture(async (fx) => {
+      const cmdOk = (stdout: string): LiveCommandResult => ({
+        ok: true,
+        exitCode: 0,
+        stdout,
+        stderr: "",
+        timedOut: false,
+      });
+      const cmdFail = (
+        stderr: string,
+        extra: { readonly timedOut?: boolean; readonly errorCode?: string } = {},
+      ): LiveCommandResult => ({
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr,
+        timedOut: extra.timedOut ?? false,
+        ...(extra.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
+      });
+
+      // 1. env.GITHUB_TOKEN satisfies GH_TOKEN without spawning gh
+      const githubTokenSecret = "github_pat_env_only_secret_12345";
+      const envCalls: string[] = [];
+      const envRunner: LiveCommandRunner = (cmd, args) => {
+        envCalls.push(`${cmd} ${args.join(" ")}`);
+        return cmdFail("should not run");
+      };
+      const githubTokenReport = await runPreflight(
+        fx.options({
+          env: { GITHUB_TOKEN: githubTokenSecret, HOME: fx.emptyHome },
+          commandRunner: envRunner,
+        }),
+      );
+      assert.equal(githubTokenReport.status, "ready");
+      assert.equal(githubTokenReport.remoteWritesExecuted, 0);
+      assert.deepEqual(envCalls, []);
+      assert.equal(JSON.stringify(githubTokenReport).includes(githubTokenSecret), false);
+
+      // 2. Missing GH_TOKEN & GITHUB_TOKEN falls back to read-only `gh auth token` (caches across duplicate GH names & never leaks stdout)
+      const keychainSecret = "gho_keychain_secret_987654321";
+      const recordedTokenCalls: { readonly cmd: string; readonly args: readonly string[] }[] = [];
+      const tokenRunner: LiveCommandRunner = (cmd, args) => {
+        recordedTokenCalls.push({ cmd, args: [...args] });
+        if (cmd === "gh" && args[0] === "auth" && args[1] === "token") {
+          return cmdOk(`${keychainSecret}\n`);
+        }
+        return cmdFail("unexpected call");
+      };
+      const tokenFallbackReport = await runPreflight(
+        fx.options({
+          requiredCredentials: ["GH_TOKEN", "GITHUB_TOKEN"],
+          env: { HOME: fx.emptyHome },
+          commandRunner: tokenRunner,
+        }),
+      );
+      assert.equal(tokenFallbackReport.status, "ready");
+      assert.equal(tokenFallbackReport.remoteWritesExecuted, 0);
+      assert.equal(recordedTokenCalls.length, 1);
+      assert.deepEqual(recordedTokenCalls[0], {
+        cmd: "gh",
+        args: ["auth", "token"],
+      });
+      assert.equal(
+        JSON.stringify(tokenFallbackReport).includes(keychainSecret),
+        false,
+      );
+
+      // 3. When `gh auth token` returns empty/error (non-ENOENT), falls back to read-only `gh auth status`
+      const statusCalls: string[] = [];
+      const statusFallbackRunner: LiveCommandRunner = (cmd, args) => {
+        statusCalls.push(`${cmd} ${args.join(" ")}`);
+        if (cmd === "gh" && args[0] === "auth" && args[1] === "token") {
+          return cmdOk("   \n");
+        }
+        if (cmd === "gh" && args[0] === "auth" && args[1] === "status") {
+          return cmdOk("Logged in to github.com account octocat\n");
+        }
+        return cmdFail("unexpected call");
+      };
+      const statusFallbackReport = await runPreflight(
+        fx.options({
+          env: { HOME: fx.emptyHome },
+          commandRunner: statusFallbackRunner,
+        }),
+      );
+      assert.equal(statusFallbackReport.status, "ready");
+      assert.deepEqual(statusCalls, ["gh auth token", "gh auth status"]);
+
+      // 4. Both `gh auth token` and `gh auth status` fail -> blocking missing_credential with actionable remediation
+      const unauthCalls: string[] = [];
+      const unauthRunner: LiveCommandRunner = (cmd, args) => {
+        unauthCalls.push(`${cmd} ${args.join(" ")}`);
+        return cmdFail("You are not logged into any GitHub hosts");
+      };
+      const unauthReport = await runPreflight(
+        fx.options({
+          env: { HOME: fx.emptyHome },
+          commandRunner: unauthRunner,
+        }),
+      );
+      assert.equal(unauthReport.status, "blocked");
+      assert.deepEqual(unauthCalls, ["gh auth token", "gh auth status"]);
+      const ghMissing = unauthReport.findings.find(
+        (f) => f.code === "missing_credential",
+      );
+      assert.equal(ghMissing?.subject, "GH_TOKEN");
+      assert.match(ghMissing?.remediation ?? "", /GH_TOKEN/);
+      assert.match(ghMissing?.remediation ?? "", /GITHUB_TOKEN/);
+      assert.match(ghMissing?.remediation ?? "", /gh auth login/);
+
+      // 5. ENOENT or timeout or runner throw fails closed immediately without a redundant `gh auth status` call
+      for (const failureMode of ["enoent", "timeout", "throw"] as const) {
+        const calls: string[] = [];
+        const runner: LiveCommandRunner = (cmd, args) => {
+          calls.push(`${cmd} ${args.join(" ")}`);
+          if (failureMode === "throw") {
+            throw new Error("gh spawn crash with gho_leaked_secret_000");
+          }
+          if (failureMode === "enoent") {
+            return cmdFail("spawnSync gh ENOENT", { errorCode: "ENOENT" });
+          }
+          return cmdFail("timed out", { timedOut: true, errorCode: "ETIMEDOUT" });
+        };
+        const report = await runPreflight(
+          fx.options({
+            env: { HOME: fx.emptyHome },
+            commandRunner: runner,
+          }),
+        );
+        assert.equal(report.status, "blocked");
+        assert.deepEqual(calls, ["gh auth token"]);
+        assert.equal(JSON.stringify(report).includes("gho_leaked_secret_000"), false);
+      }
+
+      // 5b. Invalid ackTimeoutMs still uses bounded default timeout for gh auth probe (never throws RangeError)
+      const observedTimeouts: (number | undefined)[] = [];
+      const badTimeoutReport = await runPreflight(
+        fx.options({
+          timeouts: { ackTimeoutMs: 0, replyTimeoutMs: 500 },
+          env: { HOME: fx.emptyHome },
+          commandRunner: (cmd, args, opts) => {
+            observedTimeouts.push(opts?.timeoutMs);
+            if (cmd === "gh" && args[0] === "auth" && args[1] === "token") {
+              return cmdOk("gho_valid_on_bad_timeout\n");
+            }
+            return cmdFail("unexpected");
+          },
+        }),
+      );
+      assert.equal(badTimeoutReport.status, "blocked");
+      assert.ok(badTimeoutReport.findings.some((f) => f.code === "invalid_timeout"));
+      assert.equal(
+        badTimeoutReport.findings.some((f) => f.code === "missing_credential"),
+        false,
+      );
+      assert.equal(observedTimeouts.length, 1);
+      assert.ok(
+        typeof observedTimeouts[0] === "number" && observedTimeouts[0] > 0,
+      );
+
+      // 6. CLI `preflight` wires `io.liveCommandRunner` into `runPreflight({ commandRunner })`
+      const cliConfigPath = join(fx.baseDir, "cli-gh-auth-config.json");
+      writeFileSync(cliConfigPath, JSON.stringify(makeValidConfig(), null, 2), "utf8");
+      const cliGhCalls: string[] = [];
+      let cliStdout = "";
+      const cliRes = await runCli(
+        [
+          "preflight",
+          "--repo-dir",
+          fx.repo.workDir,
+          "--repo-id",
+          "x9ggg/linear-mode",
+          "--config",
+          cliConfigPath,
+          "--worktree-parent",
+          fx.worktreeParentDir,
+          "--trusted-parent",
+          fx.worktreeParentDir,
+          "--skills-dir",
+          fx.skillsDir,
+          "--json",
+        ],
+        {
+          cwd: fx.baseDir,
+          env: { HOME: fx.emptyHome },
+          stdout: (chunk) => {
+            cliStdout += chunk;
+          },
+          stderr: () => {},
+          transport: makeReadyPreflightTransport(),
+          githubRemote: createFakeGh().remote,
+          liveCommandRunner: (cmd, args) => {
+            cliGhCalls.push(`${cmd} ${args.join(" ")}`);
+            if (cmd === "gh" && args[0] === "auth" && args[1] === "token") {
+              return cmdOk("gho_cli_wired_secret_42\n");
+            }
+            return cmdFail(`unexpected: ${cmd} ${args.join(" ")}`);
+          },
+        },
+      );
+      assert.equal(cliRes.exitCode, 0);
+      assert.deepEqual(cliGhCalls, ["gh auth token"]);
+      assert.equal(cliStdout.includes("gho_cli_wired_secret_42"), false);
+      const cliReport: unknown = JSON.parse(cliStdout);
+      assert.ok(typeof cliReport === "object" && cliReport !== null);
+      assert.equal(Reflect.get(cliReport, "status"), "ready");
+    });
+  });
+
   it("blocks when any required composed skill is missing and discovers skills across extraSkillDirs, env, repoDir, HOME, and EACCES/EISDIR", async () => {
     await withPreflightFixture(async (fx) => {
       const partialSkillsDir = join(fx.baseDir, "partial-skills");
@@ -872,6 +1086,343 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       assert.equal(coordinator?.activeTier, "primary");
       assert.equal(report.blockedRoles.length, 0);
       assert.equal(control.getRoster().length, 0);
+    });
+  });
+
+  it("classifies patmat ask, wait, thrown, and spawn confirmation/question/trust prompt blockers as blocked_trust_prompt with actionable remediation", async () => {
+    await withPreflightFixture(async (fx) => {
+      interface TrustProbeOverrides {
+        readonly name: string;
+        readonly paneOutput?: string;
+        readonly spawnFailMessage?: string;
+        readonly askResult?: {
+          readonly timedOut: boolean;
+          readonly message: (fullName: string) => string;
+        };
+        readonly askThrowMessage?: (fullName: string) => string;
+        readonly ackWait?:
+          | { readonly ok: false; readonly timedOut: boolean; readonly message: string }
+          | { readonly ok: true; readonly state: "idle"; readonly satisfied: false };
+        readonly replyWait?: {
+          readonly ok: false;
+          readonly timedOut: boolean;
+          readonly message: string;
+        };
+      }
+
+      const waitFail = (timedOut: boolean, message: string) => ({
+        ok: false as const,
+        state: "unknown" as const,
+        satisfied: false as const,
+        blocked: false as const,
+        timedOut,
+        message,
+      });
+
+      const makeWrappedTransport = (overrides: TrustProbeOverrides) => {
+        const { transport: base, control } = createInMemoryTransport({
+          onSpawn(ctx) {
+            if (ctx.request.cli === "codex" && overrides.paneOutput !== undefined) {
+              ctx.appendOutput(overrides.paneOutput);
+            }
+          },
+          agentHandler: replyToPreflightPing,
+        });
+        if (overrides.spawnFailMessage !== undefined) {
+          const message = overrides.spawnFailMessage;
+          control.setSpawnBehavior((req) =>
+            req.cli === "codex"
+              ? { mode: "fail_step1", message }
+              : { mode: "ok" },
+          );
+        }
+        const transport: HerdrPatmatTransport = {
+          ...base,
+          withAgent(req, run, opts) {
+            return base.withAgent(
+              req,
+              (session) =>
+                run({
+                  ...session,
+                  ask(askReq) {
+                    if (req.cli === "codex" && overrides.askThrowMessage !== undefined) {
+                      return Promise.reject(
+                        new Error(overrides.askThrowMessage(req.fullName)),
+                      );
+                    }
+                    if (req.cli === "codex" && overrides.askResult !== undefined) {
+                      return Promise.resolve({
+                        ok: false,
+                        timedOut: overrides.askResult.timedOut,
+                        message: overrides.askResult.message(req.fullName),
+                      });
+                    }
+                    return session.ask(askReq);
+                  },
+                  wait(waitOpts) {
+                    if (
+                      req.cli === "codex" &&
+                      waitOpts.until === "active" &&
+                      overrides.ackWait !== undefined
+                    ) {
+                      const ack = overrides.ackWait;
+                      return Promise.resolve(
+                        ack.ok
+                          ? {
+                              ok: true,
+                              state: ack.state,
+                              satisfied: ack.satisfied,
+                              blocked: false,
+                              timedOut: false,
+                            }
+                          : waitFail(ack.timedOut, ack.message),
+                      );
+                    }
+                    if (
+                      req.cli === "codex" &&
+                      waitOpts.until === "settled" &&
+                      overrides.replyWait !== undefined
+                    ) {
+                      return Promise.resolve(
+                        waitFail(
+                          overrides.replyWait.timedOut,
+                          overrides.replyWait.message,
+                        ),
+                      );
+                    }
+                    return session.wait(waitOpts);
+                  },
+                }),
+              opts,
+            );
+          },
+        };
+        return { transport, control };
+      };
+
+      const trustPane = "Do you trust this folder? [y/N]";
+      const trustCases: readonly TrustProbeOverrides[] = [
+        {
+          name: "ask_failed_prompt",
+          askResult: {
+            timedOut: false,
+            message: (fullName) =>
+              `patmat ask failed for "${fullName}": stopped at a confirmation or question prompt (blocked)`,
+          },
+        },
+        {
+          name: "ask_failed_pane_trust",
+          paneOutput: trustPane,
+          askResult: {
+            timedOut: false,
+            message: (fullName) =>
+              `patmat ask failed for "${fullName}": target blocked`,
+          },
+        },
+        {
+          name: "ask_timed_out_pane_trust",
+          paneOutput: trustPane,
+          askResult: {
+            timedOut: true,
+            message: (fullName) =>
+              `patmat ask timed out for "${fullName}" after 100ms`,
+          },
+        },
+        {
+          name: "ask_timed_out_error_trust",
+          askResult: {
+            timedOut: true,
+            message: (fullName) =>
+              `patmat ask timed out for "${fullName}": stopped at a confirmation prompt`,
+          },
+        },
+        {
+          name: "ask_throw_prompt",
+          askThrowMessage: (fullName) =>
+            `patmat ask failed for "${fullName}": stopped at a confirmation or question prompt (blocked)`,
+        },
+        {
+          name: "ack_wait_failed_prompt",
+          ackWait: {
+            ok: false,
+            timedOut: false,
+            message: "stopped at a confirmation prompt (blocked)",
+          },
+        },
+        {
+          name: "ack_wait_timed_out_pane_trust",
+          paneOutput: trustPane,
+          ackWait: {
+            ok: false,
+            timedOut: true,
+            message: "herdr agent wait timed out after 100ms",
+          },
+        },
+        {
+          name: "ack_wait_timed_out_error_trust",
+          ackWait: {
+            ok: false,
+            timedOut: true,
+            message: "herdr agent wait timed out at trust confirmation prompt",
+          },
+        },
+        {
+          name: "ack_wait_unsatisfied_pane_trust",
+          paneOutput: trustPane,
+          ackWait: { ok: true, state: "idle", satisfied: false },
+        },
+        {
+          name: "reply_wait_failed_prompt",
+          replyWait: {
+            ok: false,
+            timedOut: false,
+            message: "stopped at a question prompt (blocked)",
+          },
+        },
+        {
+          name: "reply_wait_timed_out_pane_trust",
+          paneOutput: trustPane,
+          replyWait: {
+            ok: false,
+            timedOut: true,
+            message: "herdr agent wait timed out after 200ms",
+          },
+        },
+        {
+          name: "reply_wait_timed_out_error_trust",
+          replyWait: {
+            ok: false,
+            timedOut: true,
+            message: "herdr agent wait timed out at question prompt",
+          },
+        },
+        {
+          name: "spawn_failed_prompt",
+          spawnFailMessage:
+            "stopped at a confirmation or question prompt (blocked)",
+        },
+      ];
+
+      for (const scenario of trustCases) {
+        const mode = scenario.name;
+        const { transport, control } = makeWrappedTransport(scenario);
+        const report = await runPreflight(
+          fx.options({
+            timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 200 },
+            transport,
+          }),
+        );
+
+        assert.equal(report.status, "degraded", `mode=${mode}`);
+        assert.equal(report.trustScopeExpanded, false, `mode=${mode}`);
+        const codexProbes = report.cliProbes.filter((p) => p.cli === "codex");
+        assert.equal(codexProbes.length, 2, `mode=${mode}`);
+        for (const probe of codexProbes) {
+          assert.equal(
+            probe.status,
+            "blocked_trust_prompt",
+            `Expected blocked_trust_prompt for mode=${mode}, got ${probe.status}`,
+          );
+          assert.equal(probe.trustScopeExpanded, false, `mode=${mode}`);
+          assert.match(probe.reason, /--add-dir/);
+        }
+        assert.ok(
+          report.cliProbes
+            .filter((p) => p.cli !== "codex")
+            .every((p) => p.status === "ready"),
+          `Sibling CLIs must stay ready for mode=${mode}`,
+        );
+        const trustFindings = report.findings.filter(
+          (f) =>
+            f.code === "cli_capability_blocked" &&
+            (f.subject ?? "").startsWith("codex:"),
+        );
+        assert.equal(trustFindings.length, 2, `mode=${mode}`);
+        for (const finding of trustFindings) {
+          assert.ok(
+            finding.remediation.includes(fx.worktreeParentDir),
+            `Remediation should name worktree parent for mode=${mode}: ${finding.remediation}`,
+          );
+          assert.match(finding.remediation, /pre-trust/i);
+          assert.match(finding.remediation, /--add-dir/);
+          assert.match(finding.remediation, /without expanding/i);
+        }
+        assert.equal(control.getRoster().length, 0, `mode=${mode}`);
+      }
+
+      // Non-trust failures and normal timeouts without trust text keep their original statuses (no false positives)
+      const genericCases: readonly {
+        readonly scenario: TrustProbeOverrides;
+        readonly expectedStatus: "spawn_failed" | "timeout_ack" | "timeout_reply";
+      }[] = [
+        {
+          scenario: {
+            name: "ask_failed_generic",
+            askResult: {
+              timedOut: false,
+              message: (fullName) =>
+                `patmat ask failed for "${fullName}": target pane closed`,
+            },
+          },
+          expectedStatus: "spawn_failed",
+        },
+        {
+          scenario: {
+            name: "ask_timed_out_generic",
+            askResult: {
+              timedOut: true,
+              message: (fullName) =>
+                `patmat ask timed out for "${fullName}" after 100ms`,
+            },
+          },
+          expectedStatus: "timeout_ack",
+        },
+        {
+          scenario: {
+            name: "ack_wait_timed_out_generic",
+            ackWait: {
+              ok: false,
+              timedOut: true,
+              message: "herdr agent wait timed out after 100ms",
+            },
+          },
+          expectedStatus: "timeout_ack",
+        },
+        {
+          scenario: {
+            name: "reply_wait_timed_out_generic",
+            replyWait: {
+              ok: false,
+              timedOut: true,
+              message: "herdr agent wait timed out after 200ms",
+            },
+          },
+          expectedStatus: "timeout_reply",
+        },
+      ];
+
+      for (const { scenario, expectedStatus } of genericCases) {
+        const mode = scenario.name;
+        const generic = makeWrappedTransport(scenario);
+        const genericReport = await runPreflight(
+          fx.options({
+            timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 200 },
+            transport: generic.transport,
+          }),
+        );
+        const genericCodex = genericReport.cliProbes.filter(
+          (p) => p.cli === "codex",
+        );
+        assert.equal(genericCodex.length, 2, `mode=${mode}`);
+        assert.ok(
+          genericCodex.every((p) => p.status === expectedStatus),
+          `Expected ${expectedStatus} for mode=${mode}, got ${genericCodex.map((p) => p.status).join(",")}`,
+        );
+        if (mode === "ask_failed_generic") {
+          assert.match(genericCodex[0]?.reason ?? "", /target pane closed/);
+        }
+        assert.equal(generic.control.getRoster().length, 0, `mode=${mode}`);
+      }
     });
   });
 

@@ -9,6 +9,12 @@ import type {
   LiveCommandRunner,
 } from "../src/adapters/live/runner.ts";
 import {
+  escapeRegExp,
+  extractLastJsonObject,
+  extractLeadingJsonObject,
+  stripTrailingAfterLeadingJsonObject,
+} from "../src/domain/text-scan.ts";
+import {
   type AgentLifecycleState,
   GITHUB_WRITE_TOKEN_ENV_VARS,
 } from "../src/domain/types.ts";
@@ -19,14 +25,20 @@ import {
   type AgentWaitOptions,
   type AgentWaitResult,
   type AgentWaitTarget,
+  type AskEnvelopeScope,
   type AskReceipt,
   type AskRequest,
   type BusQueryPort,
+  computeFreshPaneDelta,
   createHerdrPatmatTransport,
   createInMemoryTransport,
   DEFAULT_IN_MEMORY_CALLER_PANE_ID,
   DEFAULT_IN_MEMORY_DAEMON_ENV,
   type EnvPatch,
+  extractAskEnvelopeScopes,
+  extractFramedPayloadBlock,
+  type FramedPayloadBlock,
+  type FreshPaneDelta,
   type HerdrPatmatTransport,
   type HerdrPatmatTransportOptions,
   type InMemoryAgentContext,
@@ -58,6 +70,7 @@ import {
   type SpawnAgentFailure,
   type SpawnAgentRequest,
   type SpawnAgentResult,
+  stripPaneTuiChrome,
   type TellReceipt,
   type TellRequest,
   TransportValidationError,
@@ -975,17 +988,21 @@ function runSharedConformanceSuite(
       assert.equal(customWait.satisfied, true);
       assert.equal(customWait.state, "idle");
 
-      // Echo stripping: strips ANSI, framing header, explicit subject headers, wrapped body,
+      // Echo stripping: strips ANSI, framing header (including <hc attr=...> wrappers),
+      // explicit subject headers, wrapped body,
       // while NEVER stripping genuine lines containing subject ("T-1") as substring!
       h.appendPaneOutput(
         session.handle.paneId,
         [
-          "\u001b[33m[pat&mat from=coord subject=\"T-1\"]\u001b[0m",
+          "\u001b[33m<hc from=coord>[pat&mat from=coord subject=\"T-1\"]</hc>\u001b[0m",
+          "<hc from=coord>",
+          "[pat&mat from=coord subject=\"T-1\"]",
           "subject=\"T-1\"",
           "Subject: T-1",
           "T-1",
           "> Check status",
           "> of repo",
+          "</hc>",
           "Ticket T-1 is verified and ready",
           "Review for T-1 passed",
           "",
@@ -1000,7 +1017,7 @@ function runSharedConformanceSuite(
       // wait().reply strips echo-only reply to undefined, and keeps genuine reply with subject substring
       h.setWaitReply(
         session.handle.paneId,
-        "\u001b[32m[pat&mat from=coord]\n> Check status of repo\u001b[0m",
+        "\u001b[32m<hc from=coord>\n[pat&mat from=coord]\n> Check status of repo\n</hc>\u001b[0m",
       );
       const echoOnlyWait = await session.wait({
         until: "settled",
@@ -2019,5 +2036,1022 @@ describe("Herdr 0.9.5 driver CLI & schema edge cases", () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 90));
     assert.deepEqual(control.getOpenPanes(), []);
+  });
+});
+
+describe("Transport wire framing and pane delta", () => {
+  it("computes fresh pane deltas across exact prefix, empty inputs, single-line baselines, and scrollback alignment", () => {
+    const exactDelta: FreshPaneDelta = computeFreshPaneDelta("old\nnew", "old");
+    assert.deepEqual(exactDelta, {
+      delta: "new",
+      unstrippedBaseline: undefined,
+    });
+    assert.deepEqual(computeFreshPaneDelta("old\r\nnew", "old"), {
+      delta: "new",
+      unstrippedBaseline: undefined,
+    });
+    assert.deepEqual(computeFreshPaneDelta("old\nnew", "old\n"), {
+      delta: "new",
+      unstrippedBaseline: undefined,
+    });
+    assert.deepEqual(computeFreshPaneDelta("old\r\nnew", "old\r"), {
+      delta: "new",
+      unstrippedBaseline: undefined,
+    });
+    assert.deepEqual(computeFreshPaneDelta("", "old"), {
+      delta: "",
+      unstrippedBaseline: undefined,
+    });
+    assert.deepEqual(computeFreshPaneDelta("same", "same"), {
+      delta: "",
+      unstrippedBaseline: undefined,
+    });
+    assert.deepEqual(computeFreshPaneDelta("fresh", ""), {
+      delta: "fresh",
+      unstrippedBaseline: undefined,
+    });
+    assert.deepEqual(computeFreshPaneDelta("rotated", "old"), {
+      delta: "rotated",
+      unstrippedBaseline: "old",
+    });
+    assert.deepEqual(computeFreshPaneDelta("   \n  ", "baseline"), {
+      delta: "   \n  ",
+      unstrippedBaseline: "baseline",
+    });
+    assert.deepEqual(computeFreshPaneDelta("fresh", "   \n  "), {
+      delta: "fresh",
+      unstrippedBaseline: "   \n  ",
+    });
+
+    // Single-line baseline aligns only at index 0 when current has additional lines
+    assert.deepEqual(computeFreshPaneDelta(`❯\n{"ok":true}`, `❯ `), {
+      delta: '{"ok":true}',
+      unstrippedBaseline: undefined,
+    });
+    assert.deepEqual(computeFreshPaneDelta(`❯`, `❯ `), {
+      delta: "❯",
+      unstrippedBaseline: "❯ ",
+    });
+    assert.deepEqual(
+      computeFreshPaneDelta(`[pat&mat from=w re=ask-1]\n{"ok":true}\n❯`, `❯`),
+      {
+        delta: `[pat&mat from=w re=ask-1]\n{"ok":true}\n❯`,
+        unstrippedBaseline: "❯",
+      },
+    );
+
+    // Scrollback shift strips matched prefix and records unstripped dropped tail
+    const baselineWithFooter = [
+      "coord banner",
+      "line-1",
+      "line-2",
+      "status: 10s · 5k tok",
+    ].join("\n");
+    assert.deepEqual(
+      computeFreshPaneDelta(
+        ["line-1", "line-2", "status: 10s · 5k tok", "new line"].join("\n"),
+        baselineWithFooter,
+      ),
+      { delta: "new line", unstrippedBaseline: undefined },
+    );
+    assert.deepEqual(
+      computeFreshPaneDelta(
+        ["line-1", "line-2", "status: 12s · 6k tok"].join("\n"),
+        baselineWithFooter,
+      ),
+      {
+        delta: "status: 12s · 6k tok",
+        unstrippedBaseline: "status: 10s · 5k tok",
+      },
+    );
+    const topBannerRedraw = [
+      "[herdr top banner]",
+      "line-1",
+      "line-2",
+      "status: 12s · 6k tok",
+    ].join("\n");
+    assert.deepEqual(
+      computeFreshPaneDelta(topBannerRedraw, baselineWithFooter),
+      { delta: topBannerRedraw, unstrippedBaseline: baselineWithFooter },
+    );
+
+    // Recurring bottom prompts/pairs after top-banner redraw never slice live content
+    const repeatedBottomCurrent =
+      "[banner]\nline-a\nline-b\n[pat&mat from=w re=ask-1]\n{\"ok\":true}\nline-a\nline-b";
+    assert.deepEqual(
+      computeFreshPaneDelta(repeatedBottomCurrent, "line-a\nline-b"),
+      { delta: repeatedBottomCurrent, unstrippedBaseline: "line-a\nline-b" },
+    );
+  });
+
+  it("prefers longer LCP, handles recurring-footer ties >4 lines, and preserves indentation and blank lines in droppedTail", () => {
+    const tag = "[linear-mode run=r1 ticket=t1 attempt=1 seat=s1]";
+    // Recurring 2-line footer scrolled 1 line prefers longer overlap (len=3, drop=2) over len=2
+    const recurringBaseline = `older\n────────\n❯\nREPLY ${tag} {"verdict":"FAIL"}\n────────\n❯`;
+    const recurringCurrent = `────────\n❯\nREPLY ${tag} {"verdict":"FAIL"}\nTurn 1...\n────────\n❯`;
+    assert.deepEqual(
+      computeFreshPaneDelta(recurringCurrent, recurringBaseline),
+      {
+        delta: "Turn 1...\n────────\n❯",
+        unstrippedBaseline: "────────\n❯",
+      },
+    );
+
+    // Equal recurring-footer overlap prefers larger dropped tail, including >4 lines
+    const deepBaseline = [
+      "────────",
+      "❯",
+      "● 1 task",
+      `REPLY ${tag} {`,
+      '  "verdict": "FAIL"',
+      "}",
+      "status: 10s",
+      "mode: auto",
+      "────────",
+      "❯",
+    ].join("\n");
+    const deepCurrent = deepBaseline.replace("● 1 task", "● 2 tasks");
+    assert.deepEqual(computeFreshPaneDelta(deepCurrent, deepBaseline), {
+      delta: deepCurrent.split("\n").slice(2).join("\n"),
+      unstrippedBaseline: deepBaseline.split("\n").slice(2).join("\n"),
+    });
+
+    // Preserves raw indentation and blank lines in unstrippedBaseline droppedTail
+    const jsonBlock = '{\n\n  "verdict": "FAIL"\n\n}';
+    const blankBaseline = `banner\nsession\n\n● 1 task\nREPLY ${tag} ${jsonBlock}\n\n❯`;
+    const blankCurrent = `banner\nsession\n\n● 2 tasks\nREPLY ${tag} ${jsonBlock}\n\n❯`;
+    assert.deepEqual(computeFreshPaneDelta(blankCurrent, blankBaseline), {
+      delta: `● 2 tasks\nREPLY ${tag} ${jsonBlock}\n\n❯`,
+      unstrippedBaseline: `● 1 task\nREPLY ${tag} ${jsonBlock}\n\n❯`,
+    });
+  });
+
+  it("guards computeFreshPaneDelta startsWith fast path against mid-line slicing", () => {
+    const tag = "[linear-mode run=r1 ticket=t1 attempt=1 seat=s1]";
+
+    const hcMidLineCurrent =
+      'coord\n<hc>[pat&mat from=w re=ask-1]\n{"verdict":"PASS"}\n</hc>';
+    const hcMidLineDelta = computeFreshPaneDelta(hcMidLineCurrent, "coord\n<");
+    assert.deepEqual(hcMidLineDelta, {
+      delta: hcMidLineCurrent,
+      unstrippedBaseline: "coord\n<",
+    });
+    assert.deepEqual(extractAskEnvelopeScopes(hcMidLineDelta.delta, "ask-1"), [
+      {
+        body: '{"verdict":"PASS"}',
+        anchoredAckText: '{"verdict":"PASS"}',
+        hasDelimitedMultilineBody: true,
+      },
+    ]);
+
+    const bracketMidLineCurrent =
+      'coord\n[pat&mat from=w re=ask-1]\n{"verdict":"PASS"}';
+    const bracketMidLineDelta = computeFreshPaneDelta(
+      bracketMidLineCurrent,
+      "coord\n[",
+    );
+    assert.deepEqual(bracketMidLineDelta, {
+      delta: bracketMidLineCurrent,
+      unstrippedBaseline: "coord\n[",
+    });
+    assert.deepEqual(
+      extractAskEnvelopeScopes(bracketMidLineDelta.delta, "ask-1"),
+      [
+        {
+          body: '{"verdict":"PASS"}',
+          anchoredAckText: '{"verdict":"PASS"}',
+          hasDelimitedMultilineBody: false,
+        },
+      ],
+    );
+
+    const replyMidLineBaseline = `coord ready\nREPLY ${tag}`;
+    const replyMidLineCurrent = `coord ready\nREPLY ${tag} {"verdict":"PASS"}`;
+    assert.deepEqual(
+      computeFreshPaneDelta(replyMidLineCurrent, replyMidLineBaseline),
+      {
+        delta: replyMidLineCurrent,
+        unstrippedBaseline: replyMidLineBaseline,
+      },
+    );
+
+    // 2+ complete lines before a partial last line align those complete lines without slicing the partial line
+    const partialAfterAnchorCurrent =
+      'line-1\nline-2\n<hc>[pat&mat from=w re=ask-1]\n{"verdict":"PASS"}\n</hc>';
+    assert.deepEqual(
+      computeFreshPaneDelta(partialAfterAnchorCurrent, "line-1\nline-2\n<"),
+      {
+        delta: '<hc>[pat&mat from=w re=ask-1]\n{"verdict":"PASS"}\n</hc>',
+        unstrippedBaseline: "<",
+      },
+    );
+
+    // Single-line mid-word continuation does not slice into suffix fragment
+    assert.deepEqual(computeFreshPaneDelta("older", "old"), {
+      delta: "older",
+      unstrippedBaseline: "old",
+    });
+  });
+
+  it("extracts leading and trailing JSON objects while ignoring stray braces, arrays, and escaped quotes", () => {
+    const complexJson = [
+      "{",
+      '  "verdict": "PASS",',
+      '  "note": "brace } quote \\" slash \\\\ ok",',
+      '  "items": [1, {"nested": "a]b"}]',
+      "}",
+    ].join("\n");
+    assert.equal(
+      extractLeadingJsonObject(`${complexJson}\n❯\nstatus: idle`),
+      complexJson,
+    );
+    assert.equal(extractLeadingJsonObject("plain text"), undefined);
+    assert.equal(extractLeadingJsonObject('["array"]'), undefined);
+    assert.equal(extractLeadingJsonObject("{unclosed"), undefined);
+    assert.equal(extractLeadingJsonObject("{not: json}"), undefined);
+
+    assert.equal(
+      stripTrailingAfterLeadingJsonObject('  {"ok":true} codex> '),
+      '{"ok":true}',
+    );
+    assert.equal(
+      stripTrailingAfterLeadingJsonObject("  {not json} plain prose  "),
+      "{not json} plain prose",
+    );
+
+    const mixedLog = [
+      "Turn 1 log: opening { without close",
+      "Checking function foo() { return 1; }",
+      '{foo: 5" wide}',
+      '{"step": 1}',
+      complexJson,
+      "codex> ",
+      "status {idle}",
+    ].join("\n");
+    assert.equal(extractLastJsonObject(mixedLog), complexJson);
+    assert.equal(extractLastJsonObject("no json {here"), undefined);
+  });
+
+  it("extracts framed payload blocks across </hc>, JSON strings, unpaired quotes, and envelope/custom boundaries", () => {
+    // Valid JSON objects & arrays protect literal </hc> inside strings (inline and multiline)
+    const inlineObjBlock: FramedPayloadBlock = extractFramedPayloadBlock(
+      '{"verdict":"FAIL","summary":"splits on </hc> inside json"}</hc> extra',
+      ["ignored trailing"],
+    );
+    assert.deepEqual(inlineObjBlock, {
+      inline: '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+      combined: '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+      trailing: "",
+    });
+    assert.deepEqual(
+      extractFramedPayloadBlock(
+        '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+        ["</hc>", "ignored"],
+      ),
+      {
+        inline: '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+        combined: '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+        trailing: "",
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock(
+        '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+        [],
+      ),
+      {
+        inline: '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+        combined: '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+        trailing: "",
+      },
+    );
+
+    const prettyTrailing = [
+      "{",
+      '  "verdict": "FAIL",',
+      '  "summary": "splits on \\"</hc>\\" inside json"',
+      "}</hc>",
+      "after close",
+    ];
+    assert.deepEqual(extractFramedPayloadBlock("", prettyTrailing), {
+      inline: "",
+      combined:
+        '{\n  "verdict": "FAIL",\n  "summary": "splits on \\"</hc>\\" inside json"\n}',
+      trailing:
+        '{\n  "verdict": "FAIL",\n  "summary": "splits on \\"</hc>\\" inside json"\n}',
+    });
+
+    // Preserves raw indentation and internal blank lines in trailing while trimming combined
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        "  {",
+        "",
+        '    "summary": "crlf </hc> inside"\r',
+        "  }\r",
+        "</HC>",
+        "after",
+      ]),
+      {
+        inline: "",
+        combined: '{\n\n    "summary": "crlf </hc> inside"\r\n  }',
+        trailing: '  {\n\n    "summary": "crlf </hc> inside"\r\n  }\r\n',
+      },
+    );
+
+    // Top-level and multiline JSON arrays protect literal </hc> inside strings
+    assert.deepEqual(
+      extractFramedPayloadBlock("", ['["</hc>"]', "</hc>", "after"]),
+      {
+        inline: "",
+        combined: '["</hc>"]',
+        trailing: '["</hc>"]\n',
+      },
+    );
+    assert.deepEqual(extractFramedPayloadBlock('["</hc>"]', []), {
+      inline: '["</hc>"]',
+      combined: '["</hc>"]',
+      trailing: "",
+    });
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        "[",
+        '  "a </hc> b",',
+        '  {"nested": "</hc>"}',
+        "]</hc>",
+        "after",
+      ]),
+      {
+        inline: "",
+        combined: '[\n  "a </hc> b",\n  {"nested": "</hc>"}\n]',
+        trailing: '[\n  "a </hc> b",\n  {"nested": "</hc>"}\n]',
+      },
+    );
+
+    // Inline opening brace merges across bounded following lines until </hc> outside JSON string
+    assert.deepEqual(
+      extractFramedPayloadBlock("{", [
+        '  "summary": "handles </hc> tags"',
+        "}</hc>",
+        "after",
+      ]),
+      {
+        inline: "{",
+        combined: '{\n  "summary": "handles </hc> tags"\n}',
+        trailing: "",
+      },
+    );
+
+    // Non-JSON prose and malformed brace blocks with unpaired " close at literal </hc>
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        'In foo() { it is 5" wide </hc>',
+        "status: idle",
+      ]),
+      {
+        inline: "",
+        combined: 'In foo() { it is 5" wide',
+        trailing: 'In foo() { it is 5" wide ',
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        'In foo() { note: "5 wide </hc>',
+        "status: idle",
+      ]),
+      {
+        inline: "",
+        combined: 'In foo() { note: "5 wide',
+        trailing: 'In foo() { note: "5 wide ',
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock('{note: 5" wide}</hc>', ["after"]),
+      {
+        inline: '{note: 5" wide}',
+        combined: '{note: 5" wide}',
+        trailing: "",
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock('{note: "5 wide}</hc>', ["after"]),
+      {
+        inline: '{note: "5 wide}',
+        combined: '{note: "5 wide}',
+        trailing: "",
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        "{",
+        '  note: "unclosed </hc>',
+        "}",
+        "status: idle",
+      ]),
+      {
+        inline: "",
+        combined: '{\n  note: "unclosed',
+        trailing: '{\n  note: "unclosed ',
+      },
+    );
+
+    // Earlier closed JSON string containing </hc> stays protected when a later quote is unclosed
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        '{"summary":"has </hc>"} {note: "unclosed',
+        "</hc>",
+        "after",
+      ]),
+      {
+        inline: "",
+        combined: '{"summary":"has </hc>"} {note: "unclosed',
+        trailing: '{"summary":"has </hc>"} {note: "unclosed\n',
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock(
+        '{"summary":"has </hc>"} {note: "unclosed </hc>',
+        ["after"],
+      ),
+      {
+        inline: '{"summary":"has </hc>"} {note: "unclosed',
+        combined: '{"summary":"has </hc>"} {note: "unclosed',
+        trailing: "",
+      },
+    );
+
+    // Simple inline/empty close cases
+    assert.deepEqual(extractFramedPayloadBlock('It is 5" wide</hc>', ["next"]), {
+      inline: 'It is 5" wide',
+      combined: 'It is 5" wide',
+      trailing: "",
+    });
+    assert.deepEqual(extractFramedPayloadBlock("All done</hc>", ["next"]), {
+      inline: "All done",
+      combined: "All done",
+      trailing: "",
+    });
+    assert.deepEqual(extractFramedPayloadBlock("</hc>", ["should not leak"]), {
+      inline: "",
+      combined: "",
+      trailing: "",
+    });
+    assert.deepEqual(extractFramedPayloadBlock("", ["plain without close"]), {
+      inline: "",
+      combined: "plain without close",
+      trailing: "plain without close",
+    });
+    assert.deepEqual(extractFramedPayloadBlock("   ", []), {
+      inline: "",
+      combined: "",
+      trailing: "",
+    });
+
+    // Envelope boundaries (<hc>, <hc from=w>, [pat&mat ...]) and custom boundaries terminate block collection
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        "plain line",
+        "<hc>",
+        "[pat&mat from=w re=ask-2]",
+        "next envelope",
+      ]),
+      {
+        inline: "",
+        combined: "plain line",
+        trailing: "plain line",
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        "line-a",
+        "<hc from=w>",
+        "next envelope",
+      ]),
+      {
+        inline: "",
+        combined: "line-a",
+        trailing: "line-a",
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock("", [
+        "line-a",
+        "[pat&mat from=w re=ask-1]",
+        "next envelope",
+      ]),
+      {
+        inline: "",
+        combined: "line-a",
+        trailing: "line-a",
+      },
+    );
+    assert.deepEqual(
+      extractFramedPayloadBlock(
+        "",
+        ["line-a", "REPLY [tag] next", "line-b"],
+        (line) => line.startsWith("REPLY "),
+      ),
+      {
+        inline: "",
+        combined: "line-a",
+        trailing: "line-a",
+      },
+    );
+  });
+
+  it("parses patmat envelopes across inline, multiline, quoted/unclosed headers, arrays, and prose quotes", () => {
+    const expectSingleAskScope = (
+      stream: string,
+      askId: string,
+      body: string,
+      closedByHc: boolean,
+    ): void => {
+      const firstLine =
+        body
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line !== "") ?? "";
+      assert.deepEqual(extractAskEnvelopeScopes(stream, askId), [
+        {
+          body,
+          anchoredAckText: closedByHc ? body : firstLine,
+          hasDelimitedMultilineBody: closedByHc,
+        },
+      ]);
+    };
+
+    const basicStream = [
+      '<hc>[pat&mat from=a re=ask-1] {"seat":"a"}</hc>',
+      "<hc from=b id=\"7\">",
+      "[pat&mat from=b re=ask-2]",
+      '{"seat":"b"}',
+      "</hc>",
+      "[pat&mat from=c re=ask-3]",
+      '{"seat":"c"}',
+      "<hc>",
+      "[pat&mat from=d re=ask-4]",
+      "plain body",
+    ].join("\n");
+    expectSingleAskScope(basicStream, "ask-1", '{"seat":"a"}', true);
+    expectSingleAskScope(basicStream, "ask-2", '{"seat":"b"}', true);
+    expectSingleAskScope(basicStream, "ask-3", '{"seat":"c"}', false);
+    expectSingleAskScope(basicStream, "ask-4", "plain body", false);
+
+    // </hc> inside JSON objects, prefixed JSON (REPLY/DONE/ACK <tag> {...}), and top-level JSON arrays stays intact
+    const tag = "[linear-mode run=r1 ticket=t1 attempt=1 seat=s1]";
+    const hcInJsonStream = [
+      "<hc>[pat&mat from=rev re=ask-hc-1]",
+      '{"verdict":"FAIL","summary":"splits on </hc> inside json"}',
+      "</hc>",
+      "<hc>[pat&mat from=rev re=ask-hc-2]",
+      "{",
+      '  "verdict": "FAIL",',
+      '  "summary": "splits on \\"</hc>\\" inside json"',
+      "}</hc>",
+      '<hc>[pat&mat from=rev re=ask-hc-3] {"verdict":"FAIL","summary":"inline </hc> inside json"}</hc>',
+      "<hc>[pat&mat from=rev re=ask-hc-4]",
+      '["</hc>"]',
+      "</hc>",
+      "<hc>[pat&mat from=rev re=ask-hc-5]",
+      `REPLY ${tag} {"summary":"handles </hc> tags"}`,
+      "</hc>",
+      "<hc>[pat&mat from=rev re=ask-hc-6]",
+      `REPLY ${tag} {`,
+      '  "summary": "handles </hc> tags"',
+      "}",
+      "</hc>",
+      `<hc>[pat&mat from=rev re=ask-hc-7] REPLY ${tag} {"summary":"handles </hc> tags"}</hc>`,
+      `<hc>[pat&mat from=rev re=ask-hc-8] ACK ${tag} {"summary":"handles </hc> tags"}</hc>`,
+      "<hc>[pat&mat from=rev re=ask-hc-9]",
+      '{"summary":"has </hc>"} {note: "unclosed',
+      "</hc>",
+    ].join("\n");
+    const expectedHcInJson: readonly [string, string][] = [
+      ["ask-hc-1", '{"verdict":"FAIL","summary":"splits on </hc> inside json"}'],
+      [
+        "ask-hc-2",
+        '{\n  "verdict": "FAIL",\n  "summary": "splits on \\"</hc>\\" inside json"\n}',
+      ],
+      ["ask-hc-3", '{"verdict":"FAIL","summary":"inline </hc> inside json"}'],
+      ["ask-hc-4", '["</hc>"]'],
+      ["ask-hc-5", `REPLY ${tag} {"summary":"handles </hc> tags"}`],
+      ["ask-hc-6", `REPLY ${tag} {\n  "summary": "handles </hc> tags"\n}`],
+      ["ask-hc-7", `REPLY ${tag} {"summary":"handles </hc> tags"}`],
+      ["ask-hc-8", `ACK ${tag} {"summary":"handles </hc> tags"}`],
+      ["ask-hc-9", '{"summary":"has </hc>"} {note: "unclosed'],
+    ];
+    for (const [askId, expectedBody] of expectedHcInJson) {
+      expectSingleAskScope(hcInJsonStream, askId, expectedBody, true);
+    }
+
+    // Unpaired " inside non-JSON prose or malformed {note: ...} still closes at </hc>
+    const unpairedProseStream = [
+      "<hc>[pat&mat from=w re=ask-p1]",
+      'In foo() { it is 5" wide </hc>',
+      "status: idle",
+      "❯",
+      '<hc>[pat&mat from=w re=ask-p2] {note: 5" wide}</hc>',
+      '<hc>[pat&mat from=w re=ask-p3] {note: "5 wide}</hc>',
+      '<hc>[pat&mat from=w re=ask-p4]\nIt is 5" wide</hc>',
+    ].join("\n");
+    expectSingleAskScope(
+      unpairedProseStream,
+      "ask-p1",
+      'In foo() { it is 5" wide',
+      true,
+    );
+    expectSingleAskScope(unpairedProseStream, "ask-p2", '{note: 5" wide}', true);
+    expectSingleAskScope(unpairedProseStream, "ask-p3", '{note: "5 wide}', true);
+    expectSingleAskScope(unpairedProseStream, "ask-p4", 'It is 5" wide', true);
+
+    // Header quotes (double, single, escaped, mid-token, unclosed quote, unclosed header)
+    const headerEdgeCases: readonly {
+      readonly raw: string;
+      readonly askId: string;
+      readonly body: string;
+      readonly closedByHc: boolean;
+    }[] = [
+      {
+        raw: '[pat&mat from=w subject="fix \\"[foo]\\"" re=ask-1]\n{"ok":1}',
+        askId: "ask-1",
+        body: '{"ok":1}',
+        closedByHc: false,
+      },
+      {
+        raw: '<hc>[pat&mat from=w subject="slash \\\\" re=ask-2] {"ok":2}</hc>',
+        askId: "ask-2",
+        body: '{"ok":2}',
+        closedByHc: true,
+      },
+      {
+        raw: `<hc>[pat&mat from=w subject='fix ] bug' re=ask-3] {"ok":3}</hc>`,
+        askId: "ask-3",
+        body: '{"ok":3}',
+        closedByHc: true,
+      },
+      {
+        raw: `<hc>[pat&mat from=w subject='it\\'s ] fine \\\\' re=ask-4] {"ok":4}</hc>`,
+        askId: "ask-4",
+        body: '{"ok":4}',
+        closedByHc: true,
+      },
+      {
+        raw: '<hc>[pat&mat from=w subject=5" wide re=ask-5] {"ok":5}</hc>',
+        askId: "ask-5",
+        body: '{"ok":5}',
+        closedByHc: true,
+      },
+      {
+        raw: `<hc>[pat&mat from=w subject=it's fine re=ask-6] {"ok":6}</hc>`,
+        askId: "ask-6",
+        body: '{"ok":6}',
+        closedByHc: true,
+      },
+      {
+        raw: '<hc>[pat&mat from=w subject="unclosed re=ask-7] {"ok":7,"note":"a]b"}</hc>',
+        askId: "ask-7",
+        body: '{"ok":7,"note":"a]b"}',
+        closedByHc: true,
+      },
+      {
+        raw: '<hc>[pat&mat from=w subject="unclosed re=ask-7] ["ok"]</hc>',
+        askId: "ask-7",
+        body: '["ok"]',
+        closedByHc: true,
+      },
+      {
+        raw: '<hc>[pat&mat from=w subject="unclosed re=ask-7] {"items":["ok"]}</hc>',
+        askId: "ask-7",
+        body: '{"items":["ok"]}',
+        closedByHc: true,
+      },
+      {
+        raw: '<hc>[pat&mat from=w subject="unclosed re=ask-7] [""]</hc>',
+        askId: "ask-7",
+        body: '[""]',
+        closedByHc: true,
+      },
+      {
+        raw: '<hc>[pat&mat from=w subject="unclosed re=ask-7] [" a"]</hc>',
+        askId: "ask-7",
+        body: '[" a"]',
+        closedByHc: true,
+      },
+      {
+        raw: `<hc>[pat&mat from=w subject='unclosed re=ask-7] ['ok']</hc>`,
+        askId: "ask-7",
+        body: `['ok']`,
+        closedByHc: true,
+      },
+      {
+        raw: `<hc>[pat&mat from=w subject='unclosed [x] re=ask-8] {"ok":8}</hc>`,
+        askId: "ask-8",
+        body: '{"ok":8}',
+        closedByHc: true,
+      },
+      {
+        raw: '[pat&mat from=w subject="tab"\tre=ask-tab] {"ok":10}',
+        askId: "ask-tab",
+        body: '{"ok":10}',
+        closedByHc: false,
+      },
+      {
+        raw: '<hc>[pat&mat from=w re=ask-end subject="tail"] {"ok":11}</hc>',
+        askId: "ask-end",
+        body: '{"ok":11}',
+        closedByHc: true,
+      },
+      {
+        raw: '[pat&mat from=w re=ask-unclosed\n{"ok":9}',
+        askId: "ask-unclosed",
+        body: '{"ok":9}',
+        closedByHc: false,
+      },
+    ];
+    for (const tc of headerEdgeCases) {
+      expectSingleAskScope(tc.raw, tc.askId, tc.body, tc.closedByHc);
+    }
+
+    assert.equal(
+      escapeRegExp("a[b](c).*+?^${}|\\"),
+      "a\\[b\\]\\(c\\)\\.\\*\\+\\?\\^\\$\\{\\}\\|\\\\",
+    );
+  });
+
+  it("strips pane TUI chrome lines and stabilizes unclosed envelopes and ask scopes across TUI footer redraws", () => {
+    // stripPaneTuiChrome removes CLI prompts, horizontal rules, shortcut hints, and status/mode footers
+    assert.equal(
+      stripPaneTuiChrome(
+        [
+          "  Status: PASS",
+          "  Mode: full_auto",
+          "  ---",
+          "",
+          "  Summary ok",
+          "────────",
+          "════════",
+          "status: 10s · 5k tok",
+          "mode: auto",
+          "mode: read-only · ❯",
+          "? for shortcuts · 92% left",
+          "codex> ",
+          "claude❯ ",
+          "❯",
+        ].join("\n"),
+      ),
+      "Status: PASS\n  Mode: full_auto\n  ---\n\n  Summary ok",
+    );
+    assert.equal(
+      stripPaneTuiChrome("────────\nstatus: idle\n? for shortcuts\n❯\n"),
+      "",
+    );
+
+    // Unclosed envelopes strip trailing dynamic TUI footers and blank lines identically across redraws
+    const unclosedTurn1 = [
+      "[pat&mat from=w re=ask-redraw]",
+      "Plain completion summary",
+      "Second line",
+      "",
+      "────────",
+      "status: 10s · 5k tok",
+      "mode: auto",
+      "? for shortcuts · 92% left",
+      "❯",
+    ].join("\n");
+    const unclosedTurn2 = unclosedTurn1.replace(
+      "status: 10s · 5k tok",
+      "status: 12s · 6k tok",
+    );
+
+    const scopesTurn1: readonly AskEnvelopeScope[] = extractAskEnvelopeScopes(
+      unclosedTurn1,
+      "ask-redraw",
+    );
+    const scopesTurn2 = extractAskEnvelopeScopes(unclosedTurn2, "ask-redraw");
+    assert.deepEqual(scopesTurn1, [
+      {
+        body: "Plain completion summary\nSecond line",
+        anchoredAckText: "Plain completion summary",
+        hasDelimitedMultilineBody: false,
+      },
+    ]);
+    assert.deepEqual(scopesTurn2, scopesTurn1);
+
+    // Malformed JSON inside an unclosed envelope stabilizes across footer redraws
+    const malformedTurn1 = [
+      "[pat&mat from=w re=ask-mal]",
+      "{",
+      '  "verdict": "FAIL",',
+      "  broken",
+      "status: 10s · 5k tok",
+      "❯",
+    ].join("\n");
+    const malformedTurn2 = malformedTurn1.replace(
+      "status: 10s · 5k tok",
+      "status: 14s · 7k tok",
+    );
+    assert.deepEqual(
+      extractAskEnvelopeScopes(malformedTurn1, "ask-mal"),
+      extractAskEnvelopeScopes(malformedTurn2, "ask-mal"),
+    );
+    assert.deepEqual(extractAskEnvelopeScopes(malformedTurn1, "ask-mal"), [
+      {
+        body: '{\n  "verdict": "FAIL",\n  broken',
+        anchoredAckText: "{",
+        hasDelimitedMultilineBody: false,
+      },
+    ]);
+
+    // Genuine prose at the tail of an unclosed envelope is preserved while only trailing TUI chrome is stripped
+    const proseUnclosed = [
+      "[pat&mat from=w re=ask-prose]",
+      "Status: PASS",
+      "Mode: full_auto",
+      "---",
+      "status: working",
+      "❯",
+    ].join("\n");
+    assert.deepEqual(extractAskEnvelopeScopes(proseUnclosed, "ask-prose"), [
+      {
+        body: "Status: PASS\nMode: full_auto\n---",
+        anchoredAckText: "Status: PASS",
+        hasDelimitedMultilineBody: false,
+      },
+    ]);
+
+    // Unclosed envelope containing only TUI chrome flushes to empty body & anchoredAckText
+    assert.deepEqual(
+      extractAskEnvelopeScopes(
+        "[pat&mat from=w re=ask-noise]\nstatus: idle\n❯",
+        "ask-noise",
+      ),
+      [
+        {
+          body: "",
+          anchoredAckText: "",
+          hasDelimitedMultilineBody: false,
+        },
+      ],
+    );
+
+    // Closed </hc> envelopes retain full multiline body as authoritative anchoredAckText
+    const closedMulti = [
+      "<hc>[pat&mat from=w re=ask-closed]",
+      "Starting task",
+      "ACK [tag]",
+      "status: idle",
+      "</hc>",
+    ].join("\n");
+    assert.deepEqual(extractAskEnvelopeScopes(closedMulti, "ask-closed"), [
+      {
+        body: "Starting task\nACK [tag]\nstatus: idle",
+        anchoredAckText: "Starting task\nACK [tag]\nstatus: idle",
+        hasDelimitedMultilineBody: true,
+      },
+    ]);
+
+    // Unclosed header quote with inline JSON array/object retains full body and ask-7 routing
+    assert.deepEqual(
+      extractAskEnvelopeScopes(
+        '<hc>[pat&mat from=w subject="unclosed re=ask-7] ["ok"]</hc>',
+        "ask-7",
+      ),
+      [
+        {
+          body: '["ok"]',
+          anchoredAckText: '["ok"]',
+          hasDelimitedMultilineBody: true,
+        },
+      ],
+    );
+    assert.deepEqual(
+      extractAskEnvelopeScopes(
+        '<hc>[pat&mat from=w subject="unclosed re=ask-7] {"items":["ok"]}</hc>',
+        "ask-7",
+      ),
+      [
+        {
+          body: '{"items":["ok"]}',
+          anchoredAckText: '{"items":["ok"]}',
+          hasDelimitedMultilineBody: true,
+        },
+      ],
+    );
+
+    // Subject hijacking and empty inputs return empty scopes
+    assert.deepEqual(
+      extractAskEnvelopeScopes(
+        '[pat&mat from=rev-b subject="Fix re=ask-1 parsing" re=ask-2]\n{"ok":true}',
+        "ask-1",
+      ),
+      [],
+    );
+    assert.deepEqual(extractAskEnvelopeScopes("", "ask-1"), []);
+    assert.deepEqual(
+      extractAskEnvelopeScopes('[pat&mat from=w re=ask-1]\n{"ok":true}', "  "),
+      [],
+    );
+  });
+
+  it("matches explicit ask-reply references while blocking quoted subject attribute hijacking", () => {
+    const matchesAskHeader = (header: string, askId: string): boolean =>
+      extractAskEnvelopeScopes(
+        header === "" ? "" : `${header}\n{"ok":true}`,
+        askId,
+      ).length === 1;
+
+    // Quoted subject attribute hijacking counterexamples MUST return false
+    assert.equal(
+      matchesAskHeader(
+        '[pat&mat from=rev-b subject="Fix re=ask-1 parsing" re=ask-2]',
+        "ask-1",
+      ),
+      false,
+    );
+    assert.equal(
+      matchesAskHeader(
+        '[pat&mat from=rev-b subject="Fix re=ask-1 parsing" re=ask-2]',
+        "ask-2",
+      ),
+      true,
+    );
+    assert.equal(
+      matchesAskHeader(
+        '[pat&mat from=other subject="Re: ask about docs" re=ask-99]',
+        "ask",
+      ),
+      false,
+    );
+    assert.equal(
+      matchesAskHeader(
+        '[pat&mat from=other subject="Re: ask about docs" re=ask-99]',
+        "ask-99",
+      ),
+      true,
+    );
+    assert.equal(
+      matchesAskHeader(
+        "[pat&mat from=rev-b subject='Fix re=ask-1 --re ask-1' re=ask-2]",
+        "ask-1",
+      ),
+      false,
+    );
+    assert.equal(
+      matchesAskHeader(
+        '[pat&mat from=rev-b subject="quote \\" re=ask-1 \\"" re=ask-2]',
+        "ask-1",
+      ),
+      false,
+    );
+
+    // Valid explicit ask-reply forms return true
+    const validHeaders = [
+      "[pat&mat from=w re=ask-1]",
+      '[pat&mat from=w re="ask-1"]',
+      "[pat&mat from=w re='ask-1']",
+      "[pat&mat from=w re:ask-1]",
+      '[pat&mat from=w re:"ask-1"]',
+      "[pat&mat from=w re:'ask-1']",
+      "[pat&mat from=w re: ask-1]",
+      "[pat&mat from=w --re ask-1]",
+      '[pat&mat from=w --re "ask-1"]',
+      "[pat&mat from=w --re 'ask-1']",
+      "[pat&mat from=w --re=ask-1]",
+      '[pat&mat from=w --re="ask-1"]',
+      "[pat&mat from=w RE=ASK-1,]",
+      '[pat&mat from=w subject=5" wide re=ask-1]',
+      '[pat&mat from=w subject="unclosed re=ask-1]',
+      "[pat&mat from=w re=ask-1",
+      '[pat&mat from=w "standalone" re=ask-1]',
+    ];
+    for (const header of validHeaders) {
+      assert.equal(
+        matchesAskHeader(header, "ask-1"),
+        true,
+        `expected true for: ${header}`,
+      );
+    }
+
+    // Mismatched / non-explicit forms return false
+    const invalidHeaders = [
+      "[pat&mat from=w re=ask-10]",
+      '[pat&mat from=w re="ask-1 extra"]',
+      '[pat&mat from=w re="" ask-1]',
+      "[pat&mat from=w --re subject=ask-1]",
+      "[pat&mat from=w --re]",
+      "[pat&mat from=w xre=ask-1]",
+      '[pat&mat from=w "re=ask-1"]',
+      '[pat&mat from=w "unclosed]',
+      "[pat&mat from=w]",
+      "",
+    ];
+    for (const header of invalidHeaders) {
+      assert.equal(
+        matchesAskHeader(header, "ask-1"),
+        false,
+        `expected false for: ${header}`,
+      );
+    }
+    assert.equal(matchesAskHeader("[pat&mat re=ask-1]", ""), false);
+    assert.equal(matchesAskHeader("[pat&mat re=ask-1]", "   "), false);
   });
 });

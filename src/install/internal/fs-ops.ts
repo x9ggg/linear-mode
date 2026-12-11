@@ -8,12 +8,13 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   type Stats,
   statSync,
   symlinkSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   serializeCanonicalJson,
   writeFileIdempotentAtomic,
@@ -67,8 +68,8 @@ export type RemoveStatus =
 export interface RemoveSkillTargetInput {
   readonly skillName: string;
   readonly destPath: string;
-  /** Exact symlink target recorded by the install manifest, if the agent+skill are manifest-managed. */
-  readonly manifestSkillPath?: string;
+  /** Explicit Linear Mode install-home roots (manifest, env overrides, and default install home). */
+  readonly managedInstallHomes: readonly string[];
   readonly dryRun: boolean;
 }
 
@@ -404,29 +405,90 @@ export function installCliShim(options: {
 }
 
 
+function canonicalizePath(inputPath: string): string {
+  let current = resolve(inputPath);
+  const missing: string[] = [];
+  while (current !== dirname(current)) {
+    try {
+      return join(realpathSync(current), ...missing.reverse());
+    } catch {
+      missing.push(basename(current));
+      current = dirname(current);
+    }
+  }
+  return join(current, ...missing.reverse());
+}
+
+function resolveCanonicalSymlinkTarget(linkPath: string): string {
+  return canonicalizePath(
+    resolve(canonicalizePath(dirname(linkPath)), readlinkSync(linkPath)),
+  );
+}
+
+function isRegularFile(filePath: string): boolean {
+  return existsSync(filePath) && statSync(filePath).isFile();
+}
+
+function hasValidLinearModePackageJson(repoRoot: string): boolean {
+  const pkgPath = join(repoRoot, "package.json");
+  const pkgStat = safeLstat(pkgPath);
+  if (pkgStat === undefined || !pkgStat.isFile()) {
+    return false;
+  }
+  try {
+    const raw: unknown = JSON.parse(readFileSync(pkgPath, "utf8"));
+    return isPlainRecord(raw) && raw.name === "linear-mode";
+  } catch {
+    return false;
+  }
+}
+
+function isVerifiedLinearModeRepoSkill(
+  canonicalTarget: string,
+  skillName: string,
+): boolean {
+  if (
+    basename(canonicalTarget) !== skillName ||
+    basename(dirname(canonicalTarget)) !== "skills"
+  ) {
+    return false;
+  }
+  const repoRoot = dirname(dirname(canonicalTarget));
+  return (
+    isRegularFile(join(canonicalTarget, "SKILL.md")) &&
+    isRegularFile(join(repoRoot, "bin", "linear-mode.ts")) &&
+    hasValidLinearModePackageJson(repoRoot)
+  );
+}
+
 function isManagedRemovalSymlink(
   destPath: string,
   skillName: string,
-  manifestSkillPath: string | undefined,
+  managedInstallHomes: readonly string[],
 ): boolean {
-  const target = resolveSymlinkTarget(destPath);
+  const canonicalTarget = resolveCanonicalSymlinkTarget(destPath);
+  const matchesKnownHome = managedInstallHomes.some(
+    (home) =>
+      canonicalTarget ===
+      canonicalizePath(resolve(home, "skills", skillName)),
+  );
   return (
-    isManagedSymlinkTarget(target, skillName, false) ||
-    (manifestSkillPath !== undefined && target === resolve(manifestSkillPath))
+    matchesKnownHome ||
+    isVerifiedLinearModeRepoSkill(canonicalTarget, skillName)
   );
 }
 
 function classifyManagedSkillPath(
   destPath: string,
   skillName: string,
-  manifestSkillPath: string | undefined,
+  managedInstallHomes: readonly string[],
 ): ManagedClass {
   const existing = safeLstat(destPath);
   if (existing === undefined) {
     return "absent";
   }
   const managed = existing.isSymbolicLink()
-    ? isManagedRemovalSymlink(destPath, skillName, manifestSkillPath)
+    ? isManagedRemovalSymlink(destPath, skillName, managedInstallHomes)
     : existing.isDirectory() &&
       readManagedMarker(destPath)?.skillName === skillName;
   return managed ? "managed" : "unmanaged";
@@ -476,7 +538,7 @@ export function removeManagedSkillTarget(
   const classification = classifyManagedSkillPath(
     input.destPath,
     input.skillName,
-    input.manifestSkillPath,
+    input.managedInstallHomes,
   );
   return removeWhenManaged(input.destPath, classification, input.dryRun);
 }
@@ -494,15 +556,21 @@ export function removeManagedCliShim(options: {
   return { path: shimPath, ...outcome };
 }
 
-export function listManagedSkillNames(skillsDir: string): readonly string[] {
+export function listManagedSkillNames(
+  skillsDir: string,
+  managedInstallHomes: readonly string[],
+): readonly string[] {
   if (!existsSync(skillsDir) || !statSync(skillsDir).isDirectory()) {
     return [];
   }
   return readdirSync(skillsDir)
     .filter(
       (name) =>
-        classifyManagedSkillPath(join(skillsDir, name), name, undefined) ===
-        "managed",
+        classifyManagedSkillPath(
+          join(skillsDir, name),
+          name,
+          managedInstallHomes,
+        ) === "managed",
     )
     .sort();
 }

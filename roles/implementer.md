@@ -42,6 +42,8 @@ When **Coordinator** dispatches a fix round (`attempt >= 2`):
 
 ## Structured Submission Contract
 
+When `targetArtifactPath` is provided and writable in your sandbox, write the final structured JSON there; otherwise (e.g., `workspace-write` sandboxes restricting writes outside the worktree) return it via `patmat reply --re <askId>` (or line-anchored `REPLY <tag> <json>`).
+
 ```json
 {
   "headBranch": "ticket/7-single-ticket-loop",

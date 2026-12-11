@@ -25,6 +25,7 @@ import {
   CheckpointValidationError,
   openRunControlPlane,
   type PersistedHumanPauseState,
+  type PosixLockRetryOptions,
   type RunCheckpoint,
   StaleLeaseEpochError,
 } from "../src/state/checkpoint.ts";
@@ -35,6 +36,9 @@ import {
 } from "../src/state/internal/persistence.ts";
 import {
   ensureRunStateDirs,
+  extractTargetArtifactPathFromPrompt,
+  prepareDispatchArtifactPath,
+  type PrepareDispatchArtifactPathInput,
   resolveRunStatePaths,
   StatePathError,
 } from "../src/state/paths.ts";
@@ -129,6 +133,10 @@ describe("Persistent state paths outside git worktrees", () => {
       assert.equal(paths.ledgerFile, join(paths.runDir, "ledger", "run-ledger.json"));
       assert.equal(paths.evidenceDir, join(paths.runDir, "evidence"));
       assert.equal(
+        paths.dispatchEvidenceDir,
+        join(paths.evidenceDir, "dispatch"),
+      );
+      assert.equal(
         paths.playbookRoutesFile,
         join(paths.runDir, "playbook-routes.json"),
       );
@@ -142,6 +150,7 @@ describe("Persistent state paths outside git worktrees", () => {
       assert.equal(existsSync(paths.runDir), true);
       assert.equal(existsSync(paths.ledgerDir), true);
       assert.equal(existsSync(paths.evidenceDir), true);
+      assert.equal(existsSync(paths.dispatchEvidenceDir), true);
 
       const plane = openRunControlPlane({
         runId: "run_2026-12-04.01",
@@ -287,6 +296,224 @@ describe("Persistent state paths outside git worktrees", () => {
     } finally {
       repo.cleanup();
       temp.cleanup();
+    }
+  });
+
+  it("prepares sanitized outside-worktree dispatch artifact paths and rejects invalid parameters or worktree targets", () => {
+    const repo = createTempGitRepo();
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-dispatch-artifact",
+        stateRoot: temp.dir,
+      });
+      assert.equal(existsSync(paths.dispatchEvidenceDir), false);
+
+      const researcherInput: PrepareDispatchArtifactPathInput = {
+        ticketId: "T/12:alpha beta",
+        role: "Researcher",
+        seatId: "seat/primary 1",
+        attempt: 1,
+      };
+      const firstPath = prepareDispatchArtifactPath(paths, researcherInput);
+      assert.equal(existsSync(paths.dispatchEvidenceDir), true);
+      assert.equal(
+        firstPath,
+        join(
+          paths.dispatchEvidenceDir,
+          "T_12_alpha_beta-researcher-seat_primary_1-a1.json",
+        ),
+      );
+
+      const suffixedPath = prepareDispatchArtifactPath(paths, {
+        ticketId: "ticket-9",
+        role: "Verifier",
+        seatId: "ver-clean",
+        attempt: 2,
+        suffix: "investigation / round 1",
+      });
+      assert.equal(
+        suffixedPath,
+        join(
+          paths.dispatchEvidenceDir,
+          "ticket-9-verifier-ver-clean-investigation_round_1-a2.json",
+        ),
+      );
+
+      const blankSuffixPath = prepareDispatchArtifactPath(paths, {
+        ticketId: "ticket-9",
+        role: "Implementer",
+        seatId: "implementer",
+        attempt: 3,
+        suffix: "   ",
+      });
+      assert.equal(
+        blankSuffixPath,
+        join(
+          paths.dispatchEvidenceDir,
+          "ticket-9-implementer-implementer-a3.json",
+        ),
+      );
+
+      for (const badDir of ["", "   "]) {
+        assert.throws(
+          () =>
+            prepareDispatchArtifactPath(
+              { dispatchEvidenceDir: badDir },
+              {
+                ticketId: "T-1",
+                role: "Implementer",
+                seatId: "implementer",
+                attempt: 1,
+              },
+            ),
+          (err: unknown) =>
+            err instanceof StatePathError &&
+            err.code === "invalid_artifact_target",
+        );
+      }
+
+      for (const badAttempt of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.throws(
+          () =>
+            prepareDispatchArtifactPath(paths, {
+              ticketId: "T-1",
+              role: "Implementer",
+              seatId: "implementer",
+              attempt: badAttempt,
+            }),
+          (err: unknown) =>
+            err instanceof StatePathError &&
+            err.code === "invalid_artifact_target",
+        );
+      }
+
+      for (const badField of [
+        { ticketId: "", seatId: "implementer" },
+        { ticketId: "   ", seatId: "implementer" },
+        { ticketId: "T-1", seatId: "" },
+        { ticketId: "T-1", seatId: "   " },
+      ]) {
+        assert.throws(
+          () =>
+            prepareDispatchArtifactPath(paths, {
+              ticketId: badField.ticketId,
+              role: "Implementer",
+              seatId: badField.seatId,
+              attempt: 1,
+            }),
+          (err: unknown) =>
+            err instanceof StatePathError &&
+            err.code === "invalid_artifact_target",
+        );
+      }
+
+      const insideGitDir = join(repo.workDir, "illegal-dispatch-evidence");
+      assert.throws(
+        () =>
+          prepareDispatchArtifactPath(
+            { dispatchEvidenceDir: insideGitDir },
+            {
+              ticketId: "T-1",
+              role: "Implementer",
+              seatId: "implementer",
+              attempt: 1,
+            },
+          ),
+        (err: unknown) =>
+          err instanceof StatePathError && err.code === "state_inside_worktree",
+      );
+      assert.equal(existsSync(insideGitDir), false);
+
+      const plannedWorktree = join(temp.dir, "planned-wt");
+      const insidePlannedDir = join(plannedWorktree, "dispatch-evidence");
+      assert.throws(
+        () =>
+          prepareDispatchArtifactPath(
+            { dispatchEvidenceDir: insidePlannedDir },
+            {
+              ticketId: "T-1",
+              role: "Verifier",
+              seatId: "ver-1",
+              attempt: 1,
+              worktreePaths: [plannedWorktree],
+            },
+          ),
+        (err: unknown) =>
+          err instanceof StatePathError && err.code === "state_inside_worktree",
+      );
+      assert.equal(existsSync(insidePlannedDir), false);
+    } finally {
+      repo.cleanup();
+      temp.cleanup();
+    }
+  });
+
+  it("extracts targetArtifactPath from tagged JSON prompts, bare JSON payloads, and Secondary handoff text", () => {
+    const taggedSingleLine =
+      '[linear-mode run=r1 ticket=T-1 attempt=1 seat=researcher]\n{"ticketId":"T-1","targetArtifactPath":" /tmp/state/evidence/dispatch/t1.json "}';
+    assert.equal(
+      extractTargetArtifactPathFromPrompt(taggedSingleLine),
+      "/tmp/state/evidence/dispatch/t1.json",
+    );
+
+    const taggedPrettyJson = [
+      "[linear-mode run=r1 ticket=T-2 attempt=1 seat=implementer]",
+      JSON.stringify(
+        {
+          ticketId: "T-2",
+          targetArtifactPath: "/tmp/state/evidence/dispatch/t2.json",
+        },
+        null,
+        2,
+      ),
+    ].join("\n");
+    assert.equal(
+      extractTargetArtifactPathFromPrompt(taggedPrettyJson),
+      "/tmp/state/evidence/dispatch/t2.json",
+    );
+
+    const barePrettyJson = JSON.stringify(
+      { targetArtifactPath: "/tmp/state/evidence/dispatch/bare.json" },
+      null,
+      2,
+    );
+    assert.equal(
+      extractTargetArtifactPathFromPrompt(barePrettyJson),
+      "/tmp/state/evidence/dispatch/bare.json",
+    );
+
+    const secondaryHandoff = [
+      "[linear-mode run=r1 ticket=T-3 attempt=2 seat=implementer]",
+      "Secondary Tier Handoff Summary",
+      "",
+      "Target artifact path:   /tmp/state/evidence/dispatch/t3 secondary.json  \r",
+      "If targetArtifactPath is writable in your sandbox, write the final structured JSON there.",
+    ].join("\n");
+    assert.equal(
+      extractTargetArtifactPathFromPrompt(secondaryHandoff),
+      "/tmp/state/evidence/dispatch/t3 secondary.json",
+    );
+
+    const negativeCases = [
+      "",
+      "   ",
+      "[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]",
+      '[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n{"ticketId":"T-4"}',
+      '[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n{"targetArtifactPath":"   "}',
+      '[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n{"targetArtifactPath":42}',
+      '[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n["not","a","record"]',
+      "[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n{malformed-json",
+      "[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\nPlain prose without artifact line",
+      "Target artifact path:\nNext line must never be captured",
+      "Target artifact path:   \nNext line must never be captured",
+    ];
+    for (const sample of negativeCases) {
+      assert.equal(
+        extractTargetArtifactPathFromPrompt(sample),
+        undefined,
+        `expected undefined for ${JSON.stringify(sample)}`,
+      );
     }
   });
 });
@@ -2025,6 +2252,284 @@ describe("O_EXCL file lock, stale/corrupt reclaim, Worker stress, and monotonic 
       assert.equal(Atomics.load(signal, 5), 0, "must never clobber a live lock inode or holder");
       assert.equal(Atomics.load(signal, 6), 0, "must never throw non-CheckpointLockError");
       assert.deepEqual(readdirSync(paths.runDir), []);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("retries bounded jittered lock contention across concurrent Worker threads without CheckpointLockError", async () => {
+    const temp = makeTempStateRoot();
+    try {
+      const retryOpts: PosixLockRetryOptions = {
+        lockRetryTimeoutMs: 1_500,
+        lockRetryBaseDelayMs: 5,
+        lockRetryMaxDelayMs: 30,
+      };
+      const plane = openRunControlPlane({
+        runId: "run-lock-retry-workers",
+        stateRoot: temp.dir,
+        now: () => "2026-12-08T15:00:00.000Z",
+        ...retryOpts,
+      });
+      plane.lifecycle.init({
+        holderId: "coord-primary",
+        tier: "primary",
+        budget: createRunBudgetState({
+          limits: {
+            maxRunWallClockMs: 600_000,
+            maxRunSubagentSpawns: 10,
+            maxTicketWallClockMs: 300_000,
+            maxTicketSubagentSpawns: 10,
+          },
+          startedAtMs: 1_000,
+        }),
+      });
+
+      const workerCount = 4;
+      const barrier = new SharedArrayBuffer(16);
+      const barrierView = new Int32Array(barrier);
+      const checkpointModuleUrl = new URL(
+        "../src/state/checkpoint.ts",
+        import.meta.url,
+      ).href;
+      const persistenceModuleUrl = new URL(
+        "../src/state/internal/persistence.ts",
+        import.meta.url,
+      ).href;
+
+      const workerScript = [
+        'import { hostname } from "node:os";',
+        'import { parentPort, workerData } from "node:worker_threads";',
+        "const sync = new Int32Array(workerData.barrier);",
+        "const cp = await import(workerData.checkpointModuleUrl);",
+        "const persist = await import(workerData.persistenceModuleUrl);",
+        "const holdSleep = new Int32Array(new SharedArrayBuffer(4));",
+        "const port = persist.createPosixStatePersistencePort(workerData.retryOpts);",
+        "const workerPlane = cp.openRunControlPlane({",
+        "  runId: workerData.runId,",
+        "  stateRoot: workerData.stateRoot,",
+        "  now: () => '2026-12-08T15:00:01.000Z',",
+        "  ...workerData.retryOpts,",
+        "});",
+        "Atomics.add(sync, 1, 1);",
+        "Atomics.notify(sync, 1);",
+        "Atomics.wait(sync, 0, 0, 5000);",
+        "try {",
+        "  port.withFileLock(",
+        "    workerPlane.inspect.paths.lockFile,",
+        "    {",
+        "      holderId: workerData.holderId,",
+        "      expectedEpoch: 1,",
+        "      pid: process.pid,",
+        "      hostname: hostname(),",
+        "      acquiredAt: '2026-12-08T15:00:01.000Z',",
+        "    },",
+        "    () => {",
+        "      const prev = Atomics.add(sync, 2, 1);",
+        "      if (prev !== 0) Atomics.add(sync, 3, 1);",
+        "      Atomics.wait(holdSleep, 0, 0, 15);",
+        "      Atomics.sub(sync, 2, 1);",
+        "    },",
+        "  );",
+        "  const reserved = workerPlane",
+        "    .lease(1, workerData.holderId)",
+        "    .reserveSpawn('ticket-parallel', { mode: 'reserve', nowMs: 2000 });",
+        "  parentPort?.postMessage({ ok: true, reservedActive: reserved.active, reservedAllowed: reserved.active ? reserved.allowed : false });",
+        "} catch (error) {",
+        "  parentPort?.postMessage({ ok: false, errorName: error instanceof Error ? error.name : String(error), errorMessage: error instanceof Error ? error.message : String(error) });",
+        "}",
+      ].join("\n");
+
+      const workers: Worker[] = [];
+      const outcomes: Promise<{
+        readonly ok: boolean;
+        readonly reservedActive?: boolean;
+        readonly reservedAllowed?: boolean;
+        readonly errorName?: string;
+        readonly errorMessage?: string;
+      }>[] = [];
+
+      for (let i = 0; i < workerCount; i += 1) {
+        const worker = new Worker(workerScript, {
+          eval: true,
+          workerData: {
+            barrier,
+            checkpointModuleUrl,
+            persistenceModuleUrl,
+            runId: "run-lock-retry-workers",
+            stateRoot: temp.dir,
+            holderId: `parallel-seat-${i}`,
+            retryOpts,
+          },
+        });
+        workers.push(worker);
+        outcomes.push(
+          new Promise((resolvePromise, rejectPromise) => {
+            worker.once("message", (msg) => resolvePromise(msg));
+            worker.once("error", rejectPromise);
+          }),
+        );
+      }
+
+      try {
+        const readyDeadline = Date.now() + 5_000;
+        while (
+          Atomics.load(barrierView, 1) < workerCount &&
+          Date.now() < readyDeadline
+        ) {
+          Atomics.wait(barrierView, 1, Atomics.load(barrierView, 1), 20);
+        }
+        assert.equal(Atomics.load(barrierView, 1), workerCount);
+
+        Atomics.store(barrierView, 0, 1);
+        Atomics.notify(barrierView, 0);
+
+        const settled = await Promise.all(outcomes);
+        for (const entry of settled) {
+          assert.deepEqual(entry, {
+            ok: true,
+            reservedActive: true,
+            reservedAllowed: true,
+          });
+        }
+      } finally {
+        await Promise.all(workers.map((worker) => worker.terminate()));
+      }
+
+      assert.equal(Atomics.load(barrierView, 3), 0, "mutex must remain mutually exclusive");
+      const finalBudget = plane.inspect.checkpoint().budget;
+      assert.equal(finalBudget?.totalSubagentSpawns, workerCount);
+      assert.equal(
+        finalBudget?.tickets["ticket-parallel"]?.subagentSpawns,
+        workerCount,
+      );
+      assert.equal(existsSync(plane.inspect.paths.lockFile), false);
+      assert.equal(
+        readdirSync(plane.inspect.paths.runDir).some((name) => name.includes(".tmp-")),
+        false,
+      );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("enforces bounded lock retry timeouts, preserves retry config across fault injection, fails fast on non-regular/unreadable locks, and still reclaims stale locks", () => {
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-lock-retry-bounds",
+        stateRoot: temp.dir,
+      });
+      ensureRunStateDirs(paths);
+      const localHost = hostname();
+      const holderA = {
+        holderId: "persistent-live-holder",
+        expectedEpoch: 1,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-08T15:01:00.000Z",
+      };
+      const holderB = {
+        holderId: "waiting-contender",
+        expectedEpoch: 1,
+        pid: process.pid,
+        hostname: localHost,
+        acquiredAt: "2026-12-08T15:01:01.000Z",
+      };
+
+      // 1. Bounded timeout on persistent live lock waits ~lockRetryTimeoutMs then fails closed
+      const boundedPort = createPosixStatePersistencePort({
+        lockRetryTimeoutMs: 60,
+        lockRetryBaseDelayMs: 5,
+        lockRetryMaxDelayMs: 15,
+      });
+      const wrappedPort = createFaultInjectingPersistencePort(boundedPort, {});
+      writeFileSync(paths.lockFile, `${JSON.stringify(holderA)}\n`, "utf8");
+      const boundedStart = performance.now();
+      assert.throws(
+        () => wrappedPort.withFileLock(paths.lockFile, holderB, () => "nope"),
+        (err: unknown) =>
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "persistent-live-holder",
+      );
+      const boundedElapsed = performance.now() - boundedStart;
+      assert.ok(
+        boundedElapsed >= 45,
+        `expected bounded retry to wait near 60ms (actual ${boundedElapsed.toFixed(1)}ms)`,
+      );
+
+      // 2. lockRetryTimeoutMs: 0 disables retry and fails immediately
+      const zeroRetryPort = createPosixStatePersistencePort({
+        lockRetryTimeoutMs: 0,
+      });
+      const zeroStart = performance.now();
+      assert.throws(
+        () => zeroRetryPort.withFileLock(paths.lockFile, holderB, () => "nope"),
+        (err: unknown) =>
+          err instanceof CheckpointLockError &&
+          err.existingHolder?.holderId === "persistent-live-holder",
+      );
+      assert.ok(performance.now() - zeroStart < 100);
+      rmSync(paths.lockFile);
+
+      // 3. Permanent non-lock filesystem errors (directory / chmod 000) fail fast without burning a long retry window
+      const longRetryPort = createPosixStatePersistencePort({
+        lockRetryTimeoutMs: 2_000,
+        lockRetryBaseDelayMs: 50,
+        lockRetryMaxDelayMs: 200,
+      });
+      mkdirSync(paths.lockFile);
+      const dirStart = performance.now();
+      assert.throws(
+        () => longRetryPort.withFileLock(paths.lockFile, holderB, () => "nope"),
+        (err: unknown) =>
+          err instanceof CheckpointLockError && err.existingHolder === undefined,
+      );
+      assert.ok(performance.now() - dirStart < 250);
+      rmSync(paths.lockFile, { recursive: true, force: true });
+
+      writeFileSync(paths.lockFile, "", "utf8");
+      chmodSync(paths.lockFile, 0o000);
+      try {
+        const unreadableStart = performance.now();
+        assert.throws(
+          () => longRetryPort.withFileLock(paths.lockFile, holderB, () => "nope"),
+          (err: unknown) =>
+            err instanceof CheckpointLockError && err.existingHolder === undefined,
+        );
+        assert.ok(performance.now() - unreadableStart < 250);
+      } finally {
+        chmodSync(paths.lockFile, 0o600);
+        rmSync(paths.lockFile);
+      }
+
+      // 4. Non-finite/negative retry options normalize safely and stale-lock reclaim still succeeds
+      const normalizedPort = createPosixStatePersistencePort({
+        lockRetryTimeoutMs: Number.NaN,
+        lockRetryBaseDelayMs: -5,
+        lockRetryMaxDelayMs: Number.POSITIVE_INFINITY,
+      });
+      const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = exitedChild.pid;
+      assert.ok(deadPid !== undefined && deadPid > 0);
+      writeFileSync(
+        paths.lockFile,
+        JSON.stringify({
+          holderId: "stale-dead-holder",
+          expectedEpoch: 1,
+          pid: deadPid,
+          hostname: localHost,
+          acquiredAt: "2026-12-08T14:00:00.000Z",
+        }),
+        "utf8",
+      );
+      const reclaimed = normalizedPort.withFileLock(
+        paths.lockFile,
+        holderB,
+        () => "reclaimed-ok",
+      );
+      assert.equal(reclaimed, "reclaimed-ok");
+      assert.equal(existsSync(paths.lockFile), false);
     } finally {
       temp.cleanup();
     }

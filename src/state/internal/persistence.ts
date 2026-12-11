@@ -42,6 +42,76 @@ export interface StatePersistencePort {
   ): T;
 }
 
+export interface PosixLockRetryOptions {
+  readonly lockRetryTimeoutMs?: number;
+  readonly lockRetryBaseDelayMs?: number;
+  readonly lockRetryMaxDelayMs?: number;
+}
+
+interface ResolvedLockRetryPolicy {
+  readonly timeoutMs: number;
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
+}
+
+const DEFAULT_LOCK_RETRY_TIMEOUT_MS = 250;
+const DEFAULT_LOCK_RETRY_BASE_DELAY_MS = 5;
+const DEFAULT_LOCK_RETRY_MAX_DELAY_MS = 40;
+const LOCK_SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
+
+function normalizeRetryMs(
+  value: number | undefined,
+  fallback: number,
+  minValue: number,
+): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(minValue, Math.floor(value));
+}
+
+function resolveLockRetryPolicy(
+  options?: PosixLockRetryOptions,
+): ResolvedLockRetryPolicy {
+  const opts = options ?? {};
+  const timeoutMs = normalizeRetryMs(
+    opts.lockRetryTimeoutMs,
+    DEFAULT_LOCK_RETRY_TIMEOUT_MS,
+    0,
+  );
+  const baseDelayMs = normalizeRetryMs(
+    opts.lockRetryBaseDelayMs,
+    DEFAULT_LOCK_RETRY_BASE_DELAY_MS,
+    1,
+  );
+  const maxDelayMs = Math.max(
+    baseDelayMs,
+    normalizeRetryMs(
+      opts.lockRetryMaxDelayMs,
+      DEFAULT_LOCK_RETRY_MAX_DELAY_MS,
+      1,
+    ),
+  );
+  return { timeoutMs, baseDelayMs, maxDelayMs };
+}
+
+function sleepSyncMs(delayMs: number): void {
+  if (delayMs > 0) {
+    Atomics.wait(LOCK_SLEEP_VIEW, 0, 0, delayMs);
+  }
+}
+
+function computeLockBackoffMs(
+  attempt: number,
+  remainingMs: number,
+  policy: ResolvedLockRetryPolicy,
+): number {
+  const exp = Math.min(attempt, 10);
+  const cap = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** exp);
+  const jittered = Math.floor(cap * (0.5 + Math.random() * 0.5));
+  return Math.max(1, Math.min(remainingMs, jittered));
+}
+
 export interface PersistenceFaultHooks {
   readonly onWriteTempJson?: (ctx: {
     readonly fd: number;
@@ -429,71 +499,104 @@ function unlinkIfMatchingInode(
   }
 }
 
+type ReclaimClearStatus = "clear" | "busy" | "fatal";
+
+type ReclaimGuardAttempt =
+  | { readonly kind: "acquired"; readonly guard: ReclaimGuardHandle }
+  | { readonly kind: "retry"; readonly holder: LockMetadata | undefined }
+  | { readonly kind: "fatal"; readonly holder: LockMetadata | undefined };
+
+type LockAttemptResult =
+  | { readonly kind: "acquired"; readonly handle: OwnedLockHandle }
+  | { readonly kind: "retry"; readonly holder: LockMetadata | undefined }
+  | { readonly kind: "fatal"; readonly holder: LockMetadata | undefined };
+
+function isPermanentLockFailure(inspected: LockInspection): boolean {
+  return inspected.kind === "non_regular" || inspected.kind === "unreadable";
+}
+
 function clearStaleReclaimFile(
   reclaimFile: string,
   localHost: string,
-): boolean {
+): ReclaimClearStatus {
   const inspected = inspectLockFile(reclaimFile);
   if (inspected.kind === "missing") {
-    return true;
+    return "clear";
+  }
+  if (isPermanentLockFailure(inspected)) {
+    return "fatal";
   }
   const target = classifyReclaimTarget(inspected, localHost);
   if (target === undefined) {
-    return false;
+    return "busy";
   }
   unlinkIfMatchingInode(reclaimFile, target.dev, target.ino);
-  return true;
+  return "clear";
 }
 
-function acquireReclaimGuard(
+function tryAcquireReclaimGuard(
   lockFile: string,
   metadata: LockMetadata,
   fallbackHolder: LockMetadata | undefined,
   localHost: string,
-): ReclaimGuardHandle {
+): ReclaimGuardAttempt {
   const reclaimFile = `${lockFile}.reclaim`;
   const staged = stageTempMetadataFile(reclaimFile, metadata, localHost);
   try {
     if (tryLinkExclusive(staged.tempPath, reclaimFile)) {
-      return { reclaimFile, dev: staged.dev, ino: staged.ino };
+      return {
+        kind: "acquired",
+        guard: { reclaimFile, dev: staged.dev, ino: staged.ino },
+      };
     }
-    if (
-      clearStaleReclaimFile(reclaimFile, localHost) &&
-      tryLinkExclusive(staged.tempPath, reclaimFile)
-    ) {
-      return { reclaimFile, dev: staged.dev, ino: staged.ino };
+    const status = clearStaleReclaimFile(reclaimFile, localHost);
+    if (status === "clear" && tryLinkExclusive(staged.tempPath, reclaimFile)) {
+      return {
+        kind: "acquired",
+        guard: { reclaimFile, dev: staged.dev, ino: staged.ino },
+      };
     }
     const current = readLockHolderSafe(lockFile) ?? fallbackHolder;
-    throw new CheckpointLockError(lockFile, current);
+    return {
+      kind: status === "fatal" ? "fatal" : "retry",
+      holder: current,
+    };
   } finally {
     unlinkIfPresent(staged.tempPath);
   }
 }
 
-function reclaimStaleLock(
+function tryReclaimStaleLock(
   lockFile: string,
   target: ReclaimTarget,
   staged: StagedTempFile,
   metadata: LockMetadata,
   localHost: string,
-): OwnedLockHandle {
+): LockAttemptResult {
   const fallbackHolder = target.kind === "stale" ? target.metadata : undefined;
-  const guard = acquireReclaimGuard(
+  const guardAttempt = tryAcquireReclaimGuard(
     lockFile,
     metadata,
     fallbackHolder,
     localHost,
   );
+  if (guardAttempt.kind !== "acquired") {
+    return guardAttempt;
+  }
+  const { guard } = guardAttempt;
   try {
     const verified = inspectLockFile(lockFile);
     if (!matchesReclaimTarget(verified, target, localHost)) {
-      throw new CheckpointLockError(lockFile, extractInspectionHolder(verified));
+      return { kind: "retry", holder: extractInspectionHolder(verified) };
     }
     unlinkIfMatchingInode(lockFile, target.dev, target.ino);
     if (!tryLinkExclusive(staged.tempPath, lockFile)) {
-      throw new CheckpointLockError(lockFile, readLockHolderSafe(lockFile));
+      return { kind: "retry", holder: readLockHolderSafe(lockFile) };
     }
-    return { lockFile, dev: staged.dev, ino: staged.ino };
+    return {
+      kind: "acquired",
+      handle: { lockFile, dev: staged.dev, ino: staged.ino },
+    };
   } finally {
     unlinkIfMatchingInode(guard.reclaimFile, guard.dev, guard.ino);
   }
@@ -518,10 +621,40 @@ function inspectOrRetryExclusiveLink(
   return { acquired: false, inspected: inspectLockFile(lockFile) };
 }
 
+function tryAcquireLockOnce(
+  lockFile: string,
+  staged: StagedTempFile,
+  metadata: LockMetadata,
+  localHost: string,
+): LockAttemptResult {
+  if (tryLinkExclusive(staged.tempPath, lockFile)) {
+    return {
+      kind: "acquired",
+      handle: { lockFile, dev: staged.dev, ino: staged.ino },
+    };
+  }
+  const followUp = inspectOrRetryExclusiveLink(lockFile, staged);
+  if (followUp.acquired) {
+    return { kind: "acquired", handle: followUp.handle };
+  }
+  if (isPermanentLockFailure(followUp.inspected)) {
+    return { kind: "fatal", holder: undefined };
+  }
+  const target = classifyReclaimTarget(followUp.inspected, localHost);
+  if (target === undefined) {
+    return {
+      kind: "retry",
+      holder: extractInspectionHolder(followUp.inspected),
+    };
+  }
+  return tryReclaimStaleLock(lockFile, target, staged, metadata, localHost);
+}
+
 function acquireExclusiveLock(
   lockFile: string,
   metadata: LockMetadata,
   hooks: PersistenceFaultHooks,
+  retryPolicy: ResolvedLockRetryPolicy,
 ): OwnedLockHandle {
   mkdirSync(dirname(lockFile), { recursive: true });
   const localHost = hostname();
@@ -531,22 +664,24 @@ function acquireExclusiveLock(
     localHost,
     hooks.onWriteTempLock,
   );
+  const deadlineMs = Date.now() + retryPolicy.timeoutMs;
+  let attempt = 0;
   try {
-    if (tryLinkExclusive(staged.tempPath, lockFile)) {
-      return { lockFile, dev: staged.dev, ino: staged.ino };
+    for (;;) {
+      const outcome = tryAcquireLockOnce(lockFile, staged, metadata, localHost);
+      if (outcome.kind === "acquired") {
+        return outcome.handle;
+      }
+      if (outcome.kind === "fatal") {
+        throw new CheckpointLockError(lockFile, outcome.holder);
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new CheckpointLockError(lockFile, outcome.holder);
+      }
+      sleepSyncMs(computeLockBackoffMs(attempt, remainingMs, retryPolicy));
+      attempt += 1;
     }
-    const followUp = inspectOrRetryExclusiveLink(lockFile, staged);
-    if (followUp.acquired) {
-      return followUp.handle;
-    }
-    const target = classifyReclaimTarget(followUp.inspected, localHost);
-    if (target === undefined) {
-      throw new CheckpointLockError(
-        lockFile,
-        extractInspectionHolder(followUp.inspected),
-      );
-    }
-    return reclaimStaleLock(lockFile, target, staged, metadata, localHost);
   } finally {
     unlinkIfPresent(staged.tempPath);
   }
@@ -557,8 +692,9 @@ function withFileLockPosix<T>(
   metadata: LockMetadata,
   action: () => T,
   hooks: PersistenceFaultHooks,
+  retryPolicy: ResolvedLockRetryPolicy,
 ): T {
-  const handle = acquireExclusiveLock(lockFile, metadata, hooks);
+  const handle = acquireExclusiveLock(lockFile, metadata, hooks, retryPolicy);
   try {
     return action();
   } finally {
@@ -566,9 +702,14 @@ function withFileLockPosix<T>(
   }
 }
 
-const POSIX_HOOKS_BY_PORT = new WeakMap<
+interface PosixPortConfig {
+  readonly hooks: PersistenceFaultHooks;
+  readonly retryPolicy: ResolvedLockRetryPolicy;
+}
+
+const POSIX_CONFIG_BY_PORT = new WeakMap<
   StatePersistencePort,
-  PersistenceFaultHooks
+  PosixPortConfig
 >();
 
 function composePairHook<TArg>(
@@ -625,7 +766,10 @@ function mergeFaultHooks(
   };
 }
 
-function buildPosixPort(hooks: PersistenceFaultHooks): StatePersistencePort {
+function buildPosixPort(
+  hooks: PersistenceFaultHooks,
+  retryPolicy: ResolvedLockRetryPolicy,
+): StatePersistencePort {
   const port: StatePersistencePort = {
     ensureDirs: (paths) => ensureRunStateDirs(paths),
     fileExists: (filePath) => existsSync(filePath),
@@ -634,23 +778,26 @@ function buildPosixPort(hooks: PersistenceFaultHooks): StatePersistencePort {
     writeJsonAtomic: (targetPath, value) =>
       writeJsonAtomicPosix(targetPath, value, hooks),
     withFileLock: (lockFile, metadata, action) =>
-      withFileLockPosix(lockFile, metadata, action, hooks),
+      withFileLockPosix(lockFile, metadata, action, hooks, retryPolicy),
   };
-  POSIX_HOOKS_BY_PORT.set(port, hooks);
+  POSIX_CONFIG_BY_PORT.set(port, { hooks, retryPolicy });
   return port;
 }
 
-export function createPosixStatePersistencePort(): StatePersistencePort {
-  return buildPosixPort({});
+export function createPosixStatePersistencePort(
+  options?: PosixLockRetryOptions,
+): StatePersistencePort {
+  return buildPosixPort({}, resolveLockRetryPolicy(options));
 }
 
 export function createFaultInjectingPersistencePort(
   base: StatePersistencePort,
   hooks: PersistenceFaultHooks,
 ): StatePersistencePort {
-  const prevHooks = POSIX_HOOKS_BY_PORT.get(base);
-  if (prevHooks !== undefined) {
-    const mergedHooks = mergeFaultHooks(prevHooks, hooks);
+  const prevConfig = POSIX_CONFIG_BY_PORT.get(base);
+  if (prevConfig !== undefined) {
+    const mergedHooks = mergeFaultHooks(prevConfig.hooks, hooks);
+    const { retryPolicy } = prevConfig;
     const decorated: StatePersistencePort = {
       ensureDirs: (paths) => base.ensureDirs(paths),
       fileExists: (filePath) => base.fileExists(filePath),
@@ -659,9 +806,9 @@ export function createFaultInjectingPersistencePort(
       writeJsonAtomic: (targetPath, value) =>
         writeJsonAtomicPosix(targetPath, value, mergedHooks),
       withFileLock: (lockFile, metadata, action) =>
-        withFileLockPosix(lockFile, metadata, action, mergedHooks),
+        withFileLockPosix(lockFile, metadata, action, mergedHooks, retryPolicy),
     };
-    POSIX_HOOKS_BY_PORT.set(decorated, mergedHooks);
+    POSIX_CONFIG_BY_PORT.set(decorated, { hooks: mergedHooks, retryPolicy });
     return decorated;
   }
 

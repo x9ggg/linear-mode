@@ -56,7 +56,16 @@ import {
   DEFAULT_REQUIRED_SKILLS,
   runPreflight,
 } from "../src/preflight/probe.ts";
-import { openRunControlPlane } from "../src/state/checkpoint.ts";
+import {
+  materializeSplitPlan,
+  SPEC_TYPE_LABEL,
+  TICKET_TYPE_LABEL,
+  validateSplitPlan,
+} from "../src/planner/splitter.ts";
+import {
+  openRunControlPlane,
+  StaleLeaseEpochError,
+} from "../src/state/checkpoint.ts";
 import { ensureRunStateDirs, resolveRunStatePaths } from "../src/state/paths.ts";
 import {
   HandoffValidationError,
@@ -4379,6 +4388,507 @@ describe("Smoke harness helper stages & real bin/linear-mode.ts exercise (script
       headSha: SHA_HEAD,
       dequeueReason: "Merge Queue entry state: UNMERGEABLE",
     });
+  });
+
+  it("createGhRemoteAdapter implements idempotent ensureLabels and createIssue with markers, repeatable --label, --blocked-by, and fail-closed validation", async () => {
+    const calls: {
+      readonly args: readonly string[];
+      readonly input?: string;
+    }[] = [];
+    let labelMode: "ok" | "already_exists" | "fail_secret" = "ok";
+    let issueMode: "url" | "json" | "num_only" | "url_only" | "bad_out" | "fail_secret" = "url";
+    let nextIssue = 100;
+
+    const runner: LiveCommandRunner = (cmd, args, opts) => {
+      assert.equal(cmd, "gh");
+      calls.push({
+        args: [...args],
+        ...(opts?.input !== undefined ? { input: opts.input } : {}),
+      });
+      if (args[0] === "label" && args[1] === "create") {
+        if (labelMode === "fail_secret") {
+          return failCmd("HTTP 403 ghp_label_secret_1234567890abcd forbidden");
+        }
+        if (labelMode === "already_exists") {
+          return failCmd(`label "${args[2]}" already exists`);
+        }
+        return okCmd(`Label "${args[2]}" created\n`);
+      }
+      if (args[0] === "issue" && args[1] === "create") {
+        if (issueMode === "fail_secret") {
+          return failCmd("HTTP 403 ghp_issue_secret_1234567890abcd forbidden");
+        }
+        if (issueMode === "bad_out") {
+          return okCmd("created without issue url");
+        }
+        const num = nextIssue++;
+        const url = `https://github.com/acme/repo/issues/${num}`;
+        if (issueMode === "json") {
+          return okCmd(JSON.stringify({ number: num, url }));
+        }
+        if (issueMode === "num_only") {
+          return okCmd(JSON.stringify({ number: num }));
+        }
+        if (issueMode === "url_only") {
+          return okCmd(JSON.stringify({ url }));
+        }
+        return okCmd(`${url}\n`);
+      }
+      return failCmd(`unexpected ${args.join(" ")}`);
+    };
+
+    const adapter = createGhRemoteAdapter(
+      { repoDir: "/tmp/repo", repoId: "acme/repo" },
+      runner,
+    );
+
+    // 1. ensureLabels trims, case-insensitively deduplicates, skips blanks, attaches metadata for known labels, and caches ensured labels
+    await adapter.ensureLabels([
+      " linear-mode:spec ",
+      "LINEAR-MODE:SPEC",
+      "",
+      "   ",
+      "linear-mode:ticket",
+      "custom-team-label",
+    ]);
+    const firstLabelCalls = calls.filter(
+      (c) => c.args[0] === "label" && c.args[1] === "create",
+    );
+    assert.equal(firstLabelCalls.length, 3);
+    assert.equal(
+      firstLabelCalls.every((c) => !c.args.includes("--force")),
+      true,
+      "gh label create must NOT pass --force so existing custom label colors/descriptions are preserved",
+    );
+    assert.deepEqual(firstLabelCalls[0]?.args.slice(0, 3), [
+      "label",
+      "create",
+      "linear-mode:spec",
+    ]);
+    assert.ok(firstLabelCalls[0]?.args.includes("--description"));
+    assert.ok(firstLabelCalls[0]?.args.includes("--color"));
+    assert.ok(firstLabelCalls[0]?.args.includes("--repo"));
+    assert.ok(firstLabelCalls[0]?.args.includes("acme/repo"));
+    assert.deepEqual(firstLabelCalls[2]?.args, [
+      "label",
+      "create",
+      "custom-team-label",
+      "--repo",
+      "acme/repo",
+    ]);
+
+    // Repeat call for already-ensured labels (including case variant) runs zero extra gh commands
+    await adapter.ensureLabels(["linear-mode:spec", "CUSTOM-TEAM-LABEL"]);
+    assert.equal(calls.length, 3);
+
+    // "already exists" stderr is treated as idempotent success without --force and cached
+    labelMode = "already_exists";
+    await adapter.ensureLabels(["ready-for-agent"]);
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3]?.args.includes("--force"), false);
+    await adapter.ensureLabels(["ready-for-agent"]);
+    assert.equal(calls.length, 4);
+
+    // Real failure throws redacted error and does NOT cache the failed label
+    labelMode = "fail_secret";
+    assert.throws(
+      () => adapter.ensureLabels(["ready-for-human"]),
+      (err: unknown) =>
+        err instanceof Error &&
+        /gh label create failed for "ready-for-human"/.test(err.message) &&
+        !err.message.includes("ghp_label_secret_1234567890abcd"),
+    );
+    labelMode = "ok";
+    await adapter.ensureLabels(["ready-for-human"]);
+    assert.equal(
+      calls.filter((c) => c.args[2] === "ready-for-human").length,
+      2,
+    );
+
+    // 2. createIssue skips already-ensured labels, auto-ensures uncached labels once, embeds idempotency marker, passes --label & --blocked-by
+    const beforeIssueCalls = calls.length;
+    const created1 = await adapter.createIssue({
+      specId: "spec-47",
+      ticketKey: "T1",
+      title: "Ticket T1: Live issue creation",
+      body: "Implements issue creation",
+      labels: ["linear-mode:ticket", "ready-for-agent", "new-area-label"],
+      blockedByIssueNumbers: [12, 12, 15],
+      idempotencyKey: "linear-mode:run-47:create_issue:spec-47:T1",
+    });
+    assert.deepEqual(created1, {
+      issueNumber: 100,
+      url: "https://github.com/acme/repo/issues/100",
+    });
+
+    const newCalls = calls.slice(beforeIssueCalls);
+    // Only "new-area-label" needed gh label create; linear-mode:ticket & ready-for-agent were cached
+    assert.equal(newCalls.length, 2);
+    assert.deepEqual(newCalls[0]?.args, [
+      "label",
+      "create",
+      "new-area-label",
+      "--repo",
+      "acme/repo",
+    ]);
+    assert.deepEqual(newCalls[1]?.args, [
+      "issue",
+      "create",
+      "--title",
+      "Ticket T1: Live issue creation",
+      "--body-file",
+      "-",
+      "--label",
+      "linear-mode:ticket",
+      "--label",
+      "ready-for-agent",
+      "--label",
+      "new-area-label",
+      "--blocked-by",
+      "12,15",
+      "--repo",
+      "acme/repo",
+    ]);
+    assert.equal(
+      newCalls[1]?.input,
+      "Implements issue creation\n\n<!-- idempotency-key:linear-mode:run-47:create_issue:spec-47:T1 -->",
+    );
+
+    // 3. JSON output modes, marker deduplication, and zero-label / zero-blocker calls
+    issueMode = "json";
+    const createdJson = await adapter.createIssue({
+      specId: "spec-47",
+      ticketKey: "T2",
+      title: "Ticket T2",
+      body: "Already marked\n\n<!-- idempotency-key:idem-t2 -->",
+      labels: [],
+      blockedByIssueNumbers: [],
+      idempotencyKey: "idem-t2",
+    });
+    assert.deepEqual(createdJson, {
+      issueNumber: 101,
+      url: "https://github.com/acme/repo/issues/101",
+    });
+    const t2Call = calls.at(-1);
+    assert.equal(t2Call?.args.includes("--label"), false);
+    assert.equal(t2Call?.args.includes("--blocked-by"), false);
+    assert.equal(
+      t2Call?.input?.indexOf("<!-- idempotency-key:idem-t2 -->"),
+      t2Call?.input?.lastIndexOf("<!-- idempotency-key:idem-t2 -->"),
+    );
+
+    issueMode = "num_only";
+    assert.deepEqual(
+      await adapter.createIssue({
+        specId: "spec-47",
+        ticketKey: "T3",
+        title: "Num only",
+        body: "Body",
+        labels: [],
+        blockedByIssueNumbers: [],
+        idempotencyKey: "idem-t3",
+      }),
+      { issueNumber: 102 },
+    );
+
+    issueMode = "url_only";
+    assert.deepEqual(
+      await adapter.createIssue({
+        specId: "spec-47",
+        ticketKey: "T4",
+        title: "Url only",
+        body: "Body",
+        labels: [],
+        blockedByIssueNumbers: [],
+        idempotencyKey: "idem-t4",
+      }),
+      {
+        issueNumber: 103,
+        url: "https://github.com/acme/repo/issues/103",
+      },
+    );
+
+    // 4. Fail-closed boundaries: invalid blockedBy, gh failure redaction, malformed output
+    assert.throws(
+      () =>
+        adapter.createIssue({
+          specId: "spec-47",
+          ticketKey: "T-bad-blocker",
+          title: "Bad blocker",
+          body: "Body",
+          labels: [],
+          blockedByIssueNumbers: [0],
+          idempotencyKey: "idem-bad-blocker",
+        }),
+      /Invalid blockedBy issue number/,
+    );
+
+    issueMode = "fail_secret";
+    assert.throws(
+      () =>
+        adapter.createIssue({
+          specId: "spec-47",
+          ticketKey: "T-fail",
+          title: "Fail",
+          body: "Body",
+          labels: [],
+          blockedByIssueNumbers: [],
+          idempotencyKey: "idem-fail",
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        /gh issue create failed/.test(err.message) &&
+        !err.message.includes("ghp_issue_secret_1234567890abcd"),
+    );
+
+    issueMode = "bad_out";
+    assert.throws(
+      () =>
+        adapter.createIssue({
+          specId: "spec-47",
+          ticketKey: "T-bad-out",
+          title: "Bad out",
+          body: "Body",
+          labels: [],
+          blockedByIssueNumbers: [],
+          idempotencyKey: "idem-bad-out",
+        }),
+      /valid issue number/,
+    );
+  });
+
+  it("wires createGhRemoteAdapter directly into materializeSplitPlan to ensure labels upfront, create dependent issues, reuse intents, and fence corrupt/stale/paused runs", async () => {
+    const stateRoot = createTempDir("linear-split-live-adapter-");
+    try {
+      const validated = validateSplitPlan({
+        specId: "spec-47-wire",
+        specTitle: "Direct gh adapter split wiring",
+        acceptanceCriteria: [
+          { id: "AC-1", description: "Base ticket" },
+          { id: "AC-2", description: "Dependent ticket" },
+          { id: "AC-3", description: "Human follow-up" },
+        ],
+        tickets: [
+          {
+            ticketKey: "T2",
+            title: "Ticket T2",
+            body: "Depends on T1",
+            blockedBy: ["T1"],
+            acceptanceCriteriaIds: ["AC-2"],
+            prefixSafety: "prefix_safe",
+            executionClass: "agent",
+            labels: ["area:retro", "  "],
+          },
+          {
+            ticketKey: "T1",
+            title: "Ticket T1",
+            body: "Base slice",
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-1"],
+            prefixSafety: "prefix_safe",
+            executionClass: "agent",
+          },
+          {
+            ticketKey: "T3",
+            title: "Ticket T3",
+            body: "Human verification",
+            blockedBy: ["T2"],
+            acceptanceCriteriaIds: ["AC-3"],
+            prefixSafety: "inherent_human_task",
+            executionClass: "human",
+            humanReason: "Manual sign-off",
+          },
+        ],
+      });
+      assert.equal(validated.ok, true);
+      if (!validated.ok) {
+        assert.fail("Expected valid split plan");
+      }
+
+      const calls: { readonly args: readonly string[]; readonly input?: string }[] =
+        [];
+      let nextNum = 201;
+      const runner: LiveCommandRunner = (cmd, args, opts) => {
+        assert.equal(cmd, "gh");
+        calls.push({
+          args: [...args],
+          ...(opts?.input !== undefined ? { input: opts.input } : {}),
+        });
+        if (args[0] === "label" && args[1] === "create") {
+          return okCmd(`created ${args[2]}\n`);
+        }
+        if (args[0] === "issue" && args[1] === "create") {
+          const num = nextNum++;
+          return okCmd(`https://github.com/acme/repo/issues/${num}\n`);
+        }
+        return failCmd(`unexpected ${args.join(" ")}`);
+      };
+
+      const controlPlane = openRunControlPlane({
+        runId: "run-split-direct-47",
+        stateRoot,
+        now: () => "2026-12-08T11:00:00Z",
+      });
+      controlPlane.lifecycle.init({ holderId: "coord-1" });
+
+      const adapter = createGhRemoteAdapter(
+        { repoDir: "/tmp/repo", repoId: "acme/repo" },
+        runner,
+      );
+
+      // Direct zero-glue wiring into materializeSplitPlan
+      const first = await materializeSplitPlan({
+        manifest: validated.manifest,
+        controlPlane,
+        expectedEpoch: 1,
+        remote: adapter,
+      });
+
+      assert.deepEqual(first.issueNumbersByKey, { T1: 201, T2: 202, T3: 203 });
+      assert.equal(first.tickets[0]?.url, "https://github.com/acme/repo/issues/201");
+      assert.deepEqual(first.tickets[1]?.blockedByIssueNumbers, [201]);
+      assert.deepEqual(first.tickets[2]?.blockedByIssueNumbers, [202]);
+
+      const firstIssueIdx = calls.findIndex(
+        (c) => c.args[0] === "issue" && c.args[1] === "create",
+      );
+      const labelCalls = calls.filter(
+        (c) => c.args[0] === "label" && c.args[1] === "create",
+      );
+      const issueCalls = calls.filter(
+        (c) => c.args[0] === "issue" && c.args[1] === "create",
+      );
+      // All 5 unique labels ensured upfront BEFORE the first issue create, with 0 duplicates and no --force overwrite
+      assert.equal(firstIssueIdx, 5);
+      assert.equal(labelCalls.length, 5);
+      assert.equal(
+        labelCalls.every((c) => !c.args.includes("--force")),
+        true,
+      );
+      assert.deepEqual(
+        labelCalls.map((c) => c.args[2]),
+        [
+          SPEC_TYPE_LABEL,
+          TICKET_TYPE_LABEL,
+          "ready-for-agent",
+          "area:retro",
+          "ready-for-human",
+        ],
+      );
+      assert.equal(issueCalls.length, 3);
+      assert.equal(issueCalls[0]?.args.includes("--blocked-by"), false);
+      assert.equal(
+        issueCalls[1]?.args[issueCalls[1].args.indexOf("--blocked-by") + 1],
+        "201",
+      );
+      assert.equal(
+        issueCalls[2]?.args[issueCalls[2].args.indexOf("--blocked-by") + 1],
+        "202",
+      );
+      assert.ok(
+        issueCalls[0]?.input?.includes(
+          "<!-- idempotency-key:linear-mode:run-split-direct-47:create_issue:spec-47-wire:T1 -->",
+        ),
+      );
+
+      // Second invocation reuses committed intents with zero additional gh commands
+      const countAfterFirst = calls.length;
+      const second = await materializeSplitPlan({
+        manifest: validated.manifest,
+        controlPlane,
+        expectedEpoch: 1,
+        remote: adapter,
+      });
+      assert.equal(calls.length, countAfterFirst);
+      assert.equal(
+        second.tickets.every((t) => t.outcome === "reused"),
+        true,
+      );
+
+      // Corrupt manifest, paused run, and stale Lease Epoch must make zero gh calls (including gh label create)
+      const guardCalls: string[][] = [];
+      const guardAdapter = createGhRemoteAdapter(
+        { repoId: "acme/repo" },
+        (_cmd, args) => {
+          guardCalls.push([...args]);
+          return okCmd("https://github.com/acme/repo/issues/999\n");
+        },
+      );
+
+      await assert.rejects(
+        () =>
+          materializeSplitPlan({
+            manifest: {
+              ...validated.manifest,
+              topologicalOrder: ["T2", "T1", "T3"],
+            },
+            controlPlane,
+            expectedEpoch: 1,
+            remote: guardAdapter,
+          }),
+        /unmaterialized blocker/i,
+      );
+      assert.equal(guardCalls.length, 0);
+
+      // Empty manifest makes zero remote calls
+      const emptyResult = await materializeSplitPlan({
+        manifest: {
+          ...validated.manifest,
+          tickets: [],
+          topologicalOrder: [],
+        },
+        controlPlane,
+        expectedEpoch: 1,
+        remote: guardAdapter,
+      });
+      assert.deepEqual(emptyResult.tickets, []);
+      assert.equal(guardCalls.length, 0);
+
+      // Paused run blocks before ensureLabels
+      const pausedPlane = openRunControlPlane({
+        runId: "run-split-paused-47",
+        stateRoot,
+        now: () => "2026-12-08T11:05:00Z",
+      });
+      pausedPlane.lifecycle.init({ holderId: "coord-1" });
+      pausedPlane.lifecycle.bumpLeaseEpoch({
+        expectedCurrentEpoch: 1,
+        nextHolderId: "coord-2",
+        tier: "secondary",
+        status: "paused",
+        pauseReason: {
+          code: "watchdog_secondary_exhausted",
+          message: "Paused for test",
+          pausedAt: "2026-12-08T11:05:00Z",
+        },
+      });
+      await assert.rejects(
+        () =>
+          materializeSplitPlan({
+            manifest: validated.manifest,
+            controlPlane: pausedPlane,
+            expectedEpoch: 2,
+            remote: guardAdapter,
+          }),
+        /Cannot materialize ticket "T1"/,
+      );
+      assert.equal(guardCalls.length, 0);
+
+      // Stale epoch blocks before ensureLabels
+      await assert.rejects(
+        () =>
+          materializeSplitPlan({
+            manifest: validated.manifest,
+            controlPlane: pausedPlane,
+            expectedEpoch: 1,
+            remote: guardAdapter,
+          }),
+        (err: unknown) => err instanceof StaleLeaseEpochError,
+      );
+      assert.equal(guardCalls.length, 0);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
   });
 });
 

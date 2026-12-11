@@ -1,13 +1,23 @@
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import {
+  isNonEmptyString,
+  isPlainRecord,
+  isPositiveInteger,
+  parseJsonSafe,
+} from "../domain/guards.ts";
+import type { RoleName } from "../domain/types.ts";
 
 const SAFE_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ARTIFACT_SEGMENT_UNSAFE_PATTERN = /[^A-Za-z0-9._-]+/g;
+const TARGET_ARTIFACT_PATH_LINE_PATTERN = /^Target artifact path:[ \t]*(.+)$/m;
 
 export type StatePathErrorCode =
   | "invalid_run_id"
   | "invalid_state_root"
-  | "state_inside_worktree";
+  | "state_inside_worktree"
+  | "invalid_artifact_target";
 
 export class StatePathError extends Error {
   readonly code: StatePathErrorCode;
@@ -37,6 +47,7 @@ export interface RunStatePaths {
   readonly ledgerDir: string;
   readonly ledgerFile: string;
   readonly evidenceDir: string;
+  readonly dispatchEvidenceDir: string;
   readonly playbookRoutesFile: string;
   readonly auditDigestFile: string;
 }
@@ -136,6 +147,7 @@ export function resolveRunStatePaths(
   assertOutsideWorktrees(runDir, options.worktreePaths);
 
   const ledgerDir = join(runDir, "ledger");
+  const evidenceDir = join(runDir, "evidence");
   return {
     runId,
     stateRoot,
@@ -145,14 +157,103 @@ export function resolveRunStatePaths(
     intentsFile: join(runDir, "pending-intents.json"),
     ledgerDir,
     ledgerFile: join(ledgerDir, "run-ledger.json"),
-    evidenceDir: join(runDir, "evidence"),
+    evidenceDir,
+    dispatchEvidenceDir: join(evidenceDir, "dispatch"),
     playbookRoutesFile: join(runDir, "playbook-routes.json"),
     auditDigestFile: join(runDir, "audit-digest.json"),
   };
+}
+
+export interface PrepareDispatchArtifactPathInput {
+  readonly ticketId: string;
+  readonly role: Exclude<RoleName, "Reviewer">;
+  readonly seatId: string;
+  readonly attempt: number;
+  readonly suffix?: string;
+  readonly worktreePaths?: readonly string[];
+}
+
+function sanitizeArtifactSegment(value: string): string {
+  return value.trim().replace(ARTIFACT_SEGMENT_UNSAFE_PATTERN, "_");
+}
+
+function requireArtifactSegment(value: string, fieldName: string): string {
+  if (!isNonEmptyString(value)) {
+    throw new StatePathError(
+      "invalid_artifact_target",
+      `${fieldName} must be a non-empty string`,
+    );
+  }
+  return sanitizeArtifactSegment(value);
+}
+
+export function prepareDispatchArtifactPath(
+  paths: Pick<RunStatePaths, "dispatchEvidenceDir">,
+  input: PrepareDispatchArtifactPathInput,
+): string {
+  if (!isNonEmptyString(paths.dispatchEvidenceDir)) {
+    throw new StatePathError(
+      "invalid_artifact_target",
+      "dispatchEvidenceDir must be a non-empty path",
+    );
+  }
+  if (!isPositiveInteger(input.attempt)) {
+    throw new StatePathError(
+      "invalid_artifact_target",
+      `Invalid dispatch artifact attempt "${String(input.attempt)}": must be a positive integer`,
+    );
+  }
+  const ticketSegment = requireArtifactSegment(input.ticketId, "ticketId");
+  const seatSegment = requireArtifactSegment(input.seatId, "seatId");
+  const suffixTag = isNonEmptyString(input.suffix)
+    ? `-${sanitizeArtifactSegment(input.suffix)}`
+    : "";
+  const evidenceDir = resolve(paths.dispatchEvidenceDir.trim());
+  assertOutsideWorktrees(evidenceDir, input.worktreePaths);
+  mkdirSync(evidenceDir, { recursive: true });
+  return join(
+    evidenceDir,
+    `${ticketSegment}-${input.role.toLowerCase()}-${seatSegment}${suffixTag}-a${input.attempt}.json`,
+  );
+}
+
+function extractPromptJsonCandidate(promptBody: string): string {
+  const trimmed = promptBody.trim();
+  if (trimmed.startsWith("{")) {
+    return trimmed;
+  }
+  const nlIdx = trimmed.indexOf("\n");
+  return nlIdx !== -1 ? trimmed.slice(nlIdx + 1).trim() : "";
+}
+
+function parseTargetArtifactPathFromJson(candidate: string): string | undefined {
+  if (!candidate.startsWith("{")) {
+    return undefined;
+  }
+  const parsed = parseJsonSafe(candidate);
+  if (!parsed.ok || !isPlainRecord(parsed.value)) {
+    return undefined;
+  }
+  const raw = parsed.value.targetArtifactPath;
+  return isNonEmptyString(raw) ? raw.trim() : undefined;
+}
+
+export function extractTargetArtifactPathFromPrompt(
+  promptBody: string,
+): string | undefined {
+  const fromJson = parseTargetArtifactPathFromJson(
+    extractPromptJsonCandidate(promptBody),
+  );
+  if (fromJson !== undefined) {
+    return fromJson;
+  }
+  const rawLine = TARGET_ARTIFACT_PATH_LINE_PATTERN.exec(promptBody)?.[1];
+  return isNonEmptyString(rawLine) ? rawLine.trim() : undefined;
 }
 
 export function ensureRunStateDirs(paths: RunStatePaths): void {
   mkdirSync(paths.runDir, { recursive: true });
   mkdirSync(paths.ledgerDir, { recursive: true });
   mkdirSync(paths.evidenceDir, { recursive: true });
+  mkdirSync(paths.dispatchEvidenceDir, { recursive: true });
 }

@@ -1,5 +1,11 @@
 import { isNonEmptyString } from "../domain/guards.ts";
+import { escapeRegExp } from "../domain/text-scan.ts";
 import type { AgentLifecycleState } from "../domain/types.ts";
+import {
+  BUS_FRAMING_HEADER_PATTERN,
+  HC_CLOSE_ONLY_PATTERN,
+  HC_OPEN_ONLY_PATTERN,
+} from "./internal/patmat-framing.ts";
 import {
   type AgentHandle,
   type AgentSession,
@@ -144,7 +150,6 @@ const SETTLED_SUCCESS_STATES: ReadonlySet<AgentLifecycleState> = new Set([
 
 const ANSI_CSI_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const ANSI_OSC_PATTERN = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
-const BUS_FRAMING_HEADER_PATTERN = /^\s*\[pat&mat\b/i;
 const SUBJECT_PREFIX_PATTERN = /^subject:\s*/i;
 
 function assertNonEmpty(value: unknown, field: string): void {
@@ -308,10 +313,6 @@ function stripAnsi(text: string): string {
   return text.replace(ANSI_CSI_PATTERN, "").replace(ANSI_OSC_PATTERN, "");
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function stripSentBodyEcho(text: string, body: string): string {
   const trimmed = body.trim();
   if (trimmed === "") {
@@ -358,7 +359,11 @@ function isEchoHeaderLine(
   trimmedLine: string,
   subjects: readonly string[],
 ): boolean {
-  if (BUS_FRAMING_HEADER_PATTERN.test(trimmedLine)) {
+  if (
+    BUS_FRAMING_HEADER_PATTERN.test(trimmedLine) ||
+    HC_OPEN_ONLY_PATTERN.test(trimmedLine) ||
+    HC_CLOSE_ONLY_PATTERN.test(trimmedLine)
+  ) {
     return true;
   }
   return subjects.some((subject) =>
@@ -443,6 +448,37 @@ async function reclaimViaPaneClose(
   };
 }
 
+function matchesRosterEntryByFullName(
+  entry: RosterEntry,
+  fullName: string,
+): boolean {
+  if (!isNonEmptyString(entry.paneId)) {
+    return false;
+  }
+  const names = [entry.tokens?.name, entry.fullName, entry.name, entry.agentId];
+  return names.some((candidate) => candidate === fullName);
+}
+
+async function resolveFallbackPaneId(
+  driver: TransportDriver,
+  request: ReclaimRequest,
+): Promise<string | undefined> {
+  if (isNonEmptyString(request.paneId)) {
+    return request.paneId;
+  }
+  const fullName = request.fullName;
+  if (!isNonEmptyString(fullName)) {
+    return undefined;
+  }
+  const roster = await driver.listRoster();
+  if (!roster.ok) {
+    return undefined;
+  }
+  return roster.entries.find((entry) =>
+    matchesRosterEntryByFullName(entry, fullName),
+  )?.paneId;
+}
+
 async function executeThreeTierReclaim(
   driver: TransportDriver,
   request: ReclaimRequest,
@@ -460,8 +496,9 @@ async function executeThreeTierReclaim(
     dismissTimedOut = dismissed.timedOut;
   }
 
-  if (isNonEmptyString(request.paneId)) {
-    return reclaimViaPaneClose(driver, request.paneId, timeoutMs, dismissError);
+  const fallbackPaneId = await resolveFallbackPaneId(driver, request);
+  if (fallbackPaneId !== undefined) {
+    return reclaimViaPaneClose(driver, fallbackPaneId, timeoutMs, dismissError);
   }
 
   return {

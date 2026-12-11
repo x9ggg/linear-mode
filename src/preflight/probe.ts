@@ -7,7 +7,15 @@ import type {
   BranchProtectionPort,
   BranchProtectionQueryResult,
 } from "../adapters/github.ts";
-import { gitLsRemoteHeads } from "../adapters/live/runner.ts";
+import {
+  buildCommandOptions,
+  createSpawnLiveRunner,
+  DEFAULT_LIVE_COMMAND_TIMEOUT_MS,
+  gitLsRemoteHeads,
+  type LiveCommandOptions,
+  type LiveCommandResult,
+  type LiveCommandRunner,
+} from "../adapters/live/runner.ts";
 import {
   listRolePairs,
   resolveModelTier,
@@ -38,10 +46,11 @@ export const DEFAULT_REQUIRED_SKILLS = [
 ] as const;
 
 const DEFAULT_REQUIRED_CREDENTIALS = ["GH_TOKEN"] as const;
+const DEFAULT_PREFLIGHT_COMMAND_RUNNER = createSpawnLiveRunner();
 
 const GIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const TRUST_PROMPT_PATTERN =
-  /do you trust|trust this folder|trust the authors|trust this directory|trust confirmation|allow access to this directory/i;
+  /do you trust|trust this folder|trust the authors|trust this directory|trust confirmation|trust prompt|allow access to this directory|confirmation or question prompt|confirmation prompt|question prompt/i;
 
 export type PreflightFindingCode =
   | "invalid_timeout"
@@ -89,6 +98,7 @@ export interface RunPreflightOptions {
   readonly extraSkillDirs?: readonly string[];
   readonly cwd?: string;
   readonly remoteName?: string;
+  readonly commandRunner?: LiveCommandRunner;
   readonly branchProtectionProbe: BranchProtectionPort;
   readonly transport: HerdrPatmatTransport;
 }
@@ -292,21 +302,107 @@ function evaluateBranchProtection(
   evaluateProtectionPolicy(result.policy, baseBranch, findings);
 }
 
+function isGitHubTokenCredential(name: string): boolean {
+  return name === "GH_TOKEN" || name === "GITHUB_TOKEN";
+}
+
+function runPreflightCommandSafe(
+  runner: LiveCommandRunner,
+  command: string,
+  args: readonly string[],
+  options: LiveCommandOptions,
+): LiveCommandResult {
+  try {
+    return runner(command, args, options);
+  } catch {
+    return {
+      ok: false,
+      exitCode: 1,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      errorCode: "RUNNER_ERROR",
+    };
+  }
+}
+
+function buildGhAuthProbeOptions(options: RunPreflightOptions): LiveCommandOptions {
+  const timeoutMs = isPositiveFiniteMs(options.timeouts.ackTimeoutMs)
+    ? options.timeouts.ackTimeoutMs
+    : DEFAULT_LIVE_COMMAND_TIMEOUT_MS;
+  return buildCommandOptions({
+    cwd: options.repoDir,
+    env: options.env,
+    timeoutMs,
+  });
+}
+
+function shouldSkipGhAuthStatusFallback(tokenRes: LiveCommandResult): boolean {
+  return (
+    tokenRes.timedOut ||
+    tokenRes.errorCode === "ENOENT" ||
+    tokenRes.errorCode === "RUNNER_ERROR"
+  );
+}
+
+function probeGhAuthReadOnly(options: RunPreflightOptions): boolean {
+  const runner = options.commandRunner ?? DEFAULT_PREFLIGHT_COMMAND_RUNNER;
+  const cmdOpts = buildGhAuthProbeOptions(options);
+  const tokenRes = runPreflightCommandSafe(
+    runner,
+    "gh",
+    ["auth", "token"],
+    cmdOpts,
+  );
+  if (tokenRes.ok && isNonEmptyString(tokenRes.stdout)) {
+    return true;
+  }
+  if (shouldSkipGhAuthStatusFallback(tokenRes)) {
+    return false;
+  }
+  return runPreflightCommandSafe(runner, "gh", ["auth", "status"], cmdOpts).ok;
+}
+
+function buildMissingCredentialFinding(name: string): PreflightFinding {
+  if (isGitHubTokenCredential(name)) {
+    return {
+      code: "missing_credential",
+      severity: "blocking",
+      degradableToCandidatePrOnly: false,
+      subject: name,
+      summary: `Required GitHub credential "${name}" is missing (neither GH_TOKEN/GITHUB_TOKEN nor an authenticated \`gh auth login\` session was found).`,
+      remediation:
+        "Set `GH_TOKEN` or `GITHUB_TOKEN` in the environment, or authenticate GitHub CLI via `gh auth login` before launching Linear Mode.",
+    };
+  }
+  return {
+    code: "missing_credential",
+    severity: "blocking",
+    degradableToCandidatePrOnly: false,
+    subject: name,
+    summary: `Required credential "${name}" is missing or empty.`,
+    remediation: `Configure "${name}" in the environment before launching Linear Mode.`,
+  };
+}
+
 function checkCredentials(
   requiredCredentials: readonly string[],
-  env: Readonly<Record<string, string | undefined>>,
+  options: RunPreflightOptions,
   findings: PreflightFinding[],
 ): void {
+  let cachedGhAuth: boolean | undefined;
+  const hasGhAuth = (): boolean => {
+    cachedGhAuth ??= probeGhAuthReadOnly(options);
+    return cachedGhAuth;
+  };
   for (const name of requiredCredentials) {
-    if (!isNonEmptyString(env[name])) {
-      findings.push({
-        code: "missing_credential",
-        severity: "blocking",
-        degradableToCandidatePrOnly: false,
-        subject: name,
-        summary: `Required credential "${name}" is missing or empty.`,
-        remediation: `Configure "${name}" in the environment before launching Linear Mode.`,
-      });
+    const present = isGitHubTokenCredential(name)
+      ? isNonEmptyString(options.env.GH_TOKEN) ||
+        isNonEmptyString(options.env.GITHUB_TOKEN) ||
+        hasGhAuth()
+      : isNonEmptyString(options.env[name]);
+    if (!present) {
+      findings.push(buildMissingCredentialFinding(name));
     }
   }
 }
@@ -607,7 +703,7 @@ function buildTrustBlockedResult(
   return buildCliProbeResult(
     spec,
     "blocked_trust_prompt",
-    `CLI "${target.cli}" (${target.model}) blocked on directory trust confirmation prompt in "${cwd}" without expanding trust scope.`,
+    `CLI "${target.cli}" (${target.model}) blocked on directory trust confirmation prompt in "${cwd}" without expanding trust scope; pre-trust "${cwd}" or pass "--add-dir".`,
     timeoutBoundMs,
   );
 }
@@ -624,6 +720,18 @@ async function safeReadProbeOutput(
   }
 }
 
+async function isTrustBlockedError(
+  session: AgentSession,
+  errorMessage: string | undefined,
+  outputLines: number,
+): Promise<boolean> {
+  if (hasTrustPromptText(errorMessage)) {
+    return true;
+  }
+  const paneOutput = await safeReadProbeOutput(session, outputLines);
+  return hasTrustPromptText(paneOutput);
+}
+
 async function evaluateAckWait(
   session: AgentSession,
   ackWait: AgentWaitResult,
@@ -636,6 +744,10 @@ async function evaluateAckWait(
   if (ackWait.blocked) {
     return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
   }
+  const detail = ackWait.ok ? ackWait.reply : ackWait.message;
+  if (await isTrustBlockedError(session, detail, 40)) {
+    return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
+  }
   if (ackWait.timedOut || ackWait.ok) {
     return buildCliProbeResult(
       spec,
@@ -643,10 +755,6 @@ async function evaluateAckWait(
       `CLI "${target.cli}" (${target.model}) did not ACK probe within ${timeouts.ackTimeoutMs}ms.`,
       timeouts.ackTimeoutMs,
     );
-  }
-  const paneOutput = await safeReadProbeOutput(session, 40);
-  if (hasTrustPromptText(paneOutput)) {
-    return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
   }
   return buildCliProbeResult(
     spec,
@@ -656,29 +764,36 @@ async function evaluateAckWait(
   );
 }
 
-async function evaluateFailedReplyWait(
+interface FailedProbeStepConfig {
+  readonly timeoutStatus: "timeout_ack" | "timeout_reply";
+  readonly timeoutBoundMs: number;
+  readonly timeoutReason: string;
+  readonly failureReason: string;
+  readonly outputLines: number;
+}
+
+async function evaluateFailedProbeStep(
   session: AgentSession,
-  replyWait: Extract<AgentWaitResult, { readonly ok: false }>,
+  failure: { readonly timedOut: boolean; readonly message: string },
   spec: ProbeTargetSpec,
+  config: FailedProbeStepConfig,
 ): Promise<CliCapabilityProbeResult> {
-  const { target, timeouts } = spec;
-  if (replyWait.timedOut) {
+  if (await isTrustBlockedError(session, failure.message, config.outputLines)) {
+    return buildTrustBlockedResult(spec, config.timeoutBoundMs);
+  }
+  if (failure.timedOut) {
     return buildCliProbeResult(
       spec,
-      "timeout_reply",
-      `CLI "${target.cli}" (${target.model}) did not reply to probe within ${timeouts.replyTimeoutMs}ms.`,
-      timeouts.replyTimeoutMs,
+      config.timeoutStatus,
+      config.timeoutReason,
+      config.timeoutBoundMs,
     );
-  }
-  const paneOutput = await safeReadProbeOutput(session, 80);
-  if (hasTrustPromptText(paneOutput)) {
-    return buildTrustBlockedResult(spec, timeouts.replyTimeoutMs);
   }
   return buildCliProbeResult(
     spec,
     "spawn_failed",
-    `Failed while waiting for reply from CLI "${target.cli}" (${target.model}): ${replyWait.message}`,
-    timeouts.replyTimeoutMs,
+    config.failureReason,
+    config.timeoutBoundMs,
   );
 }
 
@@ -704,7 +819,13 @@ async function evaluateReplyWait(
     return buildTrustBlockedResult(spec, timeouts.replyTimeoutMs);
   }
   if (!replyWait.ok) {
-    return evaluateFailedReplyWait(session, replyWait, spec);
+    return evaluateFailedProbeStep(session, replyWait, spec, {
+      timeoutStatus: "timeout_reply",
+      timeoutBoundMs: timeouts.replyTimeoutMs,
+      timeoutReason: `CLI "${target.cli}" (${target.model}) did not reply to probe within ${timeouts.replyTimeoutMs}ms.`,
+      failureReason: `Failed while waiting for reply from CLI "${target.cli}" (${target.model}): ${replyWait.message}`,
+      outputLines: 80,
+    });
   }
   if (hasTrustPromptText(replyWait.reply)) {
     return buildTrustBlockedResult(spec, timeouts.replyTimeoutMs);
@@ -732,6 +853,24 @@ async function evaluateReplyWait(
   );
 }
 
+async function evaluateProbeException(
+  session: AgentSession,
+  error: unknown,
+  spec: ProbeTargetSpec,
+): Promise<CliCapabilityProbeResult> {
+  const { target, timeouts } = spec;
+  const errorMessage = formatTransportError(error);
+  if (await isTrustBlockedError(session, errorMessage, 40)) {
+    return buildTrustBlockedResult(spec, timeouts.ackTimeoutMs);
+  }
+  return buildCliProbeResult(
+    spec,
+    "spawn_failed",
+    `Preflight probe failed for CLI "${target.cli}" (${target.model}): ${errorMessage}`,
+    timeouts.ackTimeoutMs,
+  );
+}
+
 async function executeSpawnedProbe(
   session: AgentSession,
   probeId: string,
@@ -746,20 +885,13 @@ async function executeSpawnedProbe(
       timeoutMs: timeouts.ackTimeoutMs,
     });
     if (!askRes.ok) {
-      if (askRes.timedOut) {
-        return buildCliProbeResult(
-          ctx,
-          "timeout_ack",
-          `CLI "${target.cli}" (${target.model}) timed out sending probe ping within ${timeouts.ackTimeoutMs}ms.`,
-          timeouts.ackTimeoutMs,
-        );
-      }
-      return buildCliProbeResult(
-        ctx,
-        "spawn_failed",
-        `Failed to send probe ping to CLI "${target.cli}" (${target.model}): ${askRes.message}`,
-        timeouts.ackTimeoutMs,
-      );
+      return await evaluateFailedProbeStep(session, askRes, ctx, {
+        timeoutStatus: "timeout_ack",
+        timeoutBoundMs: timeouts.ackTimeoutMs,
+        timeoutReason: `CLI "${target.cli}" (${target.model}) timed out sending probe ping within ${timeouts.ackTimeoutMs}ms.`,
+        failureReason: `Failed to send probe ping to CLI "${target.cli}" (${target.model}): ${askRes.message}`,
+        outputLines: 40,
+      });
     }
 
     const ackWait = await session.wait({
@@ -777,12 +909,7 @@ async function executeSpawnedProbe(
     });
     return await evaluateReplyWait(session, replyWait, expectedToken, ctx);
   } catch (error) {
-    return buildCliProbeResult(
-      ctx,
-      "spawn_failed",
-      `Preflight probe failed for CLI "${target.cli}" (${target.model}): ${formatTransportError(error)}`,
-      timeouts.ackTimeoutMs,
-    );
+    return await evaluateProbeException(session, error, ctx);
   }
 }
 
@@ -832,6 +959,24 @@ function buildCleanupFailedFinding(
   };
 }
 
+function buildSpawnFailureExecution(
+  spec: ProbeTargetSpec,
+  errorMessage: string,
+): TargetProbeExecution {
+  const { target, timeouts } = spec;
+  if (hasTrustPromptText(errorMessage)) {
+    return { result: buildTrustBlockedResult(spec, timeouts.ackTimeoutMs) };
+  }
+  return {
+    result: buildCliProbeResult(
+      spec,
+      "spawn_failed",
+      `Failed to spawn CLI "${target.cli}" (${target.model}): ${errorMessage}`,
+      timeouts.ackTimeoutMs,
+    ),
+  };
+}
+
 async function probeCapabilityTarget(
   ctx: ProbeTargetContext,
   probeIndex: number,
@@ -866,27 +1011,13 @@ async function probeCapabilityTarget(
       },
     );
     if (!withResult.ok) {
-      return {
-        result: buildCliProbeResult(
-          ctx,
-          "spawn_failed",
-          `Failed to spawn CLI "${target.cli}" (${target.model}): ${withResult.error.message}`,
-          timeouts.ackTimeoutMs,
-        ),
-      };
+      return buildSpawnFailureExecution(ctx, withResult.error.message);
     }
     const finalCleanup =
       cleanup ?? toCleanupOutcome(withResult.reclaim, timeouts.ackTimeoutMs);
     return { result: withResult.value, cleanup: finalCleanup };
   } catch (error) {
-    return {
-      result: buildCliProbeResult(
-        ctx,
-        "spawn_failed",
-        `Failed to spawn CLI "${target.cli}" (${target.model}): ${formatTransportError(error)}`,
-        timeouts.ackTimeoutMs,
-      ),
-    };
+    return buildSpawnFailureExecution(ctx, formatTransportError(error));
   } finally {
     probeSettled = true;
   }
@@ -984,6 +1115,13 @@ function buildRoleAvailabilityReport(
   return results;
 }
 
+function buildCliProbeRemediation(result: CliCapabilityProbeResult): string {
+  if (result.status === "blocked_trust_prompt") {
+    return `Pre-trust worktree parent "${result.cwd}" in "${result.cli}" (or pass "--add-dir" where supported) without expanding broader parent trust scope, or explicitly acknowledge degraded fallback at the Startup Gate.`;
+  }
+  return `Resolve CLI "${result.cli}" (${result.status}) or explicitly acknowledge degraded fallback at the Startup Gate.`;
+}
+
 async function runCliConnectivityProbes(
   options: RunPreflightOptions,
   findings: PreflightFinding[],
@@ -1013,7 +1151,7 @@ async function runCliConnectivityProbes(
         degradableToCandidatePrOnly: true,
         subject: `${result.cli}:${result.model}`,
         summary: result.reason,
-        remediation: `Resolve CLI "${result.cli}" (${result.status}) or explicitly acknowledge degraded fallback at the Startup Gate.`,
+        remediation: buildCliProbeRemediation(result),
       });
     }
     if (cleanup !== undefined && cleanup.status !== "cleaned") {
@@ -1077,7 +1215,7 @@ export async function runPreflight(
 
   const requiredCredentials =
     options.requiredCredentials ?? DEFAULT_REQUIRED_CREDENTIALS;
-  checkCredentials(requiredCredentials, options.env, findings);
+  checkCredentials(requiredCredentials, options, findings);
 
   const requiredSkills = options.requiredSkills ?? DEFAULT_REQUIRED_SKILLS;
   const verifiedSkills = checkSkills(

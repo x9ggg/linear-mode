@@ -51,9 +51,10 @@ All subagent orchestration runs through the unified **Role** dispatcher (`create
 
 - **Task Tagging**: Every dispatch carries `[linear-mode run=<runId> ticket=<ticketId> attempt=<attempt> seat=<seat>]` in both subject and prompt body.
 - **Strictly Bounded Timeouts & ACK Verification**: Every dispatch enforces strictly positive finite `ackTimeoutMs` and `completionTimeoutMs`, reserves Run/Ticket budgets under the active **Lease Epoch** (`openRunControlPlane(...).lease(...).reserveSpawn`), verifies immediate ACK receipt (`patmat card` update or `patmat reply`) carrying the matching task tag (classifying missing/mismatched/timed-out ACKs as `delivery_unacked`), and reclaims ephemeral handles via `withAgent`.
+- **Completion Delivery (`targetArtifactPath` or `patmat reply`)**: Non-Reviewer **Role**s receive a `targetArtifactPath` under `<evidenceDir>/dispatch/`; when writable in the **Role**'s sandbox, write the final structured JSON there, otherwise (e.g., `workspace-write` or **Reviewer** read-only sandboxes) return it via `patmat reply --re <askId>` (or line-anchored `REPLY <tag> <json>`). Completion accepts either a fresh non-empty `targetArtifactPath` or an explicit non-ACK completion reply.
 - **v1 Layered Trust Boundary**:
   - Non-**Coordinator** **Role**s (`Researcher`, `Implementer`, `Reviewer`, `Verifier`) strip GitHub write credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_API_TOKEN`) at pane creation via `herdr tab create --env` + `herdr agent start` (see `docs/herdr-patmat-runtime.md`) so subagents cannot execute remote merges directly.
-  - `Reviewer` additionally launches with per-CLI read-only sandbox flags (`codex`: `--sandbox read-only`, `claude`: `--permission-mode plan`, `cursor`: `--mode read-only`, default: `--sandbox read-only`).
+  - `Reviewer` additionally launches with per-CLI read-only sandbox flags (`codex`: `-a never -s read-only`, `claude`: `--permission-mode plan`, `agy`: `--mode plan`, `cursor`: `--mode read-only`, default: `--sandbox read-only`).
   - Only **Coordinator** (`roles/coordinator.md`) and the deterministic **Merge Gate** entry point retain GitHub write and merge credentials.
 
 ## Step 4: Single-Shot Persisted Playbook Routing & Optional Modes

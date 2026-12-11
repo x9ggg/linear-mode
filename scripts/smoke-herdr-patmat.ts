@@ -30,7 +30,10 @@ import {
   DEFAULT_RED_LINE_POLICY,
 } from "../src/config/config.ts";
 import { createRoleDispatcher } from "../src/dispatch/role-dispatch.ts";
-import { isNonEmptyString, isPlainRecord } from "../src/domain/guards.ts";
+import {
+  isNonEmptyString,
+  isPlainRecord,
+} from "../src/domain/guards.ts";
 import {
   GITHUB_WRITE_TOKEN_ENV_VARS,
   type LinearModeConfig,
@@ -87,6 +90,7 @@ import {
 } from "../src/state/checkpoint.ts";
 import {
   ensureRunStateDirs,
+  extractTargetArtifactPathFromPrompt,
   type RunStatePaths,
 } from "../src/state/paths.ts";
 
@@ -1334,16 +1338,25 @@ function buildVerifierCompletionPayload(params: {
   });
 }
 
+const EXPECTED_REVIEWER_READ_ONLY_FLAGS: Readonly<
+  Record<string, readonly string[]>
+> = {
+  claude: ["--permission-mode", "plan"],
+  agy: ["--mode", "plan"],
+  cursor: ["--mode", "read-only"],
+  codex: ["-a", "never", "-s", "read-only"],
+};
+
+const DEFAULT_EXPECTED_REVIEWER_READ_ONLY_FLAGS: readonly string[] = [
+  "--sandbox",
+  "read-only",
+];
+
 function expectedReviewerReadOnlyFlags(cli: string): readonly string[] {
-  switch (cli.trim().toLowerCase()) {
-    case "claude":
-      return ["--permission-mode", "plan"];
-    case "cursor":
-      return ["--mode", "read-only"];
-    case "codex":
-    default:
-      return ["--sandbox", "read-only"];
-  }
+  return (
+    EXPECTED_REVIEWER_READ_ONLY_FLAGS[cli.trim().toLowerCase()] ??
+    DEFAULT_EXPECTED_REVIEWER_READ_ONLY_FLAGS
+  );
 }
 
 function isReviewerReadOnlyRequest(request: SpawnAgentRequest): boolean {
@@ -1352,6 +1365,7 @@ function isReviewerReadOnlyRequest(request: SpawnAgentRequest): boolean {
   return (
     expectedReadOnly.every((flag) => args.includes(flag)) &&
     !args.includes("--full-auto") &&
+    !args.includes("workspace-write") &&
     !args.includes("--dangerously-skip-permissions") &&
     !args.includes("--yolo")
   );
@@ -1460,6 +1474,11 @@ function createSmokeAgentHandler(params: {
       paths: params.paths,
       state: params.state,
     });
+    const targetPath = extractTargetArtifactPathFromPrompt(ctx.body);
+    if (targetPath !== undefined) {
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(targetPath, replyBody, "utf8");
+    }
     ctx.setReply(replyBody);
     ctx.setState("done");
   };

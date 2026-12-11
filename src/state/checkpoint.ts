@@ -3,7 +3,12 @@ import {
   openRunControlPlaneWithPort,
   type RunControlPlane,
 } from "./internal/control-plane.ts";
-import { createPosixStatePersistencePort } from "./internal/persistence.ts";
+import {
+  createPosixStatePersistencePort,
+  type PosixLockRetryOptions,
+} from "./internal/persistence.ts";
+
+export { type PosixLockRetryOptions };
 
 export {
   type ActiveLease,
@@ -69,6 +74,6 @@ export function openRunControlPlane(
 ): RunControlPlane {
   return openRunControlPlaneWithPort(
     options,
-    createPosixStatePersistencePort(),
+    createPosixStatePersistencePort(options),
   );
 }

@@ -181,6 +181,10 @@ function createFixtureSkillRepo(dir: string, extraSkills: readonly string[] = []
     writeFileSync(join(dir, "skills", extra, "nested/ref.md"), "ref\n");
   }
   writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "linear-mode", private: true }),
+  );
+  writeFileSync(
     join(dir, "bin/linear-mode.ts"),
     `#!/usr/bin/env node\nimport { runCli } from ${JSON.stringify(join(REPO_ROOT, "src/cli.ts"))};\nconst r = await runCli(process.argv.slice(2));\nprocess.exitCode = r.exitCode;\n`,
   );
@@ -699,6 +703,7 @@ describe("Skill installer (symlink, copy, conflicts, project dedup, CLI shim)", 
 
 type InstalledFixtureCtx = {
   readonly home: string;
+  readonly repo: string;
   readonly binDir: string;
   readonly manifestPath: string;
 };
@@ -724,6 +729,7 @@ function setupInstalledFixture(
   assert.equal(installed.ok, true);
   return {
     home,
+    repo,
     binDir,
     manifestPath: resolveDefaultManifestPath(home, { HOME: home }),
   };
@@ -946,19 +952,26 @@ describe("Managed-only uninstall engine", () => {
     });
   });
 
-  it("preserves foreign symlinks even when the manifest exists, and removes dangling managed ones", () => {
+  it("preserves foreign and unknown-origin dangling symlinks, and removes manifest-matched dangling ones", () => {
     withInstalledFixture("symlink", ["claude"], (ctx) => {
       const skillsDir = join(ctx.home, ".claude/skills");
-      const foreign = join(ctx.home, "foreign");
-      mkdirSync(foreign);
+      const foreignSkill = join(ctx.home, "other-repo/skills/linear-retro");
+      mkdirSync(foreignSkill, { recursive: true });
+      writeFileSync(join(foreignSkill, "SKILL.md"), "# foreign skill\n");
       rmSync(join(skillsDir, "linear-retro"));
-      symlinkSync(foreign, join(skillsDir, "linear-retro"), "dir");
-      rmSync(join(skillsDir, "setup-linear-mode"));
+      symlinkSync(foreignSkill, join(skillsDir, "linear-retro"), "dir");
+
+      // Manifest-matched dangling symlink: remove the installed repo skill target itself.
+      rmSync(join(ctx.repo, "skills/setup-linear-mode"), { recursive: true });
+
+      // Unknown-origin dangling symlink with /skills/<name> suffix must fail closed.
+      rmSync(join(skillsDir, "linear-mode"));
       symlinkSync(
-        join(ctx.home, "gone/skills/setup-linear-mode"),
-        join(skillsDir, "setup-linear-mode"),
+        join(ctx.home, "gone/skills/linear-mode"),
+        join(skillsDir, "linear-mode"),
         "dir",
       );
+
       const result = uninstallLinearMode({
         homeDir: ctx.home,
         env: { HOME: ctx.home },
@@ -970,13 +983,261 @@ describe("Managed-only uninstall engine", () => {
       const byName = Object.fromEntries(
         result.records.map((rec) => [rec.skill, rec.status]),
       );
-      assert.equal(byName["linear-retro"], "skipped_unmanaged");
-      assert.equal(byName["setup-linear-mode"], "removed");
+      assert.deepEqual(byName, {
+        "linear-mode": "skipped_unmanaged",
+        "linear-retro": "skipped_unmanaged",
+        "setup-linear-mode": "removed",
+      });
       assert.ok(lstatSync(join(skillsDir, "linear-retro")).isSymbolicLink());
+      assert.ok(lstatSync(join(skillsDir, "linear-mode")).isSymbolicLink());
+      assert.equal(existsSync(join(skillsDir, "setup-linear-mode")), false);
       assert.equal(result.manifestRemoved, true);
       assert.equal(result.shim?.status, "removed");
       assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
     });
+  });
+
+  it("verifies Linear Mode checkout provenance and rejects foreign repos with matching /skills/<name> suffix", () => {
+    const root = makeTempDir("lm-prov-repo-");
+    try {
+      const home = join(root, "home");
+      const skillsDir = join(home, ".claude/skills");
+      mkdirSync(skillsDir, { recursive: true });
+
+      const validRepo = join(root, "valid-lm");
+      createFixtureSkillRepo(validRepo);
+      writeFileSync(
+        join(validRepo, "package.json"),
+        JSON.stringify({ name: "linear-mode" }),
+      );
+      symlinkSync(
+        join(validRepo, "skills/linear-mode"),
+        join(skillsDir, "linear-mode"),
+        "dir",
+      );
+      // Renamed symlink pointing to a different skill inside a valid checkout must fail closed.
+      symlinkSync(
+        join(validRepo, "skills/linear-mode"),
+        join(skillsDir, "renamed-skill"),
+        "dir",
+      );
+
+      const otherRepo = join(root, "other-repo");
+      mkdirSync(join(otherRepo, "skills/other-skill"), { recursive: true });
+      writeFileSync(join(otherRepo, "skills/other-skill/SKILL.md"), "# foreign\n");
+      symlinkSync(
+        join(otherRepo, "skills/other-skill"),
+        join(skillsDir, "other-skill"),
+        "dir",
+      );
+
+      const wrongPkgRepo = join(root, "wrong-pkg");
+      createFixtureSkillRepo(wrongPkgRepo, ["wrong-pkg-skill"]);
+      writeFileSync(
+        join(wrongPkgRepo, "package.json"),
+        JSON.stringify({ name: "other-tool" }),
+      );
+      symlinkSync(
+        join(wrongPkgRepo, "skills/wrong-pkg-skill"),
+        join(skillsDir, "wrong-pkg-skill"),
+        "dir",
+      );
+
+      const badPkgRepo = join(root, "bad-pkg");
+      createFixtureSkillRepo(badPkgRepo, ["bad-pkg-skill"]);
+      writeFileSync(join(badPkgRepo, "package.json"), "{not-valid-json");
+      symlinkSync(
+        join(badPkgRepo, "skills/bad-pkg-skill"),
+        join(skillsDir, "bad-pkg-skill"),
+        "dir",
+      );
+
+      // Repo with bin/linear-mode.ts and skills/<name>/SKILL.md but missing package.json MUST fail closed.
+      const missingPkgRepo = join(root, "missing-pkg");
+      createFixtureSkillRepo(missingPkgRepo, ["missing-pkg-skill"]);
+      rmSync(join(missingPkgRepo, "package.json"));
+      symlinkSync(
+        join(missingPkgRepo, "skills/missing-pkg-skill"),
+        join(skillsDir, "missing-pkg-skill"),
+        "dir",
+      );
+
+      // Repo where package.json is a directory (not a regular file) MUST fail closed.
+      const dirPkgRepo = join(root, "dir-pkg");
+      createFixtureSkillRepo(dirPkgRepo, ["dir-pkg-skill"]);
+      rmSync(join(dirPkgRepo, "package.json"));
+      mkdirSync(join(dirPkgRepo, "package.json"));
+      symlinkSync(
+        join(dirPkgRepo, "skills/dir-pkg-skill"),
+        join(skillsDir, "dir-pkg-skill"),
+        "dir",
+      );
+
+      symlinkSync(
+        "/nonexistent-linear-mode-origin/skills/unknown-root-dangling",
+        join(skillsDir, "unknown-root-dangling"),
+        "dir",
+      );
+
+      const result = uninstallLinearMode({
+        homeDir: home,
+        env: { HOME: home },
+        agents: ["claude"],
+        skills: [
+          "linear-mode",
+          "renamed-skill",
+          "other-skill",
+          "wrong-pkg-skill",
+          "bad-pkg-skill",
+          "missing-pkg-skill",
+          "dir-pkg-skill",
+          "unknown-root-dangling",
+        ],
+      });
+      assert.equal(result.ok, true);
+      if (!result.ok) {
+        return;
+      }
+      const byName = Object.fromEntries(
+        result.records.map((rec) => [rec.skill, rec.status]),
+      );
+      assert.deepEqual(byName, {
+        "linear-mode": "removed",
+        "renamed-skill": "skipped_unmanaged",
+        "other-skill": "skipped_unmanaged",
+        "wrong-pkg-skill": "skipped_unmanaged",
+        "bad-pkg-skill": "skipped_unmanaged",
+        "missing-pkg-skill": "skipped_unmanaged",
+        "dir-pkg-skill": "skipped_unmanaged",
+        "unknown-root-dangling": "skipped_unmanaged",
+      });
+      assert.equal(existsSync(join(skillsDir, "linear-mode")), false);
+      for (const kept of [
+        "renamed-skill",
+        "other-skill",
+        "wrong-pkg-skill",
+        "bad-pkg-skill",
+        "missing-pkg-skill",
+        "dir-pkg-skill",
+        "unknown-root-dangling",
+      ]) {
+        assert.ok(lstatSync(join(skillsDir, kept)).isSymbolicLink(), kept);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes dangling symlinks matching managed install homes across symlinked roots and ignores foreign sibling skills", () => {
+    const root = makeTempDir("lm-prov-homes-");
+    try {
+      const realBase = join(root, "real-base");
+      const aliasBase = join(root, "alias-base");
+      mkdirSync(realBase, { recursive: true });
+      symlinkSync(realBase, aliasBase, "dir");
+
+      const home = join(realBase, "home");
+      const binDir = join(home, ".local/bin");
+      const claudeSkills = join(home, ".claude/skills");
+      const agySkills = join(home, ".gemini/config/skills");
+      const foreignDir = join(realBase, "other-repo/skills/foreign-skill");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(claudeSkills, { recursive: true });
+      mkdirSync(agySkills, { recursive: true });
+      mkdirSync(foreignDir, { recursive: true });
+      writeFileSync(join(foreignDir, "SKILL.md"), "# foreign\n");
+      writeFileSync(
+        join(binDir, "linear-mode"),
+        "#!/usr/bin/env sh\n# linear-mode-managed-shim\nexec node /tmp/x\n",
+      );
+
+      // Configured LINEAR_MODE_INSTALL_HOME via aliasBase while symlink targets realBase (canonicalization check).
+      const installHomeAlias = join(aliasBase, "custom-install-home");
+      const installHomeReal = join(realBase, "custom-install-home");
+      const lmHome = join(realBase, "lm-home");
+      const xdgData = join(realBase, "xdg-data");
+
+      symlinkSync(
+        join(installHomeReal, "skills/linear-mode"),
+        join(claudeSkills, "linear-mode"),
+        "dir",
+      );
+      symlinkSync(
+        join(lmHome, "skills/setup-linear-mode"),
+        join(claudeSkills, "setup-linear-mode"),
+        "dir",
+      );
+      symlinkSync(
+        join(xdgData, "linear-mode/skills/linear-retro"),
+        join(claudeSkills, "linear-retro"),
+        "dir",
+      );
+      symlinkSync(
+        join(home, ".local/share/linear-mode/skills/default-home-skill"),
+        join(claudeSkills, "default-home-skill"),
+        "dir",
+      );
+      symlinkSync(foreignDir, join(claudeSkills, "foreign-skill"), "dir");
+      symlinkSync(
+        join(home, "gone/skills/unknown-dangling"),
+        join(claudeSkills, "unknown-dangling"),
+        "dir",
+      );
+      // Sibling agent holds only a foreign symlink -> must NOT block shim removal.
+      symlinkSync(foreignDir, join(agySkills, "foreign-skill"), "dir");
+
+      const env = {
+        HOME: home,
+        LINEAR_MODE_INSTALL_HOME: installHomeAlias,
+        LINEAR_MODE_HOME: lmHome,
+        XDG_DATA_HOME: xdgData,
+      };
+      const result = uninstallLinearMode({
+        homeDir: home,
+        env,
+        agents: ["claude"],
+      });
+      assert.equal(result.ok, true);
+      if (!result.ok) {
+        return;
+      }
+      assert.deepEqual(
+        result.records.map((rec) => [rec.skill, rec.status]),
+        [
+          ["default-home-skill", "removed"],
+          ["linear-mode", "removed"],
+          ["linear-retro", "removed"],
+          ["setup-linear-mode", "removed"],
+        ],
+      );
+      assert.ok(lstatSync(join(claudeSkills, "foreign-skill")).isSymbolicLink());
+      assert.ok(lstatSync(join(claudeSkills, "unknown-dangling")).isSymbolicLink());
+      assert.equal(result.shim?.status, "removed");
+      assert.equal(existsSync(join(binDir, "linear-mode")), false);
+
+      // Explicitly targeting the remaining foreign & unknown-dangling links fails closed.
+      const explicit = uninstallLinearMode({
+        homeDir: home,
+        env,
+        agents: ["claude"],
+        skills: ["foreign-skill", "unknown-dangling"],
+      });
+      assert.equal(explicit.ok, true);
+      if (!explicit.ok) {
+        return;
+      }
+      assert.deepEqual(
+        explicit.records.map((rec) => [rec.skill, rec.status]),
+        [
+          ["foreign-skill", "skipped_unmanaged"],
+          ["unknown-dangling", "skipped_unmanaged"],
+        ],
+      );
+      assert.ok(lstatSync(join(claudeSkills, "foreign-skill")).isSymbolicLink());
+      assert.ok(lstatSync(join(claudeSkills, "unknown-dangling")).isSymbolicLink());
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects invalid skill names before any disk mutation", () => {
@@ -1043,6 +1304,104 @@ describe("Managed-only uninstall engine", () => {
       });
       assert.equal(result.ok && result.shim, undefined);
       assert.ok(existsSync(join(ctx.binDir, "linear-mode")));
+    });
+  });
+
+  it("keeps the global shim on full manifest uninstall when another non-manifest global agent still holds managed skills", () => {
+    withInstalledFixture("symlink", ["claude"], (ctx) => {
+      const env = { HOME: ctx.home };
+      const extraInstall = installLinearMode({
+        repoRoot: ctx.repo,
+        agents: ["agy"],
+        mode: "symlink",
+        homeDir: ctx.home,
+        installBin: false,
+        manifestPath: join(ctx.home, "non-default-manifest.json"),
+        env,
+      });
+      assert.equal(extraInstall.ok, true);
+      // A foreign symlink in a third agent must not be treated as managed ownership.
+      const foreignDir = join(ctx.home, "other-repo/skills/linear-mode");
+      mkdirSync(foreignDir, { recursive: true });
+      writeFileSync(join(foreignDir, "SKILL.md"), "# foreign\n");
+      mkdirSync(join(ctx.home, ".codex/skills"), { recursive: true });
+      symlinkSync(
+        foreignDir,
+        join(ctx.home, ".codex/skills/linear-mode"),
+        "dir",
+      );
+
+      const first = uninstallLinearMode({ homeDir: ctx.home, env });
+      assert.equal(first.ok, true);
+      if (!first.ok) {
+        return;
+      }
+      assert.deepEqual(first.agents, ["claude"]);
+      assert.equal(first.manifestRemoved, true);
+      assert.equal(existsSync(ctx.manifestPath), false);
+      assert.equal(first.shim, undefined);
+      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), true);
+      assert.equal(existsSync(join(ctx.home, ".claude/skills/linear-mode")), false);
+      assert.equal(existsSync(join(ctx.home, ".gemini/config/skills/linear-mode")), true);
+
+      // Once the last remaining managed global agent is uninstalled, the shim is removed
+      // even though codex still holds a foreign symlink.
+      const second = uninstallLinearMode({
+        homeDir: ctx.home,
+        env,
+        agents: ["agy"],
+      });
+      assert.equal(second.ok, true);
+      if (!second.ok) {
+        return;
+      }
+      assert.equal(second.shim?.status, "removed");
+      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
+      assert.ok(lstatSync(join(ctx.home, ".codex/skills/linear-mode")).isSymbolicLink());
+    });
+  });
+
+  it("updates and removes a corrupted empty-skills manifest using resolved agents", () => {
+    withInstalledFixture("copy", ["claude", "agy"], (ctx) => {
+      const env = { HOME: ctx.home };
+      rmSync(join(ctx.home, ".claude/skills"), { recursive: true, force: true });
+      rmSync(join(ctx.home, ".gemini/config/skills"), {
+        recursive: true,
+        force: true,
+      });
+      const rawManifest = JSON.parse(readFileSync(ctx.manifestPath, "utf8"));
+      rawManifest.skills = [];
+      writeFileSync(ctx.manifestPath, JSON.stringify(rawManifest));
+      assert.deepEqual(loadInstallManifest(ctx.manifestPath)?.skills, []);
+
+      const partial = uninstallLinearMode({
+        homeDir: ctx.home,
+        env,
+        agents: ["claude"],
+        now: () => new Date("2026-12-08T00:00:00.000Z"),
+      });
+      assert.equal(partial.ok, true);
+      if (!partial.ok) {
+        return;
+      }
+      assert.deepEqual(partial.records, []);
+      assert.equal(partial.manifestUpdated, true);
+      assert.equal(partial.manifestRemoved, false);
+      assert.equal(partial.shim, undefined);
+      assert.deepEqual(loadInstallManifest(ctx.manifestPath)?.agents, ["agy"]);
+      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), true);
+
+      const full = uninstallLinearMode({ homeDir: ctx.home, env });
+      assert.equal(full.ok, true);
+      if (!full.ok) {
+        return;
+      }
+      assert.deepEqual(full.agents, ["agy"]);
+      assert.deepEqual(full.records, []);
+      assert.equal(full.manifestRemoved, true);
+      assert.equal(existsSync(ctx.manifestPath), false);
+      assert.equal(full.shim?.status, "removed");
+      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
     });
   });
 
@@ -1703,16 +2062,63 @@ describe("uninstall subcommand end-to-end via runCli", () => {
   });
 
   it("detects agents via CLI probe and honors --bin-dir override", async () => {
-    await withInstalledFixtureAsync("copy", ["codex"], async (ctx) => {
-      rmSync(join(ctx.home, ".codex"), { recursive: true, force: true });
-      const { res } = await runUninstall(
-        ctx.home,
-        ["--agents", "detected", "--bin-dir", ctx.binDir, "--json"],
-        { liveCommandRunner: createFakeWhichRunner({ codex: "/usr/local/bin/codex" }) },
+    const root = makeTempDir("lm-uninst-bindir-");
+    try {
+      const home = join(root, "home");
+      const repo = join(root, "repo");
+      const defaultBinDir = join(home, ".local/bin");
+      const manifestBinDir = join(home, "manifest-bin");
+      const customBinDir = join(home, "custom-bin");
+      mkdirSync(home, { recursive: true });
+      createFixtureSkillRepo(repo);
+      const installed = installLinearMode({
+        repoRoot: repo,
+        agents: ["codex"],
+        mode: "copy",
+        homeDir: home,
+        binDir: manifestBinDir,
+        env: { HOME: home },
+      });
+      assert.equal(installed.ok, true);
+      mkdirSync(defaultBinDir, { recursive: true });
+      mkdirSync(customBinDir, { recursive: true });
+      cpSync(
+        join(manifestBinDir, "linear-mode"),
+        join(defaultBinDir, "linear-mode"),
       );
-      assert.equal(res.exitCode, 0);
-      assert.equal(existsSync(join(ctx.binDir, "linear-mode")), false);
-    });
+      cpSync(
+        join(manifestBinDir, "linear-mode"),
+        join(customBinDir, "linear-mode"),
+      );
+      rmSync(join(home, ".codex"), { recursive: true, force: true });
+
+      const { res, cap } = await runUninstall(
+        home,
+        ["--agents", "detected", "--bin-dir", customBinDir, "--json"],
+        {
+          liveCommandRunner: createFakeWhichRunner({
+            codex: "/usr/local/bin/codex",
+          }),
+        },
+      );
+      assert.equal(res.exitCode, 0, cap.getStderr());
+      assert.equal(existsSync(join(customBinDir, "linear-mode")), false);
+      assert.equal(existsSync(join(manifestBinDir, "linear-mode")), true);
+      assert.equal(existsSync(join(defaultBinDir, "linear-mode")), true);
+      const payload: {
+        ok: boolean;
+        agents: string[];
+        shim: { path: string; status: string };
+        manifestRemoved: boolean;
+      } = JSON.parse(cap.getStdout());
+      assert.equal(payload.ok, true);
+      assert.deepEqual(payload.agents, ["codex"]);
+      assert.equal(payload.shim.path, join(customBinDir, "linear-mode"));
+      assert.equal(payload.shim.status, "removed");
+      assert.equal(payload.manifestRemoved, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("uninstalls project scope via --scope project --project-dir", async () => {
@@ -1785,6 +2191,49 @@ describe("uninstall subcommand end-to-end via runCli", () => {
       const bad = await runUninstall(root, ["--skills", "../x", "--agents", "claude"]);
       assert.equal(bad.res.exitCode, 1);
       assert.match(bad.cap.getStderr(), /Uninstall failed \(invalid_skill\)/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("emits unified reason-coded stderr prefixes across uninstall pre-validation failures", async () => {
+    const root = makeTempDir("lm-uninst-stderr-");
+    try {
+      let probeCalls = 0;
+      const liveCommandRunner: LiveCommandRunner = () => {
+        probeCalls += 1;
+        throw new Error("pre-validation must not probe CLIs");
+      };
+      const cases: readonly {
+        readonly args: readonly string[];
+        readonly pattern: RegExp;
+      }[] = [
+        {
+          args: ["--all", "--agents", "claude"],
+          pattern:
+            /^Uninstall failed \(invalid_agents\): Cannot combine --all with --agents\n$/,
+        },
+        {
+          args: ["--agents", "claude,bogus-agent"],
+          pattern:
+            /^Uninstall failed \(invalid_agents\): Unknown agent target "bogus-agent"/,
+        },
+        {
+          args: ["--agents", "claude", "--skills", "../escape"],
+          pattern:
+            /^Uninstall failed \(invalid_skill\): Invalid skill name "\.\.\/escape"/,
+        },
+      ];
+      for (const testCase of cases) {
+        const { res, cap } = await runUninstall(root, testCase.args, {
+          liveCommandRunner,
+        });
+        assert.equal(res.exitCode, 1, testCase.args.join(" "));
+        assert.equal(res.command, "uninstall");
+        assert.equal(cap.getStdout(), "");
+        assert.match(cap.getStderr(), testCase.pattern);
+      }
+      assert.equal(probeCalls, 0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -44,7 +44,7 @@ Evaluate every candidate commit (`headSha`) across three mandatory focus areas:
 
 ## Structured Verdict Output Contract
 
-Return exactly one JSON object matching the Run Ledger schema:
+**Reviewer** runs in a read-only sandbox (no `targetArtifactPath`; even if a path is provided, never rely on external writes). Return the final structured JSON object via `patmat reply --re <askId>` (or line-anchored `REPLY <tag> <json>`) matching the Run Ledger schema:
 
 ```json
 {

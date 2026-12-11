@@ -1,6 +1,10 @@
-import { isNonEmptyString } from "../domain/guards.ts";
+import {
+  dedupeTrimmedCaseInsensitive,
+  isNonEmptyString,
+} from "../domain/guards.ts";
 import type { IntegrationBranchMode } from "../preflight/gate.ts";
 import type {
+  ActiveLease,
   InactiveRunResult,
   RunControlPlane,
 } from "../state/checkpoint.ts";
@@ -139,6 +143,7 @@ export interface SplitPlanRemoteAdapter {
   ):
     | { readonly issueNumber: number; readonly url?: string }
     | Promise<{ readonly issueNumber: number; readonly url?: string }>;
+  ensureLabels?(labels: readonly string[]): void | Promise<void>;
 }
 
 export interface MaterializeSplitPlanOptions {
@@ -738,6 +743,15 @@ function unwrapSettledIssueWrite(
   throw formatUnsettledIssueWriteFailure(ticketKey, writeResult);
 }
 
+function formatInactiveMaterializationError(
+  ticketKey: string,
+  inactive: InactiveRunResult,
+): Error {
+  return new Error(
+    `Cannot materialize ticket "${ticketKey}": ${inactive.reason} (${inactive.code})`,
+  );
+}
+
 function unwrapMaterializedIssueWrite(
   ticketKey: string,
   writeResult: ExecuteExternalWriteResult<"create_issue"> | InactiveRunResult,
@@ -746,11 +760,35 @@ function unwrapMaterializedIssueWrite(
   readonly remoteRef: CreateIssueRemoteRef;
 } {
   if (!writeResult.active) {
-    throw new Error(
-      `Cannot materialize ticket "${ticketKey}": ${writeResult.reason} (${writeResult.code})`,
-    );
+    throw formatInactiveMaterializationError(ticketKey, writeResult);
   }
   return unwrapSettledIssueWrite(ticketKey, writeResult);
+}
+
+function collectManifestLabelsToEnsure(
+  orderedTickets: readonly NormalizedSplitTicket[],
+): readonly string[] {
+  return dedupeTrimmedCaseInsensitive([
+    SPEC_TYPE_LABEL,
+    TICKET_TYPE_LABEL,
+    ...orderedTickets.flatMap((ticket) => ticket.labels),
+  ]);
+}
+
+async function ensureManifestLabelsIfNeeded(
+  orderedTickets: readonly NormalizedSplitTicket[],
+  lease: ActiveLease,
+  remote: SplitPlanRemoteAdapter,
+): Promise<void> {
+  const firstTicket = orderedTickets[0];
+  if (firstTicket === undefined || remote.ensureLabels === undefined) {
+    return;
+  }
+  const activeCheck = lease.checkActive();
+  if (!activeCheck.active) {
+    throw formatInactiveMaterializationError(firstTicket.ticketKey, activeCheck);
+  }
+  await remote.ensureLabels(collectManifestLabelsToEnsure(orderedTickets));
 }
 
 export async function materializeSplitPlan(
@@ -759,6 +797,7 @@ export async function materializeSplitPlan(
   const { holderId = "split-planner" } = options;
   const orderedTickets = resolveOrderedManifestTickets(options.manifest);
   const lease = options.controlPlane.lease(options.expectedEpoch, holderId);
+  await ensureManifestLabelsIfNeeded(orderedTickets, lease, options.remote);
   const issueNumbersByKey: Record<string, number> = {};
   const issueNumberMap = new Map<string, number>();
   const materialized: MaterializedTicketRecord[] = [];

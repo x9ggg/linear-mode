@@ -57,7 +57,10 @@ import {
   type RunControlPlane,
   StaleLeaseEpochError,
 } from "../src/state/checkpoint.ts";
-import { ensureRunStateDirs } from "../src/state/paths.ts";
+import {
+  ensureRunStateDirs,
+  extractTargetArtifactPathFromPrompt,
+} from "../src/state/paths.ts";
 import {
   createFakeGh,
   createTempGitRepo,
@@ -264,6 +267,11 @@ function makeLoopTestTransport(options?: MakeLoopTestTransportOptions): {
         normalized.replyBody ??
         options?.replyBody ??
         JSON.stringify({ ok: true });
+      const artifactPath = extractTargetArtifactPathFromPrompt(ctx.body);
+      if (artifactPath !== undefined) {
+        mkdirSync(dirname(artifactPath), { recursive: true });
+        writeFileSync(artifactPath, finalReply, "utf8");
+      }
       ctx.setReply(finalReply);
       ctx.setState("done");
     },
@@ -1119,6 +1127,27 @@ describe("ub-mode discipline & Single-Ticket end-to-end autonomous loop", () => 
           "Fix round 1 for ticket-7",
         ),
       );
+      for (const promptEntry of loopTransport.seenPrompts) {
+        const artifactPath = extractTargetArtifactPathFromPrompt(promptEntry.body);
+        if (promptEntry.role === "Reviewer") {
+          assert.equal(
+            artifactPath,
+            undefined,
+            "read-only Reviewer dispatch must omit targetArtifactPath",
+          );
+        } else {
+          assert.ok(
+            artifactPath !== undefined &&
+              artifactPath.startsWith(controlPlane.inspect.paths.evidenceDir),
+            `non-Reviewer role ${promptEntry.role} must supply targetArtifactPath under evidenceDir`,
+          );
+          assert.equal(
+            existsSync(artifactPath),
+            true,
+            `non-Reviewer role ${promptEntry.role} dispatch artifact should exist on disk`,
+          );
+        }
+      }
     } finally {
       repo.cleanup();
       rmSync(stateRoot, { recursive: true, force: true });

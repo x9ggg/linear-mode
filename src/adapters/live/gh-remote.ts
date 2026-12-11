@@ -1,4 +1,5 @@
 import {
+  dedupeTrimmedCaseInsensitive,
   firstStringField,
   isNonEmptyString,
   isNonNegativeInteger,
@@ -14,9 +15,12 @@ import type {
   CiCheckConclusion,
   CiCheckRun,
   ClosePullRequestInput,
+  CreateIssueInput,
+  CreateIssueResult,
   CreatePullRequestInput,
   CreatePullRequestResult,
   GitHubRemotePort,
+  IssueLifecyclePort,
   MergePrCommand,
   PullRequestSnapshot,
   RemoteMergeExecutionResult,
@@ -36,6 +40,33 @@ const REPO_ID_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const GITHUB_PR_URL_REPO_PATTERN =
   /^https?:\/\/[^/]+\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/pull\/\d+/i;
 const GITHUB_PR_URL_NUMBER_PATTERN = /https?:\/\/[^\s"'<>]+\/pull\/(\d+)/i;
+const GITHUB_ISSUE_URL_NUMBER_PATTERN = /https?:\/\/[^\s"'<>]+\/issues\/(\d+)/i;
+const LABEL_ALREADY_EXISTS_PATTERN = /already exists/i;
+
+interface LabelMetadata {
+  readonly description: string;
+  readonly color: string;
+}
+
+const KNOWN_LABEL_METADATA: ReadonlyMap<string, LabelMetadata> = new Map([
+  [
+    "linear-mode:spec",
+    { description: "Linear Mode finalized Spec issue", color: "1D76DB" },
+  ],
+  [
+    "linear-mode:ticket",
+    { description: "Linear Mode vertical-slice Ticket issue", color: "0E8A16" },
+  ],
+  [
+    "ready-for-agent",
+    { description: "Fully specified, ready for an AFK agent", color: "006B75" },
+  ],
+  [
+    "ready-for-human",
+    { description: "Requires human implementation or follow-up", color: "D93F0B" },
+  ],
+  ["wontfix", { description: "Will not be actioned", color: "FFFFFF" }],
+]);
 
 const UNPROTECTED_404_PATTERN = /\b404\b|branch not protected/i;
 const AUTH_FAILURE_PATTERN =
@@ -881,56 +912,69 @@ function executeGhSquashMerge(
   );
 }
 
-function extractPrNumberFromUrl(
+interface ParsedCreatedArtifact {
+  readonly number: number;
+  readonly url?: string;
+}
+
+function appendIdempotencyMarker(body: string, idempotencyKey: string): string {
+  const marker = `<!-- idempotency-key:${idempotencyKey} -->`;
+  return body.includes(marker) ? body : `${body}\n\n${marker}`;
+}
+
+function extractArtifactNumberFromUrl(
   rawText: string,
-): { readonly prNumber: number; readonly url: string } | undefined {
-  const match = GITHUB_PR_URL_NUMBER_PATTERN.exec(rawText);
+  pattern: RegExp,
+): { readonly number: number; readonly url: string } | undefined {
+  const match = pattern.exec(rawText);
   if (match === null || match[1] === undefined) {
     return undefined;
   }
-  const prNumber = Number(match[1]);
-  if (!Number.isInteger(prNumber) || prNumber <= 0) {
+  const num = Number(match[1]);
+  if (!Number.isInteger(num) || num <= 0) {
     return undefined;
   }
-  return { prNumber, url: match[0] };
+  return { number: num, url: match[0] };
 }
 
-function parseCreatePrJson(
+function parseCreatedArtifactJson(
   value: Record<string, unknown>,
-  headSha: string,
-): CreatePullRequestResult | undefined {
+  urlPattern: RegExp,
+): ParsedCreatedArtifact | undefined {
   const url = firstStringField([value], ["url"]);
   const rawNumber = value.number;
-  if (typeof rawNumber === "number" && Number.isInteger(rawNumber) && rawNumber > 0) {
+  if (
+    typeof rawNumber === "number" &&
+    Number.isInteger(rawNumber) &&
+    rawNumber > 0
+  ) {
     return {
-      prNumber: rawNumber,
-      headSha,
+      number: rawNumber,
       ...(url !== undefined ? { url } : {}),
     };
   }
   if (url !== undefined) {
-    const fromUrl = extractPrNumberFromUrl(url);
-    if (fromUrl !== undefined) {
-      return { prNumber: fromUrl.prNumber, headSha, url: fromUrl.url };
-    }
+    return extractArtifactNumberFromUrl(url, urlPattern);
   }
   return undefined;
 }
 
-function parseCreatePrOutput(
+function parseCreatedArtifactOutput(
   stdout: string,
-  headSha: string,
-): CreatePullRequestResult {
+  urlPattern: RegExp,
+  commandLabel: string,
+  artifactLabel: string,
+): ParsedCreatedArtifact {
   const parsed = parseJsonSafe(stdout);
   if (parsed.ok && isPlainRecord(parsed.value)) {
-    const fromJson = parseCreatePrJson(parsed.value, headSha);
+    const fromJson = parseCreatedArtifactJson(parsed.value, urlPattern);
     if (fromJson !== undefined) {
       return fromJson;
     }
   }
-  const fromStdout = extractPrNumberFromUrl(stdout);
+  const fromStdout = extractArtifactNumberFromUrl(stdout, urlPattern);
   if (fromStdout !== undefined) {
-    return { prNumber: fromStdout.prNumber, headSha, url: fromStdout.url };
+    return fromStdout;
   }
   const safeStdout = summarizeCommandFailure({
     ok: false,
@@ -940,7 +984,51 @@ function parseCreatePrOutput(
     timedOut: false,
   });
   throw new Error(
-    `gh pr create output did not contain a valid PR number: ${safeStdout}`,
+    `${commandLabel} output did not contain a valid ${artifactLabel} number: ${safeStdout}`,
+  );
+}
+
+function runGhCreateArtifact(options: {
+  readonly subcommand: "pr" | "issue";
+  readonly artifactLabel: "PR" | "issue";
+  readonly urlPattern: RegExp;
+  readonly title: string;
+  readonly body: string;
+  readonly idempotencyKey: string;
+  readonly extraArgs: readonly string[];
+  readonly runner: LiveCommandRunner;
+  readonly cmdOpts: LiveCommandOptions;
+  readonly repoId: string | undefined;
+}): ParsedCreatedArtifact {
+  const bodyWithKey = appendIdempotencyMarker(
+    options.body,
+    options.idempotencyKey,
+  );
+  const args = [
+    options.subcommand,
+    "create",
+    "--title",
+    options.title,
+    "--body-file",
+    "-",
+    ...options.extraArgs,
+    ...buildGhRepoArgs(options.repoId),
+  ];
+  const res = options.runner(
+    "gh",
+    args,
+    buildCommandOptions({ ...options.cmdOpts, input: bodyWithKey }),
+  );
+  if (!res.ok) {
+    throw new Error(
+      `gh ${options.subcommand} create failed: ${summarizeCommandFailure(res)}`,
+    );
+  }
+  return parseCreatedArtifactOutput(
+    res.stdout,
+    options.urlPattern,
+    `gh ${options.subcommand} create`,
+    options.artifactLabel,
   );
 }
 
@@ -950,32 +1038,115 @@ function createGhPullRequest(
   cmdOpts: LiveCommandOptions,
   repoId: string | undefined,
 ): CreatePullRequestResult {
-  const marker = `<!-- idempotency-key:${input.idempotencyKey} -->`;
-  const bodyWithKey = input.body.includes(marker)
-    ? input.body
-    : `${input.body}\n\n${marker}`;
-  const args = [
-    "pr",
+  const created = runGhCreateArtifact({
+    subcommand: "pr",
+    artifactLabel: "PR",
+    urlPattern: GITHUB_PR_URL_NUMBER_PATTERN,
+    title: input.title,
+    body: input.body,
+    idempotencyKey: input.idempotencyKey,
+    extraArgs: ["--head", input.headBranch, "--base", input.baseBranch],
+    runner,
+    cmdOpts,
+    repoId,
+  });
+  return {
+    prNumber: created.number,
+    headSha: input.headSha,
+    ...(created.url !== undefined ? { url: created.url } : {}),
+  };
+}
+
+function buildLabelCreateArgs(
+  label: string,
+  repoId: string | undefined,
+): readonly string[] {
+  const metadata = KNOWN_LABEL_METADATA.get(label.toLowerCase());
+  return [
+    "label",
     "create",
-    "--title",
-    input.title,
-    "--body-file",
-    "-",
-    "--head",
-    input.headBranch,
-    "--base",
-    input.baseBranch,
+    label,
+    ...(metadata !== undefined
+      ? ["--description", metadata.description, "--color", metadata.color]
+      : []),
     ...buildGhRepoArgs(repoId),
   ];
-  const res = runner(
-    "gh",
-    args,
-    buildCommandOptions({ ...cmdOpts, input: bodyWithKey }),
-  );
-  if (!res.ok) {
-    throw new Error(`gh pr create failed: ${summarizeCommandFailure(res)}`);
+}
+
+function isAlreadyExistsLabelError(result: LiveCommandResult): boolean {
+  return LABEL_ALREADY_EXISTS_PATTERN.test(`${result.stderr}\n${result.stdout}`);
+}
+
+function ensureGhLabels(
+  labels: readonly string[],
+  ensuredLabels: Set<string>,
+  runner: LiveCommandRunner,
+  cmdOpts: LiveCommandOptions,
+  repoId: string | undefined,
+): void {
+  for (const label of dedupeTrimmedCaseInsensitive(labels)) {
+    const cacheKey = label.toLowerCase();
+    if (ensuredLabels.has(cacheKey)) {
+      continue;
+    }
+    const res = runner("gh", buildLabelCreateArgs(label, repoId), cmdOpts);
+    if (!res.ok && !isAlreadyExistsLabelError(res)) {
+      throw new Error(
+        `gh label create failed for "${label}": ${summarizeCommandFailure(res)}`,
+      );
+    }
+    ensuredLabels.add(cacheKey);
   }
-  return parseCreatePrOutput(res.stdout, input.headSha);
+}
+
+function formatBlockedByArg(
+  blockedByIssueNumbers: readonly number[],
+): string | undefined {
+  const unique: number[] = [];
+  const seen = new Set<number>();
+  for (const num of blockedByIssueNumbers) {
+    if (!Number.isInteger(num) || num <= 0) {
+      throw new Error(
+        `Invalid blockedBy issue number "${String(num)}" for gh issue create`,
+      );
+    }
+    if (!seen.has(num)) {
+      seen.add(num);
+      unique.push(num);
+    }
+  }
+  return unique.length > 0 ? unique.join(",") : undefined;
+}
+
+function createGhIssue(
+  input: CreateIssueInput,
+  ensuredLabels: Set<string>,
+  runner: LiveCommandRunner,
+  cmdOpts: LiveCommandOptions,
+  repoId: string | undefined,
+): CreateIssueResult {
+  const labels = dedupeTrimmedCaseInsensitive(input.labels);
+  const blockedBy = formatBlockedByArg(input.blockedByIssueNumbers);
+  ensureGhLabels(labels, ensuredLabels, runner, cmdOpts, repoId);
+  const created = runGhCreateArtifact({
+    subcommand: "issue",
+    artifactLabel: "issue",
+    urlPattern: GITHUB_ISSUE_URL_NUMBER_PATTERN,
+    title: input.title,
+    body: input.body,
+    idempotencyKey: input.idempotencyKey,
+    extraArgs: [
+      ...labels.flatMap((label) => ["--label", label]),
+      ...(blockedBy !== undefined ? ["--blocked-by", blockedBy] : []),
+    ],
+    runner,
+    cmdOpts,
+    repoId,
+  });
+  return {
+    issueNumber: created.number,
+    ...(created.url !== undefined ? { url: created.url } : {}),
+  };
 }
 
 function buildPrEditArgs(
@@ -1118,7 +1289,7 @@ function closeGhPullRequest(
 export function createGhRemoteAdapter(
   options: GhRemoteAdapterOptions = {},
   runner: LiveCommandRunner = createSpawnLiveRunner(),
-): GitHubRemotePort {
+): GitHubRemotePort & Required<IssueLifecyclePort> {
   const cwd = options.repoDir ?? options.cwd;
   const cmdOpts = buildCommandOptions({
     ...(cwd !== undefined ? { cwd } : {}),
@@ -1126,6 +1297,7 @@ export function createGhRemoteAdapter(
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
   const trustedSources = normalizeTrustedSources(options.trustedCheckSources);
+  const ensuredLabels = new Set<string>();
   const selfBranchProtection: BranchProtectionPort = {
     getBranchProtection: (repoId, branch) =>
       queryGhBranchProtection(repoId, branch, runner, cmdOpts, options),
@@ -1154,5 +1326,9 @@ export function createGhRemoteAdapter(
       commentGhPullRequest(prNumber, body, runner, cmdOpts, options.repoId),
     closePullRequest: (input) =>
       closeGhPullRequest(input, runner, cmdOpts, options.repoId),
+    createIssue: (input) =>
+      createGhIssue(input, ensuredLabels, runner, cmdOpts, options.repoId),
+    ensureLabels: (labels) =>
+      ensureGhLabels(labels, ensuredLabels, runner, cmdOpts, options.repoId),
   };
 }

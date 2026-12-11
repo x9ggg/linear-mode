@@ -67,6 +67,7 @@ import type {
   ExecuteExternalWriteResult,
   RemoteArtifactRef,
 } from "../state/intents.ts";
+import { prepareDispatchArtifactPath } from "../state/paths.ts";
 
 const UB_MODE_QUALITY_TOOLS = ["crapper", "dryer", "mutator"] as const;
 export type UbModeQualityTool = (typeof UB_MODE_QUALITY_TOOLS)[number];
@@ -1033,6 +1034,17 @@ interface DispatchManagedRoleParams {
   readonly cwd: string;
   readonly subject: string;
   readonly prompt: string;
+  readonly targetArtifactPath?: string;
+}
+
+interface DispatchManagedRoleWithArtifactParams {
+  readonly role: Exclude<RoleName, "Reviewer">;
+  readonly seatId: string;
+  readonly attempt: number;
+  readonly cwd: string;
+  readonly subject: string;
+  readonly payload: object;
+  readonly artifactSuffix?: string;
 }
 
 type ManagedRoleDispatchResult =
@@ -1090,10 +1102,43 @@ async function dispatchManagedRole(
     cwd: params.cwd,
     subject: params.subject,
     prompt: params.prompt,
+    ...(params.targetArtifactPath !== undefined
+      ? { targetArtifactPath: params.targetArtifactPath }
+      : {}),
     fallbackBaseRef: ctx.targetBaseBranch,
     nowMs: ctx.nowMs(),
   });
   return mapDispatchOutcome(ctx, params, outcome);
+}
+
+async function dispatchManagedRoleWithArtifact(
+  ctx: LoopContext,
+  params: DispatchManagedRoleWithArtifactParams,
+): Promise<ManagedRoleDispatchResult> {
+  const targetArtifactPath = prepareDispatchArtifactPath(
+    ctx.options.controlPlane.inspect.paths,
+    {
+      ticketId: ctx.options.ticket.ticketId,
+      role: params.role,
+      seatId: params.seatId,
+      attempt: params.attempt,
+      ...(params.artifactSuffix !== undefined
+        ? { suffix: params.artifactSuffix }
+        : {}),
+    },
+  );
+  return dispatchManagedRole(ctx, {
+    role: params.role,
+    seatId: params.seatId,
+    attempt: params.attempt,
+    cwd: params.cwd,
+    subject: params.subject,
+    prompt: JSON.stringify({
+      ...params.payload,
+      targetArtifactPath,
+    }),
+    targetArtifactPath,
+  });
 }
 
 async function runWithVerificationLock<T>(
@@ -1119,22 +1164,21 @@ async function runResearchPhase(
     "dispatch_researcher",
     `Dispatching Researcher under locked playbook "${decision.playbook}"`,
   );
-  const prompt = JSON.stringify({
-    ticketId: ctx.options.ticket.ticketId,
-    title: ctx.options.ticket.title,
-    body: ctx.options.ticket.body,
-    playbook: decision.playbook,
-    checklist: decision.checklist.checklistItems,
-    optionalMode: decision.optionalMode,
-    acceptanceCriteria: ctx.options.ticket.acceptanceCriteria,
-  });
-  const dispatched = await dispatchManagedRole(ctx, {
+  const dispatched = await dispatchManagedRoleWithArtifact(ctx, {
     role: "Researcher",
     seatId: "researcher",
     attempt: 1,
     cwd: ctx.options.workspace.repoDir,
     subject: `Research ${ctx.options.ticket.ticketId}`,
-    prompt,
+    payload: {
+      ticketId: ctx.options.ticket.ticketId,
+      title: ctx.options.ticket.title,
+      body: ctx.options.ticket.body,
+      playbook: decision.playbook,
+      checklist: decision.checklist.checklistItems,
+      optionalMode: decision.optionalMode,
+      acceptanceCriteria: ctx.options.ticket.acceptanceCriteria,
+    },
   });
   if (!dispatched.ok) {
     return dispatched;
@@ -1177,18 +1221,19 @@ async function runInvestigationClosurePhase(
     "Verifying non-code investigation research artifacts before PR-less closure",
   );
   const dispatched = await runWithVerificationLock(ctx, () =>
-    dispatchManagedRole(ctx, {
+    dispatchManagedRoleWithArtifact(ctx, {
       role: "Verifier",
       seatId: verifierSeat.seatId,
       attempt: 1,
+      artifactSuffix: "investigation",
       cwd: ctx.options.workspace.repoDir,
       subject: `Verify investigation ${ctx.options.ticket.ticketId}`,
-      prompt: JSON.stringify({
+      payload: {
         ticketId: ctx.options.ticket.ticketId,
         acceptanceCriteria: ctx.options.ticket.acceptanceCriteria,
         artifacts: report.artifacts,
         evidenceMapping: report.evidenceMapping,
-      }),
+      },
     }),
   );
   if (!dispatched.ok) {
@@ -1479,7 +1524,7 @@ async function runImplementerAttempt(
     }
   | StepFailure
 > {
-  const dispatched = await dispatchManagedRole(ctx, {
+  const dispatched = await dispatchManagedRoleWithArtifact(ctx, {
     role: "Implementer",
     seatId: "implementer",
     attempt: params.attempt,
@@ -1488,7 +1533,7 @@ async function runImplementerAttempt(
       params.attempt === 1
         ? `Implement ${ctx.options.ticket.ticketId}`
         : `Fix round ${params.attempt - 1} for ${ctx.options.ticket.ticketId}`,
-    prompt: JSON.stringify(buildImplementerPromptPayload(ctx, params)),
+    payload: buildImplementerPromptPayload(ctx, params),
   });
   if (!dispatched.ok) {
     return dispatched;
@@ -1672,13 +1717,13 @@ async function executeVerifierSeat(
       ctx.log("verify", spec.seatId, "checkout_rejected", check.reason);
       return { kind: "checkout_rejected" };
     }
-    const dispatched = await dispatchManagedRole(ctx, {
+    const dispatched = await dispatchManagedRoleWithArtifact(ctx, {
       role: "Verifier",
       seatId: spec.seatId,
       attempt: spec.round,
       cwd: checkout.cwd,
       subject: `Verify ${spec.ticketId} round ${spec.round}`,
-      prompt: JSON.stringify(spec),
+      payload: spec,
     });
     if (!dispatched.ok) {
       return { kind: "dispatch_failed", failure: dispatched };

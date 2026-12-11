@@ -37,6 +37,8 @@ import {
 } from "./internal/capability.ts";
 import {
   buildRoleSpawnSpec,
+  type CompletionGateConfig,
+  type CompletionReadinessContext,
   type DispatchSubagentResult,
   type DispatchTimeouts,
   dispatchSubagentInternal,
@@ -49,6 +51,7 @@ import {
 } from "./internal/native-exec.ts";
 
 export {
+  type CompletionReadinessContext,
   DispatchValidationError,
   type DispatchTimeouts,
   type NativeSubagentRequest,
@@ -124,7 +127,7 @@ export interface CreateRoleDispatcherOptions {
   readonly fallbackBaseRef?: string;
 }
 
-export interface DispatchRoleRequest {
+export interface DispatchRoleRequest extends CompletionGateConfig {
   readonly ticketId: string;
   readonly role: RoleName;
   readonly seatId: string;
@@ -177,7 +180,7 @@ export interface RoleDispatcher {
   ): readonly RequiredSeatSpec[];
 }
 
-interface ExecuteSubagentTierFallbackOptions {
+interface ExecuteSubagentTierFallbackOptions extends CompletionGateConfig {
   readonly controlPlane: RunControlPlane;
   readonly expectedEpoch: number;
   readonly runId: string;
@@ -242,6 +245,16 @@ type SubagentFallbackResult =
       readonly reason: string;
     };
 
+function buildCompletionGateFields({
+  targetArtifactPath,
+  isCompletionReady,
+}: CompletionGateConfig): CompletionGateConfig {
+  return {
+    ...(targetArtifactPath !== undefined ? { targetArtifactPath } : {}),
+    ...(isCompletionReady !== undefined ? { isCompletionReady } : {}),
+  };
+}
+
 async function executeSubagentTierFallback(
   options: ExecuteSubagentTierFallbackOptions,
 ): Promise<SubagentFallbackResult> {
@@ -290,13 +303,17 @@ async function executeSubagentTierFallback(
     baseEnv: options.baseEnv,
   });
 
+  const secondaryPrompt = isNonEmptyString(options.targetArtifactPath)
+    ? `${prepared.handoffPrompt}\n\nTarget artifact path: ${options.targetArtifactPath}\nIf targetArtifactPath is writable in your sandbox, write the final structured JSON there; otherwise return it via \`patmat reply --re <askId>\` (or line-anchored \`REPLY <tag> <json>\`).`
+    : `${prepared.handoffPrompt}\n\nReturn the final structured JSON via \`patmat reply --re <askId>\` (or line-anchored \`REPLY <tag> <json>\`).`;
   const dispatch = await dispatchSubagentInternal({
     spec: spawnSpec,
     from: "Coordinator",
     subject: `Secondary Tier Handoff (${prepared.mode})`,
-    prompt: prepared.handoffPrompt,
+    prompt: secondaryPrompt,
     timeouts: options.timeouts,
     transport: options.transport,
+    ...buildCompletionGateFields(options),
   });
 
   if (!dispatch.ok) {
@@ -524,6 +541,69 @@ function shouldAttemptFallback(
     : trigger.health?.status === "hard_exhausted";
 }
 
+function buildFailedRoleOutcome(
+  code: string,
+  reason: string,
+  techRetryRecorded: boolean,
+  classification?: AgentHealthClassification,
+): Extract<DispatchRoleOutcome, { readonly status: "failed" }> {
+  return {
+    status: "failed",
+    code,
+    reason,
+    techRetryRecorded,
+    ...(classification !== undefined ? { classification } : {}),
+  };
+}
+
+type RecordedFailureClassification =
+  | {
+      readonly active: false;
+      readonly outcome: Extract<
+        DispatchRoleOutcome,
+        { readonly status: "lease_inactive" }
+      >;
+    }
+  | {
+      readonly active: true;
+      readonly techRetryRecorded: boolean;
+      readonly classification: AgentHealthClassification | undefined;
+    };
+
+interface FailureClassificationContext {
+  readonly options: CreateRoleDispatcherOptions;
+  readonly request: DispatchRoleRequest;
+  readonly resolvedTier: ModelTierConfig;
+  readonly holderId: string;
+  readonly nowMs: number;
+  readonly failure: ClassifiableFailureInfo;
+}
+
+async function recordRetryAndClassifyFailure(
+  params: FailureClassificationContext,
+): Promise<RecordedFailureClassification> {
+  const retryRecord = recordTechRetry(
+    params.options,
+    params.holderId,
+    params.request.ticketId,
+    params.nowMs,
+  );
+  if (!retryRecord.active) {
+    return retryRecord;
+  }
+  const classification = await classifyFailureHealth(
+    params.options,
+    params.request,
+    params.resolvedTier,
+    params.failure,
+  );
+  return {
+    active: true,
+    techRetryRecorded: retryRecord.recorded,
+    classification,
+  };
+}
+
 function mapFallbackFailureToOutcome(
   fallbackResult: Extract<SubagentFallbackResult, { readonly ok: false }>,
   classification: AgentHealthClassification | undefined,
@@ -547,13 +627,12 @@ function mapFallbackFailureToOutcome(
       reason: `${fallbackResult.code}: ${fallbackResult.reason}`,
     };
   }
-  return {
-    status: "failed",
-    code: fallbackResult.status,
-    reason: fallbackResult.reason,
+  return buildFailedRoleOutcome(
+    fallbackResult.status,
+    fallbackResult.reason,
     techRetryRecorded,
-    ...(classification !== undefined ? { classification } : {}),
-  };
+    classification,
+  );
 }
 
 function buildExecuteFallbackOptions(params: {
@@ -590,6 +669,7 @@ function buildExecuteFallbackOptions(params: {
     baseEnv: options.baseEnv,
     timeouts: options.timeouts,
     transport: params.transport,
+    ...buildCompletionGateFields(request),
     nowMs: params.nowMs,
     mode: params.mode,
   };
@@ -671,26 +751,24 @@ async function tryAutomaticHerdrFallback(params: {
 }
 
 function buildUnrecoveredHerdrFailure(
-  failure: Extract<DispatchSubagentResult, { readonly ok: false }>,
+  failure: ClassifiableFailureInfo,
   classification: AgentHealthClassification | undefined,
   techRetryRecorded: boolean,
 ): DispatchRoleOutcome {
   if (classification?.status === "hard_exhausted") {
-    return {
-      status: "failed",
-      code: classification.reason,
-      reason: classification.message,
+    return buildFailedRoleOutcome(
+      classification.reason,
+      classification.message,
       techRetryRecorded,
       classification,
-    };
+    );
   }
-  return {
-    status: "failed",
-    code: failure.status,
-    reason: failure.reason,
+  return buildFailedRoleOutcome(
+    failure.status,
+    failure.reason,
     techRetryRecorded,
-    ...(classification !== undefined ? { classification } : {}),
-  };
+    classification,
+  );
 }
 
 function buildHerdrSpawnSpecForRequest(params: {
@@ -752,6 +830,7 @@ async function executeHerdrRoleDispatch(params: {
     prompt: request.prompt,
     timeouts: options.timeouts,
     transport,
+    ...buildCompletionGateFields(request),
   });
   if (dispatchRes.ok) {
     return {
@@ -764,21 +843,17 @@ async function executeHerdrRoleDispatch(params: {
     };
   }
 
-  const retryRecord = recordTechRetry(
-    options,
-    params.holderId,
-    request.ticketId,
-    params.nowMs,
-  );
-  if (!retryRecord.active) {
-    return retryRecord.outcome;
-  }
-  const classification = await classifyFailureHealth(
+  const recorded = await recordRetryAndClassifyFailure({
     options,
     request,
     resolvedTier,
-    dispatchRes,
-  );
+    holderId: params.holderId,
+    nowMs: params.nowMs,
+    failure: dispatchRes,
+  });
+  if (!recorded.active) {
+    return recorded.outcome;
+  }
 
   if (
     params.tierLevel === "primary" &&
@@ -791,11 +866,11 @@ async function executeHerdrRoleDispatch(params: {
       pair: params.pair,
       primaryTier: resolvedTier,
       failure: dispatchRes,
-      classification,
+      classification: recorded.classification,
       parentSession: params.parentSession,
       nowMs: params.nowMs,
       switchedTiers: params.switchedTiers,
-      techRetryRecorded: retryRecord.recorded,
+      techRetryRecorded: recorded.techRetryRecorded,
     });
     if (fallbackOutcome !== undefined) {
       return fallbackOutcome;
@@ -803,8 +878,23 @@ async function executeHerdrRoleDispatch(params: {
   }
   return buildUnrecoveredHerdrFailure(
     dispatchRes,
-    classification,
-    retryRecord.recorded,
+    recorded.classification,
+    recorded.techRetryRecorded,
+  );
+}
+
+async function buildNativeDispatchFailure(
+  params: FailureClassificationContext,
+): Promise<DispatchRoleOutcome> {
+  const recorded = await recordRetryAndClassifyFailure(params);
+  if (!recorded.active) {
+    return recorded.outcome;
+  }
+  return buildFailedRoleOutcome(
+    params.failure.status,
+    params.failure.reason,
+    recorded.techRetryRecorded,
+    recorded.classification,
   );
 }
 
@@ -834,30 +924,12 @@ async function executeNativeRoleDispatch(params: {
     baseEnv: options.baseEnv,
     timeoutMs: options.timeouts.completionTimeoutMs,
     runner,
+    ...(request.targetArtifactPath !== undefined
+      ? { targetArtifactPath: request.targetArtifactPath }
+      : {}),
   });
   if (!nativeRes.ok) {
-    const retryRecord = recordTechRetry(
-      options,
-      params.holderId,
-      request.ticketId,
-      params.nowMs,
-    );
-    if (!retryRecord.active) {
-      return retryRecord.outcome;
-    }
-    const classification = await classifyFailureHealth(
-      options,
-      request,
-      resolvedTier,
-      nativeRes,
-    );
-    return {
-      status: "failed",
-      code: nativeRes.status,
-      reason: nativeRes.reason,
-      techRetryRecorded: retryRecord.recorded,
-      ...(classification !== undefined ? { classification } : {}),
-    };
+    return buildNativeDispatchFailure({ ...params, failure: nativeRes });
   }
   return {
     status: "completed",

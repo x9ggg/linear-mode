@@ -486,9 +486,13 @@ function redactRemoteEvidenceEntry(
 }
 
 function listLocalEvidenceFiles(paths: RunStatePaths): readonly string[] {
-  return existsSync(paths.evidenceDir)
-    ? readdirSync(paths.evidenceDir).sort()
-    : [];
+  if (!existsSync(paths.evidenceDir)) {
+    return [];
+  }
+  return readdirSync(paths.evidenceDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort();
 }
 
 function buildInspectionChecklist(
