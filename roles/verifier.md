@@ -38,6 +38,8 @@ Independent runtime **Verification** **Role** in **Linear Mode**. For code-chang
 
 ## Structured Verdict Output Contract
 
+When `targetArtifactPath` is provided and writable in your sandbox, write the final structured JSON there; otherwise (e.g., `workspace-write` or read-only sandboxes) return it via `patmat reply --re <askId>` (or line-anchored `REPLY <tag> <json>`).
+
 ### Code-Change Tickets (Run Ledger Verdict)
 
 Return exactly one JSON object matching the Run Ledger schema (`src/ledger/ledger.ts`):

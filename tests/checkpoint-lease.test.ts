@@ -36,6 +36,9 @@ import {
 } from "../src/state/internal/persistence.ts";
 import {
   ensureRunStateDirs,
+  extractTargetArtifactPathFromPrompt,
+  prepareDispatchArtifactPath,
+  type PrepareDispatchArtifactPathInput,
   resolveRunStatePaths,
   StatePathError,
 } from "../src/state/paths.ts";
@@ -130,6 +133,10 @@ describe("Persistent state paths outside git worktrees", () => {
       assert.equal(paths.ledgerFile, join(paths.runDir, "ledger", "run-ledger.json"));
       assert.equal(paths.evidenceDir, join(paths.runDir, "evidence"));
       assert.equal(
+        paths.dispatchEvidenceDir,
+        join(paths.evidenceDir, "dispatch"),
+      );
+      assert.equal(
         paths.playbookRoutesFile,
         join(paths.runDir, "playbook-routes.json"),
       );
@@ -143,6 +150,7 @@ describe("Persistent state paths outside git worktrees", () => {
       assert.equal(existsSync(paths.runDir), true);
       assert.equal(existsSync(paths.ledgerDir), true);
       assert.equal(existsSync(paths.evidenceDir), true);
+      assert.equal(existsSync(paths.dispatchEvidenceDir), true);
 
       const plane = openRunControlPlane({
         runId: "run_2026-12-04.01",
@@ -288,6 +296,224 @@ describe("Persistent state paths outside git worktrees", () => {
     } finally {
       repo.cleanup();
       temp.cleanup();
+    }
+  });
+
+  it("prepares sanitized outside-worktree dispatch artifact paths and rejects invalid parameters or worktree targets", () => {
+    const repo = createTempGitRepo();
+    const temp = makeTempStateRoot();
+    try {
+      const paths = resolveRunStatePaths({
+        runId: "run-dispatch-artifact",
+        stateRoot: temp.dir,
+      });
+      assert.equal(existsSync(paths.dispatchEvidenceDir), false);
+
+      const researcherInput: PrepareDispatchArtifactPathInput = {
+        ticketId: "T/12:alpha beta",
+        role: "Researcher",
+        seatId: "seat/primary 1",
+        attempt: 1,
+      };
+      const firstPath = prepareDispatchArtifactPath(paths, researcherInput);
+      assert.equal(existsSync(paths.dispatchEvidenceDir), true);
+      assert.equal(
+        firstPath,
+        join(
+          paths.dispatchEvidenceDir,
+          "T_12_alpha_beta-researcher-seat_primary_1-a1.json",
+        ),
+      );
+
+      const suffixedPath = prepareDispatchArtifactPath(paths, {
+        ticketId: "ticket-9",
+        role: "Verifier",
+        seatId: "ver-clean",
+        attempt: 2,
+        suffix: "investigation / round 1",
+      });
+      assert.equal(
+        suffixedPath,
+        join(
+          paths.dispatchEvidenceDir,
+          "ticket-9-verifier-ver-clean-investigation_round_1-a2.json",
+        ),
+      );
+
+      const blankSuffixPath = prepareDispatchArtifactPath(paths, {
+        ticketId: "ticket-9",
+        role: "Implementer",
+        seatId: "implementer",
+        attempt: 3,
+        suffix: "   ",
+      });
+      assert.equal(
+        blankSuffixPath,
+        join(
+          paths.dispatchEvidenceDir,
+          "ticket-9-implementer-implementer-a3.json",
+        ),
+      );
+
+      for (const badDir of ["", "   "]) {
+        assert.throws(
+          () =>
+            prepareDispatchArtifactPath(
+              { dispatchEvidenceDir: badDir },
+              {
+                ticketId: "T-1",
+                role: "Implementer",
+                seatId: "implementer",
+                attempt: 1,
+              },
+            ),
+          (err: unknown) =>
+            err instanceof StatePathError &&
+            err.code === "invalid_artifact_target",
+        );
+      }
+
+      for (const badAttempt of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.throws(
+          () =>
+            prepareDispatchArtifactPath(paths, {
+              ticketId: "T-1",
+              role: "Implementer",
+              seatId: "implementer",
+              attempt: badAttempt,
+            }),
+          (err: unknown) =>
+            err instanceof StatePathError &&
+            err.code === "invalid_artifact_target",
+        );
+      }
+
+      for (const badField of [
+        { ticketId: "", seatId: "implementer" },
+        { ticketId: "   ", seatId: "implementer" },
+        { ticketId: "T-1", seatId: "" },
+        { ticketId: "T-1", seatId: "   " },
+      ]) {
+        assert.throws(
+          () =>
+            prepareDispatchArtifactPath(paths, {
+              ticketId: badField.ticketId,
+              role: "Implementer",
+              seatId: badField.seatId,
+              attempt: 1,
+            }),
+          (err: unknown) =>
+            err instanceof StatePathError &&
+            err.code === "invalid_artifact_target",
+        );
+      }
+
+      const insideGitDir = join(repo.workDir, "illegal-dispatch-evidence");
+      assert.throws(
+        () =>
+          prepareDispatchArtifactPath(
+            { dispatchEvidenceDir: insideGitDir },
+            {
+              ticketId: "T-1",
+              role: "Implementer",
+              seatId: "implementer",
+              attempt: 1,
+            },
+          ),
+        (err: unknown) =>
+          err instanceof StatePathError && err.code === "state_inside_worktree",
+      );
+      assert.equal(existsSync(insideGitDir), false);
+
+      const plannedWorktree = join(temp.dir, "planned-wt");
+      const insidePlannedDir = join(plannedWorktree, "dispatch-evidence");
+      assert.throws(
+        () =>
+          prepareDispatchArtifactPath(
+            { dispatchEvidenceDir: insidePlannedDir },
+            {
+              ticketId: "T-1",
+              role: "Verifier",
+              seatId: "ver-1",
+              attempt: 1,
+              worktreePaths: [plannedWorktree],
+            },
+          ),
+        (err: unknown) =>
+          err instanceof StatePathError && err.code === "state_inside_worktree",
+      );
+      assert.equal(existsSync(insidePlannedDir), false);
+    } finally {
+      repo.cleanup();
+      temp.cleanup();
+    }
+  });
+
+  it("extracts targetArtifactPath from tagged JSON prompts, bare JSON payloads, and Secondary handoff text", () => {
+    const taggedSingleLine =
+      '[linear-mode run=r1 ticket=T-1 attempt=1 seat=researcher]\n{"ticketId":"T-1","targetArtifactPath":" /tmp/state/evidence/dispatch/t1.json "}';
+    assert.equal(
+      extractTargetArtifactPathFromPrompt(taggedSingleLine),
+      "/tmp/state/evidence/dispatch/t1.json",
+    );
+
+    const taggedPrettyJson = [
+      "[linear-mode run=r1 ticket=T-2 attempt=1 seat=implementer]",
+      JSON.stringify(
+        {
+          ticketId: "T-2",
+          targetArtifactPath: "/tmp/state/evidence/dispatch/t2.json",
+        },
+        null,
+        2,
+      ),
+    ].join("\n");
+    assert.equal(
+      extractTargetArtifactPathFromPrompt(taggedPrettyJson),
+      "/tmp/state/evidence/dispatch/t2.json",
+    );
+
+    const barePrettyJson = JSON.stringify(
+      { targetArtifactPath: "/tmp/state/evidence/dispatch/bare.json" },
+      null,
+      2,
+    );
+    assert.equal(
+      extractTargetArtifactPathFromPrompt(barePrettyJson),
+      "/tmp/state/evidence/dispatch/bare.json",
+    );
+
+    const secondaryHandoff = [
+      "[linear-mode run=r1 ticket=T-3 attempt=2 seat=implementer]",
+      "Secondary Tier Handoff Summary",
+      "",
+      "Target artifact path:   /tmp/state/evidence/dispatch/t3 secondary.json  \r",
+      "If targetArtifactPath is writable in your sandbox, write the final structured JSON there.",
+    ].join("\n");
+    assert.equal(
+      extractTargetArtifactPathFromPrompt(secondaryHandoff),
+      "/tmp/state/evidence/dispatch/t3 secondary.json",
+    );
+
+    const negativeCases = [
+      "",
+      "   ",
+      "[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]",
+      '[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n{"ticketId":"T-4"}',
+      '[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n{"targetArtifactPath":"   "}',
+      '[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n{"targetArtifactPath":42}',
+      '[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n["not","a","record"]',
+      "[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\n{malformed-json",
+      "[linear-mode run=r1 ticket=T-4 attempt=1 seat=rev-1]\nPlain prose without artifact line",
+      "Target artifact path:\nNext line must never be captured",
+      "Target artifact path:   \nNext line must never be captured",
+    ];
+    for (const sample of negativeCases) {
+      assert.equal(
+        extractTargetArtifactPathFromPrompt(sample),
+        undefined,
+        `expected undefined for ${JSON.stringify(sample)}`,
+      );
     }
   });
 });

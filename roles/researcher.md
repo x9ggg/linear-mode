@@ -31,7 +31,7 @@ Read-only exploration and interface-design **Role** in **Linear Mode**. Runs bef
 
 ## Structured Output Contract
 
-Return a redacted JSON object (no raw tokens, secret env values, or sensitive home paths):
+Return a redacted JSON object (no raw tokens, secret env values, or sensitive home paths). When `targetArtifactPath` is provided and writable in your sandbox, write the final structured JSON there; otherwise (e.g., `workspace-write` or read-only sandboxes) return it via `patmat reply --re <askId>` (or line-anchored `REPLY <tag> <json>`):
 
 ```json
 {

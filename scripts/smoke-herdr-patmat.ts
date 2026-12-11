@@ -30,7 +30,10 @@ import {
   DEFAULT_RED_LINE_POLICY,
 } from "../src/config/config.ts";
 import { createRoleDispatcher } from "../src/dispatch/role-dispatch.ts";
-import { isNonEmptyString, isPlainRecord } from "../src/domain/guards.ts";
+import {
+  isNonEmptyString,
+  isPlainRecord,
+} from "../src/domain/guards.ts";
 import {
   GITHUB_WRITE_TOKEN_ENV_VARS,
   type LinearModeConfig,
@@ -87,6 +90,7 @@ import {
 } from "../src/state/checkpoint.ts";
 import {
   ensureRunStateDirs,
+  extractTargetArtifactPathFromPrompt,
   type RunStatePaths,
 } from "../src/state/paths.ts";
 
@@ -1470,6 +1474,11 @@ function createSmokeAgentHandler(params: {
       paths: params.paths,
       state: params.state,
     });
+    const targetPath = extractTargetArtifactPathFromPrompt(ctx.body);
+    if (targetPath !== undefined) {
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(targetPath, replyBody, "utf8");
+    }
     ctx.setReply(replyBody);
     ctx.setState("done");
   };
