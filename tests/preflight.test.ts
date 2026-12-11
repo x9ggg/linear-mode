@@ -1091,49 +1091,48 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
 
   it("classifies patmat ask, wait, thrown, and spawn confirmation/question/trust prompt blockers as blocked_trust_prompt with actionable remediation", async () => {
     await withPreflightFixture(async (fx) => {
-      const makeWrappedTransport = (
-        mode:
-          | "ask_failed_prompt"
-          | "ask_failed_pane_trust"
-          | "ask_timed_out_pane_trust"
-          | "ask_timed_out_error_trust"
-          | "ask_timed_out_generic"
-          | "ask_throw_prompt"
-          | "ack_wait_failed_prompt"
-          | "ack_wait_timed_out_pane_trust"
-          | "ack_wait_timed_out_error_trust"
-          | "ack_wait_unsatisfied_pane_trust"
-          | "ack_wait_timed_out_generic"
-          | "reply_wait_failed_prompt"
-          | "reply_wait_timed_out_pane_trust"
-          | "reply_wait_timed_out_error_trust"
-          | "reply_wait_timed_out_generic"
-          | "spawn_failed_prompt"
-          | "ask_failed_generic",
-      ) => {
+      interface TrustProbeOverrides {
+        readonly name: string;
+        readonly paneOutput?: string;
+        readonly spawnFailMessage?: string;
+        readonly askResult?: {
+          readonly timedOut: boolean;
+          readonly message: (fullName: string) => string;
+        };
+        readonly askThrowMessage?: (fullName: string) => string;
+        readonly ackWait?:
+          | { readonly ok: false; readonly timedOut: boolean; readonly message: string }
+          | { readonly ok: true; readonly state: "idle"; readonly satisfied: false };
+        readonly replyWait?: {
+          readonly ok: false;
+          readonly timedOut: boolean;
+          readonly message: string;
+        };
+      }
+
+      const waitFail = (timedOut: boolean, message: string) => ({
+        ok: false as const,
+        state: "unknown" as const,
+        satisfied: false as const,
+        blocked: false as const,
+        timedOut,
+        message,
+      });
+
+      const makeWrappedTransport = (overrides: TrustProbeOverrides) => {
         const { transport: base, control } = createInMemoryTransport({
           onSpawn(ctx) {
-            if (
-              ctx.request.cli === "codex" &&
-              (mode === "ask_failed_pane_trust" ||
-                mode === "ask_timed_out_pane_trust" ||
-                mode === "ack_wait_timed_out_pane_trust" ||
-                mode === "ack_wait_unsatisfied_pane_trust" ||
-                mode === "reply_wait_timed_out_pane_trust")
-            ) {
-              ctx.appendOutput("Do you trust this folder? [y/N]");
+            if (ctx.request.cli === "codex" && overrides.paneOutput !== undefined) {
+              ctx.appendOutput(overrides.paneOutput);
             }
           },
           agentHandler: replyToPreflightPing,
         });
-        if (mode === "spawn_failed_prompt") {
+        if (overrides.spawnFailMessage !== undefined) {
+          const message = overrides.spawnFailMessage;
           control.setSpawnBehavior((req) =>
             req.cli === "codex"
-              ? {
-                  mode: "fail_step1",
-                  message:
-                    "stopped at a confirmation or question prompt (blocked)",
-                }
+              ? { mode: "fail_step1", message }
               : { mode: "ok" },
           );
         }
@@ -1146,54 +1145,17 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
                 run({
                   ...session,
                   ask(askReq) {
-                    if (req.cli === "codex" && mode === "ask_failed_prompt") {
-                      return Promise.resolve({
-                        ok: false,
-                        timedOut: false,
-                        message: `patmat ask failed for "${req.fullName}": stopped at a confirmation or question prompt (blocked)`,
-                      });
-                    }
-                    if (req.cli === "codex" && mode === "ask_failed_pane_trust") {
-                      return Promise.resolve({
-                        ok: false,
-                        timedOut: false,
-                        message: `patmat ask failed for "${req.fullName}": target blocked`,
-                      });
-                    }
-                    if (
-                      req.cli === "codex" &&
-                      (mode === "ask_timed_out_pane_trust" ||
-                        mode === "ask_timed_out_generic")
-                    ) {
-                      return Promise.resolve({
-                        ok: false,
-                        timedOut: true,
-                        message: `patmat ask timed out for "${req.fullName}" after 100ms`,
-                      });
-                    }
-                    if (
-                      req.cli === "codex" &&
-                      mode === "ask_timed_out_error_trust"
-                    ) {
-                      return Promise.resolve({
-                        ok: false,
-                        timedOut: true,
-                        message: `patmat ask timed out for "${req.fullName}": stopped at a confirmation prompt`,
-                      });
-                    }
-                    if (req.cli === "codex" && mode === "ask_failed_generic") {
-                      return Promise.resolve({
-                        ok: false,
-                        timedOut: false,
-                        message: `patmat ask failed for "${req.fullName}": target pane closed`,
-                      });
-                    }
-                    if (req.cli === "codex" && mode === "ask_throw_prompt") {
+                    if (req.cli === "codex" && overrides.askThrowMessage !== undefined) {
                       return Promise.reject(
-                        new Error(
-                          `patmat ask failed for "${req.fullName}": stopped at a confirmation or question prompt (blocked)`,
-                        ),
+                        new Error(overrides.askThrowMessage(req.fullName)),
                       );
+                    }
+                    if (req.cli === "codex" && overrides.askResult !== undefined) {
+                      return Promise.resolve({
+                        ok: false,
+                        timedOut: overrides.askResult.timedOut,
+                        message: overrides.askResult.message(req.fullName),
+                      });
                     }
                     return session.ask(askReq);
                   },
@@ -1201,63 +1163,32 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
                     if (
                       req.cli === "codex" &&
                       waitOpts.until === "active" &&
-                      (mode === "ack_wait_failed_prompt" ||
-                        mode === "ack_wait_timed_out_pane_trust" ||
-                        mode === "ack_wait_timed_out_error_trust" ||
-                        mode === "ack_wait_timed_out_generic")
+                      overrides.ackWait !== undefined
                     ) {
-                      const timedOut = mode !== "ack_wait_failed_prompt";
-                      const message =
-                        mode === "ack_wait_failed_prompt"
-                          ? "stopped at a confirmation prompt (blocked)"
-                          : mode === "ack_wait_timed_out_error_trust"
-                            ? "herdr agent wait timed out at trust confirmation prompt"
-                            : "herdr agent wait timed out after 100ms";
-                      return Promise.resolve({
-                        ok: false,
-                        state: "unknown",
-                        satisfied: false,
-                        blocked: false,
-                        timedOut,
-                        message,
-                      });
-                    }
-                    if (
-                      req.cli === "codex" &&
-                      waitOpts.until === "active" &&
-                      mode === "ack_wait_unsatisfied_pane_trust"
-                    ) {
-                      return Promise.resolve({
-                        ok: true,
-                        state: "idle",
-                        satisfied: false,
-                        blocked: false,
-                        timedOut: false,
-                      });
+                      const ack = overrides.ackWait;
+                      return Promise.resolve(
+                        ack.ok
+                          ? {
+                              ok: true,
+                              state: ack.state,
+                              satisfied: ack.satisfied,
+                              blocked: false,
+                              timedOut: false,
+                            }
+                          : waitFail(ack.timedOut, ack.message),
+                      );
                     }
                     if (
                       req.cli === "codex" &&
                       waitOpts.until === "settled" &&
-                      (mode === "reply_wait_failed_prompt" ||
-                        mode === "reply_wait_timed_out_pane_trust" ||
-                        mode === "reply_wait_timed_out_error_trust" ||
-                        mode === "reply_wait_timed_out_generic")
+                      overrides.replyWait !== undefined
                     ) {
-                      const timedOut = mode !== "reply_wait_failed_prompt";
-                      const message =
-                        mode === "reply_wait_failed_prompt"
-                          ? "stopped at a question prompt (blocked)"
-                          : mode === "reply_wait_timed_out_error_trust"
-                            ? "herdr agent wait timed out at question prompt"
-                            : "herdr agent wait timed out after 200ms";
-                      return Promise.resolve({
-                        ok: false,
-                        state: "unknown",
-                        satisfied: false,
-                        blocked: false,
-                        timedOut,
-                        message,
-                      });
+                      return Promise.resolve(
+                        waitFail(
+                          overrides.replyWait.timedOut,
+                          overrides.replyWait.message,
+                        ),
+                      );
                     }
                     return session.wait(waitOpts);
                   },
@@ -1269,22 +1200,112 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
         return { transport, control };
       };
 
-      for (const mode of [
-        "ask_failed_prompt",
-        "ask_failed_pane_trust",
-        "ask_timed_out_pane_trust",
-        "ask_timed_out_error_trust",
-        "ask_throw_prompt",
-        "ack_wait_failed_prompt",
-        "ack_wait_timed_out_pane_trust",
-        "ack_wait_timed_out_error_trust",
-        "ack_wait_unsatisfied_pane_trust",
-        "reply_wait_failed_prompt",
-        "reply_wait_timed_out_pane_trust",
-        "reply_wait_timed_out_error_trust",
-        "spawn_failed_prompt",
-      ] as const) {
-        const { transport, control } = makeWrappedTransport(mode);
+      const trustPane = "Do you trust this folder? [y/N]";
+      const trustCases: readonly TrustProbeOverrides[] = [
+        {
+          name: "ask_failed_prompt",
+          askResult: {
+            timedOut: false,
+            message: (fullName) =>
+              `patmat ask failed for "${fullName}": stopped at a confirmation or question prompt (blocked)`,
+          },
+        },
+        {
+          name: "ask_failed_pane_trust",
+          paneOutput: trustPane,
+          askResult: {
+            timedOut: false,
+            message: (fullName) =>
+              `patmat ask failed for "${fullName}": target blocked`,
+          },
+        },
+        {
+          name: "ask_timed_out_pane_trust",
+          paneOutput: trustPane,
+          askResult: {
+            timedOut: true,
+            message: (fullName) =>
+              `patmat ask timed out for "${fullName}" after 100ms`,
+          },
+        },
+        {
+          name: "ask_timed_out_error_trust",
+          askResult: {
+            timedOut: true,
+            message: (fullName) =>
+              `patmat ask timed out for "${fullName}": stopped at a confirmation prompt`,
+          },
+        },
+        {
+          name: "ask_throw_prompt",
+          askThrowMessage: (fullName) =>
+            `patmat ask failed for "${fullName}": stopped at a confirmation or question prompt (blocked)`,
+        },
+        {
+          name: "ack_wait_failed_prompt",
+          ackWait: {
+            ok: false,
+            timedOut: false,
+            message: "stopped at a confirmation prompt (blocked)",
+          },
+        },
+        {
+          name: "ack_wait_timed_out_pane_trust",
+          paneOutput: trustPane,
+          ackWait: {
+            ok: false,
+            timedOut: true,
+            message: "herdr agent wait timed out after 100ms",
+          },
+        },
+        {
+          name: "ack_wait_timed_out_error_trust",
+          ackWait: {
+            ok: false,
+            timedOut: true,
+            message: "herdr agent wait timed out at trust confirmation prompt",
+          },
+        },
+        {
+          name: "ack_wait_unsatisfied_pane_trust",
+          paneOutput: trustPane,
+          ackWait: { ok: true, state: "idle", satisfied: false },
+        },
+        {
+          name: "reply_wait_failed_prompt",
+          replyWait: {
+            ok: false,
+            timedOut: false,
+            message: "stopped at a question prompt (blocked)",
+          },
+        },
+        {
+          name: "reply_wait_timed_out_pane_trust",
+          paneOutput: trustPane,
+          replyWait: {
+            ok: false,
+            timedOut: true,
+            message: "herdr agent wait timed out after 200ms",
+          },
+        },
+        {
+          name: "reply_wait_timed_out_error_trust",
+          replyWait: {
+            ok: false,
+            timedOut: true,
+            message: "herdr agent wait timed out at question prompt",
+          },
+        },
+        {
+          name: "spawn_failed_prompt",
+          spawnFailMessage:
+            "stopped at a confirmation or question prompt (blocked)",
+        },
+      ];
+
+      for (const scenario of trustCases) {
+        const mode = scenario.name;
+        const { transport, control } = makeWrappedTransport(scenario);
         const report = await runPreflight(
           fx.options({
             timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 200 },
@@ -1330,13 +1351,59 @@ describe("Preflight probe — bounded spawn->ACK->reply, trust popup blocks, and
       }
 
       // Non-trust failures and normal timeouts without trust text keep their original statuses (no false positives)
-      for (const [mode, expectedStatus] of [
-        ["ask_failed_generic", "spawn_failed"],
-        ["ask_timed_out_generic", "timeout_ack"],
-        ["ack_wait_timed_out_generic", "timeout_ack"],
-        ["reply_wait_timed_out_generic", "timeout_reply"],
-      ] as const) {
-        const generic = makeWrappedTransport(mode);
+      const genericCases: readonly {
+        readonly scenario: TrustProbeOverrides;
+        readonly expectedStatus: "spawn_failed" | "timeout_ack" | "timeout_reply";
+      }[] = [
+        {
+          scenario: {
+            name: "ask_failed_generic",
+            askResult: {
+              timedOut: false,
+              message: (fullName) =>
+                `patmat ask failed for "${fullName}": target pane closed`,
+            },
+          },
+          expectedStatus: "spawn_failed",
+        },
+        {
+          scenario: {
+            name: "ask_timed_out_generic",
+            askResult: {
+              timedOut: true,
+              message: (fullName) =>
+                `patmat ask timed out for "${fullName}" after 100ms`,
+            },
+          },
+          expectedStatus: "timeout_ack",
+        },
+        {
+          scenario: {
+            name: "ack_wait_timed_out_generic",
+            ackWait: {
+              ok: false,
+              timedOut: true,
+              message: "herdr agent wait timed out after 100ms",
+            },
+          },
+          expectedStatus: "timeout_ack",
+        },
+        {
+          scenario: {
+            name: "reply_wait_timed_out_generic",
+            replyWait: {
+              ok: false,
+              timedOut: true,
+              message: "herdr agent wait timed out after 200ms",
+            },
+          },
+          expectedStatus: "timeout_reply",
+        },
+      ];
+
+      for (const { scenario, expectedStatus } of genericCases) {
+        const mode = scenario.name;
+        const generic = makeWrappedTransport(scenario);
         const genericReport = await runPreflight(
           fx.options({
             timeouts: { ackTimeoutMs: 100, replyTimeoutMs: 200 },
