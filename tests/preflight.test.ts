@@ -3447,4 +3447,337 @@ describe("Startup Gate — prompt builder, explicit write authorization, Red Lin
     assert.equal(report.blockedRoles.length, 0);
     assert.equal(control.getRoster().length, 0);
   });
+
+  it("distinguishes Transport cross-vendor capability from Configured & Post-Fallback role vendor diversity at Startup Gate without blocking single-vendor runs (#55)", async () => {
+    const baseConfig = makeValidConfig();
+    const agyMedium = {
+      cli: "agy",
+      model: "gemini-4-neon",
+      reasoningBudget: "medium" as const,
+      afkArgs: "auto" as const,
+      vendor: "google",
+    };
+    const agyXhigh = {
+      cli: "agy",
+      model: "gemini-4-neon",
+      reasoningBudget: "xhigh" as const,
+      afkArgs: "auto" as const,
+      vendor: "google",
+    };
+    const singleVendorConfig: LinearModeConfig = {
+      ...baseConfig,
+      roles: {
+        ...baseConfig.roles,
+        Implementer: { primary: agyMedium, secondary: agyXhigh },
+        Reviewer: [
+          { seatId: "rev-1", primary: agyXhigh, secondary: agyMedium },
+        ],
+      },
+    };
+
+    const preflight = await withPreflightFixture((fx) =>
+      runPreflight(
+        fx.options({
+          config: singleVendorConfig,
+        }),
+      ),
+    );
+    assert.equal(preflight.status, "ready");
+
+    const prompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#55",
+      specContent: "# Spec #55\n",
+      globalConfig: singleVendorConfig,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: { env: { HERDR_ENV: "1" } },
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+    });
+    assert.equal(prompt.capabilityMatrix?.capabilities.crossVendorBlindReview, true);
+    assert.equal(prompt.vendorDiversity.transportCrossVendorCapable, true);
+    assert.equal(prompt.vendorDiversity.configuredCrossVendorDiversity, false);
+    assert.equal(prompt.vendorDiversity.effectiveCrossVendorDiversity, false);
+    assert.equal(prompt.vendorDiversity.differsOnlyByReasoningEffort, true);
+    assert.equal(prompt.vendorDiversity.warningOnly, true);
+    assert.equal(
+      prompt.configWarnings.some((w) => w.code === "implementer_reviewer_same_vendor"),
+      true,
+    );
+    assert.match(prompt.summaryMarkdown, /Role Vendor Diversity Diagnostic \(Warning-Only\)/);
+    assert.match(prompt.summaryMarkdown, /Transport Cross-Vendor Capability: supported/);
+    assert.match(prompt.summaryMarkdown, /Configured Cross-Vendor Diversity \(Primary\): NO/);
+
+    // Warning-only: freezeRunSnapshot MUST still allow full_auto without blocking or overriding model selection
+    const frozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#55",
+      specContent: "# Spec #55\n",
+      globalConfig: singleVendorConfig,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: { env: { HERDR_ENV: "1" } },
+      approval: {
+        specApproved: true,
+        executionMode: "full_auto",
+        authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+      },
+    });
+    assert.equal(frozen.ok, true);
+    if (!frozen.ok) return;
+    assert.equal(frozen.snapshot.degraded, false);
+    assert.equal(frozen.snapshot.executionMode, "full_auto");
+    assert.equal(frozen.snapshot.vendorDiversity?.configuredCrossVendorDiversity, false);
+    const frozenRev = frozen.snapshot.modelSnapshot.find((m) => m.role === "Reviewer");
+    assert.equal(frozenRev?.primary.cli, "agy");
+    assert.equal(frozenRev?.primary.model, "gemini-4-neon");
+
+    // Preflight probe-derived fallback: Implementer primary blocked -> secondary collapses to Reviewer's vendor
+    const fallbackConfig: LinearModeConfig = {
+      ...baseConfig,
+      roles: {
+        ...baseConfig.roles,
+        Implementer: {
+          primary: {
+            cli: "claude",
+            model: "claude-opus-4-6",
+            reasoningBudget: "high",
+            afkArgs: "auto",
+            vendor: "anthropic",
+          },
+          secondary: {
+            cli: "codex",
+            model: "gpt-5.4",
+            reasoningBudget: "high",
+            afkArgs: "auto",
+            vendor: "openai",
+          },
+        },
+        Reviewer: [
+          {
+            seatId: "rev-openai",
+            primary: {
+              cli: "codex",
+              model: "gpt-5.4",
+              reasoningBudget: "high",
+              afkArgs: "auto",
+              vendor: "openai",
+            },
+            secondary: {
+              cli: "gemini",
+              model: "gemini-2.5-pro",
+              reasoningBudget: "high",
+              afkArgs: "auto",
+              vendor: "google",
+            },
+          },
+        ],
+      },
+    };
+    const degradedPreflight = await withPreflightFixture((fx) => {
+      const { transport } = createInMemoryTransport({
+        agentHandler: (ctx) => {
+          if (ctx.request.cli === "claude") {
+            ctx.setCard({ doing: "Waiting on trust prompt" });
+            ctx.setReply("Do you trust this folder? [y/N]");
+            ctx.setState("blocked");
+            return;
+          }
+          replyToPreflightPing(ctx);
+        },
+      });
+      return runPreflight(
+        fx.options({
+          config: fallbackConfig,
+          transport,
+          timeouts: { ackTimeoutMs: 50, replyTimeoutMs: 80 },
+        }),
+      );
+    });
+    const fallbackPrompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#55-fallback",
+      specContent: "# Spec #55 fallback\n",
+      globalConfig: fallbackConfig,
+      preflight: degradedPreflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: { env: { HERDR_ENV: "1" } },
+      authorizedWrites: ["push_branch", "create_pr"],
+      requestedExecutionMode: "candidate_pr_only",
+    });
+    assert.equal(fallbackPrompt.vendorDiversity.configuredCrossVendorDiversity, true);
+    assert.equal(fallbackPrompt.vendorDiversity.effectiveCrossVendorDiversity, false);
+    assert.equal(fallbackPrompt.vendorDiversity.configuredImplementer.vendor, "anthropic");
+    assert.equal(fallbackPrompt.vendorDiversity.implementer.vendor, "openai");
+    assert.equal(fallbackPrompt.vendorDiversity.activeFallbacks[0]?.role, "Implementer");
+    const effectiveWarning = fallbackPrompt.configWarnings.find(
+      (w) => w.code === "implementer_reviewer_same_vendor" && w.tier === "effective",
+    );
+    assert.ok(effectiveWarning !== undefined);
+    assert.match(effectiveWarning.message, /active fallback routing collapsed/i);
+    assert.doesNotMatch(effectiveWarning.message, /no configured cross-vendor/i);
+    assert.match(effectiveWarning.message, /Active fallback\(s\): Implementer=/);
+
+    // Secondary probeStatus === "not_probed" must NOT auto-activate probe fallback
+    const unprobedSecondaryPreflight = {
+      ...degradedPreflight,
+      cliProbes: degradedPreflight.cliProbes.filter(
+        (probe) => !probe.capabilityKey.startsWith("codex::"),
+      ),
+    };
+    const unprobedPrompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#55-unprobed-secondary",
+      specContent: "# Spec #55 unprobed\n",
+      globalConfig: fallbackConfig,
+      preflight: unprobedSecondaryPreflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: { env: { HERDR_ENV: "1" } },
+      authorizedWrites: ["push_branch", "create_pr"],
+      requestedExecutionMode: "candidate_pr_only",
+    });
+    assert.equal(unprobedPrompt.vendorDiversity.activeFallbacks.length, 0);
+    assert.equal(unprobedPrompt.vendorDiversity.effectiveCrossVendorDiversity, true);
+
+    // Effective warning wording accuracy: (1) host-native (transportCrossVendorCapable=false),
+    // (2) unknown transport capability, (3) primary already same-vendor with fallback + redacted snapshot reason
+    const hostNativeFallbackPrompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#55-host-native-fallback",
+      specContent: "# Spec #55 host-native\n",
+      globalConfig: fallbackConfig,
+      preflight: degradedPreflight,
+      budgets: makeDefaultBudgets(),
+      transportContext: { env: {} },
+      activeFallbacks: [
+        { role: "Implementer", activeTier: "secondary", reason: "secret=ghp_SnapshotLeak99999999" },
+      ],
+      authorizedWrites: ["push_branch", "create_pr"],
+      requestedExecutionMode: "candidate_pr_only",
+    });
+    assert.equal(hostNativeFallbackPrompt.vendorDiversity.transportCrossVendorCapable, false);
+    const hostNativeWarn = hostNativeFallbackPrompt.configWarnings.find(
+      (w) => w.code === "implementer_reviewer_same_vendor" && w.tier === "effective",
+    );
+    assert.ok(hostNativeWarn !== undefined);
+    assert.match(hostNativeWarn.message, /host transport lacks cross-vendor capability/i);
+    assert.doesNotMatch(hostNativeWarn.message, /despite transport/i);
+    assert.doesNotMatch(hostNativeWarn.message, /ghp_SnapshotLeak99999999/);
+    assert.doesNotMatch(
+      hostNativeFallbackPrompt.vendorDiversity.activeFallbacks[0]?.reason ?? "",
+      /ghp_SnapshotLeak99999999/,
+    );
+
+    const unknownTransportFallbackPrompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#55-unknown-transport-fallback",
+      specContent: "# Spec #55 unknown transport\n",
+      globalConfig: singleVendorConfig,
+      preflight,
+      budgets: makeDefaultBudgets(),
+      activeFallbacks: [
+        { role: "Implementer", activeTier: "secondary", reason: "primary_quota_exhausted" },
+      ],
+      authorizedWrites: ["push_branch", "create_pr"],
+      requestedExecutionMode: "candidate_pr_only",
+    });
+    const retainedSameVendorWarn = unknownTransportFallbackPrompt.configWarnings.find(
+      (w) => w.code === "implementer_reviewer_same_vendor" && w.tier === "effective",
+    );
+    assert.ok(retainedSameVendorWarn !== undefined);
+    assert.match(retainedSameVendorWarn.message, /configured primary was already same-vendor/i);
+    assert.match(retainedSameVendorWarn.message, /transport cross-vendor capability unknown/i);
+    assert.doesNotMatch(retainedSameVendorWarn.message, /collapsed/i);
+
+    // Optional absolute wall-clock ceilings in Startup Gate RunBudgetCaps (#54)
+    const absBudgets = {
+      ...makeDefaultBudgets(),
+      runAbsoluteWallClockMs: 7_200_000,
+      ticketAbsoluteWallClockMs: 1_800_000,
+    };
+    const absPrompt = buildStartupGatePrompt({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#54-abs-budgets",
+      specContent: "# Spec #54\n",
+      globalConfig: singleVendorConfig,
+      preflight,
+      budgets: absBudgets,
+      authorizedWrites: ["push_branch", "create_pr", "merge_pr"],
+    });
+    assert.match(
+      absPrompt.summaryMarkdown,
+      /runAbsolute=7200000ms, ticketAbsolute=1800000ms/,
+    );
+    const badAbsFrozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#54-bad-abs",
+      specContent: "# Spec #54\n",
+      globalConfig: singleVendorConfig,
+      preflight,
+      budgets: {
+        ...makeDefaultBudgets(),
+        runAbsoluteWallClockMs: 100,
+      },
+      approval: {
+        specApproved: true,
+        executionMode: "candidate_pr_only",
+        authorizedWrites: ["push_branch", "create_pr"],
+      },
+    });
+    assert.equal(badAbsFrozen.ok, false);
+    if (!badAbsFrozen.ok) {
+      assert.equal(badAbsFrozen.reason, "invalid_budgets");
+    }
+    const badTicketAbsFrozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#54-bad-ticket-abs",
+      specContent: "# Spec #54\n",
+      globalConfig: singleVendorConfig,
+      preflight,
+      budgets: {
+        ...makeDefaultBudgets(),
+        runAbsoluteWallClockMs: 4_000_000,
+        ticketAbsoluteWallClockMs: 5_000_000,
+      },
+      approval: {
+        specApproved: true,
+        executionMode: "candidate_pr_only",
+        authorizedWrites: ["push_branch", "create_pr"],
+      },
+    });
+    assert.equal(badTicketAbsFrozen.ok, false);
+    if (!badTicketAbsFrozen.ok) {
+      assert.equal(badTicketAbsFrozen.reason, "invalid_budgets");
+    }
+    const fractionalAbsFrozen = freezeRunSnapshot({
+      repoId: "x9ggg/linear-mode",
+      baseBranch: "main",
+      specId: "#54-fractional-abs",
+      specContent: "# Spec #54\n",
+      globalConfig: singleVendorConfig,
+      preflight,
+      budgets: {
+        ...makeDefaultBudgets(),
+        runAbsoluteWallClockMs: 7_200_000.5,
+      },
+      approval: {
+        specApproved: true,
+        executionMode: "candidate_pr_only",
+        authorizedWrites: ["push_branch", "create_pr"],
+      },
+    });
+    assert.equal(fractionalAbsFrozen.ok, false);
+    if (!fractionalAbsFrozen.ok) {
+      assert.equal(fractionalAbsFrozen.reason, "invalid_budgets");
+    }
+  });
 });

@@ -18,9 +18,20 @@ import {
 import { redactSensitiveText, redactStringList } from "./redaction.ts";
 
 const DEFAULT_MAX_FIX_ROUNDS = 3;
+const DEFAULT_MAX_REQUEUE_PER_TICKET = 3;
 const PREMISE_ATTACK_THRESHOLD = 2;
 const VALID_SEAT_ROLES = new Set<string>(["Reviewer", "Verifier"]);
-const VALID_ROUND_STATUSES = new Set<string>(["open", "passed", "failed"]);
+const VALID_ROUND_STATUSES = new Set<string>([
+  "open",
+  "passed",
+  "failed",
+  "superseded",
+]);
+const VALID_ROUND_KINDS = new Set<string>([
+  "initial",
+  "fix",
+  "base_drift_reverify",
+]);
 const REVIEW_FOCUS_AREAS = [
   "spec_fit",
   "ub_mode_and_fowler_smells",
@@ -44,7 +55,12 @@ type VerifierCheckoutRejectionCode =
 export type SeatRole = PanelRoleName;
 export type SeatVerdictValue = "PASS" | "FAIL";
 export type DefectSeverity = "blocking" | "non_blocking";
-export type ReviewRoundStatus = "open" | "passed" | "failed";
+export type ReviewRoundKind = "initial" | "fix" | "base_drift_reverify";
+export type ReviewRoundStatus = "open" | "passed" | "failed" | "superseded";
+export type ReviewRoundStartMode =
+  | "start_or_resume"
+  | "open_fix_round"
+  | "reverify_after_base_drift";
 
 export interface ReviewDefect {
   readonly id: string;
@@ -81,6 +97,10 @@ interface ReviewRoundContract {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
+  readonly roundKind?: ReviewRoundKind;
+  readonly supersededApprovedRound?: number;
+  readonly driftFromBaseRefOid?: string;
   readonly requiredSeats: readonly RequiredSeatSpec[];
   readonly policyVersion: string;
   readonly openedAt: string;
@@ -162,6 +182,8 @@ export interface ReviewerDispatchSpec {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
+  readonly roundKind?: ReviewRoundKind;
   readonly policyVersion: string;
   readonly focusAreas: readonly ReviewFocusArea[];
   readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -181,6 +203,8 @@ export interface VerifierDispatchSpec {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
+  readonly roundKind?: ReviewRoundKind;
   readonly policyVersion: string;
   readonly checkoutContract: {
     readonly requiredSha: string;
@@ -201,6 +225,8 @@ export interface RoundDispatchPlan {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
+  readonly roundKind?: ReviewRoundKind;
   readonly reviewers: readonly ReviewerDispatchSpec[];
   readonly verifiers: readonly VerifierDispatchSpec[];
 }
@@ -248,6 +274,7 @@ export interface RoundEvaluationResult {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
   readonly reason: string;
   readonly passedSeatIds: readonly string[];
   readonly failedSeatIds: readonly string[];
@@ -275,10 +302,12 @@ export interface StartOrResumeReviewRoundOptions {
   readonly runId?: string;
   readonly ticketId: string;
   readonly headSha: string;
+  readonly baseRefOid?: string;
   readonly requiredSeats: readonly RequiredSeatSpec[];
   readonly policyVersion: string;
   readonly maxFixRounds?: number;
-  readonly mode?: "start_or_resume" | "open_fix_round";
+  readonly maxRequeuePerTicket?: number;
+  readonly mode?: ReviewRoundStartMode;
 }
 
 export type StartOrResumeReviewRoundResult =
@@ -288,7 +317,10 @@ export type StartOrResumeReviewRoundResult =
       readonly idempotent: boolean;
       readonly round: number;
       readonly headSha: string;
+      readonly baseRefOid?: string;
+      readonly roundKind: ReviewRoundKind;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly regressionChecklist: readonly AnonymizedRegressionItem[];
       readonly premiseStreaks: Readonly<Record<string, number>>;
@@ -298,9 +330,27 @@ export type StartOrResumeReviewRoundResult =
   | {
       readonly ok: true;
       readonly action: "approved";
+      readonly idempotent?: boolean;
       readonly approvedRound: number;
       readonly approvedHeadSha: string;
+      readonly approvedBaseRefOid?: string;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
+      readonly roundsExecuted: number;
+      readonly premiseStreaks: Readonly<Record<string, number>>;
+      readonly premiseAttacks: readonly PersistedPremiseAttackRecord[];
+    }
+  | {
+      readonly ok: true;
+      readonly action: "human_queue";
+      readonly reasonCode: "max_base_drift_requeues_exceeded";
+      readonly reason: string;
+      readonly approvedRound?: number;
+      readonly approvedHeadSha?: string;
+      readonly approvedBaseRefOid?: string;
+      readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
+      readonly maxRequeuePerTicket: number;
       readonly roundsExecuted: number;
       readonly premiseStreaks: Readonly<Record<string, number>>;
       readonly premiseAttacks: readonly PersistedPremiseAttackRecord[];
@@ -312,6 +362,7 @@ export type StartOrResumeReviewRoundResult =
       readonly breakerReason: "max_fix_rounds_exceeded";
       readonly lastFailedRound: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly maxFixRounds: number;
       readonly blockingDefects: readonly ReviewDefect[];
@@ -324,6 +375,7 @@ export type StartOrResumeReviewRoundResult =
       readonly lastFailedRound: number;
       readonly nextFixRound: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly maxFixRounds: number;
       readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -336,6 +388,7 @@ export type StartOrResumeReviewRoundResult =
       readonly lastFailedRound: number;
       readonly nextFixRound: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly maxFixRounds: number;
       readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -383,7 +436,9 @@ export type RecordRoundVerdictsResult =
             readonly status: "open";
             readonly currentRound: number;
             readonly currentHeadSha: string;
+            readonly currentBaseRefOid?: string;
             readonly fixRoundsUsed: number;
+            readonly baseDriftRequeuesUsed: number;
             readonly roundsExecuted: number;
             readonly missingSeatIds: readonly string[];
             readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -394,7 +449,9 @@ export type RecordRoundVerdictsResult =
             readonly status: "approved";
             readonly approvedRound: number;
             readonly approvedHeadSha: string;
+            readonly approvedBaseRefOid?: string;
             readonly fixRoundsUsed: number;
+            readonly baseDriftRequeuesUsed: number;
             readonly roundsExecuted: number;
             readonly premiseAttacks: readonly PersistedPremiseAttackRecord[];
           }
@@ -403,6 +460,7 @@ export type RecordRoundVerdictsResult =
             readonly lastFailedRound: number;
             readonly nextFixRound: number;
             readonly fixRoundsUsed: number;
+            readonly baseDriftRequeuesUsed: number;
             readonly roundsExecuted: number;
             readonly maxFixRounds: number;
             readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -414,6 +472,7 @@ export type RecordRoundVerdictsResult =
             readonly lastFailedRound: number;
             readonly nextFixRound: number;
             readonly fixRoundsUsed: number;
+            readonly baseDriftRequeuesUsed: number;
             readonly roundsExecuted: number;
             readonly maxFixRounds: number;
             readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -427,6 +486,7 @@ export type RecordRoundVerdictsResult =
             readonly breakerReason: "max_fix_rounds_exceeded";
             readonly lastFailedRound: number;
             readonly fixRoundsUsed: number;
+            readonly baseDriftRequeuesUsed: number;
             readonly roundsExecuted: number;
             readonly maxFixRounds: number;
             readonly blockingDefects: readonly ReviewDefect[];
@@ -476,6 +536,7 @@ export interface MergeGateLedgerQuery {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
 }
 
 export type MergeGateLedgerReleaseResult =
@@ -489,7 +550,9 @@ export type MergeGateLedgerReleaseResult =
       readonly code:
         | "run_id_mismatch"
         | "ledger_round_not_found"
+        | "ledger_round_superseded"
         | "ledger_head_sha_mismatch"
+        | "ledger_base_ref_mismatch"
         | "ledger_contradictory_verdict"
         | "ledger_missing_seat"
         | "ledger_seat_failed";
@@ -510,6 +573,8 @@ export interface RedactedLedgerRoundSummary {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
+  readonly roundKind?: ReviewRoundKind;
   readonly status: ReviewRoundStatus;
   readonly seatVerdicts: readonly RedactedSeatVerdictSummary[];
 }
@@ -735,6 +800,37 @@ function isValidStoredSeatSpec(raw: unknown): boolean {
   );
 }
 
+function isValidOptionalGitSha(value: unknown): boolean {
+  return value === undefined || isValidGitSha(value);
+}
+
+function isValidOptionalRoundKind(value: unknown): boolean {
+  return value === undefined || isEnumString(value, VALID_ROUND_KINDS);
+}
+
+function hasValidStoredContractBindings(
+  raw: Record<string, unknown>,
+): boolean {
+  const baseValid =
+    raw.roundKind === "base_drift_reverify"
+      ? isValidGitSha(raw.baseRefOid)
+      : isValidOptionalGitSha(raw.baseRefOid);
+  return (
+    baseValid &&
+    isValidOptionalRoundKind(raw.roundKind) &&
+    isValidOptionalPositiveInt(raw.supersededApprovedRound) &&
+    isValidOptionalGitSha(raw.driftFromBaseRefOid)
+  );
+}
+
+function hasValidStoredRequiredSeats(raw: unknown): boolean {
+  return (
+    Array.isArray(raw) &&
+    raw.length > 0 &&
+    raw.every((seat) => isValidStoredSeatSpec(seat))
+  );
+}
+
 function isValidStoredContract(raw: unknown, expectedRunId: string): boolean {
   return (
     isPlainRecord(raw) &&
@@ -743,9 +839,8 @@ function isValidStoredContract(raw: unknown, expectedRunId: string): boolean {
     isPositiveInteger(raw.round) &&
     isPositiveInteger(raw.openedAtEpoch) &&
     isValidGitSha(raw.headSha) &&
-    Array.isArray(raw.requiredSeats) &&
-    raw.requiredSeats.length > 0 &&
-    raw.requiredSeats.every((seat) => isValidStoredSeatSpec(seat))
+    hasValidStoredContractBindings(raw) &&
+    hasValidStoredRequiredSeats(raw.requiredSeats)
   );
 }
 
@@ -953,6 +1048,7 @@ function contractSignature(contract: {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
   readonly requiredSeats: readonly RequiredSeatSpec[];
   readonly policyVersion: string;
 }): string {
@@ -961,6 +1057,9 @@ function contractSignature(contract: {
     ticketId: contract.ticketId,
     round: contract.round,
     headSha: contract.headSha,
+    ...(contract.baseRefOid !== undefined
+      ? { baseRefOid: contract.baseRefOid }
+      : {}),
     requiredSeats: contract.requiredSeats,
     policyVersion: contract.policyVersion,
   });
@@ -999,6 +1098,20 @@ function buildSeatMetadata(seat: RequiredSeatSpec): {
   };
 }
 
+function buildContractBindingFields(contract: ReviewRoundContract): {
+  readonly baseRefOid?: string;
+  readonly roundKind?: ReviewRoundKind;
+} {
+  return {
+    ...(contract.baseRefOid !== undefined
+      ? { baseRefOid: contract.baseRefOid }
+      : {}),
+    ...(contract.roundKind !== undefined
+      ? { roundKind: contract.roundKind }
+      : {}),
+  };
+}
+
 function buildReviewerSpec(
   contract: ReviewRoundContract,
   seat: RequiredSeatSpec,
@@ -1016,6 +1129,7 @@ function buildReviewerSpec(
     ticketId: contract.ticketId,
     round: contract.round,
     headSha: contract.headSha,
+    ...buildContractBindingFields(contract),
     policyVersion: contract.policyVersion,
     focusAreas: [...REVIEW_FOCUS_AREAS],
     regressionChecklist,
@@ -1039,6 +1153,7 @@ function buildVerifierSpec(
     ticketId: contract.ticketId,
     round: contract.round,
     headSha: contract.headSha,
+    ...buildContractBindingFields(contract),
     policyVersion: contract.policyVersion,
     checkoutContract: {
       requiredSha: contract.headSha,
@@ -1079,6 +1194,7 @@ function buildRoundDispatchPlan(
     ticketId: contract.ticketId,
     round: contract.round,
     headSha: contract.headSha,
+    ...buildContractBindingFields(contract),
     reviewers,
     verifiers,
   };
@@ -1308,6 +1424,9 @@ function evaluateRoundRecord(
     ticketId: query.ticketId,
     round: query.round,
     headSha: query.headSha,
+    ...(roundRecord.contract.baseRefOid !== undefined
+      ? { baseRefOid: roundRecord.contract.baseRefOid }
+      : {}),
     reason: allPassed
       ? "All required seats passed for exact candidate SHA"
       : `Round failed: ${summary.failedSeatIds.length} failed seat(s), ${summary.missingSeatIds.length} missing seat(s)`,
@@ -1315,11 +1434,18 @@ function evaluateRoundRecord(
   };
 }
 
+interface ApprovedRoundSnapshot {
+  readonly round: number;
+  readonly headSha: string;
+  readonly baseRefOid?: string;
+}
+
 type ReconstructedConvergence =
   | {
       readonly status: "awaiting_round";
       readonly currentRound: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly premiseStreaks: Readonly<Record<string, number>>;
       readonly premiseAttacks: readonly PersistedPremiseAttackRecord[];
@@ -1329,18 +1455,25 @@ type ReconstructedConvergence =
       readonly status: "open";
       readonly currentRound: number;
       readonly currentHeadSha: string;
+      readonly currentBaseRefOid?: string;
+      readonly currentRoundKind: ReviewRoundKind;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly premiseStreaks: Readonly<Record<string, number>>;
       readonly regressionChecklist: readonly AnonymizedRegressionItem[];
       readonly premiseAttacks: readonly PersistedPremiseAttackRecord[];
       readonly openRound: ReviewRoundRecord;
+      readonly lastApproved?: ApprovedRoundSnapshot;
     }
   | {
       readonly status: "approved";
       readonly approvedRound: number;
       readonly approvedHeadSha: string;
+      readonly approvedBaseRefOid?: string;
+      readonly approvedRoundKind: ReviewRoundKind;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly premiseStreaks: Readonly<Record<string, number>>;
       readonly premiseAttacks: readonly PersistedPremiseAttackRecord[];
@@ -1350,7 +1483,11 @@ type ReconstructedConvergence =
       readonly scope: "ticket";
       readonly breakerReason: "max_fix_rounds_exceeded";
       readonly lastFailedRound: number;
+      readonly lastFailedBaseRefOid?: string;
+      readonly lastFailedRoundKind: ReviewRoundKind;
+      readonly lastFailedHeadSha: string;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly maxFixRounds: number;
       readonly blockingDefects: readonly ReviewDefect[];
@@ -1360,8 +1497,12 @@ type ReconstructedConvergence =
   | {
       readonly status: "needs_fix";
       readonly lastFailedRound: number;
+      readonly lastFailedHeadSha: string;
+      readonly lastFailedBaseRefOid?: string;
+      readonly lastFailedRoundKind: ReviewRoundKind;
       readonly nextFixRound: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly maxFixRounds: number;
       readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -1371,8 +1512,12 @@ type ReconstructedConvergence =
   | {
       readonly status: "needs_premise_attack";
       readonly lastFailedRound: number;
+      readonly lastFailedHeadSha: string;
+      readonly lastFailedBaseRefOid?: string;
+      readonly lastFailedRoundKind: ReviewRoundKind;
       readonly nextFixRound: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly maxFixRounds: number;
       readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -1380,6 +1525,25 @@ type ReconstructedConvergence =
       readonly premiseStreaks: Readonly<Record<string, number>>;
       readonly premiseAttacks: readonly PersistedPremiseAttackRecord[];
     };
+
+function effectiveRoundKind(
+  roundRecord: ReviewRoundRecord,
+  index: number,
+): ReviewRoundKind {
+  if (roundRecord.contract.roundKind !== undefined) {
+    return roundRecord.contract.roundKind;
+  }
+  return index === 0 ? "initial" : "fix";
+}
+
+function listSortedTicketRounds(
+  ledger: RunLedger,
+  ticketId: string,
+): readonly ReviewRoundRecord[] {
+  return ledger.rounds
+    .filter((entry) => entry.contract.ticketId === ticketId)
+    .sort((a, b) => a.contract.round - b.contract.round);
+}
 
 function applyPersistedAttacksForRound(
   roundNumber: number,
@@ -1409,7 +1573,11 @@ function applyPersistedAttacksForRound(
 
 function buildFinalFailureState(params: {
   readonly lastFailedRound: number;
-  readonly fixRound: number;
+  readonly lastFailedHeadSha: string;
+  readonly lastFailedBaseRefOid?: string;
+  readonly lastFailedRoundKind: ReviewRoundKind;
+  readonly fixRoundsUsed: number;
+  readonly baseDriftRequeuesUsed: number;
   readonly roundsExecuted: number;
   readonly maxFixRounds: number;
   readonly regressionChecklist: readonly AnonymizedRegressionItem[];
@@ -1419,8 +1587,14 @@ function buildFinalFailureState(params: {
 }): ReconstructedConvergence {
   const shared = {
     lastFailedRound: params.lastFailedRound,
-    nextFixRound: params.fixRound + 1,
-    fixRoundsUsed: params.fixRound,
+    lastFailedHeadSha: params.lastFailedHeadSha,
+    ...(params.lastFailedBaseRefOid !== undefined
+      ? { lastFailedBaseRefOid: params.lastFailedBaseRefOid }
+      : {}),
+    lastFailedRoundKind: params.lastFailedRoundKind,
+    nextFixRound: params.fixRoundsUsed + 1,
+    fixRoundsUsed: params.fixRoundsUsed,
+    baseDriftRequeuesUsed: params.baseDriftRequeuesUsed,
     roundsExecuted: params.roundsExecuted,
     maxFixRounds: params.maxFixRounds,
     regressionChecklist: params.regressionChecklist,
@@ -1437,105 +1611,252 @@ function buildFinalFailureState(params: {
   return { status: "needs_fix", ...shared };
 }
 
+interface ConvergenceWalkState {
+  premiseStreaks: Record<string, number>;
+  regressionChecklist: readonly AnonymizedRegressionItem[];
+  readonly appliedAttacks: PersistedPremiseAttackRecord[];
+  fixRoundsUsed: number;
+  baseDriftRequeuesUsed: number;
+  roundsExecuted: number;
+  lastApproved?: ApprovedRoundSnapshot & { readonly roundKind: ReviewRoundKind };
+}
+
+function buildOpenConvergenceState(
+  roundRecord: ReviewRoundRecord,
+  kind: ReviewRoundKind,
+  walk: ConvergenceWalkState,
+  ticketAttacks: readonly PersistedPremiseAttackRecord[],
+): Extract<ReconstructedConvergence, { readonly status: "open" }> {
+  return {
+    status: "open",
+    currentRound: roundRecord.contract.round,
+    currentHeadSha: roundRecord.contract.headSha,
+    ...(roundRecord.contract.baseRefOid !== undefined
+      ? { currentBaseRefOid: roundRecord.contract.baseRefOid }
+      : {}),
+    currentRoundKind: kind,
+    fixRoundsUsed: walk.fixRoundsUsed,
+    baseDriftRequeuesUsed: walk.baseDriftRequeuesUsed,
+    roundsExecuted: walk.roundsExecuted,
+    premiseStreaks: walk.premiseStreaks,
+    regressionChecklist: walk.regressionChecklist,
+    premiseAttacks: ticketAttacks,
+    openRound: roundRecord,
+    ...(walk.lastApproved !== undefined
+      ? {
+          lastApproved: {
+            round: walk.lastApproved.round,
+            headSha: walk.lastApproved.headSha,
+            ...(walk.lastApproved.baseRefOid !== undefined
+              ? { baseRefOid: walk.lastApproved.baseRefOid }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function buildApprovedConvergenceState(
+  approved: ApprovedRoundSnapshot & { readonly roundKind: ReviewRoundKind },
+  walk: ConvergenceWalkState,
+): Extract<ReconstructedConvergence, { readonly status: "approved" }> {
+  return {
+    status: "approved",
+    approvedRound: approved.round,
+    approvedHeadSha: approved.headSha,
+    ...(approved.baseRefOid !== undefined
+      ? { approvedBaseRefOid: approved.baseRefOid }
+      : {}),
+    approvedRoundKind: approved.roundKind,
+    fixRoundsUsed: walk.fixRoundsUsed,
+    baseDriftRequeuesUsed: walk.baseDriftRequeuesUsed,
+    roundsExecuted: walk.roundsExecuted,
+    premiseStreaks: {},
+    premiseAttacks: walk.appliedAttacks,
+  };
+}
+
+function advanceRoundCounts(walk: ConvergenceWalkState, kind: ReviewRoundKind): void {
+  if (kind === "fix") {
+    walk.fixRoundsUsed += 1;
+  } else if (kind === "base_drift_reverify") {
+    walk.baseDriftRequeuesUsed += 1;
+  }
+}
+
+function processFailedRound(params: {
+  readonly roundRecord: ReviewRoundRecord;
+  readonly kind: ReviewRoundKind;
+  readonly evaluation: RoundEvaluationResult;
+  readonly walk: ConvergenceWalkState;
+  readonly ticketAttacks: readonly PersistedPremiseAttackRecord[];
+  readonly maxFixRounds: number;
+  readonly isLast: boolean;
+}): ReconstructedConvergence | undefined {
+  const { roundRecord, kind, evaluation, walk, maxFixRounds, isLast } = params;
+  if (walk.fixRoundsUsed >= maxFixRounds) {
+    return {
+      status: "circuit_breaker",
+      scope: "ticket",
+      breakerReason: "max_fix_rounds_exceeded",
+      lastFailedRound: roundRecord.contract.round,
+      lastFailedHeadSha: roundRecord.contract.headSha,
+      ...(roundRecord.contract.baseRefOid !== undefined
+        ? { lastFailedBaseRefOid: roundRecord.contract.baseRefOid }
+        : {}),
+      lastFailedRoundKind: kind,
+      fixRoundsUsed: walk.fixRoundsUsed,
+      baseDriftRequeuesUsed: walk.baseDriftRequeuesUsed,
+      roundsExecuted: walk.roundsExecuted,
+      maxFixRounds,
+      blockingDefects: evaluation.blockingDefects,
+      premiseStreaks: walk.premiseStreaks,
+      premiseAttacks: walk.appliedAttacks,
+    };
+  }
+  const streakFixRound = kind === "fix" ? walk.fixRoundsUsed : 0;
+  const streaks = computePremiseStreaks(
+    streakFixRound,
+    walk.premiseStreaks,
+    evaluation.blockingDefects,
+  );
+  const afterAttack = applyPersistedAttacksForRound(
+    roundRecord.contract.round,
+    params.ticketAttacks,
+    streaks.premiseStreaks,
+    streaks.triggeredPremises,
+    walk.appliedAttacks,
+  );
+  walk.premiseStreaks = afterAttack.premiseStreaks;
+  walk.regressionChecklist = toRegressionChecklist(evaluation.blockingDefects);
+  if (!isLast) {
+    return undefined;
+  }
+  return buildFinalFailureState({
+    lastFailedRound: roundRecord.contract.round,
+    lastFailedHeadSha: roundRecord.contract.headSha,
+    ...(roundRecord.contract.baseRefOid !== undefined
+      ? { lastFailedBaseRefOid: roundRecord.contract.baseRefOid }
+      : {}),
+    lastFailedRoundKind: kind,
+    fixRoundsUsed: walk.fixRoundsUsed,
+    baseDriftRequeuesUsed: walk.baseDriftRequeuesUsed,
+    roundsExecuted: walk.roundsExecuted,
+    maxFixRounds,
+    regressionChecklist: walk.regressionChecklist,
+    triggeredPremises: afterAttack.triggeredPremises,
+    premiseStreaks: walk.premiseStreaks,
+    appliedAttacks: walk.appliedAttacks,
+  });
+}
+
+function recordPassedRoundInWalk(
+  roundRecord: ReviewRoundRecord,
+  kind: ReviewRoundKind,
+  walk: ConvergenceWalkState,
+  isLast: boolean,
+): ReconstructedConvergence | undefined {
+  walk.lastApproved = {
+    round: roundRecord.contract.round,
+    headSha: roundRecord.contract.headSha,
+    ...(roundRecord.contract.baseRefOid !== undefined
+      ? { baseRefOid: roundRecord.contract.baseRefOid }
+      : {}),
+    roundKind: kind,
+  };
+  walk.premiseStreaks = {};
+  walk.regressionChecklist = [];
+  return isLast
+    ? buildApprovedConvergenceState(walk.lastApproved, walk)
+    : undefined;
+}
+
+function processFinalizedRoundInWalk(params: {
+  readonly runId: string;
+  readonly ticketId: string;
+  readonly roundRecord: ReviewRoundRecord;
+  readonly kind: ReviewRoundKind;
+  readonly walk: ConvergenceWalkState;
+  readonly ticketAttacks: readonly PersistedPremiseAttackRecord[];
+  readonly maxFixRounds: number;
+  readonly isLast: boolean;
+}): ReconstructedConvergence | undefined {
+  params.walk.roundsExecuted += 1;
+  const evaluation = evaluateRoundRecord(params.roundRecord, {
+    runId: params.runId,
+    ticketId: params.ticketId,
+    round: params.roundRecord.contract.round,
+    headSha: params.roundRecord.contract.headSha,
+  });
+  if (params.roundRecord.status === "passed" && evaluation.verdict === "PASS") {
+    return recordPassedRoundInWalk(
+      params.roundRecord,
+      params.kind,
+      params.walk,
+      params.isLast,
+    );
+  }
+  return processFailedRound({
+    roundRecord: params.roundRecord,
+    kind: params.kind,
+    evaluation,
+    walk: params.walk,
+    ticketAttacks: params.ticketAttacks,
+    maxFixRounds: params.maxFixRounds,
+    isLast: params.isLast,
+  });
+}
+
 function reconstructTicketConvergence(
   ledger: RunLedger,
   ticketId: string,
   maxFixRounds: number,
 ): ReconstructedConvergence {
-  const ticketRounds = ledger.rounds
-    .filter((entry) => entry.contract.ticketId === ticketId)
-    .sort((a, b) => a.contract.round - b.contract.round);
+  const ticketRounds = listSortedTicketRounds(ledger, ticketId);
   const ticketAttacks = (ledger.premiseAttacks ?? []).filter(
     (entry) => entry.ticketId === ticketId,
   );
-
-  let premiseStreaks: Record<string, number> = {};
-  let regressionChecklist: readonly AnonymizedRegressionItem[] = [];
-  const appliedAttacks: PersistedPremiseAttackRecord[] = [];
+  const walk: ConvergenceWalkState = {
+    premiseStreaks: {},
+    regressionChecklist: [],
+    appliedAttacks: [],
+    fixRoundsUsed: 0,
+    baseDriftRequeuesUsed: 0,
+    roundsExecuted: 0,
+  };
 
   for (const [i, roundRecord] of ticketRounds.entries()) {
-    if (roundRecord.status === "open") {
-      return {
-        status: "open",
-        currentRound: roundRecord.contract.round,
-        currentHeadSha: roundRecord.contract.headSha,
-        fixRoundsUsed: i,
-        roundsExecuted: i,
-        premiseStreaks,
-        regressionChecklist,
-        premiseAttacks: ticketAttacks,
-        openRound: roundRecord,
-      };
+    const kind = effectiveRoundKind(roundRecord, i);
+    advanceRoundCounts(walk, kind);
+    if (roundRecord.status === "superseded") {
+      continue;
     }
-
-    const roundsExecuted = i + 1;
-    const evaluation = evaluateRoundRecord(roundRecord, {
+    if (roundRecord.status === "open") {
+      return buildOpenConvergenceState(roundRecord, kind, walk, ticketAttacks);
+    }
+    const finalizedOutcome = processFinalizedRoundInWalk({
       runId: ledger.runId,
       ticketId,
-      round: roundRecord.contract.round,
-      headSha: roundRecord.contract.headSha,
-    });
-
-    if (roundRecord.status === "passed" && evaluation.verdict === "PASS") {
-      return {
-        status: "approved",
-        approvedRound: roundRecord.contract.round,
-        approvedHeadSha: roundRecord.contract.headSha,
-        fixRoundsUsed: i,
-        roundsExecuted,
-        premiseStreaks: {},
-        premiseAttacks: appliedAttacks,
-      };
-    }
-
-    if (i >= maxFixRounds) {
-      return {
-        status: "circuit_breaker",
-        scope: "ticket",
-        breakerReason: "max_fix_rounds_exceeded",
-        lastFailedRound: roundRecord.contract.round,
-        fixRoundsUsed: i,
-        roundsExecuted,
-        maxFixRounds,
-        blockingDefects: evaluation.blockingDefects,
-        premiseStreaks,
-        premiseAttacks: appliedAttacks,
-      };
-    }
-
-    const streaks = computePremiseStreaks(
-      i,
-      premiseStreaks,
-      evaluation.blockingDefects,
-    );
-    const afterAttack = applyPersistedAttacksForRound(
-      roundRecord.contract.round,
+      roundRecord,
+      kind,
+      walk,
       ticketAttacks,
-      streaks.premiseStreaks,
-      streaks.triggeredPremises,
-      appliedAttacks,
-    );
-    premiseStreaks = afterAttack.premiseStreaks;
-    regressionChecklist = toRegressionChecklist(evaluation.blockingDefects);
-
-    if (i === ticketRounds.length - 1) {
-      return buildFinalFailureState({
-        lastFailedRound: roundRecord.contract.round,
-        fixRound: i,
-        roundsExecuted,
-        maxFixRounds,
-        regressionChecklist,
-        triggeredPremises: afterAttack.triggeredPremises,
-        premiseStreaks,
-        appliedAttacks,
-      });
+      maxFixRounds,
+      isLast: i === ticketRounds.length - 1,
+    });
+    if (finalizedOutcome !== undefined) {
+      return finalizedOutcome;
     }
   }
 
+  if (walk.lastApproved !== undefined) {
+    return buildApprovedConvergenceState(walk.lastApproved, walk);
+  }
   return {
     status: "awaiting_round",
     currentRound: 1,
     fixRoundsUsed: 0,
+    baseDriftRequeuesUsed: walk.baseDriftRequeuesUsed,
     roundsExecuted: 0,
     premiseStreaks: {},
     premiseAttacks: [],
@@ -1543,30 +1864,60 @@ function reconstructTicketConvergence(
   };
 }
 
-function hasValidStartOrResumeScalars(
+interface ValidatedStartOrResumeBase {
+  readonly runId: string;
+  readonly seats: readonly RequiredSeatSpec[];
+  readonly maxFixRounds: number;
+  readonly maxRequeuePerTicket: number;
+}
+
+type ValidatedStartOrResumeModeAndBase =
+  | {
+      readonly mode: "start_or_resume" | "open_fix_round";
+      readonly baseRefOid?: string;
+    }
+  | {
+      readonly mode: "reverify_after_base_drift";
+      readonly baseRefOid: string;
+    };
+
+type ValidatedStartOrResumeOptions = ValidatedStartOrResumeBase &
+  ValidatedStartOrResumeModeAndBase;
+
+function parseStartOrResumeModeAndBase(
+  mode: string,
+  baseRefOid: string | undefined,
+): ValidatedStartOrResumeModeAndBase | undefined {
+  if (mode === "reverify_after_base_drift") {
+    return isValidGitSha(baseRefOid) ? { mode, baseRefOid } : undefined;
+  }
+  if (mode !== "start_or_resume" && mode !== "open_fix_round") {
+    return undefined;
+  }
+  if (!isValidOptionalGitSha(baseRefOid)) {
+    return undefined;
+  }
+  return baseRefOid !== undefined ? { mode, baseRefOid } : { mode };
+}
+
+function hasValidStartOrResumeCoreScalars(
   options: StartOrResumeReviewRoundOptions,
   maxFixRounds: number,
-  mode: string,
+  maxRequeuePerTicket: number,
 ): boolean {
   return (
     isNonEmptyString(options.ticketId) &&
     isValidGitSha(options.headSha) &&
     isNonEmptyString(options.policyVersion) &&
     isPositiveInteger(maxFixRounds) &&
-    (mode === "start_or_resume" || mode === "open_fix_round")
+    isPositiveInteger(maxRequeuePerTicket)
   );
 }
 
 function validateStartOrResumeOptions(
   options: StartOrResumeReviewRoundOptions,
 ):
-  | {
-      readonly ok: true;
-      readonly runId: string;
-      readonly seats: readonly RequiredSeatSpec[];
-      readonly maxFixRounds: number;
-      readonly mode: "start_or_resume" | "open_fix_round";
-    }
+  | ({ readonly ok: true } & ValidatedStartOrResumeOptions)
   | {
       readonly ok: false;
       readonly code: "invalid_contract" | "run_id_mismatch";
@@ -1582,20 +1933,35 @@ function validateStartOrResumeOptions(
     };
   }
   const maxFixRounds = options.maxFixRounds ?? DEFAULT_MAX_FIX_ROUNDS;
-  const mode = options.mode ?? "start_or_resume";
-  if (!hasValidStartOrResumeScalars(options, maxFixRounds, mode)) {
+  const maxRequeuePerTicket =
+    options.maxRequeuePerTicket ?? DEFAULT_MAX_REQUEUE_PER_TICKET;
+  const modeAndBase = parseStartOrResumeModeAndBase(
+    options.mode ?? "start_or_resume",
+    options.baseRefOid,
+  );
+  if (
+    modeAndBase === undefined ||
+    !hasValidStartOrResumeCoreScalars(options, maxFixRounds, maxRequeuePerTicket)
+  ) {
     return {
       ok: false,
       code: "invalid_contract",
       reason:
-        "ticketId, headSha, policyVersion, maxFixRounds, and mode must be valid contract fields",
+        "ticketId, headSha, baseRefOid, policyVersion, maxFixRounds, maxRequeuePerTicket, and mode must be valid contract fields",
     };
   }
   const seatCheck = validateRequiredSeats(options.requiredSeats);
   if (!seatCheck.ok) {
     return { ok: false, code: "invalid_contract", reason: seatCheck.reason };
   }
-  return { ok: true, runId, seats: seatCheck.seats, maxFixRounds, mode };
+  return {
+    ok: true,
+    runId,
+    seats: seatCheck.seats,
+    maxFixRounds,
+    maxRequeuePerTicket,
+    ...modeAndBase,
+  };
 }
 
 function openNewRoundInLedger(params: {
@@ -1606,9 +1972,14 @@ function openNewRoundInLedger(params: {
   readonly ticketId: string;
   readonly round: number;
   readonly headSha: string;
+  readonly baseRefOid?: string;
+  readonly roundKind: ReviewRoundKind;
+  readonly supersededApprovedRound?: number;
+  readonly driftFromBaseRefOid?: string;
   readonly seats: readonly RequiredSeatSpec[];
   readonly policyVersion: string;
   readonly fixRoundsUsed: number;
+  readonly baseDriftRequeuesUsed: number;
   readonly roundsExecuted: number;
   readonly regressionChecklist: readonly AnonymizedRegressionItem[];
   readonly premiseStreaks: Readonly<Record<string, number>>;
@@ -1620,6 +1991,16 @@ function openNewRoundInLedger(params: {
       ticketId: params.ticketId,
       round: params.round,
       headSha: params.headSha,
+      ...(params.baseRefOid !== undefined
+        ? { baseRefOid: params.baseRefOid }
+        : {}),
+      roundKind: params.roundKind,
+      ...(params.supersededApprovedRound !== undefined
+        ? { supersededApprovedRound: params.supersededApprovedRound }
+        : {}),
+      ...(params.driftFromBaseRefOid !== undefined
+        ? { driftFromBaseRefOid: params.driftFromBaseRefOid }
+        : {}),
       requiredSeats: params.seats,
       policyVersion: params.policyVersion,
       openedAt: params.controlPlane.inspect.now(),
@@ -1640,7 +2021,12 @@ function openNewRoundInLedger(params: {
       idempotent: false,
       round: params.round,
       headSha: params.headSha,
+      ...(params.baseRefOid !== undefined
+        ? { baseRefOid: params.baseRefOid }
+        : {}),
+      roundKind: params.roundKind,
       fixRoundsUsed: params.fixRoundsUsed,
+      baseDriftRequeuesUsed: params.baseDriftRequeuesUsed,
       roundsExecuted: params.roundsExecuted,
       regressionChecklist: params.regressionChecklist,
       premiseStreaks: params.premiseStreaks,
@@ -1667,6 +2053,12 @@ function resumeExistingOpenRound(
     ticketId: options.ticketId,
     round: existingContract.round,
     headSha: options.headSha,
+    ...(options.baseRefOid !== undefined
+      ? { baseRefOid: options.baseRefOid }
+      : existingContract.baseRefOid !== undefined &&
+          options.mode !== "reverify_after_base_drift"
+        ? { baseRefOid: existingContract.baseRefOid }
+        : {}),
     requiredSeats: validated.seats,
     policyVersion: options.policyVersion,
   });
@@ -1689,7 +2081,12 @@ function resumeExistingOpenRound(
       idempotent: true,
       round: existingContract.round,
       headSha: existingContract.headSha,
+      ...(existingContract.baseRefOid !== undefined
+        ? { baseRefOid: existingContract.baseRefOid }
+        : {}),
+      roundKind: state.currentRoundKind,
       fixRoundsUsed: state.fixRoundsUsed,
+      baseDriftRequeuesUsed: state.baseDriftRequeuesUsed,
       roundsExecuted: state.roundsExecuted,
       regressionChecklist: state.regressionChecklist,
       premiseStreaks: state.premiseStreaks,
@@ -1708,14 +2105,20 @@ function mapTerminalOrWaitingResume(
     ReconstructedConvergence,
     { readonly status: "awaiting_round" | "open" }
   >,
+  idempotentApproved?: boolean,
 ): StartOrResumeReviewRoundResult {
   if (state.status === "approved") {
     return {
       ok: true,
       action: "approved",
+      ...(idempotentApproved === true ? { idempotent: true } : {}),
       approvedRound: state.approvedRound,
       approvedHeadSha: state.approvedHeadSha,
+      ...(state.approvedBaseRefOid !== undefined
+        ? { approvedBaseRefOid: state.approvedBaseRefOid }
+        : {}),
       fixRoundsUsed: state.fixRoundsUsed,
+      baseDriftRequeuesUsed: state.baseDriftRequeuesUsed,
       roundsExecuted: state.roundsExecuted,
       premiseStreaks: state.premiseStreaks,
       premiseAttacks: state.premiseAttacks,
@@ -1729,6 +2132,7 @@ function mapTerminalOrWaitingResume(
       breakerReason: state.breakerReason,
       lastFailedRound: state.lastFailedRound,
       fixRoundsUsed: state.fixRoundsUsed,
+      baseDriftRequeuesUsed: state.baseDriftRequeuesUsed,
       roundsExecuted: state.roundsExecuted,
       maxFixRounds: state.maxFixRounds,
       blockingDefects: state.blockingDefects,
@@ -1743,6 +2147,7 @@ function mapTerminalOrWaitingResume(
       lastFailedRound: state.lastFailedRound,
       nextFixRound: state.nextFixRound,
       fixRoundsUsed: state.fixRoundsUsed,
+      baseDriftRequeuesUsed: state.baseDriftRequeuesUsed,
       roundsExecuted: state.roundsExecuted,
       maxFixRounds: state.maxFixRounds,
       regressionChecklist: state.regressionChecklist,
@@ -1757,6 +2162,7 @@ function mapTerminalOrWaitingResume(
     lastFailedRound: state.lastFailedRound,
     nextFixRound: state.nextFixRound,
     fixRoundsUsed: state.fixRoundsUsed,
+    baseDriftRequeuesUsed: state.baseDriftRequeuesUsed,
     roundsExecuted: state.roundsExecuted,
     maxFixRounds: state.maxFixRounds,
     regressionChecklist: state.regressionChecklist,
@@ -1769,10 +2175,7 @@ function mutateStartOrResumeMode(
   ledger: RunLedger,
   state: ReconstructedConvergence,
   options: StartOrResumeReviewRoundOptions,
-  validated: {
-    readonly runId: string;
-    readonly seats: readonly RequiredSeatSpec[];
-  },
+  validated: ValidatedStartOrResumeOptions,
 ): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
   if (state.status === "awaiting_round") {
     return openNewRoundInLedger({
@@ -1783,9 +2186,14 @@ function mutateStartOrResumeMode(
       ticketId: options.ticketId,
       round: 1,
       headSha: options.headSha,
+      ...(options.baseRefOid !== undefined
+        ? { baseRefOid: options.baseRefOid }
+        : {}),
+      roundKind: "initial",
       seats: validated.seats,
       policyVersion: options.policyVersion,
       fixRoundsUsed: 0,
+      baseDriftRequeuesUsed: state.baseDriftRequeuesUsed,
       roundsExecuted: 0,
       regressionChecklist: [],
       premiseStreaks: {},
@@ -1805,10 +2213,7 @@ function mutateOpenFixRoundMode(
   ledger: RunLedger,
   state: ReconstructedConvergence,
   options: StartOrResumeReviewRoundOptions,
-  validated: {
-    readonly runId: string;
-    readonly seats: readonly RequiredSeatSpec[];
-  },
+  validated: ValidatedStartOrResumeOptions,
 ): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
   if (state.status === "needs_premise_attack") {
     return {
@@ -1831,6 +2236,7 @@ function mutateOpenFixRoundMode(
       },
     };
   }
+  const boundBaseRefOid = options.baseRefOid ?? state.lastFailedBaseRefOid;
   return openNewRoundInLedger({
     ledger,
     controlPlane: options.controlPlane,
@@ -1839,14 +2245,469 @@ function mutateOpenFixRoundMode(
     ticketId: options.ticketId,
     round: state.lastFailedRound + 1,
     headSha: options.headSha,
+    ...(boundBaseRefOid !== undefined ? { baseRefOid: boundBaseRefOid } : {}),
+    roundKind: "fix",
     seats: validated.seats,
     policyVersion: options.policyVersion,
     fixRoundsUsed: state.fixRoundsUsed + 1,
+    baseDriftRequeuesUsed: state.baseDriftRequeuesUsed,
     roundsExecuted: state.roundsExecuted,
     regressionChecklist: state.regressionChecklist,
     premiseStreaks: state.premiseStreaks,
     premiseAttacks: state.premiseAttacks,
   });
+}
+
+function formatRequeueExhaustedReason(maxRequeuePerTicket: number): string {
+  return `Exceeded max base-drift re-verification requeues (${maxRequeuePerTicket}); route ticket to Human Queue`;
+}
+
+function formatStaleBaseReason(targetBaseRefOid: string): string {
+  return `Stale duplicate base-drift event for superseded baseRefOid "${targetBaseRefOid}"`;
+}
+
+interface ConvergenceCounterSnapshot {
+  readonly baseDriftRequeuesUsed: number;
+  readonly fixRoundsUsed: number;
+  readonly roundsExecuted: number;
+  readonly premiseStreaks: Readonly<Record<string, number>>;
+  readonly premiseAttacks: readonly PersistedPremiseAttackRecord[];
+}
+
+function buildRequeueExhaustedOutcome(
+  counters: ConvergenceCounterSnapshot,
+  maxRequeuePerTicket: number,
+  approved?: ApprovedRoundSnapshot,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
+  return {
+    commit: false,
+    result: {
+      ok: true,
+      action: "human_queue",
+      reasonCode: "max_base_drift_requeues_exceeded",
+      reason: formatRequeueExhaustedReason(maxRequeuePerTicket),
+      ...(approved !== undefined
+        ? {
+            approvedRound: approved.round,
+            approvedHeadSha: approved.headSha,
+            ...(approved.baseRefOid !== undefined
+              ? { approvedBaseRefOid: approved.baseRefOid }
+              : {}),
+          }
+        : {}),
+      fixRoundsUsed: counters.fixRoundsUsed,
+      baseDriftRequeuesUsed: counters.baseDriftRequeuesUsed,
+      maxRequeuePerTicket,
+      roundsExecuted: counters.roundsExecuted,
+      premiseStreaks: counters.premiseStreaks,
+      premiseAttacks: counters.premiseAttacks,
+    },
+  };
+}
+
+function isStaleSupersededBase(
+  ledger: RunLedger,
+  ticketId: string,
+  targetBaseRefOid: string,
+): boolean {
+  const ticketRounds = listSortedTicketRounds(ledger, ticketId);
+  const latest = ticketRounds.at(-1);
+  if (latest === undefined || latest.contract.baseRefOid === targetBaseRefOid) {
+    return false;
+  }
+  return ticketRounds
+    .slice(0, -1)
+    .some((entry) => entry.contract.baseRefOid === targetBaseRefOid);
+}
+
+function rejectInvalidTransition(
+  reason: string,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
+  return {
+    commit: false,
+    result: {
+      ok: false,
+      code: "invalid_state_transition",
+      reason,
+    },
+  };
+}
+
+function hasBaseDriftRoundForBase(
+  ledger: RunLedger,
+  ticketId: string,
+  baseRefOid: string,
+): boolean {
+  return ledger.rounds.some(
+    (entry) =>
+      entry.contract.ticketId === ticketId &&
+      entry.contract.roundKind === "base_drift_reverify" &&
+      entry.contract.baseRefOid === baseRefOid,
+  );
+}
+
+function hasRoundForBaseAndHead(
+  ledger: RunLedger,
+  ticketId: string,
+  baseRefOid: string,
+  headSha: string,
+): boolean {
+  return ledger.rounds.some(
+    (entry) =>
+      entry.contract.ticketId === ticketId &&
+      entry.contract.baseRefOid === baseRefOid &&
+      entry.contract.headSha === headSha,
+  );
+}
+
+function checkBaseDriftEligibility(
+  ledger: RunLedger,
+  ticketId: string,
+  targetBaseRefOid: string,
+  counters: ConvergenceCounterSnapshot,
+  maxRequeuePerTicket: number,
+  approved?: ApprovedRoundSnapshot,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> | undefined {
+  if (isStaleSupersededBase(ledger, ticketId, targetBaseRefOid)) {
+    return rejectInvalidTransition(formatStaleBaseReason(targetBaseRefOid));
+  }
+  if (counters.baseDriftRequeuesUsed >= maxRequeuePerTicket) {
+    return buildRequeueExhaustedOutcome(counters, maxRequeuePerTicket, approved);
+  }
+  return undefined;
+}
+
+function resumeOpenDriftOrFixOnSameBase(
+  ledger: RunLedger,
+  state: Extract<ReconstructedConvergence, { readonly status: "open" }>,
+  options: StartOrResumeReviewRoundOptions,
+  validated: Extract<
+    ValidatedStartOrResumeOptions,
+    { readonly mode: "reverify_after_base_drift" }
+  >,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
+  const existing = state.openRound.contract;
+  const shouldReuseExistingHead =
+    options.headSha !== existing.headSha &&
+    hasRoundForBaseAndHead(
+      ledger,
+      options.ticketId,
+      validated.baseRefOid,
+      options.headSha,
+    );
+  const resumeOptions = shouldReuseExistingHead
+    ? { ...options, headSha: existing.headSha }
+    : options;
+  return resumeExistingOpenRound(state, resumeOptions, validated);
+}
+
+function isPostDriftSameBaseOpenRound(
+  ledger: RunLedger,
+  ticketId: string,
+  state: Extract<ReconstructedConvergence, { readonly status: "open" }>,
+  targetBaseRefOid: string,
+): boolean {
+  if (state.openRound.contract.baseRefOid !== targetBaseRefOid) {
+    return false;
+  }
+  return (
+    state.currentRoundKind === "base_drift_reverify" ||
+    hasBaseDriftRoundForBase(ledger, ticketId, targetBaseRefOid)
+  );
+}
+
+function validateSupersedeOpenDriftRound(
+  ledger: RunLedger,
+  state: Extract<ReconstructedConvergence, { readonly status: "open" }>,
+  options: StartOrResumeReviewRoundOptions,
+  validated: Extract<
+    ValidatedStartOrResumeOptions,
+    { readonly mode: "reverify_after_base_drift" }
+  >,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> | undefined {
+  if (state.currentRoundKind !== "base_drift_reverify") {
+    return rejectInvalidTransition(
+      `Cannot open base-drift re-verification while non-reverify round "${state.currentRoundKind}" is open`,
+    );
+  }
+  const ineligible = checkBaseDriftEligibility(
+    ledger,
+    options.ticketId,
+    validated.baseRefOid,
+    state,
+    validated.maxRequeuePerTicket,
+    state.lastApproved,
+  );
+  if (ineligible !== undefined) {
+    return ineligible;
+  }
+  if (
+    options.headSha === state.openRound.contract.headSha ||
+    options.headSha === state.lastApproved?.headSha
+  ) {
+    return rejectInvalidTransition(
+      `Cannot supersede base-drift re-verification with unchanged headSha "${options.headSha}" (rebase onto "${validated.baseRefOid}" required)`,
+    );
+  }
+  return undefined;
+}
+
+function buildSupersededLedger(
+  ledger: RunLedger,
+  state: Extract<ReconstructedConvergence, { readonly status: "open" }>,
+  ticketId: string,
+  nowIso: string,
+): RunLedger {
+  const existing = state.openRound.contract;
+  const foundOpen = findRoundEntry(ledger.rounds, ticketId, existing.round);
+  if (foundOpen === undefined) {
+    throw new Error(
+      `Run ledger invariant violation: open round ${existing.round} missing for ticket "${ticketId}"`,
+    );
+  }
+  const supersededOpen: ReviewRoundRecord = {
+    ...state.openRound,
+    status: "superseded",
+    finalizedAt: nowIso,
+    finalizationReason: "superseded_by_base_drift",
+  };
+  return {
+    ...ledger,
+    rounds: replaceRoundAt(ledger.rounds, foundOpen.index, supersededOpen),
+  };
+}
+
+function mutateReverifyFromOpenRound(
+  ledger: RunLedger,
+  state: Extract<ReconstructedConvergence, { readonly status: "open" }>,
+  options: StartOrResumeReviewRoundOptions,
+  validated: Extract<
+    ValidatedStartOrResumeOptions,
+    { readonly mode: "reverify_after_base_drift" }
+  >,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
+  const existing = state.openRound.contract;
+  const targetBaseRefOid = validated.baseRefOid;
+  if (
+    isPostDriftSameBaseOpenRound(
+      ledger,
+      options.ticketId,
+      state,
+      targetBaseRefOid,
+    )
+  ) {
+    return resumeOpenDriftOrFixOnSameBase(ledger, state, options, validated);
+  }
+  const rejection = validateSupersedeOpenDriftRound(
+    ledger,
+    state,
+    options,
+    validated,
+  );
+  if (rejection !== undefined) {
+    return rejection;
+  }
+  const ledgerWithSuperseded = buildSupersededLedger(
+    ledger,
+    state,
+    options.ticketId,
+    options.controlPlane.inspect.now(),
+  );
+  return openNewRoundInLedger({
+    ledger: ledgerWithSuperseded,
+    controlPlane: options.controlPlane,
+    expectedEpoch: options.expectedEpoch,
+    runId: validated.runId,
+    ticketId: options.ticketId,
+    round: existing.round + 1,
+    headSha: options.headSha,
+    baseRefOid: targetBaseRefOid,
+    roundKind: "base_drift_reverify",
+    ...(state.lastApproved !== undefined
+      ? { supersededApprovedRound: state.lastApproved.round }
+      : {}),
+    ...(existing.baseRefOid !== undefined
+      ? { driftFromBaseRefOid: existing.baseRefOid }
+      : {}),
+    seats: validated.seats,
+    policyVersion: options.policyVersion,
+    fixRoundsUsed: state.fixRoundsUsed,
+    baseDriftRequeuesUsed: state.baseDriftRequeuesUsed + 1,
+    roundsExecuted: state.roundsExecuted,
+    regressionChecklist: state.regressionChecklist,
+    premiseStreaks: state.premiseStreaks,
+    premiseAttacks: state.premiseAttacks,
+  });
+}
+
+function isIdempotentApprovedDriftReplay(
+  ledger: RunLedger,
+  ticketId: string,
+  state: Extract<ReconstructedConvergence, { readonly status: "approved" }>,
+  headSha: string,
+  targetBaseRefOid: string,
+): boolean {
+  if (
+    state.approvedBaseRefOid !== targetBaseRefOid ||
+    !hasBaseDriftRoundForBase(ledger, ticketId, targetBaseRefOid)
+  ) {
+    return false;
+  }
+  return (
+    state.approvedHeadSha === headSha ||
+    hasRoundForBaseAndHead(ledger, ticketId, targetBaseRefOid, headSha)
+  );
+}
+
+function mutateReverifyFromApprovedRound(
+  ledger: RunLedger,
+  state: Extract<ReconstructedConvergence, { readonly status: "approved" }>,
+  options: StartOrResumeReviewRoundOptions,
+  validated: Extract<
+    ValidatedStartOrResumeOptions,
+    { readonly mode: "reverify_after_base_drift" }
+  >,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
+  const targetBaseRefOid = validated.baseRefOid;
+  if (
+    isIdempotentApprovedDriftReplay(
+      ledger,
+      options.ticketId,
+      state,
+      options.headSha,
+      targetBaseRefOid,
+    )
+  ) {
+    return {
+      commit: false,
+      result: mapTerminalOrWaitingResume(state, true),
+    };
+  }
+  if (
+    state.approvedBaseRefOid !== undefined &&
+    state.approvedBaseRefOid === targetBaseRefOid
+  ) {
+    return rejectInvalidTransition(
+      `Cannot open base-drift re-verification: baseRefOid "${targetBaseRefOid}" matches approved round ${state.approvedRound}`,
+    );
+  }
+  const ineligible = checkBaseDriftEligibility(
+    ledger,
+    options.ticketId,
+    targetBaseRefOid,
+    state,
+    validated.maxRequeuePerTicket,
+    {
+      round: state.approvedRound,
+      headSha: state.approvedHeadSha,
+      ...(state.approvedBaseRefOid !== undefined
+        ? { baseRefOid: state.approvedBaseRefOid }
+        : {}),
+    },
+  );
+  if (ineligible !== undefined) {
+    return ineligible;
+  }
+  if (options.headSha === state.approvedHeadSha) {
+    return rejectInvalidTransition(
+      `Cannot open base-drift re-verification with unchanged headSha "${options.headSha}" (rebase onto "${targetBaseRefOid}" required)`,
+    );
+  }
+  return openNewRoundInLedger({
+    ledger,
+    controlPlane: options.controlPlane,
+    expectedEpoch: options.expectedEpoch,
+    runId: validated.runId,
+    ticketId: options.ticketId,
+    round: state.approvedRound + 1,
+    headSha: options.headSha,
+    baseRefOid: targetBaseRefOid,
+    roundKind: "base_drift_reverify",
+    supersededApprovedRound: state.approvedRound,
+    ...(state.approvedBaseRefOid !== undefined
+      ? { driftFromBaseRefOid: state.approvedBaseRefOid }
+      : {}),
+    seats: validated.seats,
+    policyVersion: options.policyVersion,
+    fixRoundsUsed: state.fixRoundsUsed,
+    baseDriftRequeuesUsed: state.baseDriftRequeuesUsed + 1,
+    roundsExecuted: state.roundsExecuted,
+    regressionChecklist: [],
+    premiseStreaks: {},
+    premiseAttacks: state.premiseAttacks,
+  });
+}
+
+function isIdempotentFailedDriftRetry(
+  ledger: RunLedger,
+  ticketId: string,
+  state: Exclude<
+    ReconstructedConvergence,
+    { readonly status: "awaiting_round" | "open" | "approved" }
+  >,
+  headSha: string,
+  targetBaseRefOid: string,
+): boolean {
+  if (
+    state.lastFailedBaseRefOid !== targetBaseRefOid ||
+    !hasBaseDriftRoundForBase(ledger, ticketId, targetBaseRefOid)
+  ) {
+    return false;
+  }
+  return (
+    state.lastFailedHeadSha === headSha ||
+    hasRoundForBaseAndHead(ledger, ticketId, targetBaseRefOid, headSha)
+  );
+}
+
+function mutateReverifyAfterBaseDriftMode(
+  ledger: RunLedger,
+  state: ReconstructedConvergence,
+  options: StartOrResumeReviewRoundOptions,
+  validated: Extract<
+    ValidatedStartOrResumeOptions,
+    { readonly mode: "reverify_after_base_drift" }
+  >,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
+  if (state.status === "open") {
+    return mutateReverifyFromOpenRound(ledger, state, options, validated);
+  }
+  if (state.status === "approved") {
+    return mutateReverifyFromApprovedRound(ledger, state, options, validated);
+  }
+  if (
+    state.status !== "awaiting_round" &&
+    isIdempotentFailedDriftRetry(
+      ledger,
+      options.ticketId,
+      state,
+      options.headSha,
+      validated.baseRefOid,
+    )
+  ) {
+    return {
+      commit: false,
+      result: mapTerminalOrWaitingResume(state),
+    };
+  }
+  return rejectInvalidTransition(
+    `Cannot open base-drift re-verification round while state is "${state.status}"`,
+  );
+}
+
+function dispatchStartOrResumeMode(
+  ledger: RunLedger,
+  state: ReconstructedConvergence,
+  options: StartOrResumeReviewRoundOptions,
+  validated: ValidatedStartOrResumeOptions,
+): MutateArtifactOutcome<RunLedger, StartOrResumeReviewRoundResult> {
+  if (validated.mode === "open_fix_round") {
+    return mutateOpenFixRoundMode(ledger, state, options, validated);
+  }
+  if (validated.mode === "reverify_after_base_drift") {
+    return mutateReverifyAfterBaseDriftMode(ledger, state, options, validated);
+  }
+  return mutateStartOrResumeMode(ledger, state, options, validated);
 }
 
 export function startOrResumeReviewRound(
@@ -1868,9 +2729,7 @@ export function startOrResumeReviewRound(
           options.ticketId,
           validated.maxFixRounds,
         );
-        return validated.mode === "open_fix_round"
-          ? mutateOpenFixRoundMode(ledger, state, options, validated)
-          : mutateStartOrResumeMode(ledger, state, options, validated);
+        return dispatchStartOrResumeMode(ledger, state, options, validated);
       },
     );
 
@@ -2318,12 +3177,19 @@ function formatRedactedPrComment(round: ReviewRoundRecord): string {
   );
   const recordedVerdicts = Object.values(round.verdicts);
 
+  const baseSegment =
+    contract.baseRefOid !== undefined
+      ? ` | Locked Base OID: \`${redactSensitiveText(contract.baseRefOid)}\``
+      : "";
+  const kindSegment =
+    contract.roundKind !== undefined ? ` | Kind: \`${contract.roundKind}\`` : "";
+
   const sections = [
     `### Linear Mode Review & Verification Mirror (Read-Only)`,
     `> Authoritative verdicts live in the local Run Ledger outside worktrees; editing or deleting this PR comment does not alter Merge Gate decisions.`,
     ``,
-    `- Run: \`${redactSensitiveText(contract.runId)}\` | Ticket: \`${redactSensitiveText(contract.ticketId)}\` | Round: \`${contract.round}\``,
-    `- Locked HEAD SHA: \`${redactSensitiveText(contract.headSha)}\` | Policy: \`${redactSensitiveText(contract.policyVersion)}\` | Status: \`${round.status}\``,
+    `- Run: \`${redactSensitiveText(contract.runId)}\` | Ticket: \`${redactSensitiveText(contract.ticketId)}\` | Round: \`${contract.round}\`${kindSegment}`,
+    `- Locked HEAD SHA: \`${redactSensitiveText(contract.headSha)}\`${baseSegment} | Policy: \`${redactSensitiveText(contract.policyVersion)}\` | Status: \`${round.status}\``,
     ``,
     `#### Required Seats`,
     ...seatLines,
@@ -2336,17 +3202,21 @@ function formatRedactedPrComment(round: ReviewRoundRecord): string {
 
 function toRecordVerdictsOutcome(
   reconstructed: ReconstructedConvergence,
-  workingRound: ReviewRoundRecord,
 ): Extract<RecordRoundVerdictsResult, { readonly ok: true }>["outcome"] {
   if (reconstructed.status === "open") {
-    const missingSeatIds = workingRound.contract.requiredSeats
-      .filter((seat) => workingRound.verdicts[seat.seatId] === undefined)
+    const activeOpen = reconstructed.openRound;
+    const missingSeatIds = activeOpen.contract.requiredSeats
+      .filter((seat) => activeOpen.verdicts[seat.seatId] === undefined)
       .map((seat) => seat.seatId);
     return {
       status: "open",
       currentRound: reconstructed.currentRound,
       currentHeadSha: reconstructed.currentHeadSha,
+      ...(reconstructed.currentBaseRefOid !== undefined
+        ? { currentBaseRefOid: reconstructed.currentBaseRefOid }
+        : {}),
       fixRoundsUsed: reconstructed.fixRoundsUsed,
+      baseDriftRequeuesUsed: reconstructed.baseDriftRequeuesUsed,
       roundsExecuted: reconstructed.roundsExecuted,
       missingSeatIds,
       regressionChecklist: reconstructed.regressionChecklist,
@@ -2359,7 +3229,11 @@ function toRecordVerdictsOutcome(
       status: "approved",
       approvedRound: reconstructed.approvedRound,
       approvedHeadSha: reconstructed.approvedHeadSha,
+      ...(reconstructed.approvedBaseRefOid !== undefined
+        ? { approvedBaseRefOid: reconstructed.approvedBaseRefOid }
+        : {}),
       fixRoundsUsed: reconstructed.fixRoundsUsed,
+      baseDriftRequeuesUsed: reconstructed.baseDriftRequeuesUsed,
       roundsExecuted: reconstructed.roundsExecuted,
       premiseAttacks: reconstructed.premiseAttacks,
     };
@@ -2371,6 +3245,7 @@ function toRecordVerdictsOutcome(
       breakerReason: reconstructed.breakerReason,
       lastFailedRound: reconstructed.lastFailedRound,
       fixRoundsUsed: reconstructed.fixRoundsUsed,
+      baseDriftRequeuesUsed: reconstructed.baseDriftRequeuesUsed,
       roundsExecuted: reconstructed.roundsExecuted,
       maxFixRounds: reconstructed.maxFixRounds,
       blockingDefects: reconstructed.blockingDefects,
@@ -2384,6 +3259,7 @@ function toRecordVerdictsOutcome(
       lastFailedRound: reconstructed.lastFailedRound,
       nextFixRound: reconstructed.nextFixRound,
       fixRoundsUsed: reconstructed.fixRoundsUsed,
+      baseDriftRequeuesUsed: reconstructed.baseDriftRequeuesUsed,
       roundsExecuted: reconstructed.roundsExecuted,
       maxFixRounds: reconstructed.maxFixRounds,
       regressionChecklist: reconstructed.regressionChecklist,
@@ -2398,6 +3274,7 @@ function toRecordVerdictsOutcome(
       lastFailedRound: reconstructed.lastFailedRound,
       nextFixRound: reconstructed.nextFixRound,
       fixRoundsUsed: reconstructed.fixRoundsUsed,
+      baseDriftRequeuesUsed: reconstructed.baseDriftRequeuesUsed,
       roundsExecuted: reconstructed.roundsExecuted,
       maxFixRounds: reconstructed.maxFixRounds,
       regressionChecklist: reconstructed.regressionChecklist,
@@ -2537,7 +3414,7 @@ function mutateRecordRoundVerdicts(
     evaluation,
     redactedPrComment: formatRedactedPrComment(batch.workingRound),
     rejectedVerdicts: batch.rejectedVerdicts,
-    outcome: toRecordVerdictsOutcome(reconstructed, batch.workingRound),
+    outcome: toRecordVerdictsOutcome(reconstructed),
   };
 
   return batch.didMutate
@@ -2792,6 +3669,45 @@ function hasVerifiedVerifierPass(roundRecord: ReviewRoundRecord): boolean {
   );
 }
 
+function checkLedgerRoundBinding(
+  ledger: RunLedger,
+  roundRecord: ReviewRoundRecord,
+  query: MergeGateLedgerQuery,
+): MergeGateLedgerReleaseResult | undefined {
+  const ticketRounds = listSortedTicketRounds(ledger, query.ticketId);
+  const latestRound = ticketRounds[ticketRounds.length - 1];
+  if (
+    roundRecord.status === "superseded" ||
+    (latestRound !== undefined && latestRound.contract.round !== query.round)
+  ) {
+    const latestNumber = latestRound?.contract.round ?? query.round;
+    return {
+      ok: false,
+      code: "ledger_round_superseded",
+      reason: `Ledger round ${query.round} for ticket "${query.ticketId}" was superseded by round ${latestNumber} and cannot authorize merge`,
+    };
+  }
+  if (roundRecord.contract.headSha !== query.headSha) {
+    return {
+      ok: false,
+      code: "ledger_head_sha_mismatch",
+      reason: `Ledger round headSha "${roundRecord.contract.headSha}" does not match PR HEAD "${query.headSha}"`,
+    };
+  }
+  const boundBaseRefOid = roundRecord.contract.baseRefOid;
+  const requiresBaseMatch =
+    boundBaseRefOid !== undefined ||
+    roundRecord.contract.roundKind === "base_drift_reverify";
+  if (requiresBaseMatch && boundBaseRefOid !== query.baseRefOid) {
+    return {
+      ok: false,
+      code: "ledger_base_ref_mismatch",
+      reason: `Ledger round baseRefOid "${String(boundBaseRefOid)}" does not match expected baseRefOid "${String(query.baseRefOid)}"`,
+    };
+  }
+  return undefined;
+}
+
 export function verifyMergeGateRelease(
   controlPlane: RunControlPlane,
   query: MergeGateLedgerQuery,
@@ -2815,12 +3731,9 @@ export function verifyMergeGateRelease(
     };
   }
   const roundRecord = found.round;
-  if (roundRecord.contract.headSha !== query.headSha) {
-    return {
-      ok: false,
-      code: "ledger_head_sha_mismatch",
-      reason: `Ledger round headSha "${roundRecord.contract.headSha}" does not match PR HEAD "${query.headSha}"`,
-    };
+  const bindingError = checkLedgerRoundBinding(ledger, roundRecord, query);
+  if (bindingError !== undefined) {
+    return bindingError;
   }
   if (hasContradictoryPassVerdict(roundRecord)) {
     return {
@@ -2921,9 +3834,180 @@ export function queryRedactedRetroLedgerSummaries(
     ticketId: redactSensitiveText(roundRecord.contract.ticketId),
     round: roundRecord.contract.round,
     headSha: redactSensitiveText(roundRecord.contract.headSha),
+    ...(roundRecord.contract.baseRefOid !== undefined
+      ? { baseRefOid: redactSensitiveText(roundRecord.contract.baseRefOid) }
+      : {}),
+    ...(roundRecord.contract.roundKind !== undefined
+      ? { roundKind: roundRecord.contract.roundKind }
+      : {}),
     status: roundRecord.status,
     seatVerdicts: Object.values(roundRecord.verdicts).map(
       summarizeRedactedSeatVerdict,
     ),
   }));
+}
+
+interface BaseDriftPlanCounts {
+  readonly baseDriftRequeuesUsed: number;
+  readonly fixRoundsUsed: number;
+  readonly roundsExecuted: number;
+}
+
+export type BaseDriftReverifyPlan =
+  | ({
+      readonly kind: "reuse_head";
+      readonly headSha: string;
+    } & BaseDriftPlanCounts)
+  | ({
+      readonly kind: "rebase_required";
+    } & BaseDriftPlanCounts)
+  | ({
+      readonly kind: "stale_base";
+      readonly reason: string;
+    } & BaseDriftPlanCounts)
+  | ({
+      readonly kind: "requeue_exhausted";
+      readonly reason: string;
+      readonly headSha?: string;
+    } & BaseDriftPlanCounts);
+
+function extractStateBaseAndHead(
+  state: ReconstructedConvergence,
+): { readonly baseRefOid: string | undefined; readonly headSha: string } | undefined {
+  switch (state.status) {
+    case "awaiting_round":
+      return undefined;
+    case "open":
+      return {
+        baseRefOid: state.currentBaseRefOid,
+        headSha: state.currentHeadSha,
+      };
+    case "approved":
+      return {
+        baseRefOid: state.approvedBaseRefOid,
+        headSha: state.approvedHeadSha,
+      };
+    default:
+      return {
+        baseRefOid: state.lastFailedBaseRefOid,
+        headSha: state.lastFailedHeadSha,
+      };
+  }
+}
+
+function findReusableHeadForTargetBase(
+  ledger: RunLedger,
+  ticketId: string,
+  state: ReconstructedConvergence,
+  targetBaseRefOid: string,
+): string | undefined {
+  if (!hasBaseDriftRoundForBase(ledger, ticketId, targetBaseRefOid)) {
+    return undefined;
+  }
+  const bound = extractStateBaseAndHead(state);
+  return bound?.baseRefOid === targetBaseRefOid ? bound.headSha : undefined;
+}
+
+function resolveOpenOrApprovedExhaustedHead(
+  state: ReconstructedConvergence,
+):
+  | { readonly eligible: true; readonly headSha: string | undefined }
+  | { readonly eligible: false } {
+  if (state.status === "approved") {
+    return { eligible: true, headSha: state.approvedHeadSha };
+  }
+  if (
+    state.status === "open" &&
+    state.currentRoundKind === "base_drift_reverify"
+  ) {
+    return { eligible: true, headSha: state.lastApproved?.headSha };
+  }
+  return { eligible: false };
+}
+
+function buildRequeueExhaustedPlanIfApplicable(
+  state: ReconstructedConvergence,
+  maxRequeue: number,
+  counts: BaseDriftPlanCounts,
+): BaseDriftReverifyPlan | undefined {
+  if (state.baseDriftRequeuesUsed < maxRequeue) {
+    return undefined;
+  }
+  const resolved = resolveOpenOrApprovedExhaustedHead(state);
+  if (!resolved.eligible) {
+    return undefined;
+  }
+  return {
+    kind: "requeue_exhausted",
+    reason: formatRequeueExhaustedReason(maxRequeue),
+    ...(resolved.headSha !== undefined ? { headSha: resolved.headSha } : {}),
+    ...counts,
+  };
+}
+
+export function planBaseDriftReverifyAction(options: {
+  readonly controlPlane: RunControlPlane;
+  readonly ticketId: string;
+  readonly targetBaseRefOid: string;
+  readonly maxFixRounds?: number;
+  readonly maxRequeuePerTicket?: number;
+}): BaseDriftReverifyPlan {
+  const ledger = loadRunLedgerInternal(options.controlPlane);
+  const state = reconstructTicketConvergence(
+    ledger,
+    options.ticketId,
+    options.maxFixRounds ?? DEFAULT_MAX_FIX_ROUNDS,
+  );
+  const counts: BaseDriftPlanCounts = {
+    baseDriftRequeuesUsed: state.baseDriftRequeuesUsed,
+    fixRoundsUsed: state.fixRoundsUsed,
+    roundsExecuted: state.roundsExecuted,
+  };
+  const reusableHead = findReusableHeadForTargetBase(
+    ledger,
+    options.ticketId,
+    state,
+    options.targetBaseRefOid,
+  );
+  if (reusableHead !== undefined) {
+    return { kind: "reuse_head", headSha: reusableHead, ...counts };
+  }
+  if (
+    isStaleSupersededBase(ledger, options.ticketId, options.targetBaseRefOid)
+  ) {
+    return {
+      kind: "stale_base",
+      reason: formatStaleBaseReason(options.targetBaseRefOid),
+      ...counts,
+    };
+  }
+  const exhausted = buildRequeueExhaustedPlanIfApplicable(
+    state,
+    options.maxRequeuePerTicket ?? DEFAULT_MAX_REQUEUE_PER_TICKET,
+    counts,
+  );
+  return exhausted ?? { kind: "rebase_required", ...counts };
+}
+
+export function hasTicketBaseDriftRoundForBase(
+  controlPlane: RunControlPlane,
+  ticketId: string,
+  targetBaseRefOid: string,
+): boolean {
+  const ledger = loadRunLedgerInternal(controlPlane);
+  return hasBaseDriftRoundForBase(ledger, ticketId, targetBaseRefOid);
+}
+
+export function queryTicketBaseDriftRequeueCounts(
+  controlPlane: RunControlPlane,
+): ReadonlyMap<string, number> {
+  const ledger = loadRunLedgerInternal(controlPlane);
+  const counts = new Map<string, number>();
+  for (const roundRecord of ledger.rounds) {
+    if (roundRecord.contract.roundKind === "base_drift_reverify") {
+      const ticketId = roundRecord.contract.ticketId;
+      counts.set(ticketId, (counts.get(ticketId) ?? 0) + 1);
+    }
+  }
+  return counts;
 }

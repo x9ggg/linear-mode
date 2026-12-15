@@ -7,8 +7,13 @@ import type {
   MergedPrSummary,
   TicketVerdictSummary,
 } from "../../audit/digest.ts";
+import { isValidGitSha } from "../../domain/guards.ts";
 import type { AutoMergeLockPolicyDecision } from "../../domain/landing-policy.ts";
 import type { LandVerifiedPullRequestResult } from "../../gate/merge-gate.ts";
+import {
+  hasTicketBaseDriftRoundForBase,
+  queryTicketBaseDriftRequeueCounts,
+} from "../../ledger/ledger.ts";
 import type { IntegrationBranchMode } from "../../preflight/gate.ts";
 import {
   evaluateCircuitBreaker,
@@ -27,9 +32,16 @@ import type {
   TicketPhase1Outcome,
 } from "../scheduler.ts";
 
+export interface DriftRequeueTuple {
+  readonly ticketId: string;
+  readonly headSha: string;
+  readonly driftedBaseSha: string;
+}
+
 export interface OrchestratorMutableState {
   readonly ticketMap: Map<string, SchedulerTicketNode>;
   readonly requeueCounts: Map<string, number>;
+  readonly seenDriftRequeues: DriftRequeueTuple[];
   readonly capabilityFallbackRetried: Set<string>;
   readonly capabilityBlockedTicketIds: Set<string>;
   breakerState: CircuitBreakerState;
@@ -63,6 +75,7 @@ export interface OrchestratorMutableState {
 export interface Phase1ExecutionEntry {
   readonly ticket: SchedulerTicketNode;
   readonly worktree: AllocatedWorktree;
+  readonly baseSha: string;
   readonly outcome: TicketPhase1Outcome;
 }
 
@@ -347,38 +360,141 @@ export interface ReconcileContext {
   readonly now: () => string;
 }
 
-function applyNonMergedLanding(
+function syncRequeueCountsFromLedger(
+  state: OrchestratorMutableState,
+  options: RunSpecOrchestratorOptions,
+): void {
+  if (options.controlPlane === undefined) {
+    return;
+  }
+  const ledgerCounts = queryTicketBaseDriftRequeueCounts(options.controlPlane);
+  for (const [ticketId, count] of ledgerCounts.entries()) {
+    const existing = state.requeueCounts.get(ticketId) ?? 0;
+    if (count > existing) {
+      state.requeueCounts.set(ticketId, count);
+    }
+  }
+}
+
+function updateCurrentBaseShaIfValid(
+  state: OrchestratorMutableState,
+  driftedBaseSha: string | undefined,
+): void {
+  if (driftedBaseSha !== undefined && isValidGitSha(driftedBaseSha)) {
+    state.currentBaseSha = driftedBaseSha;
+  }
+}
+
+function detectStuckDuplicateDrift(
+  seen: DriftRequeueTuple[],
+  ticketId: string,
+  headSha: string,
+  driftedBaseSha: string | undefined,
+): boolean {
+  if (driftedBaseSha === undefined) {
+    return false;
+  }
+  const alreadySeen = seen.some(
+    (entry) =>
+      entry.ticketId === ticketId &&
+      entry.headSha === headSha &&
+      entry.driftedBaseSha === driftedBaseSha,
+  );
+  if (alreadySeen) {
+    return true;
+  }
+  seen.push({ ticketId, headSha, driftedBaseSha });
+  return false;
+}
+
+function ledgerAlreadyRecordedBaseDrift(
+  options: RunSpecOrchestratorOptions,
+  ticketId: string,
+  driftedBaseSha: string | undefined,
+): boolean {
+  if (options.controlPlane === undefined || driftedBaseSha === undefined) {
+    return false;
+  }
+  return hasTicketBaseDriftRoundForBase(
+    options.controlPlane,
+    ticketId,
+    driftedBaseSha,
+  );
+}
+
+function routeDriftFailureToHumanQueue(
   ctx: ReconcileContext,
   ticket: SchedulerTicketNode,
   phase1: Extract<TicketPhase1Outcome, { readonly status: "ready_to_land" }>,
-  landing: Exclude<TicketLandingOutcome, { readonly status: "merged" }>,
+  reason: string,
 ): void {
-  const { state, options, targetBranch, maxRequeuePerTicket, roleRoutings } =
-    ctx;
-  if (landing.status === "base_drifted_requeue") {
-    const used = (state.requeueCounts.get(ticket.ticketId) ?? 0) + 1;
-    state.requeueCounts.set(ticket.ticketId, used);
-    if (used <= maxRequeuePerTicket) {
-      return;
-    }
-    const reason = `Exceeded max base-drift requeues (${maxRequeuePerTicket}): ${landing.reason}`;
-    state.ticketMap.set(ticket.ticketId, {
-      ...ticket,
-      status: "human_queue",
-      prNumber: phase1.prNumber,
-      humanReason: reason,
-      recoveryEntryPoint: `Rebase or merge PR #${phase1.prNumber} onto ${targetBranch} for ${ticket.ticketId}, then resume /linear-mode ${options.runId}`,
-    });
-    state.verdictSummaries.push({
-      ticketId: ticket.ticketId,
-      prNumber: phase1.prNumber,
-      status: "human_queue",
-      reviewSummary: phase1.reviewSummary,
-      verificationSummary: reason,
-    });
+  const { state, options, targetBranch } = ctx;
+  state.ticketMap.set(ticket.ticketId, {
+    ...ticket,
+    status: "human_queue",
+    prNumber: phase1.prNumber,
+    humanReason: reason,
+    recoveryEntryPoint: `Rebase or merge PR #${phase1.prNumber} onto ${targetBranch} for ${ticket.ticketId}, then resume /linear-mode ${options.runId}`,
+  });
+  state.verdictSummaries.push({
+    ticketId: ticket.ticketId,
+    prNumber: phase1.prNumber,
+    status: "human_queue",
+    reviewSummary: phase1.reviewSummary,
+    verificationSummary: reason,
+  });
+}
+
+function handleBaseDriftedRequeue(
+  ctx: ReconcileContext,
+  ticket: SchedulerTicketNode,
+  phase1: Extract<TicketPhase1Outcome, { readonly status: "ready_to_land" }>,
+  landing: Extract<TicketLandingOutcome, { readonly status: "base_drifted_requeue" }>,
+): void {
+  const { state, options, maxRequeuePerTicket } = ctx;
+  syncRequeueCountsFromLedger(state, options);
+  updateCurrentBaseShaIfValid(state, landing.driftedBaseSha);
+  const stuckDuplicate = detectStuckDuplicateDrift(
+    state.seenDriftRequeues,
+    ticket.ticketId,
+    phase1.headSha,
+    landing.driftedBaseSha,
+  );
+  if (stuckDuplicate) {
+    routeDriftFailureToHumanQueue(
+      ctx,
+      ticket,
+      phase1,
+      `Stuck base-drift requeue without advancing (${phase1.headSha.slice(0, 12)} -> ${landing.driftedBaseSha?.slice(0, 12)}): ${landing.reason}`,
+    );
     return;
   }
+  const prior = state.requeueCounts.get(ticket.ticketId) ?? 0;
+  const alreadyPersistedInLedger = ledgerAlreadyRecordedBaseDrift(
+    options,
+    ticket.ticketId,
+    landing.driftedBaseSha,
+  );
+  const used = alreadyPersistedInLedger ? prior : prior + 1;
+  state.requeueCounts.set(ticket.ticketId, used);
+  if (used <= maxRequeuePerTicket) {
+    return;
+  }
+  routeDriftFailureToHumanQueue(
+    ctx,
+    ticket,
+    phase1,
+    `Exceeded max base-drift requeues (${maxRequeuePerTicket}): ${landing.reason}`,
+  );
+}
 
+function handleRejectedLanding(
+  ctx: ReconcileContext,
+  ticket: SchedulerTicketNode,
+  phase1: Extract<TicketPhase1Outcome, { readonly status: "ready_to_land" }>,
+  landing: Extract<TicketLandingOutcome, { readonly status: "rejected" }>,
+): void {
+  const { state, options, roleRoutings } = ctx;
   state.verdictSummaries.push({
     ticketId: ticket.ticketId,
     prNumber: phase1.prNumber,
@@ -412,6 +528,19 @@ function applyNonMergedLanding(
   });
 }
 
+function applyNonMergedLanding(
+  ctx: ReconcileContext,
+  ticket: SchedulerTicketNode,
+  phase1: Extract<TicketPhase1Outcome, { readonly status: "ready_to_land" }>,
+  landing: Exclude<TicketLandingOutcome, { readonly status: "merged" }>,
+): void {
+  if (landing.status === "base_drifted_requeue") {
+    handleBaseDriftedRequeue(ctx, ticket, phase1, landing);
+    return;
+  }
+  handleRejectedLanding(ctx, ticket, phase1, landing);
+}
+
 async function landPhase1Candidate(
   ctx: ReconcileContext,
   entry: Phase1ExecutionEntry,
@@ -425,6 +554,15 @@ async function landPhase1Candidate(
     roleRoutings,
     now,
   } = ctx;
+  syncRequeueCountsFromLedger(state, options);
+  if (
+    phase1.targetBaseSha !== undefined &&
+    isValidGitSha(phase1.targetBaseSha) &&
+    phase1.targetBaseSha !== entry.baseSha &&
+    state.currentBaseSha === entry.baseSha
+  ) {
+    state.currentBaseSha = phase1.targetBaseSha;
+  }
   const landingOutcome = await options.landTicket({
     ticket: entry.ticket,
     worktree: entry.worktree,

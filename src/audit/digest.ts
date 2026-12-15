@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import {
+  isFiniteNonNegativeNumber,
   isNonEmptyString,
   isNonNegativeInteger,
   isPlainRecord,
@@ -17,6 +18,8 @@ import {
   type NativeHostKind,
   REQUESTED_LANDING_MODES,
   type RequestedLandingMode,
+  type RunTimingObservability,
+  type TicketTimingObservability,
   TRANSPORT_MODES,
   type TransportCapabilityMatrix,
   type TransportMode,
@@ -169,6 +172,7 @@ export interface BuildAuditDigestInput {
   readonly humanQueue: readonly HumanQueueItem[];
   readonly specAcceptance?: SpecAcceptanceDigestSummary;
   readonly degradation?: DegradedAuditSection;
+  readonly timingSummary?: RunTimingObservability;
 }
 
 export interface AuditDigest {
@@ -191,6 +195,7 @@ export interface AuditDigest {
   readonly humanQueue: readonly HumanQueueItem[];
   readonly specAcceptance?: SpecAcceptanceDigestSummary;
   readonly degradation?: DegradedAuditSection;
+  readonly timingSummary?: RunTimingObservability;
 }
 
 export interface DeliverAuditDigestOptions {
@@ -645,6 +650,126 @@ function readOptionalDegradation(
   };
 }
 
+function readNonNegativeNumber(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  key: string,
+  path: string,
+): number {
+  const value = rec[key];
+  if (isFiniteNonNegativeNumber(value)) {
+    return value;
+  }
+  recordDigestError(state, `${path}.${key} must be a non-negative number`);
+  return 0;
+}
+
+function readTicketTimingObservability(
+  state: DigestParseState,
+  rec: Record<string, unknown>,
+  path: string,
+): TicketTimingObservability {
+  const firstVerify = readOptionalField(
+    state,
+    rec,
+    "firstVerificationElapsedMs",
+    path,
+    isFiniteNonNegativeNumber,
+    "a non-negative number",
+  );
+  return {
+    ticketId: readText(state, rec, "ticketId", path),
+    activeExecutionMs: readNonNegativeNumber(state, rec, "activeExecutionMs", path),
+    pausedDurationMs: readNonNegativeNumber(state, rec, "pausedDurationMs", path),
+    queuedDurationMs: readNonNegativeNumber(state, rec, "queuedDurationMs", path),
+    absoluteWallClockMs: readNonNegativeNumber(
+      state,
+      rec,
+      "absoluteWallClockMs",
+      path,
+    ),
+    ...(firstVerify !== undefined
+      ? { firstVerificationElapsedMs: firstVerify }
+      : {}),
+  };
+}
+
+function readOptionalColdBuildFields(
+  state: DigestParseState,
+  raw: Record<string, unknown>,
+  path: string,
+): {
+  readonly firstVerificationElapsedMs?: number;
+  readonly maxFirstVerificationElapsedMs?: number;
+  readonly coldBuildTicketId?: string;
+} {
+  const firstVerify = readOptionalField(
+    state,
+    raw,
+    "firstVerificationElapsedMs",
+    path,
+    isFiniteNonNegativeNumber,
+    "a non-negative number",
+  );
+  const maxFirstVerify = readOptionalField(
+    state,
+    raw,
+    "maxFirstVerificationElapsedMs",
+    path,
+    isFiniteNonNegativeNumber,
+    "a non-negative number",
+  );
+  const coldBuildTicketId = readOptionalField(
+    state,
+    raw,
+    "coldBuildTicketId",
+    path,
+    isNonEmptyString,
+    "a non-empty string",
+  );
+  return {
+    ...(firstVerify !== undefined
+      ? { firstVerificationElapsedMs: firstVerify }
+      : {}),
+    ...(maxFirstVerify !== undefined
+      ? { maxFirstVerificationElapsedMs: maxFirstVerify }
+      : {}),
+    ...(coldBuildTicketId !== undefined ? { coldBuildTicketId } : {}),
+  };
+}
+
+function readOptionalTimingSummary(
+  state: DigestParseState,
+  raw: unknown,
+  path: string,
+): RunTimingObservability | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!isPlainRecord(raw)) {
+    return recordDigestError(state, `${path} must be a plain object`);
+  }
+  return {
+    activeExecutionMs: readNonNegativeNumber(state, raw, "activeExecutionMs", path),
+    pausedDurationMs: readNonNegativeNumber(state, raw, "pausedDurationMs", path),
+    queuedDurationMs: readNonNegativeNumber(state, raw, "queuedDurationMs", path),
+    absoluteWallClockMs: readNonNegativeNumber(
+      state,
+      raw,
+      "absoluteWallClockMs",
+      path,
+    ),
+    ...readOptionalColdBuildFields(state, raw, path),
+    tickets: readRecordList(
+      state,
+      raw,
+      "tickets",
+      path,
+      readTicketTimingObservability,
+    ),
+  };
+}
+
 function readSharedDigestFields(
   state: DigestParseState,
   rec: Record<string, unknown>,
@@ -659,6 +784,11 @@ function readSharedDigestFields(
     state,
     rec.degradation,
     `${path}.degradation`,
+  );
+  const timingSummary = readOptionalTimingSummary(
+    state,
+    rec.timingSummary,
+    `${path}.timingSummary`,
   );
   return {
     runId: readText(state, rec, "runId", path),
@@ -758,6 +888,7 @@ function readSharedDigestFields(
     humanQueue: readRecordList(state, rec, "humanQueue", path, readHumanQueueItem),
     ...(specAcceptance !== undefined ? { specAcceptance } : {}),
     ...(degradation !== undefined ? { degradation } : {}),
+    ...(timingSummary !== undefined ? { timingSummary } : {}),
   };
 }
 
@@ -950,6 +1081,9 @@ export function buildAuditDigest(input: BuildAuditDigestInput): AuditDigest {
     ...(input.degradation !== undefined
       ? { degradation: input.degradation }
       : {}),
+    ...(input.timingSummary !== undefined
+      ? { timingSummary: input.timingSummary }
+      : {}),
   };
   return redactJsonValue(rawDigest);
 }
@@ -1116,6 +1250,36 @@ function formatBreakerLine(breaker: CircuitBreakerSummary): string {
   return `[${breaker.scope}]${target} ${breaker.code}: ${breaker.reason}`;
 }
 
+function formatTimingSummarySection(timing: RunTimingObservability): string {
+  const lines = [
+    `Run active execution: ${timing.activeExecutionMs}ms | Paused: ${timing.pausedDurationMs}ms | Queued: ${timing.queuedDurationMs}ms | Absolute wall-clock: ${timing.absoluteWallClockMs}ms`,
+  ];
+  if (timing.firstVerificationElapsedMs !== undefined) {
+    const maxNote =
+      timing.maxFirstVerificationElapsedMs !== undefined &&
+      timing.coldBuildTicketId !== undefined
+        ? ` | Slowest first verification: ${timing.maxFirstVerificationElapsedMs}ms (${timing.coldBuildTicketId})`
+        : "";
+    lines.push(
+      `Cold-build / first verification elapsed: ${timing.firstVerificationElapsedMs}ms${maxNote}`,
+    );
+  }
+  for (const ticket of timing.tickets) {
+    const verifySuffix =
+      ticket.firstVerificationElapsedMs !== undefined
+        ? ` | firstVerify=${ticket.firstVerificationElapsedMs}ms`
+        : "";
+    lines.push(
+      `${ticket.ticketId}: active=${ticket.activeExecutionMs}ms | paused=${ticket.pausedDurationMs}ms | queued=${ticket.queuedDurationMs}ms | wall=${ticket.absoluteWallClockMs}ms${verifySuffix}`,
+    );
+  }
+  return formatBulletSection(
+    "Execution Timing & Cold-Build Observability",
+    lines,
+    "No timing data recorded.",
+  );
+}
+
 export function formatAuditDigestMarkdown(digest: AuditDigest): string {
   const header = [
     `# Audit Digest — ${digest.specId}: ${digest.specTitle}`,
@@ -1198,6 +1362,10 @@ export function formatAuditDigestMarkdown(digest: AuditDigest): string {
 
   if (digest.degradation !== undefined) {
     sections.push(digest.degradation.markdown);
+  }
+
+  if (digest.timingSummary !== undefined) {
+    sections.push(formatTimingSummarySection(digest.timingSummary));
   }
 
   return redactSensitiveText(sections.join("\n\n"));

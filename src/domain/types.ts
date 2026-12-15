@@ -138,6 +138,90 @@ export interface RedLineRelaxationViolation {
   readonly message: string;
 }
 
+export interface RoleVendorSeatSummary {
+  readonly vendor: string;
+  readonly cli: string;
+  readonly model: string;
+  readonly reasoningBudget: ReasoningBudget;
+}
+
+export interface ReviewerVendorSeatSummary extends RoleVendorSeatSummary {
+  readonly seatId: string;
+}
+
+export interface ActiveRoleFallbackState {
+  readonly role: "Implementer" | "Reviewer";
+  readonly seatId?: string;
+  readonly activeTier: "primary" | "secondary";
+  readonly reason?: string;
+}
+
+export interface RoleVendorSeatResolution extends RoleVendorSeatSummary {
+  readonly role: "Implementer" | "Reviewer";
+  readonly seatId?: string;
+  readonly activeTier: "primary" | "secondary";
+  readonly fallbackActive: boolean;
+  readonly fallbackReason?: string;
+  readonly effectiveModel: string;
+  readonly vendorResolved: boolean;
+}
+
+export interface RoleVendorDiversityReport {
+  readonly transportCrossVendorCapable: boolean | "unknown";
+  readonly configuredCrossVendorDiversity: boolean;
+  readonly effectiveCrossVendorDiversity: boolean;
+  readonly configuredImplementer: RoleVendorSeatResolution;
+  readonly configuredReviewers: readonly RoleVendorSeatResolution[];
+  readonly implementer: RoleVendorSeatResolution;
+  readonly reviewers: readonly RoleVendorSeatResolution[];
+  readonly distinctConfiguredReviewerVendors: readonly string[];
+  readonly distinctEffectiveReviewerVendors: readonly string[];
+  readonly differsOnlyByReasoningEffort: boolean;
+  readonly activeFallbacks: readonly ActiveRoleFallbackState[];
+  readonly warningOnly: true;
+  readonly summaryMarkdown: string;
+}
+
+export const EXECUTION_TIMING_PHASES = [
+  "active",
+  "paused",
+  "queued",
+  "completed",
+] as const;
+export type ExecutionTimingPhase = (typeof EXECUTION_TIMING_PHASES)[number];
+
+export interface FirstVerificationTiming {
+  readonly ticketId: string;
+  readonly round: number;
+  readonly seatId: string;
+  readonly elapsedMs: number;
+  readonly startedAtMs: number;
+  readonly completedAtMs: number;
+}
+
+export interface ExecutionTimingBreakdown {
+  readonly activeExecutionMs: number;
+  readonly pausedDurationMs: number;
+  readonly queuedDurationMs: number;
+  readonly absoluteWallClockMs: number;
+}
+
+export interface TimingSnapshot extends ExecutionTimingBreakdown {
+  readonly phase: ExecutionTimingPhase;
+}
+
+export interface TicketTimingObservability extends ExecutionTimingBreakdown {
+  readonly ticketId: string;
+  readonly firstVerificationElapsedMs?: number;
+}
+
+export interface RunTimingObservability extends ExecutionTimingBreakdown {
+  readonly firstVerificationElapsedMs?: number;
+  readonly maxFirstVerificationElapsedMs?: number;
+  readonly coldBuildTicketId?: string;
+  readonly tickets: readonly TicketTimingObservability[];
+}
+
 export type SetupWarning =
   | {
       readonly code: "reviewer_fake_heterogeneity";
@@ -160,6 +244,14 @@ export type SetupWarning =
       readonly seatId?: string;
       readonly tier: "primary" | "secondary";
       readonly cli: string;
+      readonly message: string;
+    }
+  | {
+      readonly code: "implementer_reviewer_same_vendor";
+      readonly tier: "primary" | "effective";
+      readonly implementer: RoleVendorSeatSummary;
+      readonly reviewerSeats: readonly ReviewerVendorSeatSummary[];
+      readonly differsOnlyByReasoningEffort: boolean;
       readonly message: string;
     };
 

@@ -27,7 +27,9 @@ import {
 import { isPlainRecord } from "../src/domain/guards.ts";
 import {
   queryRedactedRetroLedgerSummaries,
+  recordRoundVerdictsAndFinalize,
   startOrResumeReviewRound,
+  verifyMergeGateRelease,
 } from "../src/ledger/ledger.ts";
 import {
   createSerializedVerificationLock,
@@ -38,6 +40,7 @@ import {
   type DeferredLandingCandidate,
   landDeferredSingleTicket,
   mergeCumulativeChangeset,
+  reverifyAfterBaseDriftSingleTicket,
   runSingleTicketLoop,
   type SingleTicketRemoteAdapter,
   type SingleTicketWorkspaceAdapter,
@@ -6400,6 +6403,1087 @@ describe("Wave-2 Issue #7 fixes: lease/pause fencing, dynamic base, wiring, cumu
       assert.equal(mergeAttempts, 1);
       assert.equal(specResult.specClosed, true);
       assert.equal(specResult.integratedBaseSha, landedSha);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  function parseEmbeddedPromptJson(body: string): Record<string, unknown> {
+    const start = body.indexOf("{");
+    const end = body.lastIndexOf("}");
+    if (start === -1 || end < start) {
+      return {};
+    }
+    const rawParsed: unknown = JSON.parse(body.slice(start, end + 1));
+    return isPlainRecord(rawParsed) ? rawParsed : {};
+  }
+
+  it("recovers from the T181/T182 parallel landing race including a mid-reverification second base drift without consuming fixRoundsUsed (#53)", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-t181-t182-"));
+    try {
+      const runId = "run-t181-t182-race";
+      const baseB1 = "1".repeat(40);
+      const baseB2 = "2".repeat(40);
+      const baseB3 = "3".repeat(40);
+      const headT182 = "a".repeat(40);
+      const headT181R1 = "b".repeat(40);
+      const headT181R2 = "c".repeat(40);
+      const headT181R3 = "d".repeat(40);
+      const landedT181 = "e".repeat(40);
+
+      let clockMs = 10_000;
+      const controlPlane = openRunControlPlane({
+        runId,
+        stateRoot,
+        now: () => "2026-12-15T12:00:00.000Z",
+        nowMs: () => clockMs,
+      });
+      ensureRunStateDirs(controlPlane.inspect.paths);
+      controlPlane.lifecycle.init({
+        holderId: "coord-primary",
+        tier: "primary",
+        budget: createRunBudgetState({
+          limits: {
+            maxRunWallClockMs: 600_000,
+            maxRunSubagentSpawns: 50,
+            maxTicketWallClockMs: 300_000,
+            maxTicketSubagentSpawns: 25,
+          },
+          startedAtMs: clockMs,
+        }),
+      });
+      const evidenceFile = join(controlPlane.inspect.paths.evidenceDir, "ver-race.log");
+      writeFileSync(evidenceFile, "OK\n", "utf8");
+
+      const config = makeTestConfig();
+      const snapshot: FrozenRunSnapshot = {
+        ...makeFrozenSnapshot(config, baseB1),
+        maxParallelTickets: 2,
+        serializeVerification: true,
+      };
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseB1 });
+      let remoteMainOid = baseB1;
+      const mergedHeads: string[] = [];
+      let midDriftTriggered = false;
+
+      const remote: SingleTicketRemoteAdapter = {
+        ...gh.remote,
+        getPullRequest: (prNumber) => {
+          const snap = gh.remote.getPullRequest(prNumber);
+          return snap === undefined ? undefined : { ...snap, baseRefOid: remoteMainOid };
+        },
+        mergePullRequest: (cmd) => {
+          mergedHeads.push(cmd.matchHeadCommit);
+          const nextMain = cmd.matchHeadCommit === headT182 ? baseB2 : landedT181;
+          remoteMainOid = nextMain;
+          return { ok: true, state: "MERGED", mergeCommitSha: nextMain };
+        },
+        getMergeStatus: async (prNumber) => {
+          const snap = await gh.remote.getPullRequest(prNumber);
+          const headSha = snap?.headSha ?? headT182;
+          return {
+            prNumber,
+            state: "MERGED",
+            baseBranch: "main",
+            headSha,
+            mergeCommitSha: headSha === headT182 ? baseB2 : landedT181,
+          };
+        },
+      };
+
+      const waitUntilTicketQueued = async (targetTicketId: string) => {
+        for (let i = 0; i < 500; i += 1) {
+          if (
+            controlPlane.inspect.checkpoint().budget?.tickets[targetTicketId]
+              ?.timingPhase === "queued"
+          ) {
+            return;
+          }
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        throw new Error(`Timed out waiting for ${targetTicketId} to enter queued phase`);
+      };
+
+      const { transport } = makeLoopTestTransport({
+        onTask(ctx) {
+          const parsed = parseEmbeddedPromptJson(ctx.body);
+          const ticketId = String(parsed.ticketId ?? "");
+          if (ctx.handle.fullName.includes(":researcher:")) {
+            return JSON.stringify({
+              researchNotesPath: `docs/research/${ticketId}.md`,
+              interfaceDesignSummary: `Design for ${ticketId}`,
+            });
+          }
+          if (ctx.handle.fullName.includes(":implementer:")) {
+            const headSha = ticketId === "T182" ? headT182 : headT181R1;
+            return JSON.stringify({
+              headBranch: `ticket/${ticketId.toLowerCase()}`,
+              headSha,
+              changeset: [{ status: "added", path: `src/${ticketId.toLowerCase()}.ts` }],
+              unslopCompleted: true,
+              redundantCommentsCleaned: true,
+              actionLog: [{ action: "impl", reason: `Implemented ${ticketId}` }],
+            });
+          }
+          const round = Number(parsed.round ?? 1);
+          const headSha = String(parsed.headSha ?? headT181R1);
+          const seatId = parseHandleSeat(ctx.handle.fullName);
+          // Simulate a SECOND base drift (baseB2 -> baseB3) occurring mid-Round-2 re-verification of T181!
+          if (ticketId === "T181" && round === 2 && !midDriftTriggered && seatId.startsWith("ver-")) {
+            midDriftTriggered = true;
+            remoteMainOid = baseB3;
+            const superseded = startOrResumeReviewRound({
+              controlPlane,
+              expectedEpoch: 1,
+              runId,
+              ticketId: "T181",
+              headSha: headT181R3,
+              baseRefOid: baseB3,
+              requiredSeats: [
+                { seatId: "rev-openai", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
+                { seatId: "rev-anthropic", role: "Reviewer", cli: "claude", model: "claude-opus-4-6" },
+                { seatId: "ver-clean", role: "Verifier", cli: "codex", model: "gpt-5.4" },
+              ],
+              policyVersion: snapshot.snapshotHash,
+              maxRequeuePerTicket: 3,
+              mode: "reverify_after_base_drift",
+            });
+            assert.equal(superseded.ok, true);
+            assert.equal(superseded.ok && superseded.action === "dispatch_round" ? superseded.round : 0, 3);
+          }
+          if (seatId.startsWith("ver-")) {
+            clockMs += 2_500;
+            return JSON.stringify({
+              runId,
+              ticketId,
+              round,
+              headSha,
+              seatId,
+              role: "Verifier",
+              verdict: "PASS",
+              summary: `Verified round ${round}`,
+              defects: [],
+              evidence: {
+                checkoutSha: headSha,
+                cleanCheckout: true,
+                commands: [{ command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] }],
+              },
+            });
+          }
+          return JSON.stringify({
+            runId,
+            ticketId,
+            round,
+            headSha,
+            seatId,
+            role: "Reviewer",
+            verdict: "PASS",
+            summary: `Reviewed round ${round}`,
+            defects: [],
+          });
+        },
+      });
+
+      const dispatcher = makeTestHerdrDispatcher({
+        config,
+        controlPlane,
+        expectedEpoch: 1,
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 250 },
+        transport,
+      });
+
+      let resolvedRound3Changeset = false;
+      const makeWorkspace = (ticketId: string): SingleTicketWorkspaceAdapter => ({
+        repoDir: "/tmp/mock-race-repo",
+        prepareTicketWorktree: () => ({
+          worktreePath: `/tmp/wt-${ticketId.toLowerCase()}`,
+          branchName: `ticket/${ticketId.toLowerCase()}`,
+          registeredWorktree: { runId, worktreePath: `/tmp/wt-${ticketId.toLowerCase()}` },
+        }),
+        prepareVerifierCheckout: async ({ headSha }) => {
+          if (ticketId === "T182") {
+            await waitUntilTicketQueued("T181");
+          }
+          return {
+            cwd: `/tmp/ver-${ticketId.toLowerCase()}`,
+            checkoutState: {
+              checkoutSha: headSha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          };
+        },
+        rebaseOntoBase: ({ targetBaseSha }) => ({
+          status: "rebased",
+          headSha: targetBaseSha === baseB2 ? headT181R2 : headT181R3,
+        }),
+        cleanupExecutor: {
+          deleteRemoteBranch: () => ({ ok: true }),
+          removeWorktree: () => ({ ok: true }),
+        },
+      });
+
+      const baseLoopOpts = (ticketId: string) => ({
+        snapshot,
+        config,
+        controlPlane,
+        expectedEpoch: 1,
+        dispatcher,
+        ticket: {
+          ticketId,
+          title: `Ticket ${ticketId}`,
+          body: `Deliver ${ticketId}`,
+          acceptanceCriteria: [`AC-${ticketId}`],
+        },
+        ci: { mode: "required_checks" as const, requiredChecks: ["unit-tests"] },
+        remote,
+        workspace: makeWorkspace(ticketId),
+        resolveChangeset: ({ headSha, round }: { readonly headSha: string; readonly round: number }) => {
+          if (ticketId === "T181" && round === 3 && headSha === headT181R3) {
+            resolvedRound3Changeset = true;
+          }
+          return [{ status: "added" as const, path: `src/${ticketId.toLowerCase()}.ts` }];
+        },
+        toolProbe: { isInstalled: () => true },
+        maxRequeuePerTicket: 3,
+        nowMs: () => clockMs,
+      });
+
+      const candidates = new Map<string, DeferredLandingCandidate>();
+      const staleCandidates = new Map<string, DeferredLandingCandidate>();
+      let sawDriftRequeue = false;
+
+      const specResult = await runSpecOrchestrator({
+        runId,
+        snapshot,
+        specTitle: "T181/T182 Parallel Drift Race",
+        acceptanceCriteria: [
+          { id: "AC-T182", description: "T182 lands" },
+          { id: "AC-T181", description: "T181 re-verifies after drift and lands" },
+        ],
+        controlPlane,
+        expectedEpoch: 1,
+        maxRequeuePerTicket: 3,
+        tickets: [
+          {
+            ticketId: "T182",
+            title: "Ticket T182",
+            status: "pending",
+            labels: ["ready-for-agent"],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-T182"],
+            touchedAreas: ["src/t182.ts"],
+          },
+          {
+            ticketId: "T181",
+            title: "Ticket T181",
+            status: "pending",
+            labels: ["ready-for-agent"],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-T181"],
+            touchedAreas: ["src/t181.ts"],
+          },
+        ],
+        allocateWorktree: ({ ticketId }) => ({
+          worktreePath: `/tmp/wt-${ticketId.toLowerCase()}`,
+          branchName: `ticket/${ticketId.toLowerCase()}`,
+        }),
+        executeTicket: async (ticket, ctx) => {
+          const priorCandidate = candidates.get(ticket.ticketId);
+          if (priorCandidate !== undefined && (ctx.requeueCount ?? 0) > 0) {
+            const reverifyRes = await reverifyAfterBaseDriftSingleTicket(
+              {
+                ...baseLoopOpts(ticket.ticketId),
+                landingPhase: "deferred",
+                targetBaseBranch: ctx.targetBranch,
+                verificationLock: ctx.verificationLock,
+              },
+              priorCandidate,
+              { refreshedBaseSha: ctx.baseSha },
+            );
+            // Mid-reverification Round 2 was superseded by Round 3 (baseB3); loop seamlessly verified & approved Round 3!
+            assert.equal(reverifyRes.status, "ready_to_land");
+            assert.equal(reverifyRes.candidate.approvedRound, 3);
+            assert.equal(reverifyRes.candidate.targetBaseSha, baseB3);
+            assert.equal(reverifyRes.headSha, headT181R3);
+            assert.equal(reverifyRes.fixRoundsUsed, 0);
+            assert.equal(reverifyRes.baseDriftRequeuesUsed, 2);
+            candidates.set(ticket.ticketId, reverifyRes.candidate);
+            return {
+              status: "ready_to_land",
+              prNumber: reverifyRes.prNumber,
+              targetBranch: reverifyRes.targetBranch,
+              targetBaseSha: reverifyRes.targetBaseSha,
+              headBranch: reverifyRes.headBranch,
+              headSha: reverifyRes.headSha,
+              reviewSummary: "PASS",
+              verificationSummary: "PASS",
+            };
+          }
+
+          const phase1 = await runSingleTicketLoop({
+            ...baseLoopOpts(ticket.ticketId),
+            landingPhase: "deferred",
+            targetBaseBranch: ctx.targetBranch,
+            targetBaseSha: ctx.baseSha,
+            verificationLock: ctx.verificationLock,
+          });
+          assert.equal(phase1.status, "ready_to_land");
+          candidates.set(ticket.ticketId, phase1.candidate);
+          if (ticket.ticketId === "T181") {
+            staleCandidates.set(ticket.ticketId, phase1.candidate);
+          }
+          return {
+            status: "ready_to_land",
+            prNumber: phase1.prNumber,
+            targetBranch: phase1.targetBranch,
+            targetBaseSha: phase1.targetBaseSha,
+            headBranch: phase1.headBranch,
+            headSha: phase1.headSha,
+            reviewSummary: "PASS",
+            verificationSummary: "PASS",
+          };
+        },
+        landTicket: async (input) => {
+          const candidate = candidates.get(input.ticket.ticketId);
+          assert.ok(candidate !== undefined);
+          const landed = await landDeferredSingleTicket(
+            {
+              ...baseLoopOpts(input.ticket.ticketId),
+              targetBaseBranch: input.targetBranch,
+              targetBaseSha: input.expectedBaseSha,
+            },
+            candidate,
+          );
+          if (
+            landed.status === "merge_blocked" &&
+            landed.landing.status === "rejected" &&
+            (landed.landing.code === "base_ref_drifted" ||
+              landed.landing.code === "ledger_base_ref_mismatch")
+          ) {
+            sawDriftRequeue = true;
+            return {
+              status: "base_drifted_requeue",
+              reason: landed.reason,
+              driftedBaseSha: remoteMainOid,
+            };
+          }
+          if (input.ticket.ticketId === "T181") {
+            assert.equal(input.expectedBaseSha, baseB3);
+          }
+          assert.equal(landed.status, "merged");
+          return {
+            status: "merged",
+            prNumber: landed.prNumber,
+            targetBranch: input.targetBranch,
+            landedSha: landed.landedSha,
+          };
+        },
+        runCrossTicketAcceptance: ({ integratedBaseSha }) => ({
+          integratedBaseSha,
+          passed: true,
+          criteriaEvidence: [
+            { criterionId: "AC-T182", passed: true, evidenceRef: evidenceFile, summary: "ok" },
+            { criterionId: "AC-T181", passed: true, evidenceRef: evidenceFile, summary: "ok" },
+          ],
+          verifiedAt: "2026-12-15T12:10:00.000Z",
+        }),
+      });
+
+      assert.equal(sawDriftRequeue, true);
+      assert.equal(midDriftTriggered, true);
+      assert.equal(resolvedRound3Changeset, true);
+      assert.equal(specResult.specClosed, true);
+      assert.deepEqual(mergedHeads, [headT182, headT181R3]);
+      assert.ok(
+        (specResult.auditDigest.timingSummary?.firstVerificationElapsedMs ?? 0) >= 2_500,
+      );
+      const t181Timing = specResult.auditDigest.timingSummary?.tickets.find(
+        (entry) => entry.ticketId === "T181",
+      );
+      assert.ok((t181Timing?.queuedDurationMs ?? 0) >= 2_500);
+      assert.match(
+        specResult.auditDigestMarkdown,
+        /Execution Timing & Cold-Build Observability/,
+      );
+
+      // Prior approved Round 1 is preserved in audit history and can NEVER authorize a stale merge
+      const t181History = queryRedactedRetroLedgerSummaries(controlPlane).filter(
+        (entry) => entry.ticketId === "T181",
+      );
+      assert.deepEqual(
+        t181History.map((r) => `${r.round}:${r.roundKind}:${r.status}`),
+        [
+          "1:initial:passed",
+          "2:base_drift_reverify:superseded",
+          "3:base_drift_reverify:passed",
+        ],
+      );
+      const staleR1Candidate = staleCandidates.get("T181");
+      assert.ok(staleR1Candidate !== undefined);
+      const staleLedgerCheck = verifyMergeGateRelease(controlPlane, {
+        runId,
+        ticketId: "T181",
+        round: 1,
+        headSha: staleR1Candidate.approvedHeadSha,
+        baseRefOid: staleR1Candidate.targetBaseSha,
+      });
+      assert.equal(staleLedgerCheck.ok, false);
+      if (!staleLedgerCheck.ok) {
+        assert.equal(staleLedgerCheck.code, "ledger_round_superseded");
+      }
+      const staleAttempt = await landDeferredSingleTicket(baseLoopOpts("T181"), staleR1Candidate);
+      assert.equal(staleAttempt.status, "merge_blocked");
+      if (staleAttempt.status === "merge_blocked" && staleAttempt.landing.status === "rejected") {
+        assert.equal(staleAttempt.landing.code, "head_sha_changed");
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("handles defect-triggered fix rounds during base-drift re-verification, rebase merge_conflict -> Human Queue, requeue exhaustion -> Human Queue, and restart auto-transition (#53)", async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), "linear-mode-drift-edges-"));
+    try {
+      const runId = "run-drift-edges";
+      const baseB1 = "1".repeat(40);
+      const baseB2 = "2".repeat(40);
+      const baseB3 = "3".repeat(40);
+      const head1 = "a".repeat(40);
+      const head2 = "b".repeat(40);
+      const head3Fix = "c".repeat(40);
+      const head4 = "d".repeat(40);
+
+      const controlPlane = openRunControlPlane({
+        runId,
+        stateRoot,
+        now: () => "2026-12-15T12:20:00.000Z",
+      });
+      ensureRunStateDirs(controlPlane.inspect.paths);
+      controlPlane.lifecycle.init({ holderId: "coord-primary", tier: "primary" });
+      const evidenceFile = join(controlPlane.inspect.paths.evidenceDir, "ver-edges.log");
+      writeFileSync(evidenceFile, "OK\n", "utf8");
+
+      const config = makeTestConfig();
+      const snapshot = makeFrozenSnapshot(config, baseB1);
+      const gh = createFakeGh({ defaultChecks: DEFAULT_UNIT_CHECKS, defaultBaseSha: baseB1 });
+      let midSupersedeDefectTriggered = false;
+
+      const { transport } = makeLoopTestTransport({
+        onTask(ctx) {
+          const parsed = parseEmbeddedPromptJson(ctx.body);
+          const ticketId = String(parsed.ticketId ?? "");
+          if (ctx.handle.fullName.includes(":researcher:")) {
+            return JSON.stringify({
+              researchNotesPath: `docs/research/${ticketId}.md`,
+              interfaceDesignSummary: "Edge scenarios",
+            });
+          }
+          if (ctx.handle.fullName.includes(":implementer:")) {
+            const isFix = parsed.fixRound !== undefined;
+            return JSON.stringify({
+              headBranch: `ticket/${ticketId}`,
+              headSha: isFix ? head3Fix : head1,
+              changeset: [{ status: "modified", path: "src/feature.ts" }],
+              unslopCompleted: true,
+              redundantCommentsCleaned: true,
+              actionLog: [{ action: isFix ? "fix" : "impl", reason: "step" }],
+            });
+          }
+          const round = Number(parsed.round ?? 1);
+          const headSha = String(parsed.headSha ?? head1);
+          const seatId = parseHandleSeat(ctx.handle.fullName);
+          if (
+            (ticketId === "t-superseded-fix" || ticketId === "t-superseded-redline") &&
+            round === 2 &&
+            !midSupersedeDefectTriggered &&
+            seatId.startsWith("ver-")
+          ) {
+            midSupersedeDefectTriggered = true;
+            startOrResumeReviewRound({
+              controlPlane,
+              expectedEpoch: 1,
+              runId,
+              ticketId,
+              headSha: head4,
+              baseRefOid: baseB3,
+              requiredSeats: [
+                { seatId: "rev-openai", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
+                { seatId: "rev-anthropic", role: "Reviewer", cli: "claude", model: "claude-opus-4-6" },
+                { seatId: "ver-clean", role: "Verifier", cli: "codex", model: "gpt-5.4" },
+              ],
+              policyVersion: snapshot.snapshotHash,
+              maxRequeuePerTicket: 3,
+              mode: "reverify_after_base_drift",
+            });
+          }
+          if (seatId.startsWith("ver-")) {
+            return JSON.stringify({
+              runId,
+              ticketId,
+              round,
+              headSha,
+              seatId,
+              role: "Verifier",
+              verdict: "PASS",
+              summary: "Verified",
+              defects: [],
+              evidence: {
+                checkoutSha: headSha,
+                cleanCheckout: true,
+                commands: [{ command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] }],
+              },
+            });
+          }
+          // Fail Round 2 re-verification (or Round 3 after supersession) with a real blocking defect
+          if (
+            ((ticketId === "t-defect" && round === 2) ||
+              (ticketId === "t-superseded-fix" && round === 3)) &&
+            seatId === "rev-anthropic"
+          ) {
+            return JSON.stringify({
+              runId,
+              ticketId,
+              round,
+              headSha,
+              seatId,
+              role: "Reviewer",
+              verdict: "FAIL",
+              summary: "Cascade regression after rebase",
+              defects: [
+                {
+                  id: "def-rebase-1",
+                  gate: "spec_fit",
+                  premise: "css_cascade",
+                  severity: "blocking",
+                  summary: "Sibling CSS token broke layout",
+                },
+              ],
+            });
+          }
+          return JSON.stringify({
+            runId,
+            ticketId,
+            round,
+            headSha,
+            seatId,
+            role: "Reviewer",
+            verdict: "PASS",
+            summary: "Approved",
+            defects: [],
+          });
+        },
+      });
+
+      const dispatcher = makeTestHerdrDispatcher({
+        config,
+        controlPlane,
+        expectedEpoch: 1,
+        timeouts: { ackTimeoutMs: 50, completionTimeoutMs: 250 },
+        transport,
+      });
+
+      const makeOpts = (
+        ticketId: string,
+        rebaseImpl?: SingleTicketWorkspaceAdapter["rebaseOntoBase"],
+      ) => {
+        const workspace: SingleTicketWorkspaceAdapter = {
+          repoDir: "/tmp/mock-edge-repo",
+          prepareTicketWorktree: () => ({
+            worktreePath: `/tmp/wt-${ticketId}`,
+            branchName: `ticket/${ticketId}`,
+            registeredWorktree: { runId, worktreePath: `/tmp/wt-${ticketId}` },
+          }),
+          prepareVerifierCheckout: ({ headSha }) => ({
+            cwd: `/tmp/ver-${ticketId}`,
+            checkoutState: {
+              checkoutSha: headSha,
+              isClean: true,
+              stagedFiles: [],
+              unstagedFiles: [],
+              untrackedFiles: [],
+              isImplementerWorktree: false,
+            },
+          }),
+          ...(rebaseImpl !== undefined ? { rebaseOntoBase: rebaseImpl } : {}),
+          cleanupExecutor: {
+            deleteRemoteBranch: () => ({ ok: true }),
+            removeWorktree: () => ({ ok: true }),
+          },
+        };
+        return {
+          snapshot,
+          config,
+          controlPlane,
+          expectedEpoch: 1,
+          dispatcher,
+          ticket: {
+            ticketId,
+            title: `Ticket ${ticketId}`,
+            body: "Verify drift edges",
+            acceptanceCriteria: ["AC-1"],
+          },
+          ci: { mode: "required_checks" as const, requiredChecks: ["unit-tests"] },
+          remote: gh.remote,
+          workspace,
+          toolProbe: { isInstalled: () => true },
+          maxRequeuePerTicket: 1,
+          landingPhase: "deferred" as const,
+        };
+      };
+
+      // 1. Re-verification surfaces real defect -> resumes fix round (fixRoundsUsed=1, baseDriftRequeuesUsed=1)
+      const defectInitial = await runSingleTicketLoop(makeOpts("t-defect"));
+      assert.equal(defectInitial.status, "ready_to_land");
+      const defectReverified = await reverifyAfterBaseDriftSingleTicket(
+        makeOpts("t-defect", () => ({ status: "rebased", headSha: head2 })),
+        defectInitial.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(defectReverified.status, "ready_to_land");
+      assert.equal(defectReverified.fixRoundsUsed, 1);
+      assert.equal(defectReverified.baseDriftRequeuesUsed, 1);
+      assert.equal(defectReverified.headSha, head3Fix);
+
+      // 1b. Duplicate reverify replay after base_drift_reverify (FAIL) -> fix (PASS) is idempotent without rebasing
+      let dupFixRebaseCalls = 0;
+      const dupFixReplay = await reverifyAfterBaseDriftSingleTicket(
+        makeOpts("t-defect", () => {
+          dupFixRebaseCalls += 1;
+          return { status: "rebased", headSha: head4 };
+        }),
+        defectInitial.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(dupFixReplay.status, "ready_to_land");
+      assert.equal(dupFixReplay.headSha, head3Fix);
+      assert.equal(dupFixRebaseCalls, 0);
+
+      // 2. Exhausted maxRequeuePerTicket=1 on subsequent drift routes cleanly to Human Queue WITHOUT invoking rebaseOntoBase
+      let exhaustedRebaseCalls = 0;
+      const exhausted = await reverifyAfterBaseDriftSingleTicket(
+        makeOpts("t-defect", () => {
+          exhaustedRebaseCalls += 1;
+          return { status: "rebased", headSha: head4 };
+        }),
+        defectReverified.candidate,
+        { refreshedBaseSha: baseB3 },
+      );
+      assert.equal(exhausted.status, "human_queue");
+      assert.equal(exhausted.code, "max_base_drift_requeues_exceeded");
+      assert.equal(exhausted.routeToHumanQueue, true);
+      assert.equal(exhausted.baseDriftRequeuesUsed, 1);
+      assert.equal(exhaustedRebaseCalls, 0);
+
+      // 2b. Mid-reverification supersession (B2 -> B3) followed by defect in Round 3 binds fix Round 4 to B3 (not stale B2)
+      const supersededInit = await runSingleTicketLoop({
+        ...makeOpts("t-superseded-fix"),
+        maxRequeuePerTicket: 3,
+      });
+      assert.equal(supersededInit.status, "ready_to_land");
+      const supersededFixed = await reverifyAfterBaseDriftSingleTicket(
+        {
+          ...makeOpts("t-superseded-fix", () => ({ status: "rebased", headSha: head2 })),
+          maxRequeuePerTicket: 3,
+        },
+        supersededInit.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(supersededFixed.status, "ready_to_land");
+      assert.equal(supersededFixed.candidate.approvedRound, 4);
+      assert.equal(supersededFixed.candidate.targetBaseSha, baseB3);
+      assert.equal(supersededFixed.fixRoundsUsed, 1);
+      assert.equal(supersededFixed.baseDriftRequeuesUsed, 2);
+
+      // 2b-ii. Mid-reverification superseded follow-up round violating Red Line is blocked before dispatch
+      midSupersedeDefectTriggered = false;
+      const supersededRedLineInit = await runSingleTicketLoop({
+        ...makeOpts("t-superseded-redline"),
+        maxRequeuePerTicket: 3,
+      });
+      assert.equal(supersededRedLineInit.status, "ready_to_land");
+      const supersededRedLineRes = await reverifyAfterBaseDriftSingleTicket(
+        {
+          ...makeOpts("t-superseded-redline", () => ({ status: "rebased", headSha: head2 })),
+          maxRequeuePerTicket: 3,
+          resolveChangeset: ({ round }) =>
+            round === 3
+              ? [{ status: "modified", path: ".github/workflows/deploy.yml" }]
+              : [{ status: "modified", path: "src/feature.ts" }],
+        },
+        supersededRedLineInit.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(supersededRedLineRes.status, "circuit_breaker");
+      if (supersededRedLineRes.status === "circuit_breaker") {
+        assert.equal(supersededRedLineRes.code, "red_line_blocked");
+      }
+
+      // 2c. Crash-restart after opening base_drift_reverify round BEFORE PR head sync:
+      // must reuse ledger's openHeadSha (0 rebase calls) AND still sync remote PR head from head1 -> head2
+      const crashInit = await runSingleTicketLoop(makeOpts("t-crash-sync"));
+      assert.equal(crashInit.status, "ready_to_land");
+      const preOpened = startOrResumeReviewRound({
+        controlPlane,
+        expectedEpoch: 1,
+        runId,
+        ticketId: "t-crash-sync",
+        headSha: head2,
+        baseRefOid: baseB2,
+        requiredSeats: [
+          { seatId: "rev-openai", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
+          { seatId: "rev-anthropic", role: "Reviewer", cli: "claude", model: "claude-opus-4-6" },
+          { seatId: "ver-clean", role: "Verifier", cli: "codex", model: "gpt-5.4" },
+        ],
+        policyVersion: snapshot.snapshotHash,
+        maxRequeuePerTicket: 2,
+        mode: "reverify_after_base_drift",
+      });
+      assert.equal(preOpened.ok && preOpened.action === "dispatch_round", true);
+      assert.equal((await gh.remote.getPullRequest(crashInit.prNumber))?.headSha, head1);
+      // Exhausted requeue budget on an open base_drift_reverify round routes directly to Human Queue without rebasing
+      let openExhaustedRebaseCalls = 0;
+      const openExhausted = await reverifyAfterBaseDriftSingleTicket(
+        {
+          ...makeOpts("t-crash-sync", () => {
+            openExhaustedRebaseCalls += 1;
+            return { status: "rebased", headSha: head4 };
+          }),
+          maxRequeuePerTicket: 1,
+        },
+        crashInit.candidate,
+        { refreshedBaseSha: baseB3 },
+      );
+      assert.equal(openExhausted.status, "human_queue");
+      assert.equal(openExhausted.code, "max_base_drift_requeues_exceeded");
+      assert.equal(openExhaustedRebaseCalls, 0);
+      let crashRebaseCalls = 0;
+      const crashResumed = await reverifyAfterBaseDriftSingleTicket(
+        {
+          ...makeOpts("t-crash-sync", () => {
+            crashRebaseCalls += 1;
+            return { status: "rebased", headSha: head4 };
+          }),
+          maxRequeuePerTicket: 2,
+        },
+        crashInit.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(crashResumed.status, "ready_to_land");
+      assert.equal(crashRebaseCalls, 0);
+      assert.equal((await gh.remote.getPullRequest(crashInit.prNumber))?.headSha, head2);
+
+      // 3. Rebase merge_conflict on an un-reverified ticket routes cleanly to Human Queue
+      const conflictInit = await runSingleTicketLoop(makeOpts("t-conflict"));
+      assert.equal(conflictInit.status, "ready_to_land");
+      const conflictRes = await reverifyAfterBaseDriftSingleTicket(
+        makeOpts("t-conflict", () => ({
+          status: "merge_conflict",
+          reason: "Conflict in src/feature.ts",
+          conflictingFiles: ["src/feature.ts"],
+        })),
+        conflictInit.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(conflictRes.status, "human_queue");
+      assert.equal(conflictRes.code, "merge_conflict");
+      assert.deepEqual(conflictRes.conflictingFiles, ["src/feature.ts"]);
+      assert.equal(conflictRes.routeToHumanQueue, true);
+
+      // 4. Restarting runSingleTicketLoop with drifted targetBaseSha MUST rebase (never approve stale un-rebased head1 on baseB2)
+      const restartInitial = await runSingleTicketLoop(makeOpts("t-restart"));
+      assert.equal(restartInitial.status, "ready_to_land");
+      const restartWithoutRebase = await runSingleTicketLoop({
+        ...makeOpts("t-restart"),
+        targetBaseSha: baseB2,
+      });
+      assert.equal(restartWithoutRebase.status, "circuit_breaker");
+      if (restartWithoutRebase.status === "circuit_breaker") {
+        assert.equal(restartWithoutRebase.code, "missing_rebase_adapter");
+      }
+      const restarted = await runSingleTicketLoop({
+        ...makeOpts("t-restart", () => ({ status: "rebased", headSha: head2 })),
+        targetBaseSha: baseB2,
+      });
+      assert.equal(restarted.status, "ready_to_land");
+      assert.equal(restarted.headSha, head2);
+      assert.equal(restarted.candidate.approvedRound, 2);
+      assert.equal(restarted.candidate.approvedHeadSha, head2);
+      assert.equal(restarted.candidate.targetBaseSha, baseB2);
+      assert.equal(restarted.fixRoundsUsed, 0);
+      assert.equal(restarted.baseDriftRequeuesUsed, 1);
+
+      // 4b. Stale old-base replay on an exhausted B3-approved ticket rejects as invalid_state_transition (0 rebases, never routes to human_queue)
+      let staleExhaustedRebaseCalls = 0;
+      const staleExhausted = await reverifyAfterBaseDriftSingleTicket(
+        {
+          ...makeOpts("t-superseded-fix", () => {
+            staleExhaustedRebaseCalls += 1;
+            return { status: "rebased", headSha: head4 };
+          }),
+          maxRequeuePerTicket: 2,
+        },
+        supersededFixed.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(staleExhausted.status, "circuit_breaker");
+      if (staleExhausted.status === "circuit_breaker") {
+        assert.equal(staleExhausted.code, "invalid_state_transition");
+      }
+      assert.equal(staleExhaustedRebaseCalls, 0);
+
+      // 4c. Crash-restart during post-drift open(fix) resumes without rebasing or burning extra drift requeues
+      const openFixInit = await runSingleTicketLoop(makeOpts("t-open-fix-resume"));
+      assert.equal(openFixInit.status, "ready_to_land");
+      const openFixDrift = startOrResumeReviewRound({
+        controlPlane,
+        expectedEpoch: 1,
+        runId,
+        ticketId: "t-open-fix-resume",
+        headSha: head2,
+        baseRefOid: baseB2,
+        requiredSeats: [
+          { seatId: "rev-openai", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
+          { seatId: "rev-anthropic", role: "Reviewer", cli: "claude", model: "claude-opus-4-6" },
+          { seatId: "ver-clean", role: "Verifier", cli: "codex", model: "gpt-5.4" },
+        ],
+        policyVersion: snapshot.snapshotHash,
+        maxRequeuePerTicket: 2,
+        mode: "reverify_after_base_drift",
+      });
+      assert.equal(openFixDrift.ok && openFixDrift.action === "dispatch_round", true);
+      recordRoundVerdictsAndFinalize({
+        controlPlane,
+        expectedEpoch: 1,
+        ticketId: "t-open-fix-resume",
+        round: 2,
+        verdicts: [
+          {
+            runId,
+            ticketId: "t-open-fix-resume",
+            round: 2,
+            headSha: head2,
+            seatId: "rev-openai",
+            role: "Reviewer",
+            verdict: "FAIL",
+            summary: "Fix needed after rebase",
+            defects: [
+              {
+                id: "d-fix",
+                gate: "spec_fit",
+                premise: "api_drift",
+                severity: "blocking",
+                summary: "Needs fix on B2",
+              },
+            ],
+          },
+          {
+            runId,
+            ticketId: "t-open-fix-resume",
+            round: 2,
+            headSha: head2,
+            seatId: "rev-anthropic",
+            role: "Reviewer",
+            verdict: "PASS",
+            summary: "OK",
+            defects: [],
+          },
+          {
+            runId,
+            ticketId: "t-open-fix-resume",
+            round: 2,
+            headSha: head2,
+            seatId: "ver-clean",
+            role: "Verifier",
+            verdict: "PASS",
+            summary: "Verified",
+            defects: [],
+            evidence: {
+              checkoutSha: head2,
+              cleanCheckout: true,
+              commands: [{ command: "node --test", exitCode: 0, artifactRefs: [evidenceFile] }],
+            },
+          },
+        ],
+      });
+      const preOpenedFix = startOrResumeReviewRound({
+        controlPlane,
+        expectedEpoch: 1,
+        runId,
+        ticketId: "t-open-fix-resume",
+        headSha: head3Fix,
+        baseRefOid: baseB2,
+        requiredSeats: [
+          { seatId: "rev-openai", role: "Reviewer", cli: "codex", model: "gpt-5.4" },
+          { seatId: "rev-anthropic", role: "Reviewer", cli: "claude", model: "claude-opus-4-6" },
+          { seatId: "ver-clean", role: "Verifier", cli: "codex", model: "gpt-5.4" },
+        ],
+        policyVersion: snapshot.snapshotHash,
+        maxRequeuePerTicket: 2,
+        mode: "open_fix_round",
+      });
+      assert.equal(preOpenedFix.ok && preOpenedFix.action === "dispatch_round", true);
+      let openFixRebaseCalls = 0;
+      const resumedOpenFix = await reverifyAfterBaseDriftSingleTicket(
+        {
+          ...makeOpts("t-open-fix-resume", () => {
+            openFixRebaseCalls += 1;
+            return { status: "rebased", headSha: head4 };
+          }),
+          maxRequeuePerTicket: 2,
+        },
+        openFixInit.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(resumedOpenFix.status, "ready_to_land");
+      assert.equal(resumedOpenFix.headSha, head3Fix);
+      assert.equal(resumedOpenFix.candidate.approvedRound, 3);
+      assert.equal(resumedOpenFix.baseDriftRequeuesUsed, 1);
+      assert.equal(openFixRebaseCalls, 0);
+
+      // 4d. SerializedVerificationLock releases cleanly when onWaitEnd throws (no permanent deadlock, #54)
+      const throwingLock = createSerializedVerificationLock({ enabled: true });
+      let releaseFirst: () => void = () => {};
+      const firstReady = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let firstEntered: () => void = () => {};
+      const firstEnteredPromise = new Promise<void>((resolve) => {
+        firstEntered = resolve;
+      });
+      const holderA = throwingLock.runExclusive("T-A", async () => {
+        firstEntered();
+        await firstReady;
+      });
+      await firstEnteredPromise;
+      const waiterB = throwingLock.runExclusive(
+        "T-B",
+        async () => "never-runs",
+        {
+          onWaitEnd: () => {
+            throw new Error("Simulated StaleLeaseEpochError in onWaitEnd");
+          },
+        },
+      );
+      const waiterC = throwingLock.runExclusive("T-C", async () => "c-succeeded");
+      releaseFirst();
+      await holderA;
+      await assert.rejects(waiterB, /Simulated StaleLeaseEpochError/);
+      assert.equal(await waiterC, "c-succeeded");
+
+      // 5. Invalid refreshedBaseSha (before rebase), missing rebaseOntoBase, invalid refreshedHeadSha, Red Line violation, and paused fence
+      let badBaseRebaseCalls = 0;
+      const badBaseSha = await reverifyAfterBaseDriftSingleTicket(
+        makeOpts("t-conflict", () => {
+          badBaseRebaseCalls += 1;
+          return { status: "rebased", headSha: head2 };
+        }),
+        conflictInit.candidate,
+        { refreshedBaseSha: "not-a-valid-base-sha" },
+      );
+      assert.equal(badBaseSha.status, "circuit_breaker");
+      if (badBaseSha.status === "circuit_breaker") {
+        assert.equal(badBaseSha.code, "invalid_base_sha");
+      }
+      assert.equal(badBaseRebaseCalls, 0);
+
+      const missingAdapter = await reverifyAfterBaseDriftSingleTicket(
+        makeOpts("t-conflict"),
+        conflictInit.candidate,
+        { refreshedBaseSha: baseB2 },
+      );
+      assert.equal(missingAdapter.status, "circuit_breaker");
+      if (missingAdapter.status === "circuit_breaker") {
+        assert.equal(missingAdapter.code, "missing_rebase_adapter");
+      }
+
+      const badRefreshedSha = await reverifyAfterBaseDriftSingleTicket(
+        makeOpts("t-conflict"),
+        conflictInit.candidate,
+        { refreshedBaseSha: baseB2, refreshedHeadSha: "not-a-sha" },
+      );
+      assert.equal(badRefreshedSha.status, "circuit_breaker");
+      if (badRefreshedSha.status === "circuit_breaker") {
+        assert.equal(badRefreshedSha.code, "invalid_candidate_sha");
+      }
+
+      const redLineBlocked = await reverifyAfterBaseDriftSingleTicket(
+        makeOpts("t-conflict"),
+        conflictInit.candidate,
+        {
+          refreshedBaseSha: baseB2,
+          refreshedHeadSha: head2,
+          refreshedChangeset: [
+            { status: "modified", path: ".github/workflows/deploy.yml" },
+          ],
+        },
+      );
+      assert.equal(redLineBlocked.status, "circuit_breaker");
+      if (redLineBlocked.status === "circuit_breaker") {
+        assert.equal(redLineBlocked.code, "red_line_blocked");
+      }
+
+      // 6. Scheduler stuck duplicate (ticketId, headSha, driftedBaseSha) routes to Human Queue instead of infinite loop
+      let stuckAttempts = 0;
+      const stuckRes = await runSpecOrchestrator({
+        runId: "run-stuck-drift",
+        snapshot,
+        specTitle: "Stuck Drift Guard",
+        acceptanceCriteria: [{ id: "AC-1", description: "Done" }],
+        maxRequeuePerTicket: 3,
+        tickets: [
+          {
+            ticketId: "T-stuck",
+            title: "Stuck ticket",
+            status: "pending",
+            labels: ["ready-for-agent"],
+            blockedBy: [],
+            acceptanceCriteriaIds: ["AC-1"],
+          },
+        ],
+        allocateWorktree: () => ({ worktreePath: "/tmp/wt-stuck", branchName: "ticket/stuck" }),
+        executeTicket: () => {
+          stuckAttempts += 1;
+          return {
+            status: "ready_to_land",
+            prNumber: 77,
+            targetBranch: "main",
+            headBranch: "ticket/stuck",
+            headSha: head1,
+            reviewSummary: "PASS",
+            verificationSummary: "PASS",
+          };
+        },
+        landTicket: () => ({
+          status: "base_drifted_requeue",
+          reason: "still stale",
+          driftedBaseSha: baseB2,
+        }),
+      });
+      assert.equal(stuckAttempts, 2);
+      assert.equal(stuckRes.auditDigest.humanQueue.length, 1);
+      assert.match(stuckRes.auditDigest.humanQueue[0]?.reason ?? "", /Stuck base-drift requeue/);
+
+      controlPlane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-primary",
+        tier: "primary",
+        expectedCurrentEpoch: 1,
+        status: "paused",
+        pauseReason: {
+          code: "manual_pause",
+          message: "Paused before drift reverify",
+          pausedAt: "2026-12-15T12:25:00.000Z",
+        },
+      });
+      const pausedDrift = await reverifyAfterBaseDriftSingleTicket(
+        { ...makeOpts("t-conflict"), expectedEpoch: 2 },
+        conflictInit.candidate,
+        { refreshedBaseSha: baseB2, refreshedHeadSha: head2 },
+      );
+      assert.equal(pausedDrift.status, "paused");
     } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }

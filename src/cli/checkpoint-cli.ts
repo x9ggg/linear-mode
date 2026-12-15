@@ -1,4 +1,5 @@
 import { isNonEmptyString } from "../domain/guards.ts";
+import { summarizeRunTimingObservability } from "../state/budget.ts";
 import {
   type ModelTierLevel,
   openRunControlPlane,
@@ -142,11 +143,33 @@ function executeCheckpointCommand(
   });
 }
 
-function formatCheckpointOutput(cp: RunCheckpoint, asJson: boolean): string {
+function formatColdBuildInspectSuffix(
+  timing: ReturnType<typeof summarizeRunTimingObservability>,
+): string {
+  if (timing.firstVerificationElapsedMs === undefined) {
+    return "";
+  }
+  return ` firstVerifyMs=${timing.firstVerificationElapsedMs} maxFirstVerifyMs=${String(timing.maxFirstVerificationElapsedMs)}(${String(timing.coldBuildTicketId)})`;
+}
+
+function formatCheckpointOutput(
+  cp: RunCheckpoint,
+  asJson: boolean,
+  liveNowMs: number,
+): string {
   if (asJson) {
     return JSON.stringify(cp, null, 2);
   }
-  return `Checkpoint: run=${cp.runId} status=${cp.status} epoch=${cp.leaseEpoch} holder=${cp.coordinator.holderId} (${cp.coordinator.tier})`;
+  const base = `Checkpoint: run=${cp.runId} status=${cp.status} epoch=${cp.leaseEpoch} holder=${cp.coordinator.holderId} (${cp.coordinator.tier})`;
+  if (cp.budget === undefined) {
+    return base;
+  }
+  const timing = summarizeRunTimingObservability(
+    cp.budget,
+    Math.max(cp.budget.lastTimingTransitionAtMs, liveNowMs),
+  );
+  const coldVerify = formatColdBuildInspectSuffix(timing);
+  return `${base} activeMs=${timing.activeExecutionMs} pausedMs=${timing.pausedDurationMs} queuedMs=${timing.queuedDurationMs} wallMs=${timing.absoluteWallClockMs}${coldVerify}`;
 }
 
 export function handleCheckpoint(
@@ -168,13 +191,17 @@ export function handleCheckpoint(
   }
   const runId = args.requireString("--run-id");
   try {
-    const controlPlane = openRunControlPlane({ runId, stateRoot });
+    const controlPlane = openRunControlPlane({
+      runId,
+      stateRoot,
+      ...(io.nowMs !== undefined ? { nowMs: io.nowMs } : {}),
+    });
     const checkpoint = executeCheckpointCommand(
       commandRes.command,
       controlPlane,
     );
     io.stdout(
-      `${formatCheckpointOutput(checkpoint, args.hasFlag("--json"))}\n`,
+      `${formatCheckpointOutput(checkpoint, args.hasFlag("--json"), io.nowMs?.() ?? Date.now())}\n`,
     );
     return { exitCode: 0, command: "checkpoint" };
   } catch (error) {

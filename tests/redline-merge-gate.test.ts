@@ -3489,4 +3489,125 @@ describe("Merge Gate CLI payload boundary validation (parseMergeGateCliPayload)"
       assert.equal(parsedErr.ok, false, `Expected parseMergeGateCliPayload to fail: ${label}`);
     }
   });
+
+  it("enforces bound (headSha, baseRefOid) on post-approval re-verification rounds, blocks superseded Round 1, and routes merge_conflict to Human Queue (#53)", () => {
+    const fixture = createPassingMergeGateFixture();
+    try {
+      const base1 = fixture.baseInput.candidate.expectedBaseRefOid;
+      const base2 = "8".repeat(40);
+      const head1 = fixture.baseInput.candidate.expectedHeadSha;
+      const head2 = "9".repeat(40);
+
+      // merge_conflict explicitly routes to Human Queue
+      const conflictGate = evaluateMergeGate({
+        ...fixture.baseInput,
+        pr: { ...fixture.baseInput.pr, mergeable: false },
+      });
+      assert.equal(conflictGate.allowed, false);
+      if (!conflictGate.allowed) {
+        assert.equal(conflictGate.code, "merge_conflict");
+        assert.equal(conflictGate.routeToHumanQueue, true);
+      }
+
+      // Open Round 2 base_drift_reverify bound to (head2, base2)
+      const openedR2 = startOrResumeReviewRound({
+        controlPlane: fixture.controlPlane,
+        expectedEpoch: 1,
+        runId: fixture.baseInput.candidate.runId,
+        ticketId: fixture.baseInput.candidate.ticketId,
+        headSha: head2,
+        baseRefOid: base2,
+        requiredSeats: [
+          { seatId: "rev-1", role: "Reviewer", cli: "claude", model: "claude-opus-4-6" },
+          { seatId: "ver-1", role: "Verifier", cli: "codex", model: "gpt-5.4" },
+        ],
+        policyVersion: "v1",
+        mode: "reverify_after_base_drift",
+      });
+      assert.equal(openedR2.ok, true);
+
+      // Stale Round 1 approval can no longer pass Merge Gate once Round 2 exists
+      const staleR1 = evaluateMergeGate(fixture.baseInput);
+      assert.equal(staleR1.allowed, false);
+      if (!staleR1.allowed) {
+        assert.equal(staleR1.code, "ledger_round_superseded");
+      }
+
+      const evPath = join(fixture.controlPlane.inspect.paths.evidenceDir, "ver-r2.log");
+      writeFileSync(evPath, "PASS\n", "utf8");
+      const recR2 = recordRoundVerdictsAndFinalize({
+        controlPlane: fixture.controlPlane,
+        expectedEpoch: 1,
+        ticketId: fixture.baseInput.candidate.ticketId,
+        round: 2,
+        verdicts: [
+          {
+            runId: fixture.baseInput.candidate.runId,
+            ticketId: fixture.baseInput.candidate.ticketId,
+            round: 2,
+            headSha: head2,
+            seatId: "rev-1",
+            role: "Reviewer",
+            verdict: "PASS",
+            summary: "Approved after rebase",
+            defects: [],
+          },
+          {
+            runId: fixture.baseInput.candidate.runId,
+            ticketId: fixture.baseInput.candidate.ticketId,
+            round: 2,
+            headSha: head2,
+            seatId: "ver-1",
+            role: "Verifier",
+            verdict: "PASS",
+            summary: "Clean checkout verification on rebased head",
+            defects: [],
+            evidence: {
+              checkoutSha: head2,
+              cleanCheckout: true,
+              commands: [{ command: "node --test", exitCode: 0, artifactRefs: [evPath] }],
+            },
+          },
+        ],
+      });
+      assert.equal(recR2.ok, true);
+
+      // Candidate targeting stale base1 against Round 2 bound to base2 fails ledger_base_ref_mismatch
+      const baseMismatch = evaluateMergeGate({
+        ...fixture.baseInput,
+        candidate: {
+          ...fixture.baseInput.candidate,
+          round: 2,
+          expectedHeadSha: head2,
+          expectedBaseRefOid: base1,
+        },
+        pr: { ...fixture.baseInput.pr, headSha: head2, baseRefOid: base1 },
+      });
+      assert.equal(baseMismatch.allowed, false);
+      if (!baseMismatch.allowed) {
+        assert.equal(baseMismatch.code, "ledger_base_ref_mismatch");
+      }
+
+      // Matching Round 2 (head2, base2) passes Merge Gate cleanly
+      const passR2 = evaluateMergeGate({
+        ...fixture.baseInput,
+        candidate: {
+          ...fixture.baseInput.candidate,
+          round: 2,
+          expectedHeadSha: head2,
+          expectedBaseRefOid: base2,
+        },
+        pr: { ...fixture.baseInput.pr, headSha: head2, baseRefOid: base2 },
+      });
+      assert.equal(passR2.allowed, true);
+      if (passR2.allowed) {
+        assert.equal(passR2.round, 2);
+        assert.equal(passR2.headSha, head2);
+        assert.equal(passR2.baseRefOid, base2);
+      }
+      assert.notEqual(head1, head2);
+    } finally {
+      fixture.cleanup();
+    }
+  });
 });

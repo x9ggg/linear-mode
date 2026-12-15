@@ -120,6 +120,7 @@ export interface BeginHumanPauseOptions {
   readonly holderId?: string;
   readonly message: string;
   readonly baseline: PauseBaselineSnapshot;
+  readonly nowMs?: number;
 }
 
 export type BeginHumanPauseResult =
@@ -182,6 +183,7 @@ export interface ResumeHumanPauseOptions {
   readonly holderId?: string;
   readonly reconcileId?: string;
   readonly humanConfirmation?: HumanDriftConfirmation;
+  readonly nowMs?: number;
 }
 
 export type ResumeHumanPauseResult =

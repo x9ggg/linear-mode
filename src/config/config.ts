@@ -35,6 +35,7 @@ import type {
   RoleName,
   RolesConfig,
   RoleTierPair,
+  RoleVendorDiversityReport,
   SetupWarning,
 } from "../domain/types.ts";
 import {
@@ -51,15 +52,25 @@ import {
   serializeCanonicalJson,
   validateRedLinePolicy,
 } from "./internal/schema.ts";
+import {
+  appendEffectiveVendorWarningIfNeeded,
+  buildSameVendorSetupWarning,
+  type EvaluateRoleVendorDiversityOptions,
+  evaluateRoleVendorDiversityWithResolver,
+  findMatchingRoleFallback,
+} from "./internal/vendor-diversity.ts";
 
 export {
+  appendEffectiveVendorWarningIfNeeded,
   DEFAULT_EXECUTION_CONFIG,
   DEFAULT_RED_LINE_POLICY,
+  findMatchingRoleFallback,
   parseConfig,
   parseRepoOverride,
   resolveTierCliArgs,
   serializeCanonicalJson,
   validateRedLinePolicy,
+  type EvaluateRoleVendorDiversityOptions,
   type ResolveTierCliArgsOptions,
   type TierCliArgsInput,
 };
@@ -494,6 +505,17 @@ export interface WarningEvaluationContext {
   readonly detectedClis?: readonly DetectedCli[] | undefined;
 }
 
+export function evaluateRoleVendorDiversity(
+  config: LinearModeConfig,
+  options?: EvaluateRoleVendorDiversityOptions,
+): RoleVendorDiversityReport {
+  return evaluateRoleVendorDiversityWithResolver(
+    config,
+    resolveModelTier,
+    options,
+  );
+}
+
 function groupReviewerSeatsByModel(
   seats: readonly PanelSeatConfig[],
   tier: "primary" | "secondary",
@@ -653,6 +675,22 @@ function detectMissingClis(
   }
 }
 
+function detectImplementerReviewerSameVendor(
+  config: LinearModeConfig,
+  context: WarningEvaluationContext | undefined,
+  warnings: SetupWarning[],
+): void {
+  const report = evaluateRoleVendorDiversity(config, context);
+  const warning = buildSameVendorSetupWarning(
+    "primary",
+    report.configuredImplementer,
+    report.configuredReviewers,
+  );
+  if (warning !== undefined) {
+    warnings.push(warning);
+  }
+}
+
 export function evaluateConfigWarnings(
   config: LinearModeConfig,
   context?: WarningEvaluationContext,
@@ -660,6 +698,7 @@ export function evaluateConfigWarnings(
   const warnings: SetupWarning[] = [];
   const entries = listRolePairs(config.roles);
   detectReviewerFakeHeterogeneity(config, context, warnings);
+  detectImplementerReviewerSameVendor(config, context, warnings);
   detectSameVendorOrQuotaPool(entries, config, context, warnings);
   detectMissingClis(entries, config, context, warnings);
   return warnings;

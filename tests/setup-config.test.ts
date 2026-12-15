@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
 import { createLocalCliProbe } from "../src/adapters/cli-probe.ts";
 import {
   renderHostAdapterFiles,
@@ -24,6 +25,7 @@ import {
   DEFAULT_RED_LINE_POLICY,
   detectInstalledClis,
   evaluateConfigWarnings,
+  evaluateRoleVendorDiversity,
   formatDetectedCliLabel,
   inferVendorForCliOrModel,
   listRolePairs,
@@ -1983,6 +1985,355 @@ describe("Unified 5-Role enumeration, Model Tier resolution, and atomic idempote
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Role vendor diversity diagnostic & setup warnings (#55)", () => {
+  it("flags single-Reviewer same-vendor and multi-effort same-vendor as warning-only without false cross-vendor heterogeneity", () => {
+    const base = makeValidConfig();
+    const agyMedium: ModelTierConfig = {
+      cli: "agy",
+      model: "gemini-4-neon",
+      reasoningBudget: "medium",
+      afkArgs: "auto",
+      vendor: "google",
+    };
+    const agyXhigh: ModelTierConfig = {
+      cli: "agy",
+      model: "gemini-4-neon",
+      reasoningBudget: "xhigh",
+      afkArgs: "auto",
+      vendor: "google",
+    };
+    const singleSameVendor: LinearModeConfig = {
+      ...base,
+      roles: {
+        ...base.roles,
+        Implementer: { primary: agyMedium, secondary: agyXhigh },
+        Reviewer: [
+          { seatId: "rev-single", primary: agyXhigh, secondary: agyMedium },
+        ],
+      },
+    };
+
+    const warnings = evaluateConfigWarnings(singleSameVendor);
+    const sameVendorWarning = warnings.find(
+      (
+        w,
+      ): w is Extract<
+        SetupWarning,
+        { readonly code: "implementer_reviewer_same_vendor" }
+      > => w.code === "implementer_reviewer_same_vendor",
+    );
+    assert.ok(sameVendorWarning !== undefined);
+    assert.equal(sameVendorWarning.tier, "primary");
+    assert.equal(sameVendorWarning.implementer.vendor, "google");
+    assert.equal(sameVendorWarning.implementer.reasoningBudget, "medium");
+    assert.equal(sameVendorWarning.reviewerSeats.length, 1);
+    assert.equal(sameVendorWarning.reviewerSeats[0]?.vendor, "google");
+    assert.equal(sameVendorWarning.reviewerSeats[0]?.reasoningBudget, "xhigh");
+    assert.equal(sameVendorWarning.differsOnlyByReasoningEffort, true);
+    assert.match(sameVendorWarning.message, /reasoning effort/i);
+    assert.match(sameVendorWarning.message, /transport cross-vendor capability/i);
+
+    const report = evaluateRoleVendorDiversity(singleSameVendor, {
+      transportCrossVendorCapable: true,
+    });
+    assert.equal(report.transportCrossVendorCapable, true);
+    assert.equal(report.configuredCrossVendorDiversity, false);
+    assert.equal(report.effectiveCrossVendorDiversity, false);
+    assert.equal(report.differsOnlyByReasoningEffort, true);
+    assert.equal(report.warningOnly, true);
+    assert.match(report.summaryMarkdown, /Transport Cross-Vendor Capability: supported/);
+    assert.match(report.summaryMarkdown, /Configured Cross-Vendor Diversity \(Primary\): NO/);
+
+    // Multi-seat same-vendor with a DIFFERENT model on the same vendor is still same-vendor,
+    // but differsOnlyByReasoningEffort is false (models differ, not only reasoning effort)
+    const multiSeatSameVendor: LinearModeConfig = {
+      ...singleSameVendor,
+      roles: {
+        ...singleSameVendor.roles,
+        Reviewer: [
+          { seatId: "rev-med", primary: agyMedium, secondary: agyXhigh },
+          {
+            seatId: "rev-pro-xhigh",
+            primary: { ...agyXhigh, model: "gemini-2.5-pro" },
+            secondary: agyMedium,
+          },
+        ],
+      },
+    };
+    const multiReport = evaluateRoleVendorDiversity(multiSeatSameVendor, {
+      transportCrossVendorCapable: true,
+    });
+    assert.equal(multiReport.configuredCrossVendorDiversity, false);
+    assert.equal(multiReport.effectiveCrossVendorDiversity, false);
+    assert.equal(multiReport.differsOnlyByReasoningEffort, false);
+    assert.deepEqual(multiReport.distinctConfiguredReviewerVendors, ["google"]);
+  });
+
+  it("infers omitted vendors, treats unknown vendors conservatively, and prioritizes exact seatId fallbacks", () => {
+    const base = makeValidConfig();
+    const inferredConfig: LinearModeConfig = {
+      ...base,
+      roles: {
+        ...base.roles,
+        Implementer: {
+          primary: { cli: "claude", model: "claude-opus-4-6", reasoningBudget: "high", afkArgs: "auto" },
+          secondary: { cli: "codex", model: "gpt-5.4", reasoningBudget: "high", afkArgs: "auto" },
+        },
+        Reviewer: [
+          {
+            seatId: "rev-inferred-same",
+            primary: { cli: "claude", model: "claude-sonnet-4-6", reasoningBudget: "xhigh", afkArgs: "auto" },
+            secondary: { cli: "gemini", model: "gemini-2.5-pro", reasoningBudget: "high", afkArgs: "auto" },
+          },
+        ],
+      },
+    };
+    const inferredReport = evaluateRoleVendorDiversity(inferredConfig, {
+      transportCrossVendorCapable: true,
+    });
+    assert.equal(inferredReport.configuredCrossVendorDiversity, false);
+    assert.equal(inferredReport.configuredImplementer.vendor, "anthropic");
+
+    // Primary same-vendor -> Fallback cross-vendor: markdown must cite configured primary vendor (anthropic), NOT effective (openai)
+    const promotedByFallback = evaluateRoleVendorDiversity(inferredConfig, {
+      transportCrossVendorCapable: true,
+      activeFallbacks: [
+        { role: "Implementer", activeTier: "secondary", reason: "token=ghp_SecretToken12345678" },
+      ],
+    });
+    assert.equal(promotedByFallback.configuredCrossVendorDiversity, false);
+    assert.equal(promotedByFallback.effectiveCrossVendorDiversity, true);
+    assert.equal(promotedByFallback.configuredImplementer.vendor, "anthropic");
+    assert.equal(promotedByFallback.implementer.vendor, "openai");
+    assert.match(
+      promotedByFallback.summaryMarkdown,
+      /Configured Cross-Vendor Diversity \(Primary\): NO \(all configured Reviewer seat\(s\) share Implementer vendor "anthropic"\)/,
+    );
+    assert.match(promotedByFallback.summaryMarkdown, /configured primary: `claude`/);
+    assert.doesNotMatch(promotedByFallback.summaryMarkdown, /ghp_SecretToken12345678/);
+    assert.match(promotedByFallback.summaryMarkdown, /\[REDACTED:/);
+    // Structured report & activeFallbacks MUST also store redacted fallbackReason at entry
+    assert.doesNotMatch(
+      promotedByFallback.implementer.fallbackReason ?? "",
+      /ghp_SecretToken12345678/,
+    );
+    assert.match(promotedByFallback.implementer.fallbackReason ?? "", /\[REDACTED:/);
+    assert.doesNotMatch(
+      promotedByFallback.activeFallbacks[0]?.reason ?? "",
+      /ghp_SecretToken12345678/,
+    );
+    assert.match(promotedByFallback.activeFallbacks[0]?.reason ?? "", /\[REDACTED:/);
+
+    // Case-insensitive CLI comparison in differsOnlyByEffort
+    const mixedCaseCliConfig: LinearModeConfig = {
+      ...inferredConfig,
+      roles: {
+        ...inferredConfig.roles,
+        Implementer: {
+          primary: { cli: "AGY", model: "gemini-4-neon", reasoningBudget: "medium", afkArgs: "auto", vendor: "google" },
+          secondary: { cli: "agy", model: "gemini-4-neon", reasoningBudget: "xhigh", afkArgs: "auto", vendor: "google" },
+        },
+        Reviewer: [
+          {
+            seatId: "rev-lower",
+            primary: { cli: "agy", model: "gemini-4-neon", reasoningBudget: "xhigh", afkArgs: "auto", vendor: "google" },
+            secondary: { cli: "agy", model: "gemini-4-neon", reasoningBudget: "medium", afkArgs: "auto", vendor: "google" },
+          },
+        ],
+      },
+    };
+    const mixedCaseReport = evaluateRoleVendorDiversity(mixedCaseCliConfig);
+    assert.equal(mixedCaseReport.differsOnlyByReasoningEffort, true);
+    assert.equal(mixedCaseReport.implementer.vendorResolved, true);
+
+    // Unknown/unresolved vendors must NOT be counted as proven cross-vendor diversity
+    const unknownConfig: LinearModeConfig = {
+      ...base,
+      roles: {
+        ...base.roles,
+        Implementer: {
+          primary: { cli: "custom-a", model: "opaque-a", reasoningBudget: "high", afkArgs: "auto" },
+          secondary: { cli: "custom-a", model: "opaque-a", reasoningBudget: "high", afkArgs: "auto" },
+        },
+        Reviewer: [
+          {
+            seatId: "rev-unknown",
+            primary: { cli: "custom-b", model: "opaque-b", reasoningBudget: "high", afkArgs: "auto" },
+            secondary: { cli: "custom-b", model: "opaque-b", reasoningBudget: "high", afkArgs: "auto" },
+          },
+        ],
+      },
+    };
+    const unknownReport = evaluateRoleVendorDiversity(unknownConfig);
+    assert.equal(unknownReport.configuredCrossVendorDiversity, false);
+    assert.equal(unknownReport.effectiveCrossVendorDiversity, false);
+    assert.match(unknownReport.summaryMarkdown, /unresolved vendor/i);
+    const unknownWarn = evaluateConfigWarnings(unknownConfig).find(
+      (w) => w.code === "implementer_reviewer_same_vendor",
+    );
+    assert.ok(unknownWarn !== undefined);
+    assert.match(unknownWarn.message, /unresolved vendor/i);
+
+    // Mixed multi-seat Reviewer (1 same-vendor + 1 cross-vendor) establishes cross-vendor diversity,
+    // and exact seatId fallback wins over an earlier wildcard fallback entry
+    const mixedConfig: LinearModeConfig = {
+      ...base,
+      roles: {
+        ...base.roles,
+        Implementer: {
+          primary: { cli: "claude", model: "claude-opus-4-6", reasoningBudget: "high", afkArgs: "auto", vendor: "anthropic" },
+          secondary: { cli: "codex", model: "gpt-5.4", reasoningBudget: "high", afkArgs: "auto", vendor: "openai" },
+        },
+        Reviewer: [
+          {
+            seatId: "rev-a",
+            primary: { cli: "claude", model: "claude-opus-4-6", reasoningBudget: "xhigh", afkArgs: "auto", vendor: "anthropic" },
+            secondary: { cli: "gemini", model: "gemini-2.5-pro", reasoningBudget: "high", afkArgs: "auto", vendor: "google" },
+          },
+          {
+            seatId: "rev-b",
+            primary: { cli: "codex", model: "gpt-5.4", reasoningBudget: "high", afkArgs: "auto", vendor: "openai" },
+            secondary: { cli: "claude", model: "claude-opus-4-6", reasoningBudget: "high", afkArgs: "auto", vendor: "anthropic" },
+          },
+        ],
+      },
+    };
+    const mixedReport = evaluateRoleVendorDiversity(mixedConfig, {
+      activeFallbacks: [
+        { role: "Reviewer", activeTier: "secondary", reason: "wildcard_fallback" },
+        { role: "Reviewer", seatId: "rev-a", activeTier: "primary", reason: "exact_seat_override" },
+      ],
+    });
+    assert.equal(mixedReport.configuredCrossVendorDiversity, true);
+    assert.equal(mixedReport.effectiveCrossVendorDiversity, false);
+    assert.equal(mixedReport.reviewers[0]?.activeTier, "primary");
+    assert.equal(mixedReport.reviewers[1]?.activeTier, "secondary");
+  });
+
+  it("renders implementer_reviewer_same_vendor warnings in setup CLI text output", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lm-setup-cli-vendor-"));
+    try {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const res = await runCli(
+        [
+          "setup",
+          "--global-config",
+          join(dir, "global.json"),
+          "--repo-config",
+          join(dir, "repo.json"),
+        ],
+        {
+          stdout: (t) => stdout.push(t),
+          stderr: (t) => stderr.push(t),
+          liveCommandRunner: (cmd, args) => {
+            if (cmd === "which" && args[0] === "claude") {
+              return { ok: true, exitCode: 0, stdout: "/usr/local/bin/claude\n", stderr: "", timedOut: false };
+            }
+            if (cmd === "/usr/local/bin/claude" && args[0] === "--version") {
+              return { ok: true, exitCode: 0, stdout: "claude 1.0.0\n", stderr: "", timedOut: false };
+            }
+            return { ok: false, exitCode: 1, stdout: "", stderr: "not found", timedOut: false };
+          },
+        },
+      );
+      assert.equal(res.exitCode, 0, stderr.join(""));
+      assert.match(stdout.join(""), /- \[implementer_reviewer_same_vendor\] /);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports true cross-vendor diversity cleanly and tracks post-fallback effective vendor collapse & preservation", () => {
+    const base = makeValidConfig();
+    const claudePrimary: ModelTierConfig = {
+      cli: "claude",
+      model: "claude-opus-4-6",
+      reasoningBudget: "high",
+      afkArgs: "auto",
+      vendor: "anthropic",
+    };
+    const codexPrimary: ModelTierConfig = {
+      cli: "codex",
+      model: "gpt-5.4",
+      reasoningBudget: "high",
+      afkArgs: "auto",
+      vendor: "openai",
+    };
+    const geminiSecondary: ModelTierConfig = {
+      cli: "gemini",
+      model: "gemini-2.5-pro",
+      reasoningBudget: "high",
+      afkArgs: "auto",
+      vendor: "google",
+    };
+    const crossVendorConfig: LinearModeConfig = {
+      ...base,
+      roles: {
+        ...base.roles,
+        Implementer: { primary: claudePrimary, secondary: codexPrimary },
+        Reviewer: [
+          {
+            seatId: "rev-openai",
+            primary: codexPrimary,
+            secondary: geminiSecondary,
+          },
+        ],
+      },
+    };
+
+    // True cross-vendor: zero implementer_reviewer_same_vendor warning
+    assert.equal(
+      evaluateConfigWarnings(crossVendorConfig).some(
+        (w) => w.code === "implementer_reviewer_same_vendor",
+      ),
+      false,
+    );
+    const healthy = evaluateRoleVendorDiversity(crossVendorConfig, {
+      transportCrossVendorCapable: true,
+    });
+    assert.equal(healthy.configuredCrossVendorDiversity, true);
+    assert.equal(healthy.effectiveCrossVendorDiversity, true);
+    assert.equal(healthy.activeFallbacks.length, 0);
+    assert.equal(healthy.implementer.vendor, "anthropic");
+    assert.deepEqual(healthy.distinctEffectiveReviewerVendors, ["openai"]);
+
+    // Post-fallback collapse: Implementer falls back to secondary (openai) matching Reviewer (openai)
+    const collapsed = evaluateRoleVendorDiversity(crossVendorConfig, {
+      transportCrossVendorCapable: true,
+      activeFallbacks: [
+        { role: "Implementer", activeTier: "secondary", reason: "primary_quota_exhausted" },
+      ],
+    });
+    assert.equal(collapsed.configuredCrossVendorDiversity, true);
+    assert.equal(collapsed.effectiveCrossVendorDiversity, false);
+    assert.equal(collapsed.implementer.vendor, "openai");
+    assert.equal(collapsed.implementer.fallbackActive, true);
+    assert.equal(collapsed.activeFallbacks.length, 1);
+    assert.match(collapsed.summaryMarkdown, /Configured Cross-Vendor Diversity \(Primary\): yes/);
+    assert.match(collapsed.summaryMarkdown, /Effective Cross-Vendor Diversity \(Post-Fallback\): NO/);
+    assert.match(collapsed.summaryMarkdown, /Implementer -> `secondary` \(reason: primary_quota_exhausted\)/);
+
+    // Post-fallback preservation: Reviewer falls back to secondary (google) while Implementer stays anthropic
+    const preserved = evaluateRoleVendorDiversity(crossVendorConfig, {
+      transportCrossVendorCapable: false,
+      activeFallbacks: [
+        {
+          role: "Reviewer",
+          seatId: "rev-openai",
+          activeTier: "secondary",
+          reason: "primary_timeout_ack",
+        },
+      ],
+    });
+    assert.equal(preserved.transportCrossVendorCapable, false);
+    assert.equal(preserved.configuredCrossVendorDiversity, true);
+    assert.equal(preserved.effectiveCrossVendorDiversity, true);
+    assert.deepEqual(preserved.distinctEffectiveReviewerVendors, ["google"]);
+    assert.match(preserved.summaryMarkdown, /Transport Cross-Vendor Capability: MISSING/);
   });
 });
 

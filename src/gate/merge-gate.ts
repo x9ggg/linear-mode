@@ -100,7 +100,9 @@ export type MergeGateRejectionCode =
   | "red_line_blocked"
   | "head_sha_changed"
   | "ledger_round_not_found"
+  | "ledger_round_superseded"
   | "ledger_head_sha_mismatch"
+  | "ledger_base_ref_mismatch"
   | "ledger_missing_seat"
   | "ledger_seat_failed"
   | "ledger_contradictory_verdict"
@@ -273,6 +275,7 @@ function checkLedgerRound(
     ticketId: candidate.ticketId,
     round: candidate.round,
     headSha: prHeadSha,
+    baseRefOid: candidate.expectedBaseRefOid,
   });
   if (!verified.ok) {
     return {
@@ -320,6 +323,7 @@ function checkBaseAndMergeability(
     return rejectGate(
       "merge_conflict",
       `PR #${pr.prNumber} is not mergeable due to merge conflicts`,
+      { routeToHumanQueue: true },
     );
   }
   return undefined;

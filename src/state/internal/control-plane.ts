@@ -1,12 +1,15 @@
 import { hostname } from "node:os";
-import type { RoleName } from "../../domain/types.ts";
+import type { ExecutionTimingPhase, RoleName } from "../../domain/types.ts";
 import {
   type BudgetBlockCode,
   canDispatchSubagent,
   recordCodeFixRound,
+  recordFirstVerificationTiming,
   recordSubagentSpawn,
   recordTechRetry,
   switchModelTier,
+  transitionRunTimingPhase,
+  transitionTicketTimingPhase,
 } from "../budget.ts";
 import {
   type ExecuteExternalWriteOptions,
@@ -86,6 +89,7 @@ export type WorktreeSafetyResult =
 export interface RunControlInspect {
   readonly paths: RunStatePaths;
   now(): string;
+  nowMs(): number;
   checkpoint(): RunCheckpoint;
   checkpointIfExists(): RunCheckpoint | undefined;
   intents(): IntentJournal;
@@ -149,11 +153,28 @@ export interface RecordTicketCounterOptions {
   readonly nowMs?: number;
 }
 
-export interface RecordTicketCounterResult {
+export interface SetTicketTimingPhaseOptions {
+  readonly ticketId: string;
+  readonly phase: ExecutionTimingPhase;
+  readonly nowMs?: number;
+}
+
+export interface RecordFirstVerificationTimingOptions {
+  readonly ticketId: string;
+  readonly round: number;
+  readonly seatId: string;
+  readonly startedAtMs: number;
+  readonly completedAtMs: number;
+  readonly pausedDuringAttemptMs?: number;
+}
+
+export interface UpdateBudgetStateResult {
   readonly active: true;
   readonly updated: boolean;
   readonly checkpoint: RunCheckpoint;
 }
+
+export type RecordTicketCounterResult = UpdateBudgetStateResult;
 
 export type MutateArtifactOutcome<T, TResult = T> =
   | { readonly commit: true; readonly nextValue: T; readonly result: TResult }
@@ -193,6 +214,14 @@ export interface ActiveLease {
   recordTicketCounter(
     options: RecordTicketCounterOptions,
   ): RecordTicketCounterResult | InactiveRunResult;
+
+  setTicketTimingPhase(
+    options: SetTicketTimingPhaseOptions,
+  ): UpdateBudgetStateResult | InactiveRunResult;
+
+  recordFirstVerificationTiming(
+    options: RecordFirstVerificationTimingOptions,
+  ): UpdateBudgetStateResult | InactiveRunResult;
 
   executeExternalWrite<TKind extends ExternalWriteKind>(
     options: ExecuteExternalWriteOptions<TKind>,
@@ -237,6 +266,7 @@ export interface BumpLeaseEpochOptions {
   readonly expectedCurrentEpoch?: number;
   readonly status?: RunStatus;
   readonly pauseReason?: PauseRecord;
+  readonly nowMs?: number;
 }
 
 export interface PauseForWatchdogOptions {
@@ -246,6 +276,7 @@ export interface PauseForWatchdogOptions {
   readonly reason: WatchdogPauseReason;
   readonly message: string;
   readonly notify: (pausedCheckpoint: RunCheckpoint) => Promise<void> | void;
+  readonly nowMs?: number;
 }
 
 export interface PauseForWatchdogResult {
@@ -419,6 +450,7 @@ function createInspectSurface(ctx: ControlPlaneContext): RunControlInspect {
   return {
     paths: ctx.paths,
     now: () => ctx.now(),
+    nowMs: () => ctx.nowMs(),
     checkpoint: () => readCheckpointRequired(ctx),
     checkpointIfExists: () => readCheckpointOptional(ctx),
     intents: () => loadIntentJournalFromPort(ctx.persistence, ctx.paths),
@@ -511,11 +543,41 @@ function evaluateReserveSpawn(
       checkpoint: committed,
     };
   }
+  return commitBudgetPausedOnRejection(
+    ctx,
+    current,
+    evaluated,
+    effectiveNowMs,
+    timestamp,
+  );
+}
+
+function commitBudgetPausedOnRejection(
+  ctx: ControlPlaneContext,
+  current: RunCheckpoint,
+  evaluated: Extract<
+    ReturnType<typeof recordSubagentSpawn>,
+    { readonly allowed: false }
+  >,
+  effectiveNowMs: number,
+  timestamp: string,
+): {
+  readonly active: true;
+  readonly allowed: false;
+  readonly code: typeof evaluated.code;
+  readonly message: string;
+  readonly pauseReason: PauseRecord;
+  readonly checkpoint: RunCheckpoint;
+} {
+  const pausedBudget = transitionRunTimingPhase(evaluated.state, {
+    phase: "paused",
+    nowMs: effectiveNowMs,
+  });
   const committed = commitNormalizedCheckpoint(ctx, {
     ...current,
     status: "paused",
     pauseReason: evaluated.pauseReason,
-    budget: evaluated.state,
+    budget: pausedBudget,
     updatedAt: timestamp,
   });
   return {
@@ -551,21 +613,13 @@ function evaluateSwitchModelTier(
       nowIso: timestamp,
     });
     if (!evaluated.allowed) {
-      const committed = commitNormalizedCheckpoint(ctx, {
-        ...current,
-        status: "paused",
-        pauseReason: evaluated.pauseReason,
-        budget: evaluated.state,
-        updatedAt: timestamp,
-      });
-      return {
-        active: true,
-        allowed: false,
-        code: evaluated.code,
-        message: evaluated.message,
-        pauseReason: evaluated.pauseReason,
-        checkpoint: committed,
-      };
+      return commitBudgetPausedOnRejection(
+        ctx,
+        current,
+        evaluated,
+        effectiveNowMs,
+        timestamp,
+      );
     }
     workingBudget = evaluated.state;
   }
@@ -611,6 +665,53 @@ function evaluateRecordTicketCounter(
           ticketId: options.ticketId,
           nowMs: effectiveNowMs,
         });
+  const committed = commitNormalizedCheckpoint(ctx, {
+    ...current,
+    budget: nextBudget,
+    updatedAt: ctx.now(),
+  });
+  return { active: true, updated: true, checkpoint: committed };
+}
+
+function evaluateSetTicketTimingPhase(
+  ctx: ControlPlaneContext,
+  current: RunCheckpoint,
+  options: SetTicketTimingPhaseOptions,
+): UpdateBudgetStateResult {
+  if (current.budget === undefined) {
+    return { active: true, updated: false, checkpoint: current };
+  }
+  const existing = current.budget.tickets[options.ticketId];
+  if (existing !== undefined && existing.timingPhase === options.phase) {
+    return { active: true, updated: false, checkpoint: current };
+  }
+  const effectiveNowMs = options.nowMs ?? ctx.nowMs();
+  const nextBudget = transitionTicketTimingPhase(current.budget, {
+    ticketId: options.ticketId,
+    phase: options.phase,
+    nowMs: effectiveNowMs,
+  });
+  const committed = commitNormalizedCheckpoint(ctx, {
+    ...current,
+    budget: nextBudget,
+    updatedAt: ctx.now(),
+  });
+  return { active: true, updated: true, checkpoint: committed };
+}
+
+function evaluateRecordFirstVerificationTiming(
+  ctx: ControlPlaneContext,
+  current: RunCheckpoint,
+  options: RecordFirstVerificationTimingOptions,
+): UpdateBudgetStateResult {
+  if (current.budget === undefined) {
+    return { active: true, updated: false, checkpoint: current };
+  }
+  const existing = current.budget.tickets[options.ticketId]?.firstVerificationTiming;
+  if (existing !== undefined) {
+    return { active: true, updated: false, checkpoint: current };
+  }
+  const nextBudget = recordFirstVerificationTiming(current.budget, options);
   const committed = commitNormalizedCheckpoint(ctx, {
     ...current,
     budget: nextBudget,
@@ -742,12 +843,17 @@ function finishOnLease(
       options.metadata !== undefined
         ? { ...current.metadata, ...options.metadata }
         : current.metadata;
-    const committed = commitNormalizedCheckpoint(ctx, {
-      ...withoutPause,
-      status: options.status,
-      metadata: mergedMetadata,
-      updatedAt: ctx.now(),
-    });
+    const finishedDraft = withBudgetTimingTransition(
+      {
+        ...withoutPause,
+        status: options.status,
+        metadata: mergedMetadata,
+        updatedAt: ctx.now(),
+      },
+      "completed",
+      ctx.nowMs(),
+    );
+    const committed = commitNormalizedCheckpoint(ctx, finishedDraft);
     return { active: true, checkpoint: committed };
   });
 }
@@ -786,6 +892,14 @@ function createActiveLease(
       withActiveLease(ctx, expectedEpoch, holderId, (current) =>
         evaluateRecordTicketCounter(ctx, current, options),
       ),
+    setTicketTimingPhase: (options) =>
+      withActiveLease(ctx, expectedEpoch, holderId, (current) =>
+        evaluateSetTicketTimingPhase(ctx, current, options),
+      ),
+    recordFirstVerificationTiming: (options) =>
+      withActiveLease(ctx, expectedEpoch, holderId, (current) =>
+        evaluateRecordFirstVerificationTiming(ctx, current, options),
+      ),
     executeExternalWrite: (options) =>
       executeExternalWriteOnLease(ctx, expectedEpoch, holderId, options),
     mutateArtifact: (kind, codec, mutator) =>
@@ -815,6 +929,30 @@ function resolveNextPauseReason(
 
 const DEFAULT_HUMAN_PAUSE_HOLDER = "pause-resume-controller";
 
+function timingPhaseForRunStatus(status: RunStatus): ExecutionTimingPhase {
+  if (status === "paused") {
+    return "paused";
+  }
+  if (status === "completed" || status === "failed") {
+    return "completed";
+  }
+  return "active";
+}
+
+function withBudgetTimingTransition(
+  draft: RunCheckpoint,
+  phase: ExecutionTimingPhase,
+  nowMs: number,
+): RunCheckpoint {
+  if (draft.budget === undefined) {
+    return draft;
+  }
+  return {
+    ...draft,
+    budget: transitionRunTimingPhase(draft.budget, { phase, nowMs }),
+  };
+}
+
 function runHumanPauseBegin(
   ctx: ControlPlaneContext,
   options: Parameters<HumanPauseLifecycle["begin"]>[0],
@@ -833,7 +971,14 @@ function runHumanPauseBegin(
       if (!built.accepted) {
         return built.result;
       }
-      const checkpoint = commitNormalizedCheckpoint(ctx, built.draft);
+      const nextDraft = built.alreadyPaused
+        ? built.draft
+        : withBudgetTimingTransition(
+            built.draft,
+            "paused",
+            options.nowMs ?? ctx.nowMs(),
+          );
+      const checkpoint = commitNormalizedCheckpoint(ctx, nextDraft);
       const journal = loadIntentJournalFromPort(ctx.persistence, ctx.paths);
       return {
         accepted: true,
@@ -905,7 +1050,12 @@ function runHumanPauseResume(
       if (!built.resumed) {
         return built.result;
       }
-      const checkpoint = commitNormalizedCheckpoint(ctx, built.draft);
+      const nextDraft = withBudgetTimingTransition(
+        built.draft,
+        "active",
+        options.nowMs ?? ctx.nowMs(),
+      );
+      const checkpoint = commitNormalizedCheckpoint(ctx, nextDraft);
       return {
         resumed: true,
         checkpoint,
@@ -1015,7 +1165,7 @@ function runBumpLeaseEpochLifecycle(
         nextStatus,
         options.pauseReason,
       );
-      return commitNormalizedCheckpoint(ctx, {
+      const baseDraft: RunCheckpoint = {
         ...currentWithoutPause,
         status: nextStatus,
         leaseEpoch: current.leaseEpoch + 1,
@@ -1029,7 +1179,16 @@ function runBumpLeaseEpochLifecycle(
           ? { pauseReason: nextPauseReason }
           : {}),
         updatedAt: timestamp,
-      });
+      };
+      const nextDraft =
+        nextStatus !== current.status
+          ? withBudgetTimingTransition(
+              baseDraft,
+              timingPhaseForRunStatus(nextStatus),
+              options.nowMs ?? ctx.nowMs(),
+            )
+          : baseDraft;
+      return commitNormalizedCheckpoint(ctx, nextDraft);
     },
   );
 }
@@ -1070,23 +1229,28 @@ function lockAndPauseForWatchdog(
         current.watchdog,
         options.reason,
       );
-      const persisted = commitNormalizedCheckpoint(ctx, {
-        ...current,
-        status: "paused",
-        leaseEpoch: current.leaseEpoch + 1,
-        coordinator: {
-          holderId: options.nextHolderId,
-          tier: options.tier,
-          acquiredAt: timestamp,
+      const pausedDraft = withBudgetTimingTransition(
+        {
+          ...current,
+          status: "paused",
+          leaseEpoch: current.leaseEpoch + 1,
+          coordinator: {
+            holderId: options.nextHolderId,
+            tier: options.tier,
+            acquiredAt: timestamp,
+          },
+          pauseReason: {
+            code: options.reason,
+            message: options.message,
+            pausedAt: timestamp,
+          },
+          watchdog,
+          updatedAt: timestamp,
         },
-        pauseReason: {
-          code: options.reason,
-          message: options.message,
-          pausedAt: timestamp,
-        },
-        watchdog,
-        updatedAt: timestamp,
-      });
+        "paused",
+        options.nowMs ?? ctx.nowMs(),
+      );
+      const persisted = commitNormalizedCheckpoint(ctx, pausedDraft);
       return { pausedCheckpoint: persisted, alreadyNotified: priorNotified };
     },
   );

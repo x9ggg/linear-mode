@@ -24,6 +24,7 @@ import {
   type MergeGateRedLineInput,
   type MergeGateRemoteAdapter,
 } from "../gate/merge-gate.ts";
+import { queryTicketBaseDriftRequeueCounts } from "../ledger/ledger.ts";
 import {
   classifyTicketType,
   isExecutableTicketIssue,
@@ -239,11 +240,17 @@ export interface VerificationLockMetrics {
   readonly serializedWaitCount: number;
 }
 
+export interface VerificationLockCallbacks {
+  readonly onWaitStart?: () => void;
+  readonly onWaitEnd?: () => void;
+}
+
 export interface SerializedVerificationLock {
   readonly enabled: boolean;
   runExclusive<T>(
     ticketId: string,
     task: () => Promise<T> | T,
+    callbacks?: VerificationLockCallbacks,
   ): Promise<T>;
   getMetrics(): VerificationLockMetrics;
 }
@@ -265,6 +272,7 @@ export interface TicketExecutionContext {
   readonly executionMode: StartupExecutionMode;
   readonly authorizedWrites: readonly ExternalWriteOperation[];
   readonly allowAutoMerge: boolean;
+  readonly requeueCount?: number;
 }
 
 interface TicketAuditContributions {
@@ -278,6 +286,7 @@ export type TicketPhase1Outcome =
       readonly status: "ready_to_land";
       readonly prNumber: number;
       readonly targetBranch: string;
+      readonly targetBaseSha?: string;
       readonly headBranch: string;
       readonly headSha: string;
       readonly reviewSummary: string;
@@ -323,7 +332,11 @@ export type TicketLandingOutcome =
       readonly landedSha: string;
       readonly targetBranch?: string;
     }
-  | { readonly status: "base_drifted_requeue"; readonly reason: string }
+  | {
+      readonly status: "base_drifted_requeue";
+      readonly reason: string;
+      readonly driftedBaseSha?: string;
+    }
   | {
       readonly status: "rejected";
       readonly reason: string;
@@ -524,6 +537,16 @@ export async function fetchAllPaginatedIssues(
   };
 }
 
+function notifyVerificationCallback(
+  callbacks: VerificationLockCallbacks | undefined,
+  event: keyof VerificationLockCallbacks,
+): void {
+  const fn = callbacks?.[event];
+  if (fn !== undefined) {
+    fn();
+  }
+}
+
 export function createSerializedVerificationLock(
   options: boolean | { readonly enabled?: boolean } = {},
 ): SerializedVerificationLock {
@@ -536,18 +559,22 @@ export function createSerializedVerificationLock(
   let serializedWaitCount = 0;
   const waiters: (() => void)[] = [];
 
-  async function acquire(): Promise<void> {
+  async function acquire(
+    callbacks?: VerificationLockCallbacks,
+  ): Promise<boolean> {
     if (!enabled) {
-      return;
+      return false;
     }
     if (!locked) {
       locked = true;
-      return;
+      return false;
     }
     serializedWaitCount += 1;
+    notifyVerificationCallback(callbacks, "onWaitStart");
     await new Promise<void>((resolve) => {
       waiters.push(resolve);
     });
+    return true;
   }
 
   function release(): void {
@@ -567,12 +594,16 @@ export function createSerializedVerificationLock(
     async runExclusive<T>(
       _ticketId: string,
       task: () => Promise<T> | T,
+      callbacks?: VerificationLockCallbacks,
     ): Promise<T> {
-      await acquire();
+      const waited = await acquire(callbacks);
       activeCount += 1;
       totalAcquisitions += 1;
       maxObservedConcurrency = Math.max(maxObservedConcurrency, activeCount);
       try {
+        if (waited) {
+          notifyVerificationCallback(callbacks, "onWaitEnd");
+        }
         return await task();
       } finally {
         activeCount -= 1;
@@ -801,6 +832,7 @@ async function executeBatchConcurrently(params: {
     allowAutoMerge,
   } = params;
 
+  const batchBaseSha = state.currentBaseSha;
   return Promise.all(
     assignments.map(async (assignment) => {
       state.activeWorktrees += 1;
@@ -814,15 +846,21 @@ async function executeBatchConcurrently(params: {
           worktree: assignment.worktree,
           targetBranch,
           defaultBranch: options.snapshot.baseBranch,
-          baseSha: state.currentBaseSha,
+          baseSha: batchBaseSha,
           activeTiers,
           breakerState: state.breakerState,
           verificationLock,
           executionMode: options.snapshot.executionMode,
           authorizedWrites: options.snapshot.authorizedWrites,
           allowAutoMerge,
+          requeueCount: state.requeueCounts.get(assignment.ticket.ticketId) ?? 0,
         });
-        return { ticket: assignment.ticket, worktree: assignment.worktree, outcome };
+        return {
+          ticket: assignment.ticket,
+          worktree: assignment.worktree,
+          baseSha: batchBaseSha,
+          outcome,
+        };
       } finally {
         state.activeWorktrees -= 1;
       }
@@ -1227,11 +1265,16 @@ function createInitialOrchestratorState(
   config: ValidatedOrchestratorConfig,
   initialBreakerState: CircuitBreakerState,
 ): OrchestratorMutableState {
+  const persistedRequeueCounts =
+    options.controlPlane !== undefined
+      ? new Map(queryTicketBaseDriftRequeueCounts(options.controlPlane))
+      : new Map<string, number>();
   return {
     ticketMap: new Map(
       options.tickets.map((ticket) => [ticket.ticketId, { ...ticket }]),
     ),
-    requeueCounts: new Map(),
+    requeueCounts: persistedRequeueCounts,
+    seenDriftRequeues: [],
     capabilityFallbackRetried: new Set(),
     capabilityBlockedTicketIds: new Set(),
     breakerState: initialBreakerState,
