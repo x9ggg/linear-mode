@@ -9,7 +9,11 @@ import {
   runSetupLinearMode,
   type RunSetupOptions,
 } from "../config/setup.ts";
-import type { DetectedCli, SupportedHost } from "../domain/types.ts";
+import type {
+  DetectedCli,
+  SetupWarning,
+  SupportedHost,
+} from "../domain/types.ts";
 import {
   type CliIo,
   type CliResult,
@@ -140,7 +144,7 @@ function resolveSetupHostSyncFlags(args: ParsedCommandArgs):
 
 function formatSetupTextOutput(
   detectedClis: readonly DetectedCli[],
-  warningCount: number,
+  warnings: readonly SetupWarning[],
   hostSync:
     | {
         readonly files: readonly unknown[];
@@ -151,7 +155,8 @@ function formatSetupTextOutput(
 ): string {
   const lines = [
     `Detected CLIs: ${detectedClis.map(formatDetectedCliLabel).join(", ")}`,
-    `Warnings: ${warningCount}`,
+    `Warnings: ${warnings.length}`,
+    ...warnings.map((warning) => `- [${warning.code}] ${warning.message}`),
   ];
   if (hostSync !== undefined) {
     lines.push(
@@ -219,7 +224,7 @@ export async function handleSetup(
     ? JSON.stringify(result, null, 2)
     : formatSetupTextOutput(
         result.detectedClis,
-        result.warnings.length,
+        result.warnings,
         result.hostSync,
       );
   io.stdout(`${output}\n`);

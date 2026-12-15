@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 import {
+  appendEffectiveVendorWarningIfNeeded,
+  evaluateRoleVendorDiversity,
+  findMatchingRoleFallback,
   listRolePairs,
   mergeConfigs,
   resolveExecutionConfig,
@@ -13,6 +16,7 @@ import {
 } from "../dispatch/role-dispatch.ts";
 import { evaluateAutoMergeLockPolicy } from "../domain/landing-policy.ts";
 import {
+  type ActiveRoleFallbackState,
   type AfkArgs,
   type CapabilityMatrixDeclaration,
   type DetectedCli,
@@ -26,6 +30,7 @@ import {
   type RepoConfigOverride,
   type RequestedLandingMode,
   type RoleName,
+  type RoleVendorDiversityReport,
   type SetupWarning,
   type TransportCapabilityContext,
 } from "../domain/types.ts";
@@ -58,6 +63,8 @@ export type IntegrationBranchMode =
 export interface RunBudgetCaps {
   readonly runWallClockMs: number;
   readonly ticketWallClockMs: number;
+  readonly runAbsoluteWallClockMs?: number;
+  readonly ticketAbsoluteWallClockMs?: number;
   readonly maxSubagentSpawns: number;
   readonly maxFixRounds: number;
 }
@@ -83,6 +90,7 @@ export interface StartupGatePromptRequest {
   readonly detectedClis?: readonly DetectedCli[];
   readonly capabilityMatrix?: CapabilityMatrixDeclaration;
   readonly transportContext?: StartupGateTransportContext;
+  readonly activeFallbacks?: readonly ActiveRoleFallbackState[];
 }
 
 export interface FrozenRoleModelTierSnapshot {
@@ -126,6 +134,7 @@ export interface StartupGatePrompt {
   readonly blockingReasons: readonly string[];
   readonly degradedReasons: readonly string[];
   readonly capabilityMatrix?: CapabilityMatrixDeclaration;
+  readonly vendorDiversity: RoleVendorDiversityReport;
   readonly summaryMarkdown: string;
 }
 
@@ -171,6 +180,7 @@ export interface FrozenRunSnapshot {
   readonly modelSnapshot: readonly FrozenRoleModelSnapshot[];
   readonly blockedCapabilities: readonly string[];
   readonly capabilityMatrix?: CapabilityMatrixDeclaration;
+  readonly vendorDiversity?: RoleVendorDiversityReport;
 }
 
 export type FreezeRunSnapshotRejectionReason =
@@ -332,6 +342,16 @@ function renderSummaryMarkdown(
     prompt.authorizedWrites.length === 0
       ? "(none — Spec approval does NOT authorize push/merge/release)"
       : prompt.authorizedWrites.join(", ");
+  const absoluteBudgetParts = [
+    ...(prompt.budgets.runAbsoluteWallClockMs !== undefined
+      ? [`runAbsolute=${prompt.budgets.runAbsoluteWallClockMs}ms`]
+      : []),
+    ...(prompt.budgets.ticketAbsoluteWallClockMs !== undefined
+      ? [`ticketAbsolute=${prompt.budgets.ticketAbsoluteWallClockMs}ms`]
+      : []),
+  ];
+  const absoluteSuffix =
+    absoluteBudgetParts.length > 0 ? `, ${absoluteBudgetParts.join(", ")}` : "";
   const lines: string[] = [
     "# Linear Mode Startup Gate Review",
     "",
@@ -342,7 +362,7 @@ function renderSummaryMarkdown(
     `- Execution Mode: \`${prompt.requestedExecutionMode}\` (${prompt.integrationBranchMode})`,
     `- Execution: maxParallelTickets=${prompt.maxParallelTickets}, serializeVerification=${prompt.serializeVerification}`,
     `- Authorized External Writes: ${writesLabel}`,
-    `- Budgets: run=${prompt.budgets.runWallClockMs}ms, ticket=${prompt.budgets.ticketWallClockMs}ms, maxSpawns=${prompt.budgets.maxSubagentSpawns}, maxFixRounds=${prompt.budgets.maxFixRounds}`,
+    `- Budgets: run=${prompt.budgets.runWallClockMs}ms, ticket=${prompt.budgets.ticketWallClockMs}ms${absoluteSuffix}, maxSpawns=${prompt.budgets.maxSubagentSpawns}, maxFixRounds=${prompt.budgets.maxFixRounds}`,
   ];
 
   if (prompt.redLineRelaxations.length > 0) {
@@ -361,7 +381,55 @@ function renderSummaryMarkdown(
     lines.push("", prompt.capabilityMatrix.startupGateMarkdown);
   }
 
+  lines.push("", prompt.vendorDiversity.summaryMarkdown);
+
   return `${lines.join("\n")}\n`;
+}
+
+function isPrimaryProbeBlocked(
+  status: CliCapabilityProbeStatus | "not_probed",
+): boolean {
+  return status !== "ready" && status !== "not_probed";
+}
+
+function maybeBuildProbeFallback(
+  role: "Implementer" | "Reviewer",
+  entry: FrozenRoleModelSnapshot,
+): ActiveRoleFallbackState | undefined {
+  if (
+    !isPrimaryProbeBlocked(entry.primary.probeStatus) ||
+    entry.secondary.probeStatus !== "ready"
+  ) {
+    return undefined;
+  }
+  return {
+    role,
+    ...(entry.seatId !== undefined ? { seatId: entry.seatId } : {}),
+    activeTier: "secondary",
+    reason: `primary_${entry.primary.probeStatus}`,
+  };
+}
+
+function resolveEffectiveFallbacksForGate(
+  modelSnapshot: readonly FrozenRoleModelSnapshot[],
+  explicitFallbacks: readonly ActiveRoleFallbackState[] | undefined,
+): readonly ActiveRoleFallbackState[] {
+  const merged: ActiveRoleFallbackState[] = [...(explicitFallbacks ?? [])];
+  for (const entry of modelSnapshot) {
+    if (entry.role !== "Implementer" && entry.role !== "Reviewer") {
+      continue;
+    }
+    if (
+      findMatchingRoleFallback(merged, entry.role, entry.seatId) !== undefined
+    ) {
+      continue;
+    }
+    const probeFallback = maybeBuildProbeFallback(entry.role, entry);
+    if (probeFallback !== undefined) {
+      merged.push(probeFallback);
+    }
+  }
+  return merged;
 }
 
 function resolveCapabilityMatrix(
@@ -428,6 +496,27 @@ export function buildStartupGatePrompt(
     request.parentSession,
     request.detectedClis,
   );
+  const effectiveFallbacks = resolveEffectiveFallbacksForGate(
+    modelSnapshot,
+    request.activeFallbacks,
+  );
+  const vendorDiversity = evaluateRoleVendorDiversity(
+    resolvedConfig.proposedConfig,
+    {
+      ...buildWarningContext(request),
+      ...(capabilityMatrix !== undefined
+        ? {
+            transportCrossVendorCapable:
+              capabilityMatrix.capabilities.crossVendorBlindReview,
+          }
+        : {}),
+      activeFallbacks: effectiveFallbacks,
+    },
+  );
+  const configWarnings = appendEffectiveVendorWarningIfNeeded(
+    resolvedConfig.warnings,
+    vendorDiversity,
+  );
 
   const basePrompt: Omit<StartupGatePrompt, "summaryMarkdown"> = {
     repoId: request.repoId,
@@ -453,10 +542,11 @@ export function buildStartupGatePrompt(
     budgets: request.budgets,
     skillSnapshot: request.preflight.verifiedSkills,
     modelSnapshot,
-    configWarnings: resolvedConfig.warnings,
+    configWarnings,
     blockingReasons,
     degradedReasons,
     ...(capabilityMatrix !== undefined ? { capabilityMatrix } : {}),
+    vendorDiversity,
   };
 
   return {
@@ -482,11 +572,37 @@ function hasBlankRequiredField(request: FreezeRunSnapshotRequest): boolean {
   ].some((field) => field.trim() === "");
 }
 
+function isValidAbsoluteCeiling(
+  ceiling: number | undefined,
+  activeFloor: number,
+): boolean {
+  return (
+    ceiling === undefined ||
+    (isPositiveInteger(ceiling) && ceiling >= activeFloor)
+  );
+}
+
+function areOptionalAbsoluteBudgetsValid(budgets: RunBudgetCaps): boolean {
+  const { runAbsoluteWallClockMs, ticketAbsoluteWallClockMs } = budgets;
+  if (
+    !isValidAbsoluteCeiling(runAbsoluteWallClockMs, budgets.runWallClockMs) ||
+    !isValidAbsoluteCeiling(ticketAbsoluteWallClockMs, budgets.ticketWallClockMs)
+  ) {
+    return false;
+  }
+  return (
+    runAbsoluteWallClockMs === undefined ||
+    ticketAbsoluteWallClockMs === undefined ||
+    ticketAbsoluteWallClockMs <= runAbsoluteWallClockMs
+  );
+}
+
 function areBudgetsValid(budgets: RunBudgetCaps): boolean {
   return (
     isPositiveFinite(budgets.runWallClockMs) &&
     isPositiveFinite(budgets.ticketWallClockMs) &&
     budgets.ticketWallClockMs <= budgets.runWallClockMs &&
+    areOptionalAbsoluteBudgetsValid(budgets) &&
     isPositiveInteger(budgets.maxSubagentSpawns) &&
     isPositiveInteger(budgets.maxFixRounds)
   );
@@ -710,6 +826,7 @@ function buildFrozenSnapshotPayload(
     ...(prompt.capabilityMatrix !== undefined
       ? { capabilityMatrix: prompt.capabilityMatrix }
       : {}),
+    vendorDiversity: prompt.vendorDiversity,
   };
 }
 

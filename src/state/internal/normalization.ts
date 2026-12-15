@@ -7,12 +7,18 @@ import {
   isPlainRecord,
   isPositiveInteger,
 } from "../../domain/guards.ts";
-import type { RoleName } from "../../domain/types.ts";
-import type {
-  BudgetLimits,
-  ModelTierSwitchRecord,
-  RunBudgetState,
-  TicketBudgetState,
+import {
+  EXECUTION_TIMING_PHASES,
+  type ExecutionTimingPhase,
+  type FirstVerificationTiming,
+  type RoleName,
+} from "../../domain/types.ts";
+import {
+  type BudgetLimits,
+  type ModelTierSwitchRecord,
+  type RunBudgetState,
+  type TicketBudgetState,
+  transitionRunTimingPhase,
 } from "../budget.ts";
 import {
   CheckpointValidationError,
@@ -56,6 +62,13 @@ const VALID_ROLE_NAMES = new Set<string>([
 ]);
 
 const VALID_TIERS = new Set<string>(["primary", "secondary"]);
+const VALID_TIMING_PHASE_MAP: ReadonlyMap<unknown, ExecutionTimingPhase> =
+  new Map(EXECUTION_TIMING_PHASES.map((phase) => [phase, phase]));
+const VALID_PRE_PAUSE_PHASE_MAP: ReadonlyMap<unknown, "active" | "queued"> =
+  new Map([
+    ["active", "active"],
+    ["queued", "queued"],
+  ]);
 
 function canonicalizeJson(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -115,6 +128,219 @@ function isSamePauseRecord(left: PauseRecord, right: PauseRecord): boolean {
   );
 }
 
+function isValidOptionalNonNegativeNumber(value: unknown): boolean {
+  return value === undefined || isFiniteNonNegativeNumber(value);
+}
+
+function isValidOptionalMapValue(
+  value: unknown,
+  allowed: ReadonlyMap<unknown, unknown>,
+): boolean {
+  return value === undefined || allowed.has(value);
+}
+
+function isValidModernPhaseCombinations(
+  phase: ExecutionTimingPhase,
+  value: Record<string, unknown>,
+): boolean {
+  if (!isFiniteNonNegativeNumber(value.lastTimingTransitionAtMs)) {
+    return false;
+  }
+  if (phase !== "paused" && value.phaseBeforePause !== undefined) {
+    return false;
+  }
+  if (phase !== "completed" && value.completedAtMs !== undefined) {
+    return false;
+  }
+  return true;
+}
+
+function hasValidTimingNumericFields(value: Record<string, unknown>): boolean {
+  return (
+    isValidOptionalNonNegativeNumber(value.activeExecutionMs) &&
+    isValidOptionalNonNegativeNumber(value.pausedDurationMs) &&
+    isValidOptionalNonNegativeNumber(value.queuedDurationMs) &&
+    isValidOptionalNonNegativeNumber(value.completedAtMs) &&
+    isValidOptionalNonNegativeNumber(value.lastTimingTransitionAtMs)
+  );
+}
+
+function isValidTimingFields(value: Record<string, unknown>): boolean {
+  if (
+    !hasValidTimingNumericFields(value) ||
+    !isValidOptionalMapValue(value.timingPhase, VALID_TIMING_PHASE_MAP) ||
+    !isValidOptionalMapValue(value.phaseBeforePause, VALID_PRE_PAUSE_PHASE_MAP)
+  ) {
+    return false;
+  }
+  const explicitPhase = VALID_TIMING_PHASE_MAP.get(value.timingPhase);
+  if (explicitPhase === undefined) {
+    return true;
+  }
+  return isValidModernPhaseCombinations(explicitPhase, value);
+}
+
+function readTimingNumber(value: unknown, fallback: number): number {
+  return typeof value === "number" ? value : fallback;
+}
+
+interface LegacyTimingContext {
+  readonly checkpointStatus: RunStatus;
+  readonly pauseAtMs?: number;
+  readonly updatedAtMs?: number;
+}
+
+function parseOptionalIsoMs(iso: string | undefined): number | undefined {
+  if (iso === undefined) {
+    return undefined;
+  }
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+interface NormalizedTimingFields {
+  readonly activeExecutionMs: number;
+  readonly pausedDurationMs: number;
+  readonly queuedDurationMs: number;
+  readonly timingPhase: ExecutionTimingPhase;
+  readonly phaseBeforePause?: "active" | "queued";
+  readonly completedAtMs?: number;
+  readonly lastTimingTransitionAtMs: number;
+}
+
+function buildLegacyPausedTiming(
+  startedAtMs: number,
+  legacy: LegacyTimingContext,
+): NormalizedTimingFields {
+  const pausedAtMs = Math.max(
+    startedAtMs,
+    legacy.pauseAtMs ?? legacy.updatedAtMs ?? startedAtMs,
+  );
+  return {
+    activeExecutionMs: Math.max(0, pausedAtMs - startedAtMs),
+    pausedDurationMs: 0,
+    queuedDurationMs: 0,
+    timingPhase: "paused",
+    phaseBeforePause: "active",
+    lastTimingTransitionAtMs: pausedAtMs,
+  };
+}
+
+function buildLegacyCompletedTiming(
+  startedAtMs: number,
+  legacy: LegacyTimingContext,
+): NormalizedTimingFields {
+  const doneAtMs = Math.max(startedAtMs, legacy.updatedAtMs ?? startedAtMs);
+  return {
+    activeExecutionMs: Math.max(0, doneAtMs - startedAtMs),
+    pausedDurationMs: 0,
+    queuedDurationMs: 0,
+    timingPhase: "completed",
+    completedAtMs: doneAtMs,
+    lastTimingTransitionAtMs: doneAtMs,
+  };
+}
+
+function resolveLegacyTimingFallback(
+  startedAtMs: number,
+  legacy: LegacyTimingContext,
+): NormalizedTimingFields {
+  if (legacy.checkpointStatus === "paused") {
+    return buildLegacyPausedTiming(startedAtMs, legacy);
+  }
+  if (
+    legacy.checkpointStatus === "completed" ||
+    legacy.checkpointStatus === "failed"
+  ) {
+    return buildLegacyCompletedTiming(startedAtMs, legacy);
+  }
+  return {
+    activeExecutionMs: 0,
+    pausedDurationMs: 0,
+    queuedDurationMs: 0,
+    timingPhase: "active",
+    lastTimingTransitionAtMs: startedAtMs,
+  };
+}
+
+function extractModernTimingFields(
+  value: Record<string, unknown>,
+  startedAtMs: number,
+  timingPhase: ExecutionTimingPhase,
+): NormalizedTimingFields {
+  const phaseBeforePause = VALID_PRE_PAUSE_PHASE_MAP.get(
+    value.phaseBeforePause,
+  );
+  const completedAtMs =
+    typeof value.completedAtMs === "number" ? value.completedAtMs : undefined;
+  return {
+    activeExecutionMs: readTimingNumber(value.activeExecutionMs, 0),
+    pausedDurationMs: readTimingNumber(value.pausedDurationMs, 0),
+    queuedDurationMs: readTimingNumber(value.queuedDurationMs, 0),
+    timingPhase,
+    ...(phaseBeforePause !== undefined ? { phaseBeforePause } : {}),
+    ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+    lastTimingTransitionAtMs: readTimingNumber(
+      value.lastTimingTransitionAtMs,
+      startedAtMs,
+    ),
+  };
+}
+
+function extractNormalizedTimingFields(
+  value: Record<string, unknown>,
+  startedAtMs: number,
+  legacy: LegacyTimingContext,
+): NormalizedTimingFields {
+  const explicitPhase = VALID_TIMING_PHASE_MAP.get(value.timingPhase);
+  if (explicitPhase !== undefined) {
+    return extractModernTimingFields(value, startedAtMs, explicitPhase);
+  }
+  const fallback = resolveLegacyTimingFallback(startedAtMs, legacy);
+  return {
+    ...fallback,
+    activeExecutionMs: readTimingNumber(
+      value.activeExecutionMs,
+      fallback.activeExecutionMs,
+    ),
+    pausedDurationMs: readTimingNumber(value.pausedDurationMs, 0),
+    queuedDurationMs: readTimingNumber(value.queuedDurationMs, 0),
+    lastTimingTransitionAtMs: readTimingNumber(
+      value.lastTimingTransitionAtMs,
+      fallback.lastTimingTransitionAtMs,
+    ),
+  };
+}
+
+function isValidFirstVerificationTiming(
+  value: unknown,
+  expectedTicketId: string,
+): value is FirstVerificationTiming {
+  return (
+    isPlainRecord(value) &&
+    value.ticketId === expectedTicketId &&
+    isPositiveInteger(value.round) &&
+    isNonEmptyString(value.seatId) &&
+    isFiniteNonNegativeNumber(value.elapsedMs) &&
+    isFiniteNonNegativeNumber(value.startedAtMs) &&
+    isFiniteNonNegativeNumber(value.completedAtMs)
+  );
+}
+
+function isValidAbsoluteLimitCeiling(
+  ceiling: unknown,
+  activeLimit: unknown,
+): boolean {
+  if (ceiling === undefined) {
+    return true;
+  }
+  return (
+    isPositiveInteger(ceiling) &&
+    typeof activeLimit === "number" &&
+    ceiling >= activeLimit
+  );
+}
+
 function isValidBudgetLimits(value: unknown): value is BudgetLimits {
   return (
     isPlainRecord(value) &&
@@ -123,7 +349,15 @@ function isValidBudgetLimits(value: unknown): value is BudgetLimits {
       "maxRunSubagentSpawns",
       "maxTicketWallClockMs",
       "maxTicketSubagentSpawns",
-    ].every((key) => isPositiveInteger(value[key]))
+    ].every((key) => isPositiveInteger(value[key])) &&
+    isValidAbsoluteLimitCeiling(
+      value.maxRunAbsoluteWallClockMs,
+      value.maxRunWallClockMs,
+    ) &&
+    isValidAbsoluteLimitCeiling(
+      value.maxTicketAbsoluteWallClockMs,
+      value.maxTicketWallClockMs,
+    )
   );
 }
 
@@ -153,35 +387,70 @@ function isValidActiveTiers(
   );
 }
 
-function isValidTicketBudgetState(
+function isValidRawTicketBudgetState(
   value: unknown,
   expectedTicketId: string,
-): value is TicketBudgetState {
+): value is Record<string, unknown> & {
+  readonly ticketId: string;
+  readonly startedAtMs: number;
+  readonly subagentSpawns: number;
+  readonly techRetries: number;
+  readonly codeFixRounds: number;
+  readonly activeTiers: Readonly<Partial<Record<RoleName, ModelTierLevel>>>;
+  readonly tierSwitches: readonly ModelTierSwitchRecord[];
+  readonly firstVerificationTiming?: FirstVerificationTiming;
+} {
   if (!isPlainRecord(value)) {
     return false;
   }
   const hasCounts = ["subagentSpawns", "techRetries", "codeFixRounds"].every(
     (key) => isNonNegativeInteger(value[key]),
   );
+  const validFirstVerify =
+    value.firstVerificationTiming === undefined ||
+    isValidFirstVerificationTiming(
+      value.firstVerificationTiming,
+      expectedTicketId,
+    );
   return (
     value.ticketId === expectedTicketId &&
     isFiniteNonNegativeNumber(value.startedAtMs) &&
+    isValidTimingFields(value) &&
     hasCounts &&
     isValidActiveTiers(value.activeTiers) &&
     Array.isArray(value.tierSwitches) &&
-    value.tierSwitches.every((entry) => isValidTierSwitchRecord(entry))
+    value.tierSwitches.every((entry) => isValidTierSwitchRecord(entry)) &&
+    validFirstVerify
   );
 }
 
-function isValidTicketBudgetMap(
+function normalizeTicketBudgetMap(
   value: unknown,
-): value is Readonly<Record<string, TicketBudgetState>> {
+  legacy: LegacyTimingContext,
+): Readonly<Record<string, TicketBudgetState>> | undefined {
   if (!isPlainRecord(value)) {
-    return false;
+    return undefined;
   }
-  return Object.entries(value).every(([ticketId, entry]) =>
-    isValidTicketBudgetState(entry, ticketId),
-  );
+  const normalized: Record<string, TicketBudgetState> = {};
+  for (const [ticketId, entry] of Object.entries(value)) {
+    if (!isValidRawTicketBudgetState(entry, ticketId)) {
+      return undefined;
+    }
+    normalized[ticketId] = {
+      ticketId: entry.ticketId,
+      startedAtMs: entry.startedAtMs,
+      ...extractNormalizedTimingFields(entry, entry.startedAtMs, legacy),
+      subagentSpawns: entry.subagentSpawns,
+      techRetries: entry.techRetries,
+      codeFixRounds: entry.codeFixRounds,
+      activeTiers: entry.activeTiers,
+      tierSwitches: entry.tierSwitches,
+      ...(entry.firstVerificationTiming !== undefined
+        ? { firstVerificationTiming: entry.firstVerificationTiming }
+        : {}),
+    };
+  }
+  return normalized;
 }
 
 function assertValidHumanPauseCandidate(
@@ -427,27 +696,131 @@ function validateLegacyBudgetPause(
   );
 }
 
-function isValidBudgetShape(
+function parseRawBudgetShape(
   rawBudget: unknown,
-): rawBudget is {
-  readonly limits: BudgetLimits;
-  readonly startedAtMs: number;
-  readonly totalSubagentSpawns: number;
-  readonly tickets: Readonly<Record<string, TicketBudgetState>>;
-} & Record<string, unknown> {
-  return (
-    isPlainRecord(rawBudget) &&
-    isValidBudgetLimits(rawBudget.limits) &&
-    isFiniteNonNegativeNumber(rawBudget.startedAtMs) &&
-    isNonNegativeInteger(rawBudget.totalSubagentSpawns) &&
-    isValidTicketBudgetMap(rawBudget.tickets)
+  legacy: LegacyTimingContext,
+):
+  | {
+      readonly raw: Record<string, unknown>;
+      readonly limits: BudgetLimits;
+      readonly startedAtMs: number;
+      readonly totalSubagentSpawns: number;
+      readonly tickets: Readonly<Record<string, TicketBudgetState>>;
+    }
+  | undefined {
+  if (
+    !isPlainRecord(rawBudget) ||
+    !isValidBudgetLimits(rawBudget.limits) ||
+    !isFiniteNonNegativeNumber(rawBudget.startedAtMs) ||
+    !isValidTimingFields(rawBudget) ||
+    !isNonNegativeInteger(rawBudget.totalSubagentSpawns)
+  ) {
+    return undefined;
+  }
+  const tickets = normalizeTicketBudgetMap(rawBudget.tickets, legacy);
+  if (tickets === undefined) {
+    return undefined;
+  }
+  return {
+    raw: rawBudget,
+    limits: rawBudget.limits,
+    startedAtMs: rawBudget.startedAtMs,
+    totalSubagentSpawns: rawBudget.totalSubagentSpawns,
+    tickets,
+  };
+}
+
+function extractLegacyPauseIso(
+  rawBudget: unknown,
+  checkpointPauseReason: PauseRecord | undefined,
+): string | undefined {
+  if (checkpointPauseReason !== undefined) {
+    return checkpointPauseReason.pausedAt;
+  }
+  if (isPlainRecord(rawBudget) && isValidPauseRecord(rawBudget.pauseReason)) {
+    return rawBudget.pauseReason.pausedAt;
+  }
+  return undefined;
+}
+
+function buildLegacyTimingContext(
+  rawBudget: unknown,
+  checkpointStatus: RunStatus,
+  checkpointPauseReason: PauseRecord | undefined,
+  updatedAt: string,
+): LegacyTimingContext {
+  const pauseAtMs = parseOptionalIsoMs(
+    extractLegacyPauseIso(rawBudget, checkpointPauseReason),
   );
+  const updatedAtMs = parseOptionalIsoMs(updatedAt);
+  return {
+    checkpointStatus,
+    ...(pauseAtMs !== undefined ? { pauseAtMs } : {}),
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+  };
+}
+
+function validateBudgetTimingMatchesStatus(
+  rawBudget: Record<string, unknown>,
+  checkpointStatus: RunStatus,
+  filePath: string,
+): void {
+  const explicitPhase = VALID_TIMING_PHASE_MAP.get(rawBudget.timingPhase);
+  if (explicitPhase === undefined) {
+    return;
+  }
+  const runningWithInactivePhase =
+    checkpointStatus === "running" &&
+    (explicitPhase === "paused" || explicitPhase === "completed");
+  const pausedWithCompletedPhase =
+    checkpointStatus === "paused" && explicitPhase === "completed";
+  if (runningWithInactivePhase || pausedWithCompletedPhase) {
+    throw new CheckpointValidationError(
+      filePath,
+      `conflicting budget.timingPhase="${explicitPhase}" with checkpoint status="${checkpointStatus}"`,
+    );
+  }
+}
+
+function alignBudgetTimingWithCheckpointStatus(
+  budget: RunBudgetState,
+  legacy: LegacyTimingContext,
+): RunBudgetState {
+  if (
+    legacy.checkpointStatus === "paused" &&
+    budget.timingPhase !== "paused"
+  ) {
+    const pausedAtMs = Math.max(
+      budget.lastTimingTransitionAtMs,
+      legacy.pauseAtMs ?? legacy.updatedAtMs ?? budget.lastTimingTransitionAtMs,
+    );
+    return transitionRunTimingPhase(budget, {
+      phase: "paused",
+      nowMs: pausedAtMs,
+    });
+  }
+  if (
+    (legacy.checkpointStatus === "completed" ||
+      legacy.checkpointStatus === "failed") &&
+    budget.timingPhase !== "completed"
+  ) {
+    const doneAtMs = Math.max(
+      budget.lastTimingTransitionAtMs,
+      legacy.updatedAtMs ?? budget.lastTimingTransitionAtMs,
+    );
+    return transitionRunTimingPhase(budget, {
+      phase: "completed",
+      nowMs: doneAtMs,
+    });
+  }
+  return budget;
 }
 
 function normalizeBudgetField(
   rawBudget: unknown,
   checkpointStatus: RunStatus,
   checkpointPauseReason: PauseRecord | undefined,
+  updatedAt: string,
   filePath: string,
 ): {
   readonly budget?: RunBudgetState;
@@ -458,24 +831,37 @@ function normalizeBudgetField(
       ? { pauseReason: checkpointPauseReason }
       : {};
   }
-  if (!isValidBudgetShape(rawBudget)) {
+  const legacy = buildLegacyTimingContext(
+    rawBudget,
+    checkpointStatus,
+    checkpointPauseReason,
+    updatedAt,
+  );
+  const parsed = parseRawBudgetShape(rawBudget, legacy);
+  if (parsed === undefined) {
     throw new CheckpointValidationError(
       filePath,
       "budget state is missing or malformed",
     );
   }
+  validateBudgetTimingMatchesStatus(parsed.raw, checkpointStatus, filePath);
   const effectivePauseReason = validateLegacyBudgetPause(
-    rawBudget,
+    parsed.raw,
     checkpointStatus,
     checkpointPauseReason,
     filePath,
   );
-  const budget: RunBudgetState = {
-    limits: rawBudget.limits,
-    startedAtMs: rawBudget.startedAtMs,
-    totalSubagentSpawns: rawBudget.totalSubagentSpawns,
-    tickets: rawBudget.tickets,
+  const rawNormalizedBudget: RunBudgetState = {
+    limits: parsed.limits,
+    startedAtMs: parsed.startedAtMs,
+    ...extractNormalizedTimingFields(parsed.raw, parsed.startedAtMs, legacy),
+    totalSubagentSpawns: parsed.totalSubagentSpawns,
+    tickets: parsed.tickets,
   };
+  const budget = alignBudgetTimingWithCheckpointStatus(
+    rawNormalizedBudget,
+    legacy,
+  );
   return {
     budget,
     ...(effectivePauseReason !== undefined
@@ -569,6 +955,7 @@ export function parseAndNormalizeCheckpoint(
     core.budget,
     core.status,
     core.pauseReason,
+    core.updatedAt,
     filePath,
   );
   const cleanedMetadata = stripNormalizedMetadataKeys(core.metadata);

@@ -1,8 +1,16 @@
 import {
   isFiniteNonNegativeNumber,
+  isNonEmptyString,
   isPositiveInteger,
 } from "../domain/guards.ts";
-import type { RoleName } from "../domain/types.ts";
+import type {
+  ExecutionTimingPhase,
+  FirstVerificationTiming,
+  RoleName,
+  RunTimingObservability,
+  TicketTimingObservability,
+  TimingSnapshot,
+} from "../domain/types.ts";
 import type { ModelTierLevel, PauseRecord } from "./internal/errors.ts";
 
 export interface BudgetLimits {
@@ -10,13 +18,17 @@ export interface BudgetLimits {
   readonly maxRunSubagentSpawns: number;
   readonly maxTicketWallClockMs: number;
   readonly maxTicketSubagentSpawns: number;
+  readonly maxRunAbsoluteWallClockMs?: number;
+  readonly maxTicketAbsoluteWallClockMs?: number;
 }
 
 export type BudgetBlockCode =
   | "run_paused"
   | "run_wall_clock_exceeded"
+  | "run_absolute_wall_clock_exceeded"
   | "run_spawn_limit_exceeded"
   | "ticket_wall_clock_exceeded"
+  | "ticket_absolute_wall_clock_exceeded"
   | "ticket_spawn_limit_exceeded";
 
 export interface ModelTierSwitchRecord {
@@ -29,7 +41,17 @@ export interface ModelTierSwitchRecord {
   readonly techRetriesAtSwitch: number;
 }
 
-export interface TicketBudgetState {
+export interface TimedClockFields {
+  readonly activeExecutionMs: number;
+  readonly pausedDurationMs: number;
+  readonly queuedDurationMs: number;
+  readonly timingPhase: ExecutionTimingPhase;
+  readonly phaseBeforePause?: "active" | "queued";
+  readonly completedAtMs?: number;
+  readonly lastTimingTransitionAtMs: number;
+}
+
+export interface TicketBudgetState extends TimedClockFields {
   readonly ticketId: string;
   readonly startedAtMs: number;
   readonly subagentSpawns: number;
@@ -37,9 +59,10 @@ export interface TicketBudgetState {
   readonly codeFixRounds: number;
   readonly activeTiers: Readonly<Partial<Record<RoleName, ModelTierLevel>>>;
   readonly tierSwitches: readonly ModelTierSwitchRecord[];
+  readonly firstVerificationTiming?: FirstVerificationTiming;
 }
 
-export interface RunBudgetState {
+export interface RunBudgetState extends TimedClockFields {
   readonly limits: BudgetLimits;
   readonly startedAtMs: number;
   readonly totalSubagentSpawns: number;
@@ -80,6 +103,120 @@ function assertPositiveLimit(label: string, value: number): void {
   }
 }
 
+function assertNonNegativeTimestamp(label: string, value: number): void {
+  if (!isFiniteNonNegativeNumber(value)) {
+    throw new BudgetValidationError(
+      `${label} must be a finite non-negative number, received ${String(value)}`,
+    );
+  }
+}
+
+interface TimedClockRecord extends TimedClockFields {
+  readonly startedAtMs: number;
+}
+
+function computeTimingSnapshot(
+  record: TimedClockRecord,
+  nowMs: number,
+): TimingSnapshot {
+  if (record.timingPhase === "completed") {
+    const frozenAtMs = record.completedAtMs ?? record.lastTimingTransitionAtMs;
+    return {
+      phase: "completed",
+      activeExecutionMs: record.activeExecutionMs,
+      pausedDurationMs: record.pausedDurationMs,
+      queuedDurationMs: record.queuedDurationMs,
+      absoluteWallClockMs: Math.max(0, frozenAtMs - record.startedAtMs),
+    };
+  }
+  const delta = Math.max(0, nowMs - record.lastTimingTransitionAtMs);
+  return {
+    phase: record.timingPhase,
+    activeExecutionMs:
+      record.activeExecutionMs + (record.timingPhase === "active" ? delta : 0),
+    pausedDurationMs:
+      record.pausedDurationMs + (record.timingPhase === "paused" ? delta : 0),
+    queuedDurationMs:
+      record.queuedDurationMs + (record.timingPhase === "queued" ? delta : 0),
+    absoluteWallClockMs: Math.max(0, nowMs - record.startedAtMs),
+  };
+}
+
+function resolveSavedPhaseBeforePause(
+  currentPhase: ExecutionTimingPhase,
+  nextPhase: ExecutionTimingPhase,
+): "active" | "queued" | undefined {
+  if (nextPhase !== "paused") {
+    return undefined;
+  }
+  return currentPhase === "queued" ? "queued" : "active";
+}
+
+function computeReopenedQueuedGap(
+  record: TimedClockRecord,
+  effectiveNowMs: number,
+): number {
+  if (record.timingPhase !== "completed") {
+    return 0;
+  }
+  const frozenAtMs = record.completedAtMs ?? record.lastTimingTransitionAtMs;
+  return Math.max(0, effectiveNowMs - frozenAtMs);
+}
+
+function computeNextTimingFields(
+  record: TimedClockRecord,
+  nextPhase: ExecutionTimingPhase,
+  nowMs: number,
+): TimedClockFields | undefined {
+  assertNonNegativeTimestamp("nowMs", nowMs);
+  if (record.timingPhase === nextPhase) {
+    return undefined;
+  }
+  const effectiveNowMs = Math.max(record.lastTimingTransitionAtMs, nowMs);
+  const snap = computeTimingSnapshot(record, effectiveNowMs);
+  const reopenedGap = computeReopenedQueuedGap(record, effectiveNowMs);
+  const savedPhase = resolveSavedPhaseBeforePause(record.timingPhase, nextPhase);
+  return {
+    activeExecutionMs: snap.activeExecutionMs,
+    pausedDurationMs: snap.pausedDurationMs,
+    queuedDurationMs: snap.queuedDurationMs + reopenedGap,
+    timingPhase: nextPhase,
+    ...(savedPhase !== undefined ? { phaseBeforePause: savedPhase } : {}),
+    ...(nextPhase === "completed" ? { completedAtMs: effectiveNowMs } : {}),
+    lastTimingTransitionAtMs: effectiveNowMs,
+  };
+}
+
+function applyTimingPhase<T extends TimedClockRecord>(
+  record: T,
+  nextPhase: ExecutionTimingPhase,
+  nowMs: number,
+): Omit<T, "phaseBeforePause" | "completedAtMs"> &
+  Omit<TimedClockRecord, "startedAtMs"> {
+  const fields = computeNextTimingFields(record, nextPhase, nowMs);
+  if (fields === undefined) {
+    return record;
+  }
+  const { phaseBeforePause: _p, completedAtMs: _c, ...rest } = record;
+  return { ...rest, ...fields };
+}
+
+function assertAbsoluteCeiling(
+  label: string,
+  ceiling: number | undefined,
+  activeLimit: number,
+): void {
+  if (ceiling === undefined) {
+    return;
+  }
+  assertPositiveLimit(label, ceiling);
+  if (ceiling < activeLimit) {
+    throw new BudgetValidationError(
+      `${label} (${ceiling}) must be >= active limit (${activeLimit})`,
+    );
+  }
+}
+
 export function createRunBudgetState(options: {
   readonly limits: BudgetLimits;
   readonly startedAtMs: number;
@@ -97,18 +234,37 @@ export function createRunBudgetState(options: {
     "maxTicketSubagentSpawns",
     options.limits.maxTicketSubagentSpawns,
   );
-  if (!isFiniteNonNegativeNumber(options.startedAtMs)) {
-    throw new BudgetValidationError(
-      `startedAtMs must be a finite non-negative number, received ${String(options.startedAtMs)}`,
-    );
-  }
+  assertAbsoluteCeiling(
+    "maxRunAbsoluteWallClockMs",
+    options.limits.maxRunAbsoluteWallClockMs,
+    options.limits.maxRunWallClockMs,
+  );
+  assertAbsoluteCeiling(
+    "maxTicketAbsoluteWallClockMs",
+    options.limits.maxTicketAbsoluteWallClockMs,
+    options.limits.maxTicketWallClockMs,
+  );
+  assertNonNegativeTimestamp("startedAtMs", options.startedAtMs);
 
   return {
     limits: { ...options.limits },
     startedAtMs: options.startedAtMs,
+    activeExecutionMs: 0,
+    pausedDurationMs: 0,
+    queuedDurationMs: 0,
+    timingPhase: "active",
+    lastTimingTransitionAtMs: options.startedAtMs,
     totalSubagentSpawns: 0,
     tickets: {},
   };
+}
+
+export function snapshotExecutionTiming(
+  record: TimedClockRecord,
+  nowMs: number,
+): TimingSnapshot {
+  assertNonNegativeTimestamp("nowMs", nowMs);
+  return computeTimingSnapshot(record, nowMs);
 }
 
 function getOrCreateTicketBudget(
@@ -123,6 +279,11 @@ function getOrCreateTicketBudget(
   return {
     ticketId,
     startedAtMs: nowMs,
+    activeExecutionMs: 0,
+    pausedDurationMs: 0,
+    queuedDurationMs: 0,
+    timingPhase: state.timingPhase,
+    lastTimingTransitionAtMs: nowMs,
     subagentSpawns: 0,
     techRetries: 0,
     codeFixRounds: 0,
@@ -131,29 +292,87 @@ function getOrCreateTicketBudget(
   };
 }
 
+interface LimitCheckSpec {
+  readonly scopeLabel: string;
+  readonly ticketId: string;
+  readonly timing: TimingSnapshot;
+  readonly maxActiveMs: number;
+  readonly maxAbsoluteMs?: number;
+  readonly spawns: number;
+  readonly maxSpawns: number;
+  readonly activeCode: "run_wall_clock_exceeded" | "ticket_wall_clock_exceeded";
+  readonly absoluteCode:
+    | "run_absolute_wall_clock_exceeded"
+    | "ticket_absolute_wall_clock_exceeded";
+  readonly spawnCode: "run_spawn_limit_exceeded" | "ticket_spawn_limit_exceeded";
+}
+
+function evaluateClockAndSpawnLimits(
+  spec: LimitCheckSpec,
+): DispatchCheckResult | undefined {
+  if (spec.timing.activeExecutionMs >= spec.maxActiveMs) {
+    return {
+      allowed: false,
+      code: spec.activeCode,
+      message: `${spec.scopeLabel} active execution limit reached (${spec.timing.activeExecutionMs}ms >= ${spec.maxActiveMs}ms; paused=${spec.timing.pausedDurationMs}ms, queued=${spec.timing.queuedDurationMs}ms)`,
+      ticketId: spec.ticketId,
+    };
+  }
+  if (
+    spec.maxAbsoluteMs !== undefined &&
+    spec.timing.absoluteWallClockMs >= spec.maxAbsoluteMs
+  ) {
+    return {
+      allowed: false,
+      code: spec.absoluteCode,
+      message: `${spec.scopeLabel} absolute wall-clock ceiling reached (${spec.timing.absoluteWallClockMs}ms >= ${spec.maxAbsoluteMs}ms)`,
+      ticketId: spec.ticketId,
+    };
+  }
+  if (spec.spawns >= spec.maxSpawns) {
+    return {
+      allowed: false,
+      code: spec.spawnCode,
+      message: `${spec.scopeLabel} max subagent spawns reached (${spec.spawns} >= ${spec.maxSpawns})`,
+      ticketId: spec.ticketId,
+    };
+  }
+  return undefined;
+}
+
+function computeLiveDispatchTiming(
+  record: TimedClockRecord,
+  nowMs: number,
+): TimingSnapshot {
+  const snap = computeTimingSnapshot(record, nowMs);
+  if (record.timingPhase !== "completed") {
+    return snap;
+  }
+  return {
+    ...snap,
+    absoluteWallClockMs: Math.max(0, nowMs - record.startedAtMs),
+  };
+}
+
 function checkRunLimits(
   state: RunBudgetState,
   ticketId: string,
   nowMs: number,
 ): DispatchCheckResult | undefined {
-  const runElapsed = nowMs - state.startedAtMs;
-  if (runElapsed >= state.limits.maxRunWallClockMs) {
-    return {
-      allowed: false,
-      code: "run_wall_clock_exceeded",
-      message: `Run wall-clock limit reached (${runElapsed}ms >= ${state.limits.maxRunWallClockMs}ms)`,
-      ticketId,
-    };
-  }
-  if (state.totalSubagentSpawns >= state.limits.maxRunSubagentSpawns) {
-    return {
-      allowed: false,
-      code: "run_spawn_limit_exceeded",
-      message: `Run max subagent spawns reached (${state.totalSubagentSpawns} >= ${state.limits.maxRunSubagentSpawns})`,
-      ticketId,
-    };
-  }
-  return undefined;
+  return evaluateClockAndSpawnLimits({
+    scopeLabel: "Run",
+    ticketId,
+    timing: computeLiveDispatchTiming(state, nowMs),
+    maxActiveMs: state.limits.maxRunWallClockMs,
+    ...(state.limits.maxRunAbsoluteWallClockMs !== undefined
+      ? { maxAbsoluteMs: state.limits.maxRunAbsoluteWallClockMs }
+      : {}),
+    spawns: state.totalSubagentSpawns,
+    maxSpawns: state.limits.maxRunSubagentSpawns,
+    activeCode: "run_wall_clock_exceeded",
+    absoluteCode: "run_absolute_wall_clock_exceeded",
+    spawnCode: "run_spawn_limit_exceeded",
+  });
 }
 
 function checkTicketLimits(
@@ -165,30 +384,27 @@ function checkTicketLimits(
   if (!ticket) {
     return undefined;
   }
-  const ticketElapsed = nowMs - ticket.startedAtMs;
-  if (ticketElapsed >= state.limits.maxTicketWallClockMs) {
-    return {
-      allowed: false,
-      code: "ticket_wall_clock_exceeded",
-      message: `Ticket "${ticketId}" wall-clock limit reached (${ticketElapsed}ms >= ${state.limits.maxTicketWallClockMs}ms)`,
-      ticketId,
-    };
-  }
-  if (ticket.subagentSpawns >= state.limits.maxTicketSubagentSpawns) {
-    return {
-      allowed: false,
-      code: "ticket_spawn_limit_exceeded",
-      message: `Ticket "${ticketId}" max subagent spawns reached (${ticket.subagentSpawns} >= ${state.limits.maxTicketSubagentSpawns})`,
-      ticketId,
-    };
-  }
-  return undefined;
+  return evaluateClockAndSpawnLimits({
+    scopeLabel: `Ticket "${ticketId}"`,
+    ticketId,
+    timing: computeLiveDispatchTiming(ticket, nowMs),
+    maxActiveMs: state.limits.maxTicketWallClockMs,
+    ...(state.limits.maxTicketAbsoluteWallClockMs !== undefined
+      ? { maxAbsoluteMs: state.limits.maxTicketAbsoluteWallClockMs }
+      : {}),
+    spawns: ticket.subagentSpawns,
+    maxSpawns: state.limits.maxTicketSubagentSpawns,
+    activeCode: "ticket_wall_clock_exceeded",
+    absoluteCode: "ticket_absolute_wall_clock_exceeded",
+    spawnCode: "ticket_spawn_limit_exceeded",
+  });
 }
 
 export function canDispatchSubagent(
   state: RunBudgetState,
   options: { readonly ticketId: string; readonly nowMs: number },
 ): DispatchCheckResult {
+  assertNonNegativeTimestamp("nowMs", options.nowMs);
   const runBlocked = checkRunLimits(state, options.ticketId, options.nowMs);
   if (runBlocked) {
     return runBlocked;
@@ -237,21 +453,243 @@ export function recordSubagentSpawn(
     };
   }
 
-  const ticket = getOrCreateTicketBudget(state, options.ticketId, options.nowMs);
+  const activeRunState: RunBudgetState =
+    state.timingPhase !== "active"
+      ? applyTimingPhase(state, "active", options.nowMs)
+      : state;
+  const ticket = getOrCreateTicketBudget(
+    activeRunState,
+    options.ticketId,
+    options.nowMs,
+  );
+  const activeTicket: TicketBudgetState =
+    ticket.timingPhase !== "active"
+      ? applyTimingPhase(ticket, "active", options.nowMs)
+      : ticket;
   const updatedTicket: TicketBudgetState = {
-    ...ticket,
-    subagentSpawns: ticket.subagentSpawns + 1,
+    ...activeTicket,
+    subagentSpawns: activeTicket.subagentSpawns + 1,
   };
   return {
     allowed: true,
     state: {
-      ...state,
-      totalSubagentSpawns: state.totalSubagentSpawns + 1,
+      ...activeRunState,
+      totalSubagentSpawns: activeRunState.totalSubagentSpawns + 1,
       tickets: {
-        ...state.tickets,
+        ...activeRunState.tickets,
         [options.ticketId]: updatedTicket,
       },
     },
+  };
+}
+
+function resolveSyncedTicketPhase(
+  ticket: TicketBudgetState,
+  nextRunPhase: ExecutionTimingPhase,
+): ExecutionTimingPhase {
+  if (ticket.timingPhase === "completed") {
+    return "completed";
+  }
+  if (nextRunPhase === "paused" || nextRunPhase === "completed") {
+    return nextRunPhase;
+  }
+  if (nextRunPhase === "active" && ticket.timingPhase === "paused") {
+    return ticket.phaseBeforePause ?? "active";
+  }
+  if (nextRunPhase === "queued" && ticket.timingPhase === "active") {
+    return "queued";
+  }
+  return ticket.timingPhase;
+}
+
+export function transitionRunTimingPhase(
+  state: RunBudgetState,
+  options: {
+    readonly phase: ExecutionTimingPhase;
+    readonly nowMs: number;
+  },
+): RunBudgetState {
+  const nextRun: RunBudgetState = applyTimingPhase(
+    state,
+    options.phase,
+    options.nowMs,
+  );
+  const nextTickets: Record<string, TicketBudgetState> = {};
+  for (const [ticketId, ticket] of Object.entries(nextRun.tickets)) {
+    const targetPhase = resolveSyncedTicketPhase(ticket, options.phase);
+    nextTickets[ticketId] =
+      targetPhase !== ticket.timingPhase
+        ? applyTimingPhase(ticket, targetPhase, options.nowMs)
+        : ticket;
+  }
+  return {
+    ...nextRun,
+    tickets: nextTickets,
+  };
+}
+
+export function transitionTicketTimingPhase(
+  state: RunBudgetState,
+  options: {
+    readonly ticketId: string;
+    readonly phase: ExecutionTimingPhase;
+    readonly nowMs: number;
+  },
+): RunBudgetState {
+  assertNonNegativeTimestamp("nowMs", options.nowMs);
+  return updateTicketBudget(state, options.ticketId, options.nowMs, (ticket) =>
+    applyTimingPhase(ticket, options.phase, options.nowMs),
+  );
+}
+
+function assertNonEmptyLabel(label: string, value: string): void {
+  if (!isNonEmptyString(value)) {
+    throw new BudgetValidationError(`${label} must be a non-empty string`);
+  }
+}
+
+export function recordFirstVerificationTiming(
+  state: RunBudgetState,
+  options: {
+    readonly ticketId: string;
+    readonly round: number;
+    readonly seatId: string;
+    readonly startedAtMs: number;
+    readonly completedAtMs: number;
+    readonly pausedDuringAttemptMs?: number;
+  },
+): RunBudgetState {
+  assertNonEmptyLabel("ticketId", options.ticketId);
+  assertPositiveLimit("round", options.round);
+  assertNonEmptyLabel("seatId", options.seatId);
+  assertNonNegativeTimestamp("startedAtMs", options.startedAtMs);
+  assertNonNegativeTimestamp("completedAtMs", options.completedAtMs);
+  const pausedDuringAttemptMs = options.pausedDuringAttemptMs ?? 0;
+  assertNonNegativeTimestamp("pausedDuringAttemptMs", pausedDuringAttemptMs);
+  return updateTicketBudget(
+    state,
+    options.ticketId,
+    options.startedAtMs,
+    (ticket) => {
+      if (ticket.firstVerificationTiming !== undefined) {
+        return ticket;
+      }
+      return {
+        ...ticket,
+        firstVerificationTiming: {
+          ticketId: options.ticketId,
+          round: options.round,
+          seatId: options.seatId,
+          elapsedMs: Math.max(
+            0,
+            options.completedAtMs - options.startedAtMs - pausedDuringAttemptMs,
+          ),
+          startedAtMs: options.startedAtMs,
+          completedAtMs: options.completedAtMs,
+        },
+      };
+    },
+  );
+}
+
+interface ColdBuildTracker {
+  earliestVerifyStartMs?: number;
+  firstVerificationElapsedMs?: number;
+  maxFirstVerificationElapsedMs?: number;
+  coldBuildTicketId?: string;
+}
+
+function toTicketTimingObservability(
+  ticket: TicketBudgetState,
+  nowMs: number,
+): TicketTimingObservability {
+  const snap = computeTimingSnapshot(ticket, nowMs);
+  const firstVerify = ticket.firstVerificationTiming;
+  return {
+    ticketId: ticket.ticketId,
+    activeExecutionMs: snap.activeExecutionMs,
+    pausedDurationMs: snap.pausedDurationMs,
+    queuedDurationMs: snap.queuedDurationMs,
+    absoluteWallClockMs: snap.absoluteWallClockMs,
+    ...(firstVerify !== undefined
+      ? { firstVerificationElapsedMs: firstVerify.elapsedMs }
+      : {}),
+  };
+}
+
+function trackEarliestVerification(
+  tracker: ColdBuildTracker,
+  firstVerify: FirstVerificationTiming,
+): void {
+  if (
+    tracker.earliestVerifyStartMs === undefined ||
+    firstVerify.startedAtMs < tracker.earliestVerifyStartMs
+  ) {
+    tracker.earliestVerifyStartMs = firstVerify.startedAtMs;
+    tracker.firstVerificationElapsedMs = firstVerify.elapsedMs;
+  }
+}
+
+function trackSlowestVerification(
+  tracker: ColdBuildTracker,
+  ticketId: string,
+  firstVerify: FirstVerificationTiming,
+): void {
+  if (
+    tracker.maxFirstVerificationElapsedMs === undefined ||
+    firstVerify.elapsedMs > tracker.maxFirstVerificationElapsedMs
+  ) {
+    tracker.maxFirstVerificationElapsedMs = firstVerify.elapsedMs;
+    tracker.coldBuildTicketId = ticketId;
+  }
+}
+
+function extractColdBuildSummaryFields(tracker: ColdBuildTracker): {
+  readonly firstVerificationElapsedMs?: number;
+  readonly maxFirstVerificationElapsedMs?: number;
+  readonly coldBuildTicketId?: string;
+} {
+  return {
+    ...(tracker.firstVerificationElapsedMs !== undefined
+      ? { firstVerificationElapsedMs: tracker.firstVerificationElapsedMs }
+      : {}),
+    ...(tracker.maxFirstVerificationElapsedMs !== undefined
+      ? { maxFirstVerificationElapsedMs: tracker.maxFirstVerificationElapsedMs }
+      : {}),
+    ...(tracker.coldBuildTicketId !== undefined
+      ? { coldBuildTicketId: tracker.coldBuildTicketId }
+      : {}),
+  };
+}
+
+export function summarizeRunTimingObservability(
+  state: RunBudgetState,
+  nowMs: number,
+): RunTimingObservability {
+  assertNonNegativeTimestamp("nowMs", nowMs);
+  const runSnap = computeTimingSnapshot(state, nowMs);
+  const tickets: TicketTimingObservability[] = [];
+  const tracker: ColdBuildTracker = {};
+
+  for (const ticket of Object.values(state.tickets)) {
+    tickets.push(toTicketTimingObservability(ticket, nowMs));
+    if (ticket.firstVerificationTiming !== undefined) {
+      trackEarliestVerification(tracker, ticket.firstVerificationTiming);
+      trackSlowestVerification(
+        tracker,
+        ticket.ticketId,
+        ticket.firstVerificationTiming,
+      );
+    }
+  }
+
+  return {
+    activeExecutionMs: runSnap.activeExecutionMs,
+    pausedDurationMs: runSnap.pausedDurationMs,
+    queuedDurationMs: runSnap.queuedDurationMs,
+    absoluteWallClockMs: runSnap.absoluteWallClockMs,
+    ...extractColdBuildSummaryFields(tracker),
+    tickets,
   };
 }
 

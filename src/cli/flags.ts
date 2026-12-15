@@ -16,6 +16,7 @@ export interface CliIo {
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly sleep?: (ms: number) => Promise<void>;
+  readonly nowMs?: () => number;
   readonly transport?: HerdrPatmatTransport;
   readonly githubRemote?: GitHubRemotePort;
   readonly liveCommandRunner?: LiveCommandRunner;

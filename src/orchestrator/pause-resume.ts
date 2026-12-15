@@ -68,6 +68,7 @@ export interface RequestHumanPauseInput {
   readonly baseline: PauseBaselineSnapshot;
   readonly controller?: PauseOperationController;
   readonly holderId?: string;
+  readonly nowMs?: number;
 }
 
 export type RequestHumanPauseRejectionCode =
@@ -127,6 +128,7 @@ export interface ResumeAfterReconcileInput {
   readonly reconcileId?: string;
   readonly humanConfirmation?: HumanDriftConfirmation;
   readonly holderId?: string;
+  readonly nowMs?: number;
 }
 
 export type ResumeAfterReconcileResult =
@@ -313,6 +315,7 @@ export async function requestHumanPause(
     holderId,
     message: input.message,
     baseline: input.baseline,
+    ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
   });
   if (!begin.accepted) {
     return {
@@ -402,5 +405,6 @@ export function resumeAfterReconcile(
     ...(input.humanConfirmation !== undefined
       ? { humanConfirmation: input.humanConfirmation }
       : {}),
+    ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
   });
 }

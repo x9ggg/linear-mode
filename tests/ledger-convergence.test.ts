@@ -17,9 +17,11 @@ import {
   LedgerValidationError,
   queryApprovedRoundEvidencePaths,
   queryRedactedRetroLedgerSummaries,
+  queryTicketBaseDriftRequeueCounts,
   recordRoundVerdictsAndFinalize,
   type RequiredSeatSpec,
   type ReviewDefect,
+  type ReviewRoundStartMode,
   startOrResumeReviewRound,
   submitPremiseReflections,
   validateVerifierCheckout,
@@ -38,6 +40,10 @@ const SHA_1 = "1111111111111111111111111111111111111111";
 const SHA_2 = "2222222222222222222222222222222222222222";
 const SHA_3 = "3333333333333333333333333333333333333333";
 const SHA_4 = "4444444444444444444444444444444444444444";
+const BASE_1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BASE_2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const BASE_3 = "cccccccccccccccccccccccccccccccccccccccc";
+const BASE_4 = "dddddddddddddddddddddddddddddddddddddddd";
 
 const DEFAULT_SEATS: readonly RequiredSeatSpec[] = [
   { seatId: "reviewer-claude", role: "Reviewer", cli: "claude", model: "claude-opus-4-6" },
@@ -208,8 +214,10 @@ function executeRoundWithVerdicts(params: {
   readonly runId: string;
   readonly ticketId: string;
   readonly headSha: string;
-  readonly mode?: "start_or_resume" | "open_fix_round";
+  readonly baseRefOid?: string;
+  readonly mode?: ReviewRoundStartMode;
   readonly maxFixRounds?: number;
+  readonly maxRequeuePerTicket?: number;
   readonly claudeVerdict?: "PASS" | "FAIL";
   readonly claudeDefects?: readonly ReviewDefect[];
   readonly codexVerdict?: "PASS" | "FAIL";
@@ -222,10 +230,14 @@ function executeRoundWithVerdicts(params: {
     runId: params.runId,
     ticketId: params.ticketId,
     headSha: params.headSha,
+    ...(params.baseRefOid !== undefined ? { baseRefOid: params.baseRefOid } : {}),
     requiredSeats: DEFAULT_SEATS,
     policyVersion: "policy-v1",
     ...(params.mode !== undefined ? { mode: params.mode } : {}),
     ...(params.maxFixRounds !== undefined ? { maxFixRounds: params.maxFixRounds } : {}),
+    ...(params.maxRequeuePerTicket !== undefined
+      ? { maxRequeuePerTicket: params.maxRequeuePerTicket }
+      : {}),
   });
   assertNarrow(started.ok);
   assertNarrow(started.action === "dispatch_round");
@@ -1892,6 +1904,653 @@ describe("Three read-only domain queries (verifyMergeGateRelease, queryApprovedR
       });
       assertNarrow(!contradictoryRelease.ok);
       assert.equal(contradictoryRelease.code, "ledger_contradictory_verdict");
+    } finally {
+      env.cleanup();
+    }
+  });
+});
+
+describe("Post-approval base_ref_drifted re-verification rounds (#53)", () => {
+  it("transitions approved(H1, B1) -> reverify_after_base_drift -> approved(H2, B2), preserves Round 1 audit history, and blocks stale approvals and base mismatches", () => {
+    const env = createTestControlPlane("run-drift-1");
+    try {
+      const r1 = executeRoundWithVerdicts({
+        controlPlane: env.controlPlane,
+        runId: "run-drift-1",
+        ticketId: "T181",
+        headSha: SHA_1,
+        baseRefOid: BASE_1,
+      });
+      assert.equal(r1.recorded.outcome.status, "approved");
+
+      // Unchanged baseRefOid rejected; missing baseRefOid rejected
+      const missingBase = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-1",
+        ticketId: "T181",
+        headSha: SHA_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+      });
+      assertNarrow(!missingBase.ok);
+      assert.equal(missingBase.code, "invalid_contract");
+
+      const sameBase = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-1",
+        ticketId: "T181",
+        headSha: SHA_2,
+        baseRefOid: BASE_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+      });
+      assertNarrow(!sameBase.ok);
+      assert.equal(sameBase.code, "invalid_state_transition");
+
+      // Transition to Round 2 base_drift_reverify on (SHA_2, BASE_2)
+      const r2 = executeRoundWithVerdicts({
+        controlPlane: env.controlPlane,
+        runId: "run-drift-1",
+        ticketId: "T181",
+        headSha: SHA_2,
+        baseRefOid: BASE_2,
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 2,
+      });
+      assert.equal(r2.started.round, 2);
+      assert.equal(r2.started.roundKind, "base_drift_reverify");
+      assert.equal(r2.started.baseRefOid, BASE_2);
+      assert.equal(r2.started.fixRoundsUsed, 0);
+      assert.equal(r2.started.baseDriftRequeuesUsed, 1);
+      assert.equal(r2.recorded.outcome.status, "approved");
+      if (r2.recorded.outcome.status === "approved") {
+        assert.equal(r2.recorded.outcome.approvedRound, 2);
+        assert.equal(r2.recorded.outcome.approvedHeadSha, SHA_2);
+        assert.equal(r2.recorded.outcome.approvedBaseRefOid, BASE_2);
+        assert.equal(r2.recorded.outcome.fixRoundsUsed, 0);
+        assert.equal(r2.recorded.outcome.baseDriftRequeuesUsed, 1);
+      }
+      assert.match(r2.recorded.redactedPrComment, /Locked Base OID/);
+      assert.match(r2.recorded.redactedPrComment, /base_drift_reverify/);
+
+      // Duplicate drift event after approval of (SHA_2, BASE_2) is idempotent without consuming budget
+      const dupAfterApproval = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-1",
+        ticketId: "T181",
+        headSha: SHA_2,
+        baseRefOid: BASE_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 1,
+      });
+      assertNarrow(dupAfterApproval.ok && dupAfterApproval.action === "approved");
+      assert.equal(dupAfterApproval.idempotent, true);
+      assert.equal(dupAfterApproval.approvedRound, 2);
+      assert.equal(dupAfterApproval.baseDriftRequeuesUsed, 1);
+
+      // Audit history retains BOTH Round 1 (passed) and Round 2 (passed, base_drift_reverify)
+      const summaries = queryRedactedRetroLedgerSummaries(env.controlPlane);
+      assert.equal(summaries.length, 2);
+      assert.equal(summaries[0]?.round, 1);
+      assert.equal(summaries[0]?.status, "passed");
+      assert.equal(summaries[0]?.baseRefOid, BASE_1);
+      assert.equal(summaries[1]?.round, 2);
+      assert.equal(summaries[1]?.roundKind, "base_drift_reverify");
+      assert.equal(summaries[1]?.baseRefOid, BASE_2);
+
+      // Merge Gate release rejects stale Round 1 and mismatched baseRefOid, passes Round 2 (SHA_2, BASE_2)
+      const staleR1 = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-drift-1",
+        ticketId: "T181",
+        round: 1,
+        headSha: SHA_1,
+        baseRefOid: BASE_1,
+      });
+      assertNarrow(!staleR1.ok);
+      assert.equal(staleR1.code, "ledger_round_superseded");
+
+      const wrongBase = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-drift-1",
+        ticketId: "T181",
+        round: 2,
+        headSha: SHA_2,
+        baseRefOid: BASE_1,
+      });
+      assertNarrow(!wrongBase.ok);
+      assert.equal(wrongBase.code, "ledger_base_ref_mismatch");
+
+      const missingQueryBase = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-drift-1",
+        ticketId: "T181",
+        round: 2,
+        headSha: SHA_2,
+      });
+      assertNarrow(!missingQueryBase.ok);
+      assert.equal(missingQueryBase.code, "ledger_base_ref_mismatch");
+
+      const okR2 = verifyMergeGateRelease(env.controlPlane, {
+        runId: "run-drift-1",
+        ticketId: "T181",
+        round: 2,
+        headSha: SHA_2,
+        baseRefOid: BASE_2,
+      });
+      assertNarrow(okR2.ok);
+      assert.equal(okR2.evaluation.baseRefOid, BASE_2);
+      assert.equal(queryTicketBaseDriftRequeueCounts(env.controlPlane).get("T181"), 1);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("supersedes open re-verification round on mid-reverification second drift, enforces maxRequeuePerTicket, and keeps fixRoundsUsed separate until real defects appear", () => {
+    const env = createTestControlPlane("run-drift-2");
+    try {
+      // Cannot reverify from awaiting_round
+      const beforeR1 = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_1,
+        baseRefOid: BASE_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+      });
+      assertNarrow(!beforeR1.ok);
+      assert.equal(beforeR1.code, "invalid_state_transition");
+
+      // Ticket uses 1 fix round before initial approval (maxFixRounds = 2)
+      executeRoundWithVerdicts({
+        controlPlane: env.controlPlane,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_1,
+        baseRefOid: BASE_1,
+        maxFixRounds: 2,
+        claudeVerdict: "FAIL",
+        claudeDefects: [makeBlockingDefect({ id: "d1", premise: "p1" })],
+      });
+      const r2Pass = executeRoundWithVerdicts({
+        controlPlane: env.controlPlane,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_2,
+        baseRefOid: BASE_1,
+        mode: "open_fix_round",
+        maxFixRounds: 2,
+      });
+      assert.equal(r2Pass.recorded.outcome.status, "approved");
+      assert.equal(r2Pass.recorded.outcome.fixRoundsUsed, 1);
+
+      // Drift 1: open Round 3 on (SHA_3, BASE_2), record partial verdict
+      const drift1 = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_3,
+        baseRefOid: BASE_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxFixRounds: 2,
+        maxRequeuePerTicket: 2,
+      });
+      assertNarrow(drift1.ok && drift1.action === "dispatch_round");
+      assert.equal(drift1.round, 3);
+      assert.equal(drift1.fixRoundsUsed, 1);
+      assert.equal(drift1.baseDriftRequeuesUsed, 1);
+
+      // Duplicate drift 1 while open is idempotent; conflicting head on same base is contract_conflict
+      const dupOpen = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_3,
+        baseRefOid: BASE_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxFixRounds: 2,
+        maxRequeuePerTicket: 1,
+      });
+      assertNarrow(dupOpen.ok && dupOpen.action === "dispatch_round");
+      assert.equal(dupOpen.idempotent, true);
+      assert.equal(dupOpen.round, 3);
+
+      const badHeadSameBase = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_4,
+        baseRefOid: BASE_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 2,
+      });
+      assertNarrow(!badHeadSameBase.ok);
+      assert.equal(badHeadSameBase.code, "contract_conflict");
+
+      recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "T-mid",
+        round: 3,
+        autoFinalize: false,
+        verdicts: [
+          makeReviewerPayload({
+            runId: "run-drift-2",
+            ticketId: "T-mid",
+            round: 3,
+            headSha: SHA_3,
+            seatId: "reviewer-claude",
+            verdict: "PASS",
+          }),
+        ],
+      });
+
+      // Mid-reverification Drift 2 (BASE_2 -> BASE_3): supersedes open Round 3 and opens Round 4
+      const drift2 = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_4,
+        baseRefOid: BASE_3,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxFixRounds: 2,
+        maxRequeuePerTicket: 2,
+      });
+      assertNarrow(drift2.ok && drift2.action === "dispatch_round");
+      assert.equal(drift2.round, 4);
+      assert.equal(drift2.fixRoundsUsed, 1);
+      assert.equal(drift2.baseDriftRequeuesUsed, 2);
+
+      // Late verdict for superseded Round 3 is rejected; stale duplicate drift for (SHA_3, BASE_2) is rejected
+      const lateR3 = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "T-mid",
+        round: 3,
+        autoFinalize: false,
+        verdicts: [
+          makeReviewerPayload({
+            runId: "run-drift-2",
+            ticketId: "T-mid",
+            round: 3,
+            headSha: SHA_3,
+            seatId: "reviewer-codex",
+            verdict: "PASS",
+          }),
+        ],
+      });
+      assertNarrow(lateR3.ok);
+      assert.equal(lateR3.roundStatus, "superseded");
+      assert.equal(lateR3.rejectedVerdicts[0]?.code, "round_finalized");
+      assert.equal(lateR3.outcome.status, "open");
+      if (lateR3.outcome.status === "open") {
+        assert.equal(lateR3.outcome.currentRound, 4);
+        assert.equal(lateR3.outcome.missingSeatIds.length, 3);
+      }
+
+      const staleDupOpen = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_3,
+        baseRefOid: BASE_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 2,
+      });
+      assertNarrow(!staleDupOpen.ok);
+      assert.equal(staleDupOpen.code, "invalid_state_transition");
+
+      // Drift 3 while Round 4 is open exhausts maxRequeuePerTicket=2 -> human_queue without opening Round 5
+      const drift3WhileOpen = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_1,
+        baseRefOid: BASE_4,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 2,
+      });
+      assertNarrow(drift3WhileOpen.ok && drift3WhileOpen.action === "human_queue");
+      assert.equal(drift3WhileOpen.reasonCode, "max_base_drift_requeues_exceeded");
+      assert.equal(drift3WhileOpen.baseDriftRequeuesUsed, 2);
+
+      // Round 4 surfaces a real code defect -> enters needs_fix (fixRoundsUsed still 1 < maxFixRounds=2)
+      const r4Fail = recordRoundVerdictsAndFinalize({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        ticketId: "T-mid",
+        round: 4,
+        maxFixRounds: 2,
+        verdicts: makeFullRoundVerdicts({
+          runId: "run-drift-2",
+          ticketId: "T-mid",
+          round: 4,
+          headSha: SHA_4,
+          claudeVerdict: "FAIL",
+          claudeDefects: [makeBlockingDefect({ id: "d-drift", premise: "p-drift" })],
+        }),
+      });
+      assertNarrow(r4Fail.ok);
+      assert.equal(r4Fail.outcome.status, "needs_fix");
+      if (r4Fail.outcome.status === "needs_fix") {
+        assert.equal(r4Fail.outcome.fixRoundsUsed, 1);
+        assert.equal(r4Fail.outcome.baseDriftRequeuesUsed, 2);
+      }
+
+      // Duplicate drift event after Round 4 failed returns needs_fix idempotently
+      const dupAfterFail = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_4,
+        baseRefOid: BASE_3,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxFixRounds: 2,
+        maxRequeuePerTicket: 2,
+      });
+      assertNarrow(dupAfterFail.ok && dupAfterFail.action === "needs_fix");
+      assert.equal(dupAfterFail.baseDriftRequeuesUsed, 2);
+
+      // Open fix round 5 -> counts against maxFixRounds (now 2) and inherits BASE_3, passes!
+      const r5Fix = executeRoundWithVerdicts({
+        controlPlane: env.controlPlane,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_1,
+        mode: "open_fix_round",
+        maxFixRounds: 2,
+      });
+      assert.equal(r5Fix.started.round, 5);
+      assert.equal(r5Fix.started.roundKind, "fix");
+      assert.equal(r5Fix.started.baseRefOid, BASE_3);
+      assert.equal(r5Fix.started.fixRoundsUsed, 2);
+      assert.equal(r5Fix.started.baseDriftRequeuesUsed, 2);
+      assert.equal(r5Fix.recorded.outcome.status, "approved");
+
+      // Stale duplicate drift after Round 5 approval rejected; fresh drift 3 hits human_queue
+      const staleAfterApprove = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_3,
+        baseRefOid: BASE_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 3,
+      });
+      assertNarrow(!staleAfterApprove.ok);
+      assert.equal(staleAfterApprove.code, "invalid_state_transition");
+
+      const drift3Exhausted = startOrResumeReviewRound({
+        controlPlane: env.controlPlane,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_2,
+        baseRefOid: BASE_4,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 2,
+      });
+      assertNarrow(drift3Exhausted.ok && drift3Exhausted.action === "human_queue");
+      assert.equal(drift3Exhausted.reasonCode, "max_base_drift_requeues_exceeded");
+      assert.equal(drift3Exhausted.approvedRound, 5);
+
+      // Reopen controlPlane from disk: retry budgets never reset across restart
+      const reopened = openRunControlPlane({
+        runId: "run-drift-2",
+        stateRoot: env.stateRoot,
+      });
+      assert.equal(queryTicketBaseDriftRequeueCounts(reopened).get("T-mid"), 2);
+      const afterRestartExhausted = startOrResumeReviewRound({
+        controlPlane: reopened,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_2,
+        baseRefOid: BASE_4,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 2,
+      });
+      assertNarrow(afterRestartExhausted.ok && afterRestartExhausted.action === "human_queue");
+      assert.equal(afterRestartExhausted.baseDriftRequeuesUsed, 2);
+
+      // Duplicate reverify_after_base_drift replay after base_drift_reverify (FAIL) -> fix (PASS)
+      // is idempotent for both the approved fix head (SHA_1) AND original drift head (SHA_4)
+      for (const replayHead of [SHA_1, SHA_4]) {
+        const dupAfterFixApprove = startOrResumeReviewRound({
+          controlPlane: reopened,
+          expectedEpoch: 1,
+          runId: "run-drift-2",
+          ticketId: "T-mid",
+          headSha: replayHead,
+          baseRefOid: BASE_3,
+          requiredSeats: DEFAULT_SEATS,
+          policyVersion: "policy-v1",
+          mode: "reverify_after_base_drift",
+          maxRequeuePerTicket: 2,
+        });
+        assertNarrow(dupAfterFixApprove.ok && dupAfterFixApprove.action === "approved");
+        assert.equal(dupAfterFixApprove.idempotent, true);
+        assert.equal(dupAfterFixApprove.approvedRound, 5);
+        assert.equal(dupAfterFixApprove.approvedBaseRefOid, BASE_3);
+      }
+
+      // Stale superseded base (BASE_2 with fresh SHA, or initial BASE_1) is ALWAYS rejected as invalid_state_transition,
+      // even when maxRequeuePerTicket is exhausted (never routes healthy B3 ticket to human_queue or regresses ledger)
+      const SHA_FRESH = "5555555555555555555555555555555555555555";
+      for (const staleBase of [BASE_2, BASE_1]) {
+        const staleResp = startOrResumeReviewRound({
+          controlPlane: reopened,
+          expectedEpoch: 1,
+          runId: "run-drift-2",
+          ticketId: "T-mid",
+          headSha: SHA_FRESH,
+          baseRefOid: staleBase,
+          requiredSeats: DEFAULT_SEATS,
+          policyVersion: "policy-v1",
+          mode: "reverify_after_base_drift",
+          maxRequeuePerTicket: 2,
+        });
+        assertNarrow(!staleResp.ok);
+        assert.equal(staleResp.code, "invalid_state_transition");
+      }
+
+      // Reject unchanged headSha when opening or superseding base_drift_reverify (rebase required!)
+      const unchangedFromApproved = startOrResumeReviewRound({
+        controlPlane: reopened,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_1,
+        baseRefOid: BASE_4,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 4,
+      });
+      assertNarrow(!unchangedFromApproved.ok);
+      assert.equal(unchangedFromApproved.code, "invalid_state_transition");
+      const openDriftForUnchangedTest = startOrResumeReviewRound({
+        controlPlane: reopened,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_2,
+        baseRefOid: BASE_4,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 4,
+      });
+      assertNarrow(
+        openDriftForUnchangedTest.ok &&
+          openDriftForUnchangedTest.action === "dispatch_round",
+      );
+      const BASE_5 = "e".repeat(40);
+      const unchangedSupersede = startOrResumeReviewRound({
+        controlPlane: reopened,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-mid",
+        headSha: SHA_2,
+        baseRefOid: BASE_5,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+        maxRequeuePerTicket: 4,
+      });
+      assertNarrow(!unchangedSupersede.ok);
+      assert.equal(unchangedSupersede.code, "invalid_state_transition");
+
+      // Post-drift open(fix) on the SAME baseRefOid resumes idempotently on duplicate drift replay (both fix head and prior drift head)
+      const postDriftFixTicket = "T-post-drift-open-fix";
+      executeRoundWithVerdicts({
+        controlPlane: reopened,
+        runId: "run-drift-2",
+        ticketId: postDriftFixTicket,
+        headSha: SHA_1,
+        baseRefOid: BASE_1,
+      });
+      executeRoundWithVerdicts({
+        controlPlane: reopened,
+        runId: "run-drift-2",
+        ticketId: postDriftFixTicket,
+        headSha: SHA_2,
+        baseRefOid: BASE_2,
+        mode: "reverify_after_base_drift",
+        claudeVerdict: "FAIL",
+        claudeDefects: [
+          {
+            id: "def-open-fix",
+            gate: "spec_fit",
+            premise: "post_drift_defect",
+            severity: "blocking",
+            summary: "Fix needed after base drift",
+          },
+        ],
+      });
+      const openedPostDriftFix = startOrResumeReviewRound({
+        controlPlane: reopened,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: postDriftFixTicket,
+        headSha: SHA_3,
+        baseRefOid: BASE_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "open_fix_round",
+      });
+      assertNarrow(
+        openedPostDriftFix.ok && openedPostDriftFix.action === "dispatch_round",
+      );
+      for (const replayHead of [SHA_3, SHA_2]) {
+        const dupOpenFix = startOrResumeReviewRound({
+          controlPlane: reopened,
+          expectedEpoch: 1,
+          runId: "run-drift-2",
+          ticketId: postDriftFixTicket,
+          headSha: replayHead,
+          baseRefOid: BASE_2,
+          requiredSeats: DEFAULT_SEATS,
+          policyVersion: "policy-v1",
+          mode: "reverify_after_base_drift",
+        });
+        assertNarrow(dupOpenFix.ok && dupOpenFix.action === "dispatch_round");
+        assert.equal(dupOpenFix.idempotent, true);
+        assert.equal(dupOpenFix.round, 3);
+        assert.equal(dupOpenFix.headSha, SHA_3);
+      }
+
+      // Reject reverify_after_base_drift on an open initial round (same or different baseRefOid) and open fix round
+      const openInit = startOrResumeReviewRound({
+        controlPlane: reopened,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-open-init",
+        headSha: SHA_1,
+        baseRefOid: BASE_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+      });
+      assertNarrow(openInit.ok && openInit.action === "dispatch_round");
+      const reverifyOnOpenInitSameBase = startOrResumeReviewRound({
+        controlPlane: reopened,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-open-init",
+        headSha: SHA_1,
+        baseRefOid: BASE_1,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+      });
+      assertNarrow(!reverifyOnOpenInitSameBase.ok);
+      assert.equal(reverifyOnOpenInitSameBase.code, "invalid_state_transition");
+      const reverifyOnOpenInitDiffBase = startOrResumeReviewRound({
+        controlPlane: reopened,
+        expectedEpoch: 1,
+        runId: "run-drift-2",
+        ticketId: "T-open-init",
+        headSha: SHA_2,
+        baseRefOid: BASE_2,
+        requiredSeats: DEFAULT_SEATS,
+        policyVersion: "policy-v1",
+        mode: "reverify_after_base_drift",
+      });
+      assertNarrow(!reverifyOnOpenInitDiffBase.ok);
+      assert.equal(reverifyOnOpenInitDiffBase.code, "invalid_state_transition");
+
+      // Stored base_drift_reverify round missing baseRefOid fails strict ledger validation
+      const ledgerPath = reopened.inspect.paths.ledgerFile;
+      const rawLedger: unknown = JSON.parse(readFileSync(ledgerPath, "utf8"));
+      assertNarrow(isPlainRecord(rawLedger) && Array.isArray(rawLedger.rounds));
+      const driftRound = rawLedger.rounds.find(
+        (r) =>
+          isPlainRecord(r) &&
+          isPlainRecord(r.contract) &&
+          r.contract.roundKind === "base_drift_reverify",
+      );
+      assertNarrow(isPlainRecord(driftRound) && isPlainRecord(driftRound.contract));
+      delete driftRound.contract.baseRefOid;
+      writeFileSync(ledgerPath, JSON.stringify(rawLedger), "utf8");
+      assert.throws(
+        () => queryTicketBaseDriftRequeueCounts(reopened),
+        LedgerValidationError,
+      );
     } finally {
       env.cleanup();
     }

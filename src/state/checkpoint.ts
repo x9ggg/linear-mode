@@ -23,6 +23,7 @@ export {
   type OpenRunControlPlaneOptions,
   type PauseForWatchdogOptions,
   type PauseForWatchdogResult,
+  type RecordFirstVerificationTimingOptions,
   type RecordTicketCounterOptions,
   type RecordTicketCounterResult,
   type ReserveSpawnResult,
@@ -30,8 +31,10 @@ export {
   type RunControlInspect,
   type RunControlLifecycle,
   type RunControlPlane,
+  type SetTicketTimingPhaseOptions,
   type SwitchModelTierLeaseOptions,
   type SwitchModelTierLeaseResult,
+  type UpdateBudgetStateResult,
   type WorktreeSafetyResult,
 } from "./internal/control-plane.ts";
 export {

@@ -11,19 +11,36 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import {
+  buildAuditDigest,
+  formatAuditDigestMarkdown,
+  parseAuditDigest,
+} from "../src/audit/digest.ts";
+import { runCli } from "../src/cli.ts";
 import { isPlainRecord } from "../src/domain/guards.ts";
+import {
+  reconcileBeforeResume,
+  requestHumanPause,
+  resumeAfterReconcile,
+} from "../src/orchestrator/pause-resume.ts";
 import {
   type BudgetLimits,
   BudgetValidationError,
   canDispatchSubagent,
   createRunBudgetState,
   recordCodeFixRound,
+  recordFirstVerificationTiming,
   recordSubagentSpawn,
   recordTechRetry,
   type RunBudgetState,
+  snapshotExecutionTiming,
+  summarizeRunTimingObservability,
   switchModelTier,
+  transitionRunTimingPhase,
+  transitionTicketTimingPhase,
 } from "../src/state/budget.ts";
 import {
+  CheckpointValidationError,
   openRunControlPlane,
   StaleLeaseEpochError,
 } from "../src/state/checkpoint.ts";
@@ -2386,6 +2403,761 @@ describe("Run & Ticket hard budgets, separated retry/fix counters, and Model Tie
         assert.equal(postResume.checkpoint.budget?.totalSubagentSpawns, 1);
       } else {
         assert.fail("expected dispatch allowed after resume");
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("separates activeExecutionMs from paused/queued time across pause, resume, queued wait, process restart, and absolute wall-clock ceilings (#54)", async () => {
+    const temp = makeTempStateRoot();
+    try {
+      // Boundary validation on optional absolute wall-clock limits
+      for (const badLimits of [
+        { ...defaultLimits, maxRunAbsoluteWallClockMs: 0 },
+        { ...defaultLimits, maxTicketAbsoluteWallClockMs: -10 },
+      ]) {
+        assert.throws(
+          () => createRunBudgetState({ limits: badLimits, startedAtMs: 1_000 }),
+          (err: unknown) => err instanceof BudgetValidationError,
+        );
+      }
+
+      let nowMs = 1_000;
+      const makePlane = () =>
+        openRunControlPlane({
+          runId: "run-active-timing-54",
+          stateRoot: temp.dir,
+          now: () => new Date(nowMs).toISOString(),
+          nowMs: () => nowMs,
+        });
+
+      const plane1 = makePlane();
+      const budget = createRunBudgetState({
+        limits: {
+          maxRunWallClockMs: 60_000,
+          maxRunSubagentSpawns: 10,
+          maxTicketWallClockMs: 20_000,
+          maxTicketSubagentSpawns: 10,
+          maxRunAbsoluteWallClockMs: 500_000,
+          maxTicketAbsoluteWallClockMs: 200_000,
+        },
+        startedAtMs: nowMs,
+      });
+      plane1.lifecycle.init({ holderId: "coord-primary", budget });
+
+      // T-1 starts active at t=10_000 (run active so far = 9_000)
+      nowMs = 10_000;
+      const lease1 = plane1.lease(1, "coord-primary");
+      const s1 = lease1.reserveSpawn("T-1", { nowMs });
+      assert.equal(s1.active && s1.allowed, true);
+
+      // T-1 works 5_000ms actively (10_000 -> 15_000), then waits queued for 10_000ms (15_000 -> 25_000)
+      nowMs = 15_000;
+      const queuedRes = lease1.setTicketTimingPhase({
+        ticketId: "T-1",
+        phase: "queued",
+        nowMs,
+      });
+      assert.equal(queuedRes.active && queuedRes.updated, true);
+      // Reloading checkpoint while T-1 is queued preserves timingPhase="queued"
+      assert.equal(
+        makePlane().inspect.checkpoint().budget?.tickets["T-1"]?.timingPhase,
+        "queued",
+      );
+
+      // Spawning at t=25_000 resumes T-1 from queued -> active without charging 10_000ms queued wait
+      nowMs = 25_000;
+      const s2 = lease1.reserveSpawn("T-1", { nowMs });
+      assert.equal(s2.active && s2.allowed, true);
+      const t1AfterQueue = plane1.inspect.checkpoint().budget?.tickets["T-1"];
+      assert.ok(t1AfterQueue !== undefined);
+      assert.equal(t1AfterQueue.activeExecutionMs, 5_000);
+      assert.equal(t1AfterQueue.queuedDurationMs, 10_000);
+      assert.equal(t1AfterQueue.timingPhase, "active");
+
+      // T-1 works another 5_000ms actively (25_000 -> 30_000), then human pauses for 100_000ms (way beyond 20s ticket & 60s run active budgets!)
+      nowMs = 30_000;
+      const baseline = {
+        specId: "spec-54",
+        specSnapshotHash: "a".repeat(64),
+        baseBranch: "main",
+        baseSha: "1".repeat(40),
+        tickets: [{ ticketId: "T-1", status: "pending" }],
+      };
+      const paused = await requestHumanPause({
+        controlPlane: plane1,
+        expectedEpoch: 1,
+        initiator: "human",
+        message: "Human break during run",
+        baseline,
+        nowMs,
+      });
+      assert.equal(paused.accepted, true);
+
+      // Duplicate pause at t=40_000 is idempotent and must not double-charge or drop paused interval
+      nowMs = 40_000;
+      const dupPause = await requestHumanPause({
+        controlPlane: plane1,
+        expectedEpoch: 1,
+        initiator: "human",
+        message: "Duplicate pause ping",
+        baseline,
+        nowMs,
+      });
+      assert.equal(dupPause.accepted && dupPause.alreadyPaused, true);
+
+      // Simulate process restart at t=130_000 (100_000ms paused!) -> reopen fresh controlPlane from disk
+      nowMs = 130_000;
+      const planeRestarted = makePlane();
+      const rec = reconcileBeforeResume({
+        controlPlane: planeRestarted,
+        expectedEpoch: 1,
+        liveSpecContent: "spec-body",
+        liveBaseSha: "1".repeat(40),
+        liveTickets: [{ ticketId: "T-1", status: "pending" }],
+      });
+      assert.equal(rec.ok, true);
+      if (!rec.ok) return;
+      const resumed = resumeAfterReconcile({
+        controlPlane: planeRestarted,
+        expectedEpoch: 1,
+        reconcileId: rec.report.reconcileId,
+        humanConfirmation: {
+          confirmed: true,
+          confirmedDriftIds: rec.report.drifts.map((d) => d.driftId),
+        },
+        nowMs,
+      });
+      assert.equal(resumed.resumed, true);
+
+      // At t=135_000: T-1 activeExecutionMs = 5_000 + 5_000 + 5_000 = 15_000ms (< 20_000ms), paused=100_000ms, queued=10_000ms
+      nowMs = 135_000;
+      const leaseRestarted = planeRestarted.lease(1, "coord-primary");
+      const postRestartPrecheck = leaseRestarted.reserveSpawn("T-1", {
+        mode: "precheck",
+        nowMs,
+      });
+      assert.equal(postRestartPrecheck.active && postRestartPrecheck.allowed, true);
+      const restartedBudget = planeRestarted.inspect.checkpoint().budget;
+      assert.ok(restartedBudget !== undefined);
+      const runSnap = snapshotExecutionTiming(restartedBudget, nowMs);
+      assert.equal(runSnap.activeExecutionMs, 34_000);
+      assert.equal(runSnap.pausedDurationMs, 100_000);
+      assert.equal(runSnap.absoluteWallClockMs, 134_000);
+      const t1Restarted = restartedBudget.tickets["T-1"];
+      assert.ok(t1Restarted !== undefined);
+      const t1Snap = snapshotExecutionTiming(t1Restarted, nowMs);
+      assert.equal(t1Snap.activeExecutionMs, 15_000);
+      assert.equal(t1Snap.pausedDurationMs, 100_000);
+      assert.equal(t1Snap.queuedDurationMs, 10_000);
+      assert.equal(t1Snap.absoluteWallClockMs, 125_000);
+
+      // At t=140_000: T-1 activeExecutionMs hits exactly 20_000ms -> blocked with ticket_wall_clock_exceeded
+      nowMs = 140_000;
+      const activeBlocked = leaseRestarted.reserveSpawn("T-1", {
+        mode: "precheck",
+        nowMs,
+      });
+      assert.equal(activeBlocked.active && !activeBlocked.allowed, true);
+      if (activeBlocked.active && !activeBlocked.allowed) {
+        assert.equal(activeBlocked.code, "ticket_wall_clock_exceeded");
+      }
+
+      // Independent absolute wall-clock ceiling for Ticket and Run (even while activeExecutionMs stays small)
+      let absState = createRunBudgetState({
+        limits: {
+          maxRunWallClockMs: 200_000,
+          maxRunSubagentSpawns: 10,
+          maxTicketWallClockMs: 20_000,
+          maxTicketSubagentSpawns: 10,
+          maxRunAbsoluteWallClockMs: 500_000,
+          maxTicketAbsoluteWallClockMs: 100_000,
+        },
+        startedAtMs: 0,
+      });
+      const spawnT2 = recordSubagentSpawn(absState, { ticketId: "T-2", nowMs: 1_000 });
+      assert.equal(spawnT2.allowed, true);
+      absState = spawnT2.state;
+      absState = transitionTicketTimingPhase(absState, {
+        ticketId: "T-2",
+        phase: "queued",
+        nowMs: 2_000,
+      });
+      const ticketAbsBlocked = canDispatchSubagent(absState, {
+        ticketId: "T-2",
+        nowMs: 101_000,
+      });
+      assert.equal(ticketAbsBlocked.allowed, false);
+      if (!ticketAbsBlocked.allowed) {
+        assert.equal(ticketAbsBlocked.code, "ticket_absolute_wall_clock_exceeded");
+      }
+
+      absState = transitionRunTimingPhase(absState, { phase: "queued", nowMs: 3_000 });
+      assert.equal(absState.timingPhase, "queued");
+      absState = transitionRunTimingPhase(absState, { phase: "paused", nowMs: 5_000 });
+      absState = transitionRunTimingPhase(absState, { phase: "active", nowMs: 499_000 });
+      const runAbsBlocked = canDispatchSubagent(absState, {
+        ticketId: "T-3",
+        nowMs: 500_000,
+      });
+      assert.equal(runAbsBlocked.allowed, false);
+      if (!runAbsBlocked.allowed) {
+        assert.equal(runAbsBlocked.code, "run_absolute_wall_clock_exceeded");
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("records first-verification / cold-build timing without overwriting on warm reruns and exposes it in AuditDigest & checkpoint CLI (#54)", async () => {
+    const temp = makeTempStateRoot();
+    try {
+      let nowMs = 1_000;
+      const plane = openRunControlPlane({
+        runId: "run-cold-build-obs",
+        stateRoot: temp.dir,
+        now: () => new Date(nowMs).toISOString(),
+        nowMs: () => nowMs,
+      });
+      plane.lifecycle.init({
+        holderId: "coord-primary",
+        budget: createRunBudgetState({
+          limits: defaultLimits,
+          startedAtMs: 1_000,
+        }),
+      });
+      const lease = plane.lease(1, "coord-primary");
+      lease.reserveSpawn("T179", { nowMs: 2_000 });
+      // Cold build first verification takes 10_000ms
+      const firstRec = lease.recordFirstVerificationTiming({
+        ticketId: "T179",
+        round: 1,
+        seatId: "ver-1",
+        startedAtMs: 2_000,
+        completedAtMs: 12_000,
+      });
+      assert.equal(firstRec.active && firstRec.updated, true);
+
+      // Warm second verification (2_000ms) must NOT overwrite first cold-build measurement
+      const secondRec = lease.recordFirstVerificationTiming({
+        ticketId: "T179",
+        round: 2,
+        seatId: "ver-1",
+        startedAtMs: 12_500,
+        completedAtMs: 14_500,
+      });
+      assert.equal(secondRec.active && !secondRec.updated, true);
+
+      // Pure helper preserves same idempotency on T180 (shorter 4_000ms), T181 (slower cold build 15_000ms), and T182 (no verification yet)
+      const currentBudget = plane.inspect.checkpoint().budget;
+      assert.ok(currentBudget !== undefined);
+      let multiBudget = recordFirstVerificationTiming(currentBudget, {
+        ticketId: "T180",
+        round: 1,
+        seatId: "ver-1",
+        startedAtMs: 15_000,
+        completedAtMs: 19_000,
+      });
+      multiBudget = recordFirstVerificationTiming(multiBudget, {
+        ticketId: "T181",
+        round: 1,
+        seatId: "ver-1",
+        startedAtMs: 20_000,
+        completedAtMs: 35_000,
+      });
+      const spawnT182 = recordSubagentSpawn(multiBudget, {
+        ticketId: "T182",
+        nowMs: 36_000,
+      });
+      assert.equal(spawnT182.allowed, true);
+      const summary = summarizeRunTimingObservability(spawnT182.state, 40_000);
+      assert.equal(summary.firstVerificationElapsedMs, 10_000);
+      assert.equal(summary.maxFirstVerificationElapsedMs, 15_000);
+      assert.equal(summary.coldBuildTicketId, "T181");
+      assert.equal(summary.tickets.length, 4);
+
+      // Audit Digest round-trip, validation errors, & Markdown rendering expose cold-build timing
+      const digest = buildAuditDigest({
+        runId: "run-cold-build-obs",
+        specId: "spec-54",
+        specTitle: "Cold Build Timing",
+        generatedAt: "2026-12-15T12:00:00Z",
+        integratedBaseSha: "1".repeat(40),
+        specStatus: "closed_accepted",
+        automatableFrontierExhausted: true,
+        mergedPrs: [],
+        verdictSummaries: [],
+        tradeoffs: [],
+        residualRisks: [],
+        evidenceIssues: [],
+        circuitBreakers: [],
+        humanQueue: [],
+        timingSummary: summary,
+      });
+      const digestJson = JSON.parse(JSON.stringify(digest));
+      const parsedDigest = parseAuditDigest(digestJson);
+      assert.equal(parsedDigest.ok, true);
+      if (parsedDigest.ok) {
+        assert.equal(
+          parsedDigest.value.timingSummary?.firstVerificationElapsedMs,
+          10_000,
+        );
+        assert.equal(
+          parsedDigest.value.timingSummary?.maxFirstVerificationElapsedMs,
+          15_000,
+        );
+        assert.equal(parsedDigest.value.timingSummary?.coldBuildTicketId, "T181");
+      }
+      assert.equal(
+        parseAuditDigest({ ...digestJson, timingSummary: "not-an-object" }).ok,
+        false,
+      );
+      assert.equal(
+        parseAuditDigest({
+          ...digestJson,
+          timingSummary: { ...digestJson.timingSummary, activeExecutionMs: -5 },
+        }).ok,
+        false,
+      );
+      const noVerifySummary = summarizeRunTimingObservability(
+        createRunBudgetState({ limits: defaultLimits, startedAtMs: 1_000 }),
+        2_000,
+      );
+      assert.equal(noVerifySummary.firstVerificationElapsedMs, undefined);
+      const parsedNoVerify = parseAuditDigest({
+        ...digestJson,
+        timingSummary: noVerifySummary,
+      });
+      assert.equal(parsedNoVerify.ok, true);
+      if (parsedNoVerify.ok) {
+        assert.equal(
+          parsedNoVerify.value.timingSummary?.coldBuildTicketId,
+          undefined,
+        );
+      }
+      const md = formatAuditDigestMarkdown(digest);
+      assert.match(md, /Execution Timing & Cold-Build Observability/);
+      assert.match(md, /Cold-build \/ first verification elapsed: 10000ms/);
+      assert.match(md, /Slowest first verification: 15000ms \(T181\)/);
+      assert.match(md, /T179:.*firstVerify=10000ms/);
+
+      // checkpoint --action inspect text output includes active/paused/queued/firstVerifyMs
+      const out: string[] = [];
+      const cliRes = await runCli(
+        [
+          "checkpoint",
+          "--state-root",
+          temp.dir,
+          "--run-id",
+          "run-cold-build-obs",
+          "--action",
+          "inspect",
+        ],
+        { stdout: (s) => out.push(s), stderr: () => {}, env: {}, nowMs: () => 5_500 },
+      );
+      assert.equal(cliRes.exitCode, 0);
+      assert.match(
+        out.join(""),
+        /activeMs=4500 pausedMs=0 queuedMs=0 wallMs=4500 firstVerifyMs=10000 maxFirstVerifyMs=10000\(T179\)/,
+      );
+
+      // Paused & completed checkpoints render live pausedMs vs frozen completed activeMs
+      await plane.lifecycle.pauseForWatchdog({
+        nextHolderId: "watchdog-1",
+        tier: "secondary",
+        reason: "secondary_coordinator_unavailable",
+        message: "watchdog pause",
+        nowMs: 6_000,
+        notify: () => {},
+      });
+      const pausedOut: string[] = [];
+      await runCli(
+        ["checkpoint", "--state-root", temp.dir, "--run-id", "run-cold-build-obs", "--action", "inspect"],
+        { stdout: (s) => pausedOut.push(s), stderr: () => {}, env: {}, nowMs: () => 16_000 },
+      );
+      assert.match(pausedOut.join(""), /activeMs=5000 pausedMs=10000 queuedMs=0/);
+
+      plane.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-resumed",
+        tier: "primary",
+        status: "completed",
+        nowMs: 16_000,
+      });
+      const completedOut: string[] = [];
+      await runCli(
+        ["checkpoint", "--state-root", temp.dir, "--run-id", "run-cold-build-obs", "--action", "inspect"],
+        { stdout: (s) => completedOut.push(s), stderr: () => {}, env: {}, nowMs: () => 99_000 },
+      );
+      assert.match(completedOut.join(""), /activeMs=5000 pausedMs=10000 queuedMs=0/);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("preserves queued phase across pause/resume, freezes completed tickets/runs, migrates legacy paused checkpoints, and validates boundaries (#54)", () => {
+    const temp = makeTempStateRoot();
+    try {
+      let nowMs = 10_000;
+      const plane = openRunControlPlane({
+        runId: "run-phase-edge",
+        stateRoot: temp.dir,
+        now: () => new Date(nowMs).toISOString(),
+        nowMs: () => nowMs,
+      });
+      plane.lifecycle.init({
+        holderId: "coord-1",
+        budget: createRunBudgetState({
+          limits: {
+            maxRunWallClockMs: 50_000,
+            maxRunSubagentSpawns: 10,
+            maxTicketWallClockMs: 20_000,
+            maxTicketSubagentSpawns: 10,
+          },
+          startedAtMs: 10_000,
+        }),
+      });
+      const lease1 = plane.lease(1, "coord-1");
+      lease1.reserveSpawn("T-done", { nowMs: 10_000 });
+      lease1.reserveSpawn("T-queued", { nowMs: 11_000 });
+      lease1.reserveSpawn("T-active", { nowMs: 12_000 });
+
+      // Complete T-done at 13_000 (active=3_000) and queue T-queued at 14_000 (active=3_000)
+      const doneRes = lease1.setTicketTimingPhase({
+        ticketId: "T-done",
+        phase: "completed",
+        nowMs: 13_000,
+      });
+      assert.equal(doneRes.active && doneRes.updated, true);
+      // Idempotent repeat returns updated: false
+      const doneRepeat = lease1.setTicketTimingPhase({
+        ticketId: "T-done",
+        phase: "completed",
+        nowMs: 13_500,
+      });
+      assert.equal(doneRepeat.active && !doneRepeat.updated, true);
+      lease1.setTicketTimingPhase({
+        ticketId: "T-queued",
+        phase: "queued",
+        nowMs: 14_000,
+      });
+
+      // Restart + epoch handoff while running (no pause): active & queued preserve exact counters without double-charging
+      nowMs = 16_000;
+      const plane2 = openRunControlPlane({
+        runId: "run-phase-edge",
+        stateRoot: temp.dir,
+        now: () => new Date(nowMs).toISOString(),
+        nowMs: () => nowMs,
+      });
+      plane2.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-2",
+        tier: "secondary",
+        expectedCurrentEpoch: 1,
+        nowMs: 16_000,
+      });
+      // Pause run at 16_000, resume at 56_000 (40s pause)
+      plane2.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-2",
+        tier: "secondary",
+        status: "paused",
+        pauseReason: { code: "human_pause", message: "wait", pausedAt: new Date(16_000).toISOString() },
+        nowMs: 16_000,
+      });
+      nowMs = 56_000;
+      plane2.lifecycle.bumpLeaseEpoch({
+        nextHolderId: "coord-3",
+        tier: "primary",
+        status: "running",
+        nowMs: 56_000,
+      });
+
+      // At 66_000 (10s after resume): T-queued MUST still be queued, T-done MUST remain frozen, T-active accumulates 10s
+      const afterResume = plane2.inspect.checkpoint().budget;
+      assert.ok(afterResume !== undefined);
+      const tQueued = afterResume.tickets["T-queued"];
+      const tDone = afterResume.tickets["T-done"];
+      const tActive = afterResume.tickets["T-active"];
+      assert.ok(tQueued !== undefined && tDone !== undefined && tActive !== undefined);
+      assert.equal(tQueued.timingPhase, "queued");
+      assert.equal(tDone.timingPhase, "completed");
+      const qSnap = snapshotExecutionTiming(tQueued, 66_000);
+      assert.equal(qSnap.activeExecutionMs, 3_000);
+      assert.equal(qSnap.pausedDurationMs, 40_000);
+      assert.equal(qSnap.queuedDurationMs, 12_000);
+      const dSnap = snapshotExecutionTiming(tDone, 66_000);
+      assert.equal(dSnap.activeExecutionMs, 3_000);
+      assert.equal(dSnap.pausedDurationMs, 0);
+      assert.equal(dSnap.absoluteWallClockMs, 3_000);
+      const aSnap = snapshotExecutionTiming(tActive, 66_000);
+      assert.equal(aSnap.activeExecutionMs, 14_000);
+      assert.equal(aSnap.pausedDurationMs, 40_000);
+
+      // finish() freezes run and open tickets at nowMs=66_000
+      nowMs = 66_000;
+      plane2.lease(4, "coord-3").finish({ status: "completed" });
+      const finishedBudget = plane2.inspect.checkpoint().budget;
+      assert.ok(finishedBudget !== undefined);
+      assert.equal(finishedBudget.timingPhase, "completed");
+      assert.equal(snapshotExecutionTiming(finishedBudget, 200_000).activeExecutionMs, 16_000);
+      assert.equal(snapshotExecutionTiming(finishedBudget, 200_000).absoluteWallClockMs, 56_000);
+
+      // Legacy pre-#54 checkpoint saved while paused migrates with timingPhase="paused" (post-pause gap excluded from active)
+      const legacyPlane = openRunControlPlane({
+        runId: "run-legacy-paused",
+        stateRoot: temp.dir,
+      });
+      mkdirSync(legacyPlane.inspect.paths.runDir, { recursive: true });
+      const startedMs = Date.parse("2026-12-10T10:00:00Z");
+      const pausedIso = "2026-12-10T10:01:00Z";
+      writeFileSync(
+        legacyPlane.inspect.paths.checkpointFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: "run-legacy-paused",
+          status: "paused",
+          leaseEpoch: 1,
+          coordinator: { holderId: "c1", tier: "primary", acquiredAt: "2026-12-10T10:00:00Z" },
+          pauseReason: { code: "human_pause", message: "legacy", pausedAt: pausedIso },
+          budget: {
+            limits: defaultLimits,
+            startedAtMs: startedMs,
+            totalSubagentSpawns: 1,
+            tickets: {
+              "T-old": {
+                ticketId: "T-old",
+                startedAtMs: startedMs,
+                subagentSpawns: 1,
+                techRetries: 0,
+                codeFixRounds: 0,
+                activeTiers: {},
+                tierSwitches: [],
+              },
+            },
+          },
+          metadata: {},
+          createdAt: "2026-12-10T10:00:00Z",
+          updatedAt: pausedIso,
+        }),
+      );
+      const loadedLegacy = legacyPlane.inspect.checkpoint();
+      const legacyBudget = loadedLegacy.budget;
+      assert.ok(legacyBudget !== undefined);
+      assert.equal(legacyBudget.timingPhase, "paused");
+      assert.equal(legacyBudget.activeExecutionMs, 60_000);
+      assert.equal(
+        snapshotExecutionTiming(legacyBudget, startedMs + 600_000).activeExecutionMs,
+        60_000,
+      );
+      assert.equal(
+        snapshotExecutionTiming(legacyBudget, startedMs + 600_000).pausedDurationMs,
+        540_000,
+      );
+
+      // Legacy completed & running checkpoints without timingPhase migrate cleanly too
+      const legacyDonePlane = openRunControlPlane({
+        runId: "run-legacy-done",
+        stateRoot: temp.dir,
+      });
+      mkdirSync(legacyDonePlane.inspect.paths.runDir, { recursive: true });
+      writeFileSync(
+        legacyDonePlane.inspect.paths.checkpointFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: "run-legacy-done",
+          status: "completed",
+          leaseEpoch: 1,
+          coordinator: { holderId: "c1", tier: "primary", acquiredAt: "2026-12-10T10:00:00Z" },
+          budget: {
+            limits: defaultLimits,
+            startedAtMs: startedMs,
+            totalSubagentSpawns: 0,
+            tickets: {},
+          },
+          metadata: {},
+          createdAt: "2026-12-10T10:00:00Z",
+          updatedAt: pausedIso,
+        }),
+      );
+      const loadedDone = legacyDonePlane.inspect.checkpoint();
+      assert.equal(loadedDone.budget?.timingPhase, "completed");
+      assert.equal(loadedDone.budget?.activeExecutionMs, 60_000);
+
+      writeFileSync(
+        legacyDonePlane.inspect.paths.checkpointFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          runId: "run-legacy-done",
+          status: "running",
+          leaseEpoch: 1,
+          coordinator: { holderId: "c1", tier: "primary", acquiredAt: "2026-12-10T10:00:00Z" },
+          budget: {
+            limits: defaultLimits,
+            startedAtMs: startedMs,
+            totalSubagentSpawns: 0,
+            tickets: {},
+          },
+          metadata: {},
+          createdAt: "2026-12-10T10:00:00Z",
+          updatedAt: pausedIso,
+        }),
+      );
+      const loadedRunning = legacyDonePlane.inspect.checkpoint();
+      assert.equal(loadedRunning.budget?.timingPhase, "active");
+
+      // Boundary validations
+      assert.throws(
+        () =>
+          createRunBudgetState({
+            limits: { ...defaultLimits, maxRunAbsoluteWallClockMs: 1_000 },
+            startedAtMs: 0,
+          }),
+        BudgetValidationError,
+      );
+      const validState = createRunBudgetState({ limits: defaultLimits, startedAtMs: 0 });
+      assert.throws(
+        () => canDispatchSubagent(validState, { ticketId: "T-1", nowMs: Number.NaN }),
+        BudgetValidationError,
+      );
+      assert.throws(
+        () =>
+          recordFirstVerificationTiming(validState, {
+            ticketId: "T-1",
+            round: 0,
+            seatId: "ver-1",
+            startedAtMs: 0,
+            completedAtMs: 10,
+          }),
+        BudgetValidationError,
+      );
+      assert.throws(
+        () =>
+          recordFirstVerificationTiming(validState, {
+            ticketId: "T-1",
+            round: 1,
+            seatId: "  ",
+            startedAtMs: 0,
+            completedAtMs: 10,
+          }),
+        BudgetValidationError,
+      );
+
+      // Paused time during verification is excluded from recorded cold-build elapsedMs
+      const pausedVerifyState = recordFirstVerificationTiming(validState, {
+        ticketId: "T-paused-verify",
+        round: 1,
+        seatId: "ver-1",
+        startedAtMs: 1_000,
+        completedAtMs: 21_000,
+        pausedDuringAttemptMs: 12_000,
+      });
+      assert.equal(
+        pausedVerifyState.tickets["T-paused-verify"]?.firstVerificationTiming?.elapsedMs,
+        8_000,
+      );
+
+      // Reopening a completed ticket checks live absoluteWallClockMs and accounts reopened gap in queuedDurationMs
+      let completedRetryState = createRunBudgetState({
+        limits: {
+          maxRunWallClockMs: 50_000,
+          maxRunSubagentSpawns: 10,
+          maxTicketWallClockMs: 20_000,
+          maxTicketSubagentSpawns: 10,
+          maxRunAbsoluteWallClockMs: 100_000,
+          maxTicketAbsoluteWallClockMs: 30_000,
+        },
+        startedAtMs: 0,
+      });
+      const r1 = recordSubagentSpawn(completedRetryState, {
+        ticketId: "T-retry",
+        nowMs: 1_000,
+      });
+      assert.equal(r1.allowed, true);
+      completedRetryState = transitionTicketTimingPhase(r1.state, {
+        ticketId: "T-retry",
+        phase: "completed",
+        nowMs: 3_000,
+      });
+      // Reopen before ceiling (t=10_000): 7_000ms gap between completed(3_000) and reopen(10_000) goes to queuedDurationMs
+      const r2 = recordSubagentSpawn(completedRetryState, {
+        ticketId: "T-retry",
+        nowMs: 10_000,
+      });
+      assert.equal(r2.allowed, true);
+      assert.equal(r2.state.tickets["T-retry"]?.queuedDurationMs, 7_000);
+      assert.equal(r2.state.tickets["T-retry"]?.activeExecutionMs, 2_000);
+      // Freeze again at t=12_000, then attempt retry at t=35_000 (live wall=34_000 >= 30_000 ceiling): MUST block!
+      const frozenAgain = transitionTicketTimingPhase(r2.state, {
+        ticketId: "T-retry",
+        phase: "completed",
+        nowMs: 12_000,
+      });
+      const absCheck = canDispatchSubagent(frozenAgain, {
+        ticketId: "T-retry",
+        nowMs: 35_000,
+      });
+      assert.equal(absCheck.allowed, false);
+      if (!absCheck.allowed) {
+        assert.equal(absCheck.code, "ticket_absolute_wall_clock_exceeded");
+      }
+
+      // Normalization boundary validations: reject invalid absolute limits, contradictory timing fields, missing transition timestamp, and status/phase mismatch
+      const baseModernBudget = {
+        limits: defaultLimits,
+        startedAtMs: startedMs,
+        activeExecutionMs: 0,
+        pausedDurationMs: 0,
+        queuedDurationMs: 0,
+        timingPhase: "active",
+        lastTimingTransitionAtMs: startedMs,
+        totalSubagentSpawns: 0,
+        tickets: {},
+      };
+      const makeBadNormPayload = (
+        budget: Record<string, unknown>,
+        status = "running",
+      ) => ({
+        schemaVersion: 1,
+        runId: "run-bad-norm",
+        status,
+        leaseEpoch: 1,
+        coordinator: { holderId: "c1", tier: "primary", acquiredAt: "2026-12-10T10:00:00Z" },
+        budget,
+        metadata: {},
+        createdAt: "2026-12-10T10:00:00Z",
+        updatedAt: "2026-12-10T10:00:00Z",
+      });
+      const { lastTimingTransitionAtMs: _omitted, ...missingTransitionBudget } =
+        baseModernBudget;
+      const invalidCheckpoints: readonly Record<string, unknown>[] = [
+        makeBadNormPayload({
+          ...baseModernBudget,
+          limits: { ...defaultLimits, maxRunAbsoluteWallClockMs: 1_000 },
+        }),
+        makeBadNormPayload({ ...missingTransitionBudget, activeExecutionMs: 5_000 }),
+        makeBadNormPayload({ ...baseModernBudget, phaseBeforePause: "queued" }),
+        makeBadNormPayload({ ...baseModernBudget, completedAtMs: startedMs }),
+        makeBadNormPayload({ ...baseModernBudget, timingPhase: "paused" }),
+        makeBadNormPayload({ ...baseModernBudget, timingPhase: "completed" }),
+        makeBadNormPayload(
+          { ...baseModernBudget, timingPhase: "completed" },
+          "paused",
+        ),
+      ];
+      const badNormPlane = openRunControlPlane({
+        runId: "run-bad-norm",
+        stateRoot: temp.dir,
+      });
+      mkdirSync(badNormPlane.inspect.paths.runDir, { recursive: true });
+      for (const badPayload of invalidCheckpoints) {
+        writeFileSync(
+          badNormPlane.inspect.paths.checkpointFile,
+          JSON.stringify(badPayload),
+        );
+        assert.throws(
+          () => badNormPlane.inspect.checkpoint(),
+          CheckpointValidationError,
+        );
       }
     } finally {
       temp.cleanup();

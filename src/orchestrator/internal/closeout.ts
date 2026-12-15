@@ -14,6 +14,7 @@ import {
   HUMAN_QUEUE_LABEL,
   WONTFIX_LABEL,
 } from "../../planner/splitter.ts";
+import { summarizeRunTimingObservability } from "../../state/budget.ts";
 import type { RunControlPlane } from "../../state/checkpoint.ts";
 import {
   computeBlockedDownstreamTickets,
@@ -391,6 +392,76 @@ function persistRunAuditDigest(
   );
 }
 
+function resolveRunTimingSummary(controlPlane: RunControlPlane | undefined) {
+  if (controlPlane === undefined) {
+    return undefined;
+  }
+  const checkpoint = controlPlane.inspect.checkpointIfExists();
+  if (checkpoint?.budget === undefined) {
+    return undefined;
+  }
+  return summarizeRunTimingObservability(
+    checkpoint.budget,
+    controlPlane.inspect.nowMs(),
+  );
+}
+
+function buildOptionalDigestSections(
+  acceptanceReport: CrossTicketAcceptanceReport | undefined,
+  options: RunSpecOrchestratorOptions,
+) {
+  const timingSummary = resolveRunTimingSummary(options.controlPlane);
+  return {
+    ...(acceptanceReport !== undefined
+      ? {
+          specAcceptance: {
+            integratedBaseSha: acceptanceReport.integratedBaseSha,
+            passed: acceptanceReport.passed,
+            verifiedCriteriaCount: acceptanceReport.criteriaEvidence.filter(
+              (entry) => entry.passed,
+            ).length,
+            verifiedAt: acceptanceReport.verifiedAt,
+          },
+        }
+      : {}),
+    ...(options.degradation !== undefined
+      ? { degradation: options.degradation }
+      : {}),
+    ...(timingSummary !== undefined ? { timingSummary } : {}),
+  };
+}
+
+async function deliverOrFormatRunDigest(
+  auditDigest: AuditDigest,
+  auditDigestPath: string | undefined,
+  notifier: RunSpecOrchestratorOptions["notifier"],
+): Promise<{
+  readonly auditDigest: AuditDigest;
+  readonly auditDigestMarkdown: string;
+  readonly auditDigestPath?: string;
+  readonly notificationSent: boolean;
+}> {
+  const pathField = auditDigestPath !== undefined ? { auditDigestPath } : {};
+  if (notifier !== undefined) {
+    const delivered = await deliverAuditDigestAndNotify({
+      digest: auditDigest,
+      notifier,
+    });
+    return {
+      auditDigest,
+      auditDigestMarkdown: delivered.markdown,
+      ...pathField,
+      notificationSent: delivered.notified,
+    };
+  }
+  return {
+    auditDigest,
+    auditDigestMarkdown: formatAuditDigestMarkdown(auditDigest),
+    ...pathField,
+    notificationSent: false,
+  };
+}
+
 export async function buildAndDeliverRunDigest(params: {
   readonly state: OrchestratorMutableState;
   readonly tickets: readonly SchedulerTicketNode[];
@@ -441,46 +512,12 @@ export async function buildAndDeliverRunDigest(params: {
       finalFrontier,
       closeout,
     ),
-    ...(acceptanceReport !== undefined
-      ? {
-          specAcceptance: {
-            integratedBaseSha: acceptanceReport.integratedBaseSha,
-            passed: acceptanceReport.passed,
-            verifiedCriteriaCount: acceptanceReport.criteriaEvidence.filter(
-              (entry) => entry.passed,
-            ).length,
-            verifiedAt: acceptanceReport.verifiedAt,
-          },
-        }
-      : {}),
-    ...(options.degradation !== undefined
-      ? { degradation: options.degradation }
-      : {}),
+    ...buildOptionalDigestSections(acceptanceReport, options),
   });
-
   const auditDigestPath = persistRunAuditDigest(
     options.controlPlane,
     options.expectedEpoch,
     auditDigest,
   );
-
-  if (options.notifier !== undefined) {
-    const delivered = await deliverAuditDigestAndNotify({
-      digest: auditDigest,
-      notifier: options.notifier,
-    });
-    return {
-      auditDigest,
-      auditDigestMarkdown: delivered.markdown,
-      ...(auditDigestPath !== undefined ? { auditDigestPath } : {}),
-      notificationSent: delivered.notified,
-    };
-  }
-
-  return {
-    auditDigest,
-    auditDigestMarkdown: formatAuditDigestMarkdown(auditDigest),
-    ...(auditDigestPath !== undefined ? { auditDigestPath } : {}),
-    notificationSent: false,
-  };
+  return deliverOrFormatRunDigest(auditDigest, auditDigestPath, options.notifier);
 }

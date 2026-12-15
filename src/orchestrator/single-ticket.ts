@@ -35,11 +35,14 @@ import {
 } from "../gate/redline.ts";
 import {
   type AnonymizedRegressionItem,
+  planBaseDriftReverifyAction,
   type PremiseAttackInput,
   recordRoundVerdictsAndFinalize,
   type ReviewerDispatchSpec,
+  type ReviewRoundStartMode,
   type RoundDispatchPlan,
   startOrResumeReviewRound,
+  type StartOrResumeReviewRoundResult,
   submitPremiseReflections,
   type TriggeredPremiseFailure,
   validateVerifierCheckout,
@@ -56,6 +59,7 @@ import {
 } from "../playbook/router.ts";
 import type { FrozenRunSnapshot } from "../preflight/gate.ts";
 import type { SerializedVerificationLock } from "./scheduler.ts";
+import { snapshotExecutionTiming } from "../state/budget.ts";
 import type {
   InactiveRunResult,
   InactiveRunStatus,
@@ -162,6 +166,18 @@ export interface SingleTicketRemoteAdapter
   }): Promise<void> | void;
 }
 
+export type BaseDriftRebaseOutcome =
+  | {
+      readonly status: "rebased";
+      readonly headSha: string;
+      readonly changeset?: RedLineChangeset;
+    }
+  | {
+      readonly status: "merge_conflict";
+      readonly reason: string;
+      readonly conflictingFiles?: readonly string[];
+    };
+
 export interface SingleTicketWorkspaceAdapter {
   readonly repoDir: string;
   prepareTicketWorktree(input: {
@@ -194,6 +210,14 @@ export interface SingleTicketWorkspaceAdapter {
         readonly cwd: string;
         readonly checkoutState: VerifierCheckoutState;
       };
+  rebaseOntoBase?(input: {
+    readonly runId: string;
+    readonly ticketId: string;
+    readonly worktreePath: string;
+    readonly branchName: string;
+    readonly baseBranch: string;
+    readonly targetBaseSha: string;
+  }): Promise<BaseDriftRebaseOutcome> | BaseDriftRebaseOutcome;
   verifyArtifactExists?(artifactPath: string): boolean;
   readonly cleanupExecutor: PostMergeCleanupExecutor;
 }
@@ -233,6 +257,7 @@ export interface RunSingleTicketLoopOptions {
   readonly policyVersion?: string;
   readonly targetBaseBranch?: string;
   readonly targetBaseSha?: string;
+  readonly maxRequeuePerTicket?: number;
   readonly landingPhase?: "inline" | "deferred";
   readonly nowMs?: () => number;
   readonly cleanupMaxAttempts?: number;
@@ -244,17 +269,26 @@ export interface RunSingleTicketLoopOptions {
 export interface DeferredLandingCandidate {
   readonly decision: PersistedPlaybookDecision;
   readonly discipline: UbModeDisciplineContext;
+  readonly report?: ResearcherReport;
   readonly prNumber: number;
   readonly headBranch: string;
   readonly approvedRound: number;
   readonly approvedHeadSha: string;
   readonly roundsExecuted: number;
   readonly fixRoundsUsed: number;
+  readonly baseDriftRequeuesUsed?: number;
   readonly changeset: readonly ChangesetFile[];
   readonly worktreePath: string;
   readonly registeredWorktree: RegisteredWorktree;
   readonly targetBaseBranch: string;
   readonly targetBaseSha: string;
+}
+
+export interface ReverifyAfterBaseDriftOptions {
+  readonly refreshedBaseSha: string;
+  readonly refreshedHeadSha?: string;
+  readonly refreshedChangeset?: RedLineChangeset;
+  readonly report?: ResearcherReport;
 }
 
 interface SingleTicketHaltedResultBase {
@@ -306,6 +340,7 @@ export type SingleTicketLoopResult =
       readonly landedSha: string;
       readonly roundsExecuted: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed?: number;
       readonly landing: Extract<
         LandVerifiedPullRequestResult,
         { readonly status: "merged" }
@@ -327,6 +362,7 @@ export type SingleTicketLoopResult =
       readonly targetBaseSha: string;
       readonly roundsExecuted: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed?: number;
       readonly candidate: DeferredLandingCandidate;
       readonly unlockDownstream: false;
       readonly actionLog: readonly ActionLogEntry[];
@@ -343,6 +379,26 @@ export type SingleTicketLoopResult =
       readonly headSha: string;
       readonly roundsExecuted: number;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed?: number;
+      readonly unlockDownstream: false;
+      readonly routeToHumanQueue: true;
+      readonly actionLog: readonly ActionLogEntry[];
+    }
+  | {
+      readonly status: "human_queue";
+      readonly ticketId: string;
+      readonly code: "merge_conflict" | "max_base_drift_requeues_exceeded";
+      readonly reason: string;
+      readonly playbook: PlaybookKind;
+      readonly playbookDecision: PersistedPlaybookDecision;
+      readonly ubModeDiscipline: UbModeDisciplineContext;
+      readonly prCreated: true;
+      readonly prNumber: number;
+      readonly headSha: string;
+      readonly roundsExecuted: number;
+      readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
+      readonly conflictingFiles?: readonly string[];
       readonly unlockDownstream: false;
       readonly routeToHumanQueue: true;
       readonly actionLog: readonly ActionLogEntry[];
@@ -462,7 +518,10 @@ function createLoopContext(options: RunSingleTicketLoopOptions): LoopContext {
         reason,
       });
     },
-    nowMs: options.nowMs !== undefined ? options.nowMs : () => Date.now(),
+    nowMs:
+      options.nowMs !== undefined
+        ? options.nowMs
+        : () => options.controlPlane.inspect.nowMs(),
   };
 }
 
@@ -1141,14 +1200,173 @@ async function dispatchManagedRoleWithArtifact(
   });
 }
 
+function setTicketTimingPhaseIfBudgeted(
+  ctx: LoopContext,
+  phase: "active" | "queued" | "completed",
+): void {
+  const checkpoint = ctx.options.controlPlane.inspect.checkpointIfExists();
+  if (checkpoint?.budget?.tickets[ctx.options.ticket.ticketId] === undefined) {
+    return;
+  }
+  ctx.options.controlPlane
+    .lease(ctx.options.expectedEpoch, "single-ticket-orchestrator")
+    .setTicketTimingPhase({
+      ticketId: ctx.options.ticket.ticketId,
+      phase,
+      nowMs: ctx.nowMs(),
+    });
+}
+
+function isMergeBlockedWaitingForRequeue(
+  landing: LandVerifiedPullRequestResult,
+): boolean {
+  return (
+    landing.status === "queued" ||
+    (landing.status === "rejected" && landing.code === "base_ref_drifted")
+  );
+}
+
+const TERMINAL_TICKET_TIMING_STATUSES: ReadonlySet<
+  SingleTicketLoopResult["status"]
+> = new Set([
+  "merged",
+  "closed_investigation",
+  "candidate_pr_ready",
+  "human_queue",
+  "circuit_breaker",
+  "merge_blocked",
+]);
+
+function finalizeTicketTimingPhase(
+  ctx: LoopContext,
+  result: SingleTicketLoopResult,
+): SingleTicketLoopResult {
+  if (
+    result.status === "ready_to_land" ||
+    (result.status === "merge_blocked" &&
+      isMergeBlockedWaitingForRequeue(result.landing))
+  ) {
+    setTicketTimingPhaseIfBudgeted(ctx, "queued");
+  } else if (TERMINAL_TICKET_TIMING_STATUSES.has(result.status)) {
+    setTicketTimingPhaseIfBudgeted(ctx, "completed");
+  }
+  return result;
+}
+
+interface RoundTicketPhaseTracker {
+  enterActiveSeat(): void;
+  leaveActiveSeat(): void;
+  enterVerificationWait(): void;
+  leaveVerificationWait(): void;
+}
+
+function createRoundTicketPhaseTracker(
+  ctx: LoopContext,
+): RoundTicketPhaseTracker {
+  let activeSeats = 0;
+  let waitingVerifiers = 0;
+
+  function syncPhase(): void {
+    if (activeSeats === 0 && waitingVerifiers > 0) {
+      setTicketTimingPhaseIfBudgeted(ctx, "queued");
+    } else if (activeSeats > 0) {
+      setTicketTimingPhaseIfBudgeted(ctx, "active");
+    }
+  }
+
+  return {
+    enterActiveSeat() {
+      activeSeats += 1;
+      syncPhase();
+    },
+    leaveActiveSeat() {
+      activeSeats = Math.max(0, activeSeats - 1);
+      syncPhase();
+    },
+    enterVerificationWait() {
+      waitingVerifiers += 1;
+      syncPhase();
+    },
+    leaveVerificationWait() {
+      waitingVerifiers = Math.max(0, waitingVerifiers - 1);
+      syncPhase();
+    },
+  };
+}
+
+function snapshotTicketPausedMs(ctx: LoopContext, nowMs: number): number {
+  const ticket =
+    ctx.options.controlPlane.inspect.checkpointIfExists()?.budget?.tickets[
+      ctx.options.ticket.ticketId
+    ];
+  return ticket !== undefined
+    ? snapshotExecutionTiming(ticket, nowMs).pausedDurationMs
+    : 0;
+}
+
+function recordFirstVerificationIfBudgeted(
+  ctx: LoopContext,
+  spec: VerifierDispatchSpec,
+  startedAtMs: number,
+  completedAtMs: number,
+  pausedDuringAttemptMs: number,
+): void {
+  const elapsedMs = Math.max(
+    0,
+    completedAtMs - startedAtMs - pausedDuringAttemptMs,
+  );
+  const checkpoint = ctx.options.controlPlane.inspect.checkpointIfExists();
+  if (checkpoint?.budget !== undefined) {
+    const recorded = ctx.options.controlPlane
+      .lease(ctx.options.expectedEpoch, "single-ticket-orchestrator")
+      .recordFirstVerificationTiming({
+        ticketId: spec.ticketId,
+        round: spec.round,
+        seatId: spec.seatId,
+        startedAtMs,
+        completedAtMs,
+        pausedDuringAttemptMs,
+      });
+    if (recorded.active && recorded.updated) {
+      ctx.log(
+        "verify",
+        spec.seatId,
+        "first_verification_timing",
+        `Recorded first verification / cold-build elapsed time: ${elapsedMs}ms (round ${spec.round})`,
+      );
+    }
+  }
+}
+
+async function runWithTrackedActiveSeat<T>(
+  tracker: RoundTicketPhaseTracker,
+  task: () => Promise<T>,
+): Promise<T> {
+  tracker.enterActiveSeat();
+  try {
+    return await task();
+  } finally {
+    tracker.leaveActiveSeat();
+  }
+}
+
 async function runWithVerificationLock<T>(
   ctx: LoopContext,
+  tracker: RoundTicketPhaseTracker,
   task: () => Promise<T>,
 ): Promise<T> {
   const lock = ctx.options.verificationLock;
-  return lock !== undefined
-    ? lock.runExclusive(ctx.options.ticket.ticketId, task)
-    : task();
+  if (lock === undefined) {
+    return runWithTrackedActiveSeat(tracker, task);
+  }
+  return lock.runExclusive(
+    ctx.options.ticket.ticketId,
+    () => runWithTrackedActiveSeat(tracker, task),
+    {
+      onWaitStart: () => tracker.enterVerificationWait(),
+      onWaitEnd: () => tracker.leaveVerificationWait(),
+    },
+  );
 }
 
 async function runResearchPhase(
@@ -1220,21 +1438,24 @@ async function runInvestigationClosurePhase(
     "dispatch_investigation_verifier",
     "Verifying non-code investigation research artifacts before PR-less closure",
   );
-  const dispatched = await runWithVerificationLock(ctx, () =>
-    dispatchManagedRoleWithArtifact(ctx, {
-      role: "Verifier",
-      seatId: verifierSeat.seatId,
-      attempt: 1,
-      artifactSuffix: "investigation",
-      cwd: ctx.options.workspace.repoDir,
-      subject: `Verify investigation ${ctx.options.ticket.ticketId}`,
-      payload: {
-        ticketId: ctx.options.ticket.ticketId,
-        acceptanceCriteria: ctx.options.ticket.acceptanceCriteria,
-        artifacts: report.artifacts,
-        evidenceMapping: report.evidenceMapping,
-      },
-    }),
+  const dispatched = await runWithVerificationLock(
+    ctx,
+    createRoundTicketPhaseTracker(ctx),
+    () =>
+      dispatchManagedRoleWithArtifact(ctx, {
+        role: "Verifier",
+        seatId: verifierSeat.seatId,
+        attempt: 1,
+        artifactSuffix: "investigation",
+        cwd: ctx.options.workspace.repoDir,
+        subject: `Verify investigation ${ctx.options.ticket.ticketId}`,
+        payload: {
+          ticketId: ctx.options.ticket.ticketId,
+          acceptanceCriteria: ctx.options.ticket.acceptanceCriteria,
+          artifacts: report.artifacts,
+          evidenceMapping: report.evidenceMapping,
+        },
+      }),
   );
   if (!dispatched.ok) {
     return buildPrePrFailure(ctx, dispatched, { decision });
@@ -1474,7 +1695,7 @@ interface ImplementerAttemptParams {
   readonly branchName: string;
   readonly decision: PersistedPlaybookDecision;
   readonly discipline: UbModeDisciplineContext;
-  readonly report: ResearcherReport;
+  readonly report?: ResearcherReport;
   readonly previousChangeset: RedLineChangeset;
   readonly convergence?: FixPromptContext;
 }
@@ -1495,8 +1716,14 @@ function buildImplementerPromptPayload(
     playbook: params.decision.playbook,
     checklist: params.decision.checklist.checklistItems,
     optionalMode: params.decision.optionalMode,
-    researchNotesPath: params.report.researchNotesPath,
-    interfaceDesignSummary: params.report.interfaceDesignSummary,
+    ...(params.report !== undefined
+      ? {
+          researchNotesPath: params.report.researchNotesPath,
+          interfaceDesignSummary: params.report.interfaceDesignSummary,
+        }
+      : {
+          interfaceDesignSummary: `Post-approval base-drift re-verification for ${ctx.options.ticket.ticketId}`,
+        }),
     ubModeDiscipline: params.discipline,
     ...(params.convergence !== undefined
       ? {
@@ -1682,29 +1909,35 @@ type SeatExecutionOutcome =
 async function executeReviewerSeat(
   ctx: LoopContext,
   spec: ReviewerDispatchSpec,
+  tracker: RoundTicketPhaseTracker,
 ): Promise<SeatExecutionOutcome> {
-  const dispatched = await dispatchManagedRole(ctx, {
-    role: "Reviewer",
-    seatId: spec.seatId,
-    attempt: spec.round,
-    cwd: ctx.options.workspace.repoDir,
-    subject: `Review ${spec.ticketId} round ${spec.round}`,
-    prompt: JSON.stringify(spec),
+  return runWithTrackedActiveSeat(tracker, async () => {
+    const dispatched = await dispatchManagedRole(ctx, {
+      role: "Reviewer",
+      seatId: spec.seatId,
+      attempt: spec.round,
+      cwd: ctx.options.workspace.repoDir,
+      subject: `Review ${spec.ticketId} round ${spec.round}`,
+      prompt: JSON.stringify(spec),
+    });
+    if (!dispatched.ok) {
+      return { kind: "dispatch_failed", failure: dispatched };
+    }
+    return {
+      kind: "verdict",
+      payload: parseJsonRecord(dispatched.replyBody),
+    };
   });
-  if (!dispatched.ok) {
-    return { kind: "dispatch_failed", failure: dispatched };
-  }
-  return {
-    kind: "verdict",
-    payload: parseJsonRecord(dispatched.replyBody),
-  };
 }
 
 async function executeVerifierSeat(
   ctx: LoopContext,
   spec: VerifierDispatchSpec,
+  tracker: RoundTicketPhaseTracker,
 ): Promise<SeatExecutionOutcome> {
-  return runWithVerificationLock(ctx, async () => {
+  return runWithVerificationLock(ctx, tracker, async () => {
+    const verifyStartedAtMs = ctx.nowMs();
+    const pausedBeforeMs = snapshotTicketPausedMs(ctx, verifyStartedAtMs);
     const checkout = await ctx.options.workspace.prepareVerifierCheckout({
       runId: spec.runId,
       ticketId: spec.ticketId,
@@ -1725,6 +1958,23 @@ async function executeVerifierSeat(
       subject: `Verify ${spec.ticketId} round ${spec.round}`,
       payload: spec,
     });
+    const completedAtMs = ctx.nowMs();
+    const shouldRecordAttempt =
+      dispatched.ok ||
+      (dispatched.code !== "budget_exceeded" && dispatched.halted !== true);
+    if (shouldRecordAttempt) {
+      const pausedDeltaMs = Math.max(
+        0,
+        snapshotTicketPausedMs(ctx, completedAtMs) - pausedBeforeMs,
+      );
+      recordFirstVerificationIfBudgeted(
+        ctx,
+        spec,
+        verifyStartedAtMs,
+        completedAtMs,
+        pausedDeltaMs,
+      );
+    }
     if (!dispatched.ok) {
       return { kind: "dispatch_failed", failure: dispatched };
     }
@@ -1780,12 +2030,13 @@ async function executeReviewAndVerificationRound(
   dispatchPlan: RoundDispatchPlan,
   prNumber: number,
 ): Promise<{ readonly ok: true; readonly recorded: RecordedRoundResult } | StepFailure> {
+  const phaseTracker = createRoundTicketPhaseTracker(ctx);
   const seatOutcomes = await Promise.all([
     ...dispatchPlan.reviewers.map((revSpec) =>
-      executeReviewerSeat(ctx, revSpec),
+      executeReviewerSeat(ctx, revSpec, phaseTracker),
     ),
     ...dispatchPlan.verifiers.map((verSpec) =>
-      executeVerifierSeat(ctx, verSpec),
+      executeVerifierSeat(ctx, verSpec, phaseTracker),
     ),
   ]);
 
@@ -1846,7 +2097,7 @@ async function executeReviewAndVerificationRound(
 interface ConvergenceLoopParams {
   readonly decision: PersistedPlaybookDecision;
   readonly discipline: UbModeDisciplineContext;
-  readonly report: ResearcherReport;
+  readonly report?: ResearcherReport;
   readonly initialSubmission: ImplementerSubmission;
   readonly initialChangeset: RedLineChangeset;
   readonly worktreePath: string;
@@ -1909,7 +2160,7 @@ async function executeFixRoundStep(
     branchName: params.branchName,
     decision: params.decision,
     discipline: params.discipline,
-    report: params.report,
+    ...(params.report !== undefined ? { report: params.report } : {}),
     previousChangeset,
     convergence: pendingFix,
   });
@@ -1949,18 +2200,11 @@ async function executeFixRoundStep(
     headSha: fixResult.submission.headSha,
   });
 
-  const openedNext = startOrResumeReviewRound({
-    controlPlane: ctx.options.controlPlane,
-    expectedEpoch: ctx.options.expectedEpoch,
-    holderId: "single-ticket-orchestrator",
-    runId: ctx.runId,
-    ticketId: ctx.options.ticket.ticketId,
-    headSha: fixResult.submission.headSha,
-    requiredSeats: ctx.options.dispatcher.resolveRequiredSeats(),
-    policyVersion: ctx.policyVersion,
-    maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
-    mode: "open_fix_round",
-  });
+  const openedNext = openConvergenceRoundInLedger(
+    ctx,
+    fixResult.submission.headSha,
+    "open_fix_round",
+  );
   if (!openedNext.ok) {
     return {
       ok: false,
@@ -1987,11 +2231,52 @@ type ConvergenceLoopOutcome =
       readonly converged: true;
       readonly approvedRound: number;
       readonly approvedHeadSha: string;
+      readonly approvedBaseRefOid?: string;
       readonly fixRoundsUsed: number;
+      readonly baseDriftRequeuesUsed: number;
       readonly roundsExecuted: number;
       readonly latestChangeset: RedLineChangeset;
     }
   | { readonly converged: false; readonly breaker: SingleTicketLoopResult };
+
+function buildHumanQueueResult(
+  ctx: LoopContext,
+  details: {
+    readonly decision: PersistedPlaybookDecision;
+    readonly discipline: UbModeDisciplineContext;
+    readonly prNumber: number;
+    readonly headSha: string;
+    readonly code: "merge_conflict" | "max_base_drift_requeues_exceeded";
+    readonly reason: string;
+    readonly roundsExecuted: number;
+    readonly fixRoundsUsed: number;
+    readonly baseDriftRequeuesUsed: number;
+    readonly conflictingFiles?: readonly string[];
+  },
+): Extract<SingleTicketLoopResult, { readonly status: "human_queue" }> {
+  ctx.log("human_queue", "Coordinator", details.code, details.reason);
+  return {
+    status: "human_queue",
+    ticketId: ctx.options.ticket.ticketId,
+    code: details.code,
+    reason: details.reason,
+    playbook: details.decision.playbook,
+    playbookDecision: details.decision,
+    ubModeDiscipline: details.discipline,
+    prCreated: true,
+    prNumber: details.prNumber,
+    headSha: details.headSha,
+    roundsExecuted: details.roundsExecuted,
+    fixRoundsUsed: details.fixRoundsUsed,
+    baseDriftRequeuesUsed: details.baseDriftRequeuesUsed,
+    ...(details.conflictingFiles !== undefined
+      ? { conflictingFiles: details.conflictingFiles }
+      : {}),
+    unlockDownstream: false,
+    routeToHumanQueue: true,
+    actionLog: [...ctx.actionLog],
+  };
+}
 
 function buildCircuitBreakerConvergence(
   ctx: LoopContext,
@@ -2027,25 +2312,38 @@ interface ConvergenceLoopCursor {
   readonly pendingFix: PendingFixStep | undefined;
 }
 
-function initializeConvergenceLoop(
+function openConvergenceRoundInLedger(
   ctx: LoopContext,
-  params: ConvergenceLoopParams,
-  latestChangeset: RedLineChangeset,
-):
-  | { readonly kind: "done"; readonly outcome: ConvergenceLoopOutcome }
-  | { readonly kind: "active"; readonly cursor: ConvergenceLoopCursor } {
-  const started = startOrResumeReviewRound({
+  headSha: string,
+  mode: ReviewRoundStartMode,
+  baseRefOidOverride?: string,
+) {
+  return startOrResumeReviewRound({
     controlPlane: ctx.options.controlPlane,
     expectedEpoch: ctx.options.expectedEpoch,
     holderId: "single-ticket-orchestrator",
     runId: ctx.runId,
     ticketId: ctx.options.ticket.ticketId,
-    headSha: params.initialSubmission.headSha,
+    headSha,
+    baseRefOid: baseRefOidOverride ?? ctx.targetBaseSha,
     requiredSeats: ctx.options.dispatcher.resolveRequiredSeats(),
     policyVersion: ctx.policyVersion,
     maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
-    mode: "start_or_resume",
+    ...(ctx.options.maxRequeuePerTicket !== undefined
+      ? { maxRequeuePerTicket: ctx.options.maxRequeuePerTicket }
+      : {}),
+    mode,
   });
+}
+
+function mapStartReviewResultToLoopInit(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  started: ReturnType<typeof startOrResumeReviewRound>,
+  latestChangeset: RedLineChangeset,
+):
+  | { readonly kind: "done"; readonly outcome: ConvergenceLoopOutcome }
+  | { readonly kind: "active"; readonly cursor: ConvergenceLoopCursor } {
   if (!started.ok) {
     return {
       kind: "done",
@@ -2065,9 +2363,32 @@ function initializeConvergenceLoop(
         converged: true,
         approvedRound: started.approvedRound,
         approvedHeadSha: started.approvedHeadSha,
+        ...(started.approvedBaseRefOid !== undefined
+          ? { approvedBaseRefOid: started.approvedBaseRefOid }
+          : {}),
         fixRoundsUsed: started.fixRoundsUsed,
+        baseDriftRequeuesUsed: started.baseDriftRequeuesUsed,
         roundsExecuted: started.roundsExecuted,
         latestChangeset,
+      },
+    };
+  }
+  if (started.action === "human_queue") {
+    return {
+      kind: "done",
+      outcome: {
+        converged: false,
+        breaker: buildHumanQueueResult(ctx, {
+          decision: params.decision,
+          discipline: params.discipline,
+          prNumber: params.prNumber,
+          headSha: started.approvedHeadSha ?? params.initialSubmission.headSha,
+          code: started.reasonCode,
+          reason: started.reason,
+          roundsExecuted: started.roundsExecuted,
+          fixRoundsUsed: started.fixRoundsUsed,
+          baseDriftRequeuesUsed: started.baseDriftRequeuesUsed,
+        }),
       },
     };
   }
@@ -2103,14 +2424,341 @@ function initializeConvergenceLoop(
   };
 }
 
+async function syncPrHeadIfNeededForReverify(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  counts: { readonly roundsExecuted: number; readonly fixRoundsUsed: number },
+  headShaOverride?: string,
+): Promise<SingleTicketLoopResult | undefined> {
+  const updateFence = checkActiveRunFence(ctx, "update pull request head");
+  if (!updateFence.ok) {
+    return buildPostPrFailure(ctx, params, updateFence, counts);
+  }
+  await ctx.options.remote.updatePullRequestHead({
+    prNumber: params.prNumber,
+    headBranch: params.initialSubmission.headBranch,
+    headSha: headShaOverride ?? params.initialSubmission.headSha,
+  });
+  return undefined;
+}
+
+function isPostApprovalDriftStart(
+  initialMode: "start_or_resume" | "reverify_after_base_drift",
+  started: StartOrResumeReviewRoundResult,
+  targetBaseSha: string,
+): started is Extract<
+  StartOrResumeReviewRoundResult,
+  { readonly ok: true; readonly action: "approved" }
+> {
+  return (
+    initialMode === "start_or_resume" &&
+    started.ok &&
+    started.action === "approved" &&
+    started.approvedBaseRefOid !== undefined &&
+    started.approvedBaseRefOid !== targetBaseSha
+  );
+}
+
+function buildSyntheticDriftCandidate(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  approved: Extract<
+    StartOrResumeReviewRoundResult,
+    { readonly ok: true; readonly action: "approved" }
+  >,
+  latestChangeset: RedLineChangeset,
+): DeferredLandingCandidate {
+  return {
+    decision: params.decision,
+    discipline: params.discipline,
+    ...(params.report !== undefined ? { report: params.report } : {}),
+    prNumber: params.prNumber,
+    headBranch: params.branchName,
+    worktreePath: params.worktreePath,
+    registeredWorktree: { runId: ctx.runId, worktreePath: params.worktreePath },
+    targetBaseBranch: ctx.targetBaseBranch,
+    targetBaseSha: approved.approvedBaseRefOid ?? ctx.targetBaseSha,
+    approvedRound: approved.approvedRound,
+    approvedHeadSha: approved.approvedHeadSha,
+    fixRoundsUsed: approved.fixRoundsUsed,
+    baseDriftRequeuesUsed: approved.baseDriftRequeuesUsed,
+    roundsExecuted: approved.roundsExecuted,
+    changeset: latestChangeset,
+  };
+}
+
+async function transitionApprovedRestartOnBaseDrift(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  approved: Extract<
+    StartOrResumeReviewRoundResult,
+    { readonly ok: true; readonly action: "approved" }
+  >,
+  latestChangeset: RedLineChangeset,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly started: StartOrResumeReviewRoundResult;
+      readonly latestChangeset: RedLineChangeset;
+    }
+  | { readonly ok: false; readonly outcome: ConvergenceLoopOutcome }
+> {
+  const candidate = buildSyntheticDriftCandidate(
+    ctx,
+    params,
+    approved,
+    latestChangeset,
+  );
+  const autoDriftOpts: ReverifyAfterBaseDriftOptions = {
+    refreshedBaseSha: ctx.targetBaseSha,
+    ...(params.initialSubmission.headSha !== approved.approvedHeadSha
+      ? { refreshedHeadSha: params.initialSubmission.headSha }
+      : {}),
+  };
+  const prepared = await prepareDriftCandidateBeforeLoop(
+    ctx,
+    candidate,
+    autoDriftOpts,
+  );
+  if (!prepared.ok) {
+    return { ok: false, outcome: { converged: false, breaker: prepared.result } };
+  }
+  return {
+    ok: true,
+    started: openConvergenceRoundInLedger(
+      ctx,
+      prepared.rebased.headSha,
+      "reverify_after_base_drift",
+    ),
+    latestChangeset: prepared.rebased.changeset,
+  };
+}
+
+async function initializeConvergenceLoop(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  latestChangeset: RedLineChangeset,
+  initialMode: "start_or_resume" | "reverify_after_base_drift" = "start_or_resume",
+): Promise<
+  | { readonly kind: "done"; readonly outcome: ConvergenceLoopOutcome }
+  | {
+      readonly kind: "active";
+      readonly cursor: ConvergenceLoopCursor;
+      readonly latestChangeset: RedLineChangeset;
+    }
+> {
+  let started = openConvergenceRoundInLedger(
+    ctx,
+    params.initialSubmission.headSha,
+    initialMode,
+  );
+  let effectiveChangeset = latestChangeset;
+  let autoDrift = false;
+  if (isPostApprovalDriftStart(initialMode, started, ctx.targetBaseSha)) {
+    autoDrift = true;
+    const transitioned = await transitionApprovedRestartOnBaseDrift(
+      ctx,
+      params,
+      started,
+      latestChangeset,
+    );
+    if (!transitioned.ok) {
+      return { kind: "done", outcome: transitioned.outcome };
+    }
+    started = transitioned.started;
+    effectiveChangeset = transitioned.latestChangeset;
+  }
+  const isDriftReverify =
+    initialMode === "reverify_after_base_drift" || autoDrift;
+  if (isDriftReverify && started.ok && started.action === "dispatch_round") {
+    const syncFailure = await syncPrHeadIfNeededForReverify(
+      ctx,
+      params,
+      {
+        roundsExecuted: started.roundsExecuted,
+        fixRoundsUsed: started.fixRoundsUsed,
+      },
+      started.headSha,
+    );
+    if (syncFailure !== undefined) {
+      return {
+        kind: "done",
+        outcome: { converged: false, breaker: syncFailure },
+      };
+    }
+  }
+  const mapped = mapStartReviewResultToLoopInit(
+    ctx,
+    params,
+    started,
+    effectiveChangeset,
+  );
+  return mapped.kind === "done"
+    ? mapped
+    : { ...mapped, latestChangeset: effectiveChangeset };
+}
+
+function resolveSupersededBaseContext(
+  ctx: LoopContext,
+  nextBaseRefOid: string | undefined,
+): LoopContext {
+  if (nextBaseRefOid === undefined || nextBaseRefOid === ctx.targetBaseSha) {
+    return ctx;
+  }
+  return { ...ctx, targetBaseSha: nextBaseRefOid };
+}
+
+async function validateSupersededChangeset(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  headSha: string,
+  round: number,
+  previousChangeset: RedLineChangeset,
+  counts: { readonly roundsExecuted: number; readonly fixRoundsUsed: number },
+): Promise<
+  | { readonly ok: true; readonly changeset: RedLineChangeset }
+  | { readonly ok: false; readonly breaker: SingleTicketLoopResult }
+> {
+  const nextChangeset = await resolveEffectiveChangeset(ctx, {
+    headSha,
+    round,
+    reported: previousChangeset,
+    previous: previousChangeset,
+  });
+  const redLineValid = checkPreSideEffectRedLines(ctx, nextChangeset);
+  if (!redLineValid.ok) {
+    return {
+      ok: false,
+      breaker: buildPostPrBreaker(
+        ctx,
+        params,
+        redLineValid.code,
+        redLineValid.reason,
+        counts,
+      ),
+    };
+  }
+  return { ok: true, changeset: nextChangeset };
+}
+
+async function prepareSupersededRoundDispatch(
+  nextCtx: LoopContext,
+  params: ConvergenceLoopParams,
+  openOutcome: Extract<RecordedRoundResult["outcome"], { readonly status: "open" }>,
+  previousChangeset: RedLineChangeset,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly nextDispatchPlan: RoundDispatchPlan;
+      readonly nextChangeset: RedLineChangeset;
+      readonly counts: { readonly roundsExecuted: number; readonly fixRoundsUsed: number };
+    }
+  | { readonly ok: false; readonly breaker: SingleTicketLoopResult }
+> {
+  const resumed = openConvergenceRoundInLedger(
+    nextCtx,
+    openOutcome.currentHeadSha,
+    "start_or_resume",
+    openOutcome.currentBaseRefOid,
+  );
+  const counts = {
+    roundsExecuted: openOutcome.roundsExecuted,
+    fixRoundsUsed: openOutcome.fixRoundsUsed,
+  };
+  if (!resumed.ok) {
+    return {
+      ok: false,
+      breaker: mapLedgerErrorToPostPrBreaker(nextCtx, params, resumed, counts),
+    };
+  }
+  assertInvariant(
+    resumed.action === "dispatch_round",
+    `Expected open superseded follow-up round to return dispatch_round, received "${resumed.action}"`,
+  );
+  const changesetCheck = await validateSupersededChangeset(
+    nextCtx,
+    params,
+    openOutcome.currentHeadSha,
+    resumed.round,
+    previousChangeset,
+    counts,
+  );
+  if (!changesetCheck.ok) {
+    return changesetCheck;
+  }
+  return {
+    ok: true,
+    nextDispatchPlan: resumed.dispatchPlan,
+    nextChangeset: changesetCheck.changeset,
+    counts: {
+      roundsExecuted: resumed.roundsExecuted,
+      fixRoundsUsed: resumed.fixRoundsUsed,
+    },
+  };
+}
+
+async function resumeSupersededOpenRound(
+  ctx: LoopContext,
+  params: ConvergenceLoopParams,
+  openOutcome: Extract<RecordedRoundResult["outcome"], { readonly status: "open" }>,
+  previousChangeset: RedLineChangeset,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly nextCtx: LoopContext;
+      readonly nextDispatchPlan: RoundDispatchPlan;
+      readonly nextChangeset: RedLineChangeset;
+      readonly counts: { readonly roundsExecuted: number; readonly fixRoundsUsed: number };
+    }
+  | { readonly ok: false; readonly breaker: SingleTicketLoopResult }
+> {
+  const nextCtx = resolveSupersededBaseContext(
+    ctx,
+    openOutcome.currentBaseRefOid,
+  );
+  const prepared = await prepareSupersededRoundDispatch(
+    nextCtx,
+    params,
+    openOutcome,
+    previousChangeset,
+  );
+  if (!prepared.ok) {
+    return prepared;
+  }
+  const syncFailure = await syncPrHeadIfNeededForReverify(
+    nextCtx,
+    params,
+    prepared.counts,
+    openOutcome.currentHeadSha,
+  );
+  if (syncFailure !== undefined) {
+    return { ok: false, breaker: syncFailure };
+  }
+  return {
+    ok: true,
+    nextCtx,
+    nextDispatchPlan: prepared.nextDispatchPlan,
+    nextChangeset: prepared.nextChangeset,
+    counts: prepared.counts,
+  };
+}
+
 function advanceRoundOutcome(
   ctx: LoopContext,
   params: ConvergenceLoopParams,
-  outcome: RecordedRoundResult["outcome"],
+  recorded: RecordedRoundResult,
   latestChangeset: RedLineChangeset,
 ):
   | { readonly kind: "done"; readonly result: ConvergenceLoopOutcome }
-  | { readonly kind: "needs_fix"; readonly pendingFix: PendingFixStep } {
+  | { readonly kind: "needs_fix"; readonly pendingFix: PendingFixStep }
+  | {
+      readonly kind: "superseded_open";
+      readonly openOutcome: Extract<
+        RecordedRoundResult["outcome"],
+        { readonly status: "open" }
+      >;
+    } {
+  const { outcome, roundStatus } = recorded;
   if (outcome.status === "approved") {
     return {
       kind: "done",
@@ -2118,7 +2766,11 @@ function advanceRoundOutcome(
         converged: true,
         approvedRound: outcome.approvedRound,
         approvedHeadSha: outcome.approvedHeadSha,
+        ...(outcome.approvedBaseRefOid !== undefined
+          ? { approvedBaseRefOid: outcome.approvedBaseRefOid }
+          : {}),
         fixRoundsUsed: outcome.fixRoundsUsed,
+        baseDriftRequeuesUsed: outcome.baseDriftRequeuesUsed,
         roundsExecuted: outcome.roundsExecuted,
         latestChangeset,
       },
@@ -2130,6 +2782,9 @@ function advanceRoundOutcome(
       result: buildCircuitBreakerConvergence(ctx, params, outcome),
     };
   }
+  if (roundStatus === "superseded" && outcome.status === "open") {
+    return { kind: "superseded_open", openOutcome: outcome };
+  }
   assertInvariant(
     outcome.status === "needs_fix" || outcome.status === "needs_premise_attack",
     `Expected fixable failure outcome after finalized round, received "${outcome.status}"`,
@@ -2140,36 +2795,61 @@ function advanceRoundOutcome(
 async function runConvergenceLoop(
   ctx: LoopContext,
   params: ConvergenceLoopParams,
+  initialMode: "start_or_resume" | "reverify_after_base_drift" = "start_or_resume",
 ): Promise<ConvergenceLoopOutcome> {
+  let activeCtx = ctx;
   let latestChangeset: RedLineChangeset = params.initialChangeset;
-  const init = initializeConvergenceLoop(ctx, params, latestChangeset);
+  const init = await initializeConvergenceLoop(
+    activeCtx,
+    params,
+    latestChangeset,
+    initialMode,
+  );
   if (init.kind === "done") {
     return init.outcome;
   }
+  latestChangeset = init.latestChangeset;
 
   let { pendingDispatch, pendingCounts, pendingFix } = init.cursor;
 
   while (true) {
     if (pendingDispatch !== undefined) {
       const roundRes = await executeReviewAndVerificationRound(
-        ctx,
+        activeCtx,
         pendingDispatch,
         params.prNumber,
       );
       if (!roundRes.ok) {
         return {
           converged: false,
-          breaker: buildPostPrFailure(ctx, params, roundRes, pendingCounts),
+          breaker: buildPostPrFailure(activeCtx, params, roundRes, pendingCounts),
         };
       }
       const next = advanceRoundOutcome(
-        ctx,
+        activeCtx,
         params,
-        roundRes.recorded.outcome,
+        roundRes.recorded,
         latestChangeset,
       );
       if (next.kind === "done") {
         return next.result;
+      }
+      if (next.kind === "superseded_open") {
+        const resumed = await resumeSupersededOpenRound(
+          activeCtx,
+          params,
+          next.openOutcome,
+          latestChangeset,
+        );
+        if (!resumed.ok) {
+          return { converged: false, breaker: resumed.breaker };
+        }
+        activeCtx = resumed.nextCtx;
+        latestChangeset = resumed.nextChangeset;
+        pendingDispatch = resumed.nextDispatchPlan;
+        pendingCounts = resumed.counts;
+        pendingFix = undefined;
+        continue;
       }
       pendingFix = next.pendingFix;
       pendingDispatch = undefined;
@@ -2180,7 +2860,7 @@ async function runConvergenceLoop(
       "Convergence loop requires either a dispatch plan or a pending fix step",
     );
     const fixed = await executeFixRoundStep(
-      ctx,
+      activeCtx,
       params,
       pendingFix,
       latestChangeset,
@@ -2198,12 +2878,14 @@ async function runConvergenceLoop(
 interface MergePhaseParams {
   readonly decision: PersistedPlaybookDecision;
   readonly discipline: UbModeDisciplineContext;
+  readonly report?: ResearcherReport;
   readonly prNumber: number;
   readonly headBranch: string;
   readonly approvedRound: number;
   readonly approvedHeadSha: string;
   readonly roundsExecuted: number;
   readonly fixRoundsUsed: number;
+  readonly baseDriftRequeuesUsed?: number;
   readonly changeset: readonly ChangesetFile[];
   readonly worktreePath: string;
   readonly registeredWorktree: RegisteredWorktree;
@@ -2260,6 +2942,9 @@ function buildReadyToLandResult(
     targetBaseSha: ctx.targetBaseSha,
     roundsExecuted: params.roundsExecuted,
     fixRoundsUsed: params.fixRoundsUsed,
+    ...(params.baseDriftRequeuesUsed !== undefined
+      ? { baseDriftRequeuesUsed: params.baseDriftRequeuesUsed }
+      : {}),
     candidate: {
       ...params,
       targetBaseBranch: ctx.targetBaseBranch,
@@ -2287,36 +2972,20 @@ function buildCandidatePrReadyResult(
     headSha: params.approvedHeadSha,
     roundsExecuted: params.roundsExecuted,
     fixRoundsUsed: params.fixRoundsUsed,
+    ...(params.baseDriftRequeuesUsed !== undefined
+      ? { baseDriftRequeuesUsed: params.baseDriftRequeuesUsed }
+      : {}),
     unlockDownstream: false,
     routeToHumanQueue: true,
     actionLog: [...ctx.actionLog],
   };
 }
 
-async function runMergeReconcileCleanupPhase(
+function buildLandPullRequestInput(
   ctx: LoopContext,
   params: MergePhaseParams,
-): Promise<SingleTicketLoopResult> {
-  const landing = evaluateAutoMergeLockPolicy({
-    snapshot: ctx.options.snapshot,
-    capabilityMatrix: ctx.options.dispatcher.capabilityMatrix,
-  });
-  if (landing.effectiveLandingMode === "candidate_pr_only") {
-    return buildCandidatePrReadyResult(ctx, params, landing.reason);
-  }
-
-  const mergeFence = checkActiveRunFence(ctx, "submit merge gate");
-  if (!mergeFence.ok) {
-    return buildHaltedResult(ctx, mergeFence, {
-      decision: params.decision,
-      discipline: params.discipline,
-      prNumber: params.prNumber,
-      roundsExecuted: params.roundsExecuted,
-      fixRoundsUsed: params.fixRoundsUsed,
-    });
-  }
-
-  const landingResult = await landVerifiedPullRequest({
+) {
+  return {
     controlPlane: ctx.options.controlPlane,
     expectedEpoch: ctx.options.expectedEpoch,
     prNumber: params.prNumber,
@@ -2350,17 +3019,14 @@ async function runMergeReconcileCleanupPhase(
         ? { maxAttempts: ctx.options.cleanupMaxAttempts }
         : {}),
     },
-  });
+  };
+}
 
-  if (landingResult.status !== "merged") {
-    return buildMergeBlockedResult(
-      ctx,
-      params,
-      landingResult.reason,
-      landingResult,
-    );
-  }
-
+function buildMergedSingleTicketResult(
+  ctx: LoopContext,
+  params: MergePhaseParams,
+  landingResult: Extract<LandVerifiedPullRequestResult, { readonly status: "merged" }>,
+): Extract<SingleTicketLoopResult, { readonly status: "merged" }> {
   if (landingResult.cleanup !== undefined) {
     ctx.log(
       "cleanup",
@@ -2369,7 +3035,6 @@ async function runMergeReconcileCleanupPhase(
       `Landed SHA ${landingResult.landedSha}; ledgerIntact=${String(landingResult.cleanup.ledgerIntact)}, evidenceIntact=${String(landingResult.cleanup.evidenceIntact)}`,
     );
   }
-
   return {
     status: "merged",
     ...buildMergeOutcomeTicketFields(ctx, params),
@@ -2377,9 +3042,49 @@ async function runMergeReconcileCleanupPhase(
     landedSha: landingResult.landedSha,
     roundsExecuted: params.roundsExecuted,
     fixRoundsUsed: params.fixRoundsUsed,
+    ...(params.baseDriftRequeuesUsed !== undefined
+      ? { baseDriftRequeuesUsed: params.baseDriftRequeuesUsed }
+      : {}),
     landing: landingResult,
     unlockDownstream: true,
   };
+}
+
+async function runMergeReconcileCleanupPhase(
+  ctx: LoopContext,
+  params: MergePhaseParams,
+): Promise<SingleTicketLoopResult> {
+  const landing = evaluateAutoMergeLockPolicy({
+    snapshot: ctx.options.snapshot,
+    capabilityMatrix: ctx.options.dispatcher.capabilityMatrix,
+  });
+  if (landing.effectiveLandingMode === "candidate_pr_only") {
+    return buildCandidatePrReadyResult(ctx, params, landing.reason);
+  }
+
+  const mergeFence = checkActiveRunFence(ctx, "submit merge gate");
+  if (!mergeFence.ok) {
+    return buildHaltedResult(ctx, mergeFence, {
+      decision: params.decision,
+      discipline: params.discipline,
+      prNumber: params.prNumber,
+      roundsExecuted: params.roundsExecuted,
+      fixRoundsUsed: params.fixRoundsUsed,
+    });
+  }
+
+  const landingResult = await landVerifiedPullRequest(
+    buildLandPullRequestInput(ctx, params),
+  );
+  if (landingResult.status !== "merged") {
+    return buildMergeBlockedResult(
+      ctx,
+      params,
+      landingResult.reason,
+      landingResult,
+    );
+  }
+  return buildMergedSingleTicketResult(ctx, params, landingResult);
 }
 
 function routeTicketForLoop(ctx: LoopContext) {
@@ -2390,6 +3095,45 @@ function routeTicketForLoop(ctx: LoopContext) {
     holderId: "single-ticket-orchestrator",
     ticket: options.ticket,
   });
+}
+
+function finalizeConvergedDelivery(
+  ctx: LoopContext,
+  base: {
+    readonly decision: PersistedPlaybookDecision;
+    readonly discipline: UbModeDisciplineContext;
+    readonly report?: ResearcherReport;
+    readonly prNumber: number;
+    readonly headBranch: string;
+    readonly worktreePath: string;
+    readonly registeredWorktree: RegisteredWorktree;
+  },
+  convergenceResult: Extract<ConvergenceLoopOutcome, { readonly converged: true }>,
+): Promise<SingleTicketLoopResult> | SingleTicketLoopResult {
+  const effectiveCtx =
+    convergenceResult.approvedBaseRefOid !== undefined &&
+    convergenceResult.approvedBaseRefOid !== ctx.targetBaseSha
+      ? { ...ctx, targetBaseSha: convergenceResult.approvedBaseRefOid }
+      : ctx;
+  const mergeParams: MergePhaseParams = {
+    decision: base.decision,
+    discipline: base.discipline,
+    ...(base.report !== undefined ? { report: base.report } : {}),
+    prNumber: base.prNumber,
+    headBranch: base.headBranch,
+    approvedRound: convergenceResult.approvedRound,
+    approvedHeadSha: convergenceResult.approvedHeadSha,
+    roundsExecuted: convergenceResult.roundsExecuted,
+    fixRoundsUsed: convergenceResult.fixRoundsUsed,
+    baseDriftRequeuesUsed: convergenceResult.baseDriftRequeuesUsed,
+    changeset: convergenceResult.latestChangeset,
+    worktreePath: base.worktreePath,
+    registeredWorktree: base.registeredWorktree,
+  };
+  if (effectiveCtx.options.landingPhase === "deferred") {
+    return buildReadyToLandResult(effectiveCtx, mergeParams);
+  }
+  return runMergeReconcileCleanupPhase(effectiveCtx, mergeParams);
 }
 
 async function runCodeDeliveryPipeline(
@@ -2448,23 +3192,332 @@ async function runCodeDeliveryPipeline(
     return convergenceResult.breaker;
   }
 
-  const mergeParams: MergePhaseParams = {
-    decision,
-    discipline,
-    prNumber: prCreated.prNumber,
-    headBranch: initialImpl.submission.headBranch,
-    approvedRound: convergenceResult.approvedRound,
-    approvedHeadSha: convergenceResult.approvedHeadSha,
-    roundsExecuted: convergenceResult.roundsExecuted,
-    fixRoundsUsed: convergenceResult.fixRoundsUsed,
-    changeset: convergenceResult.latestChangeset,
-    worktreePath: prepared.worktreePath,
-    registeredWorktree: prepared.registeredWorktree,
+  return finalizeConvergedDelivery(
+    ctx,
+    {
+      decision,
+      discipline,
+      report,
+      prNumber: prCreated.prNumber,
+      headBranch: initialImpl.submission.headBranch,
+      worktreePath: prepared.worktreePath,
+      registeredWorktree: prepared.registeredWorktree,
+    },
+    convergenceResult,
+  );
+}
+
+function buildCandidateDriftBreaker(
+  ctx: LoopContext,
+  candidate: DeferredLandingCandidate,
+  code: string,
+  reason: string,
+): { readonly ok: false; readonly result: SingleTicketLoopResult } {
+  return {
+    ok: false,
+    result: buildBreaker(ctx, {
+      decision: candidate.decision,
+      discipline: candidate.discipline,
+      prNumber: candidate.prNumber,
+      roundsExecuted: candidate.roundsExecuted,
+      fixRoundsUsed: candidate.fixRoundsUsed,
+      code,
+      reason,
+    }),
   };
-  if (ctx.options.landingPhase === "deferred") {
-    return buildReadyToLandResult(ctx, mergeParams);
+}
+
+async function obtainRawDriftHead(
+  ctx: LoopContext,
+  candidate: DeferredLandingCandidate,
+  drift: ReverifyAfterBaseDriftOptions,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly headSha: string;
+      readonly reportedChangeset: RedLineChangeset;
+    }
+  | { readonly ok: false; readonly result: SingleTicketLoopResult }
+> {
+  const defaultChangeset = drift.refreshedChangeset ?? candidate.changeset;
+  if (drift.refreshedHeadSha !== undefined) {
+    return {
+      ok: true,
+      headSha: drift.refreshedHeadSha,
+      reportedChangeset: defaultChangeset,
+    };
   }
-  return runMergeReconcileCleanupPhase(ctx, mergeParams);
+  if (ctx.options.workspace.rebaseOntoBase === undefined) {
+    return buildCandidateDriftBreaker(
+      ctx,
+      candidate,
+      "missing_rebase_adapter",
+      "Base-drift re-verification requires either refreshedHeadSha or workspace.rebaseOntoBase",
+    );
+  }
+  const rebased = await ctx.options.workspace.rebaseOntoBase({
+    runId: ctx.runId,
+    ticketId: ctx.options.ticket.ticketId,
+    worktreePath: candidate.worktreePath,
+    branchName: candidate.headBranch,
+    baseBranch: ctx.targetBaseBranch,
+    targetBaseSha: drift.refreshedBaseSha,
+  });
+  if (rebased.status === "merge_conflict") {
+    return {
+      ok: false,
+      result: buildHumanQueueResult(ctx, {
+        decision: candidate.decision,
+        discipline: candidate.discipline,
+        prNumber: candidate.prNumber,
+        headSha: candidate.approvedHeadSha,
+        code: "merge_conflict",
+        reason: rebased.reason,
+        roundsExecuted: candidate.roundsExecuted,
+        fixRoundsUsed: candidate.fixRoundsUsed,
+        baseDriftRequeuesUsed: candidate.baseDriftRequeuesUsed ?? 0,
+        ...(rebased.conflictingFiles !== undefined
+          ? { conflictingFiles: rebased.conflictingFiles }
+          : {}),
+      }),
+    };
+  }
+  return {
+    ok: true,
+    headSha: rebased.headSha,
+    reportedChangeset: rebased.changeset ?? defaultChangeset,
+  };
+}
+
+async function resolveRebasedDriftCandidate(
+  ctx: LoopContext,
+  candidate: DeferredLandingCandidate,
+  drift: ReverifyAfterBaseDriftOptions,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly headSha: string;
+      readonly changeset: RedLineChangeset;
+    }
+  | { readonly ok: false; readonly result: SingleTicketLoopResult }
+> {
+  const rawHead = await obtainRawDriftHead(ctx, candidate, drift);
+  if (!rawHead.ok) {
+    return rawHead;
+  }
+  if (!isValidGitSha(rawHead.headSha)) {
+    return buildCandidateDriftBreaker(
+      ctx,
+      candidate,
+      "invalid_candidate_sha",
+      `Rebased headSha "${rawHead.headSha}" is not a valid git SHA`,
+    );
+  }
+  const effectiveChangeset = await resolveEffectiveChangeset(ctx, {
+    headSha: rawHead.headSha,
+    round: candidate.approvedRound + 1,
+    reported: rawHead.reportedChangeset,
+    previous: candidate.changeset,
+  });
+  const redLineValid = checkPreSideEffectRedLines(ctx, effectiveChangeset);
+  if (!redLineValid.ok) {
+    return buildCandidateDriftBreaker(
+      ctx,
+      candidate,
+      redLineValid.code,
+      redLineValid.reason,
+    );
+  }
+  return { ok: true, headSha: rawHead.headSha, changeset: effectiveChangeset };
+}
+
+function resolvePreRebaseLedgerAction(
+  ctx: LoopContext,
+  candidate: DeferredLandingCandidate,
+  drift: ReverifyAfterBaseDriftOptions,
+):
+  | { readonly kind: "proceed"; readonly reusedHeadSha?: string }
+  | { readonly kind: "short_circuit"; readonly result: SingleTicketLoopResult } {
+  const plan = planBaseDriftReverifyAction({
+    controlPlane: ctx.options.controlPlane,
+    ticketId: ctx.options.ticket.ticketId,
+    targetBaseRefOid: drift.refreshedBaseSha,
+    maxFixRounds: ctx.options.snapshot.budgets.maxFixRounds,
+    ...(ctx.options.maxRequeuePerTicket !== undefined
+      ? { maxRequeuePerTicket: ctx.options.maxRequeuePerTicket }
+      : {}),
+  });
+  if (plan.kind === "reuse_head") {
+    return {
+      kind: "proceed",
+      reusedHeadSha: drift.refreshedHeadSha ?? plan.headSha,
+    };
+  }
+  if (plan.kind === "stale_base") {
+    return {
+      kind: "short_circuit",
+      result: buildCandidateDriftBreaker(
+        ctx,
+        candidate,
+        "invalid_state_transition",
+        plan.reason,
+      ).result,
+    };
+  }
+  if (plan.kind === "requeue_exhausted") {
+    return {
+      kind: "short_circuit",
+      result: buildHumanQueueResult(ctx, {
+        decision: candidate.decision,
+        discipline: candidate.discipline,
+        prNumber: candidate.prNumber,
+        headSha: plan.headSha ?? candidate.approvedHeadSha,
+        code: "max_base_drift_requeues_exceeded",
+        reason: plan.reason,
+        roundsExecuted: plan.roundsExecuted,
+        fixRoundsUsed: plan.fixRoundsUsed,
+        baseDriftRequeuesUsed: plan.baseDriftRequeuesUsed,
+      }),
+    };
+  }
+  return { kind: "proceed" };
+}
+
+async function prepareDriftCandidateBeforeLoop(
+  ctx: LoopContext,
+  candidate: DeferredLandingCandidate,
+  drift: ReverifyAfterBaseDriftOptions,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly effectiveDrift: ReverifyAfterBaseDriftOptions;
+      readonly rebased: {
+        readonly headSha: string;
+        readonly changeset: RedLineChangeset;
+      };
+    }
+  | { readonly ok: false; readonly result: SingleTicketLoopResult }
+> {
+  const preRebase = resolvePreRebaseLedgerAction(ctx, candidate, drift);
+  if (preRebase.kind === "short_circuit") {
+    return { ok: false, result: preRebase.result };
+  }
+  const effectiveDrift: ReverifyAfterBaseDriftOptions =
+    preRebase.reusedHeadSha !== undefined
+      ? { ...drift, refreshedHeadSha: preRebase.reusedHeadSha }
+      : drift;
+  const rebased = await resolveRebasedDriftCandidate(
+    ctx,
+    candidate,
+    effectiveDrift,
+  );
+  if (!rebased.ok) {
+    return rebased;
+  }
+  return { ok: true, effectiveDrift, rebased };
+}
+
+function buildDriftConvergenceParams(
+  candidate: DeferredLandingCandidate,
+  drift: ReverifyAfterBaseDriftOptions,
+  rebased: { readonly headSha: string; readonly changeset: RedLineChangeset },
+): ConvergenceLoopParams {
+  const report = drift.report ?? candidate.report;
+  return {
+    decision: candidate.decision,
+    discipline: candidate.discipline,
+    ...(report !== undefined ? { report } : {}),
+    initialSubmission: {
+      headBranch: candidate.headBranch,
+      headSha: rebased.headSha,
+      changeset: rebased.changeset,
+      unslopCompleted: true,
+      redundantCommentsCleaned: true,
+      actionLog: [
+        {
+          action: "rebase_after_base_drift",
+          reason: `Rebased ${candidate.headBranch} onto ${drift.refreshedBaseSha}`,
+        },
+      ],
+      premiseAttacks: [],
+    },
+    initialChangeset: rebased.changeset,
+    worktreePath: candidate.worktreePath,
+    branchName: candidate.headBranch,
+    prNumber: candidate.prNumber,
+  };
+}
+
+async function executeReverifyAfterBaseDriftBody(
+  ctx: LoopContext,
+  candidate: DeferredLandingCandidate,
+  drift: ReverifyAfterBaseDriftOptions,
+): Promise<SingleTicketLoopResult> {
+  if (!isValidGitSha(drift.refreshedBaseSha)) {
+    return buildCandidateDriftBreaker(
+      ctx,
+      candidate,
+      "invalid_base_sha",
+      `Refreshed base SHA "${drift.refreshedBaseSha}" is not a valid git SHA`,
+    ).result;
+  }
+  const entryFence = checkActiveRunFence(ctx, "reverify after base drift");
+  if (!entryFence.ok) {
+    return buildHaltedResult(ctx, entryFence, {
+      decision: candidate.decision,
+      discipline: candidate.discipline,
+      prNumber: candidate.prNumber,
+      roundsExecuted: candidate.roundsExecuted,
+      fixRoundsUsed: candidate.fixRoundsUsed,
+    });
+  }
+  setTicketTimingPhaseIfBudgeted(ctx, "active");
+  const prepared = await prepareDriftCandidateBeforeLoop(ctx, candidate, drift);
+  if (!prepared.ok) {
+    return prepared.result;
+  }
+  const convergenceParams = buildDriftConvergenceParams(
+    candidate,
+    prepared.effectiveDrift,
+    prepared.rebased,
+  );
+  const convergenceResult = await runConvergenceLoop(
+    ctx,
+    convergenceParams,
+    "reverify_after_base_drift",
+  );
+  if (!convergenceResult.converged) {
+    return convergenceResult.breaker;
+  }
+  return finalizeConvergedDelivery(
+    ctx,
+    {
+      decision: candidate.decision,
+      discipline: candidate.discipline,
+      ...(convergenceParams.report !== undefined
+        ? { report: convergenceParams.report }
+        : {}),
+      prNumber: candidate.prNumber,
+      headBranch: candidate.headBranch,
+      worktreePath: candidate.worktreePath,
+      registeredWorktree: candidate.registeredWorktree,
+    },
+    convergenceResult,
+  );
+}
+
+export async function reverifyAfterBaseDriftSingleTicket(
+  options: RunSingleTicketLoopOptions,
+  candidate: DeferredLandingCandidate,
+  drift: ReverifyAfterBaseDriftOptions,
+): Promise<SingleTicketLoopResult> {
+  const ctx = createLoopContext({
+    ...options,
+    targetBaseBranch: options.targetBaseBranch ?? candidate.targetBaseBranch,
+    targetBaseSha: drift.refreshedBaseSha,
+  });
+  const result = await executeReverifyAfterBaseDriftBody(ctx, candidate, drift);
+  return finalizeTicketTimingPhase(ctx, result);
 }
 
 export async function landDeferredSingleTicket(
@@ -2476,13 +3529,14 @@ export async function landDeferredSingleTicket(
     targetBaseBranch: options.targetBaseBranch ?? candidate.targetBaseBranch,
     targetBaseSha: options.targetBaseSha ?? candidate.targetBaseSha,
   });
-  return runMergeReconcileCleanupPhase(ctx, candidate);
+  setTicketTimingPhaseIfBudgeted(ctx, "active");
+  const result = await runMergeReconcileCleanupPhase(ctx, candidate);
+  return finalizeTicketTimingPhase(ctx, result);
 }
 
-export async function runSingleTicketLoop(
-  options: RunSingleTicketLoopOptions,
+async function executeSingleTicketLoopBody(
+  ctx: LoopContext,
 ): Promise<SingleTicketLoopResult> {
-  const ctx = createLoopContext(options);
   const entryFence = checkActiveRunFence(ctx, "start ticket loop");
   if (!entryFence.ok) {
     return buildPrePrFailure(ctx, entryFence);
@@ -2515,4 +3569,12 @@ export async function runSingleTicketLoop(
     return runInvestigationClosurePhase(ctx, decision, research.report);
   }
   return runCodeDeliveryPipeline(ctx, decision, research.report);
+}
+
+export async function runSingleTicketLoop(
+  options: RunSingleTicketLoopOptions,
+): Promise<SingleTicketLoopResult> {
+  const ctx = createLoopContext(options);
+  const result = await executeSingleTicketLoopBody(ctx);
+  return finalizeTicketTimingPhase(ctx, result);
 }
